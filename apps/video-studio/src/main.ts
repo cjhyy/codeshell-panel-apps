@@ -2944,6 +2944,26 @@ async function selectSource(
     throw new Error("请选择视频或音频原素材");
   voiceover.stopPreview();
   stop();
+  // A managed source whose earlier connection failed (for example a transient
+  // preview grant or transport error) stays missing until something retries.
+  // Previewing it is that retry; external references keep their reconnect flow.
+  if (
+    asset.mediaId &&
+    !isExternalMedia(asset.mediaId) &&
+    !isDemoNarration(asset) &&
+    !library.items.has(id)
+  ) {
+    const ownGeneration = generation;
+    const connected = await library.connectManaged(asset).then(
+      () => true,
+      () => false,
+    );
+    if (ownGeneration !== generation) return;
+    if (connected) {
+      invalidateNativePreviewSources();
+      editorWorkspace?.refreshMedia();
+    }
+  }
   if (sourceAssetId !== id) sourceFrame = 0;
   sourceAssetId = id;
   mediaPreview = mode === "media";
