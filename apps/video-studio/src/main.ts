@@ -2944,26 +2944,6 @@ async function selectSource(
     throw new Error("请选择视频或音频原素材");
   voiceover.stopPreview();
   stop();
-  // A managed source whose earlier connection failed (for example a transient
-  // preview grant or transport error) stays missing until something retries.
-  // Previewing it is that retry; external references keep their reconnect flow.
-  if (
-    asset.mediaId &&
-    !isExternalMedia(asset.mediaId) &&
-    !isDemoNarration(asset) &&
-    !library.items.has(id)
-  ) {
-    const ownGeneration = generation;
-    const connected = await library.connectManaged(asset).then(
-      () => true,
-      () => false,
-    );
-    if (ownGeneration !== generation) return;
-    if (connected) {
-      invalidateNativePreviewSources();
-      editorWorkspace?.refreshMedia();
-    }
-  }
   if (sourceAssetId !== id) sourceFrame = 0;
   sourceAssetId = id;
   mediaPreview = mode === "media";
@@ -2974,6 +2954,27 @@ async function selectSource(
     if (tools !== "preserve") roughcut.setMode(tools);
   }
   render();
+  // A managed source whose earlier connection failed (for example a transient
+  // preview grant or transport error) stays missing until something retries.
+  // Previewing it retries in the background; the selection never waits for
+  // media loading. External references keep their reconnect flow.
+  if (
+    asset.mediaId &&
+    !isExternalMedia(asset.mediaId) &&
+    !isDemoNarration(asset) &&
+    !library.items.has(id)
+  ) {
+    const ownGeneration = generation;
+    void library.connectManaged(asset).then(
+      () => {
+        if (ownGeneration !== generation) return;
+        invalidateNativePreviewSources();
+        editorWorkspace?.refreshMedia();
+        if (sourceAssetId === id && !playback && !document.querySelector("dialog[open]")) render();
+      },
+      () => {},
+    );
+  }
   if (mode === "roughcut" && tools === "single") $(".library-panel").scrollTop = 0;
   if (mode === "roughcut" && tools === "batch")
     $("#roughcut-bulk-panel")?.scrollIntoView({ block: "start" });
