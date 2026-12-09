@@ -16,23 +16,95 @@
   </head>
   <body>
     <main class="app-shell">
-      <header class="topbar">
-        <div class="brand-mark" aria-hidden="true">
-          <img src="./assets/electron-video-dog.png" alt="" />
+      <header class="panel-header">
+        <div class="topbar">
+          <div class="brand-mark" aria-hidden="true">
+            <img src="./assets/electron-video-dog.png" alt="" />
+          </div>
+          <div class="brand-copy">
+            <h1>Mimi Download <span class="app-version">0.25.0</span></h1>
+          </div>
         </div>
-        <div class="brand-copy">
-          <h1>Mimi Download <span class="app-version">0.24.3</span></h1>
-          <p>在聊天中发起下载，在这里查看进度与记录。</p>
-        </div>
-        <div class="topbar-actions">
-          <button id="queue-jump" class="queue-jump" type="button" title="查看下载任务">
-            任务 <b id="queue-jump-count">0</b>
-          </button>
-          <span id="runtime-badge" class="runtime-badge" data-state="loading">
-            <i aria-hidden="true"></i>
-            <span>检查中</span>
-          </span>
-        </div>
+        <details id="environment-details" class="environment-details">
+          <summary id="runtime-badge" class="runtime-badge">
+            下载环境 <span id="environment-status" data-state="checking" aria-live="polite">检查中</span>
+            <i class="disclosure-arrow" aria-hidden="true">⌄</i>
+          </summary>
+          <section class="version-card" aria-labelledby="version-title">
+            <div class="version-card-heading">
+              <div>
+                <h2 id="version-title">版本状态</h2>
+              </div>
+              <button
+                id="refresh-versions"
+                class="text-button"
+                type="button"
+                title="重新检测 yt-dlp、ffmpeg 与官方版本"
+              >
+                刷新环境
+              </button>
+            </div>
+            <div class="version-grid" aria-live="polite">
+              <div>
+                <span><i id="ytdlp-dot" class="status-dot" aria-hidden="true"></i>本地 yt-dlp</span>
+                <b id="installed-ytdlp-version">检查中…</b>
+              </div>
+              <div>
+                <span>官方最新版</span>
+                <b id="latest-ytdlp-version">检查中…</b>
+              </div>
+              <div>
+                <span><i id="ffmpeg-dot" class="status-dot" aria-hidden="true"></i>本地 ffmpeg</span>
+                <b id="ffmpeg-status">检查中…</b>
+              </div>
+            </div>
+            <p id="version-comparison" class="version-comparison" data-state="checking">
+              正在读取 yt-dlp 与 GitHub Release…
+            </p>
+          </section>
+
+          <section id="setup-card" class="setup-card" aria-labelledby="setup-title">
+            <div class="setup-card-topline">
+              <span class="setup-card-icon" aria-hidden="true">⚙</span>
+              <div>
+                <h2 id="setup-title">安装与更新</h2>
+                <p id="setup-status">正在检查 yt-dlp 与 ffmpeg…</p>
+              </div>
+            </div>
+            <p id="setup-help" class="setup-help"></p>
+            <ol id="setup-progress" class="setup-progress" aria-live="polite" hidden></ol>
+            <pre id="setup-result" class="task-result" hidden></pre>
+            <div class="setup-actions">
+              <button id="setup-update-button" class="setup-button" type="button" disabled>
+                <span aria-hidden="true">↻</span>
+                <span id="setup-update-label">重新检查并更新</span>
+              </button>
+              <button
+                id="setup-ai-button"
+                class="secondary-button setup-ai-button"
+                type="button"
+                disabled
+              >
+                <span aria-hidden="true">✦</span>
+                <span id="setup-ai-label">AI 初始化 / 修复</span>
+              </button>
+            </div>
+            <div class="task-model-picker" data-task-model-picker hidden>
+              <label>
+                <span>AI Provider</span>
+                <select data-task-provider aria-label="AI Provider"></select>
+              </label>
+              <label>
+                <span>模型</span>
+                <select data-task-model aria-label="AI 模型"></select>
+              </label>
+              <small data-task-model-help
+                >模型配置由 CodeShell Host 提供，不会向面板暴露密钥。</small
+              >
+            </div>
+          </section>
+          <p id="environment-cache-status" class="library-status" role="status"></p>
+        </details>
       </header>
 
       <nav class="panel-tabs" role="tablist" aria-label="Mimi Download 页面">
@@ -48,7 +120,6 @@
         >
           <span class="panel-tab-icon" aria-hidden="true">↓</span>
           <strong>下载</strong>
-          <small id="download-tab-indicator" hidden></small>
         </button>
         <button
           id="tab-search"
@@ -75,7 +146,7 @@
         >
           <span class="panel-tab-icon" aria-hidden="true">↻</span>
           <strong>任务</strong>
-          <small id="task-tab-indicator" hidden></small>
+          <small id="task-tab-indicator" aria-live="polite" hidden></small>
         </button>
         <button
           id="tab-history"
@@ -117,8 +188,7 @@
           <div class="source-pane">
             <div class="section-heading">
               <div>
-                <span class="step-label">添加视频</span>
-                <h2 id="download-heading">粘贴链接，开始下载</h2>
+                <h2 id="download-heading">视频链接</h2>
               </div>
               <button id="clear-url" class="text-button" type="button">清空</button>
             </div>
@@ -129,18 +199,11 @@
                 rows="3"
                 spellcheck="false"
                 autocomplete="off"
-                placeholder="粘贴视频链接，多条链接请换行"
+                placeholder="粘贴视频链接，每行一条，最多 100 条"
                 aria-label="视频链接，每行一条"
-                aria-describedby="url-help"
               ></textarea>
               <span class="link-corner" aria-hidden="true">↗</span>
             </div>
-            <p id="url-help" class="field-help">
-              支持 YouTube、B 站及更多网站 · 每批最多 100 条
-              <button id="open-video-search" class="text-button" type="button">
-                没有链接？用 AI 找视频 ↗
-              </button>
-            </p>
 
             <section
               id="duplicate-review"
@@ -162,9 +225,7 @@
                   取消获取
                 </button>
               </div>
-              <span id="inspect-status" role="status" aria-live="polite"
-                >可先获取标题和时长，也可以直接下载。</span
-              >
+              <span id="inspect-status" role="status" aria-live="polite"></span>
             </div>
 
             <section id="video-info" class="video-info" aria-live="polite" hidden>
@@ -204,7 +265,6 @@
             >
               <div class="download-list-heading">
                 <div>
-                  <span class="step-label">本次内容</span>
                   <strong id="download-list-title">下载列表</strong>
                 </div>
                 <span id="download-list-count">0 项</span>
@@ -222,35 +282,24 @@
           </div>
           <div class="configuration-pane">
             <div class="divider"></div>
-            <div class="settings-heading">
-              <h3>下载设置</h3>
-              <span>每个任务单独保留设置</span>
-            </div>
-            <div class="format-layout">
-              <section class="format-fieldset" aria-labelledby="quality-title">
-                <div class="format-heading">
-                  <strong id="quality-title">画质与格式</strong>
-                </div>
-                <label class="quality-picker">
-                  <span>视频画质</span>
-                  <select id="quality-select">
-                    <option value="best">自动 · 最高可用画质</option>
-                    <option value="2160">2160p · 4K</option>
-                    <option value="1440">1440p · 2K</option>
-                    <option value="1080">1080p · Full HD</option>
-                    <option value="720">720p · HD</option>
-                    <option value="480">480p · 标清</option>
-                    <option value="360">360p · 节省空间</option>
-                    <option value="audio">仅音频 · MP3</option>
-                  </select>
-                  <small id="quality-help">获取视频信息后，会根据实际可用清晰度更新选项。</small>
-                </label>
-              </section>
-            </div>
+            <label class="quality-picker">
+              <span>视频画质</span>
+              <select id="quality-select">
+                <option value="best">自动 · 最高可用画质</option>
+                <option value="2160">2160p · 4K</option>
+                <option value="1440">1440p · 2K</option>
+                <option value="1080">1080p · Full HD</option>
+                <option value="720">720p · HD</option>
+                <option value="480">480p · 标清</option>
+                <option value="360">360p · 节省空间</option>
+                <option value="audio">仅音频 · MP3</option>
+              </select>
+              <small id="quality-help"></small>
+            </label>
             <details id="download-options" class="download-options">
               <summary>
                 <strong>更多选项</strong>
-                <span id="download-options-summary">播放列表、字幕与账号</span>
+                <span id="download-options-summary">播放列表、字幕、账号与保存位置</span>
                 <span class="disclosure-arrow" aria-hidden="true">⌄</span>
               </summary>
               <div class="option-list">
@@ -355,26 +404,21 @@
                 </div>
                 <small id="cookie-help">粘贴链接后会显示与该网站匹配的已保存账号。</small>
               </div>
-            </details>
-            <div class="destination-row">
-              <div class="destination-copy">
-                <span class="step-label">保存位置</span>
-                <strong id="destination-name">当前项目</strong>
-                <small id="destination-path">正在获取当前项目目录…</small>
+              <div class="destination-row">
+                <div class="destination-copy">
+                  <span class="step-label">保存位置</span>
+                  <strong id="destination-name">当前项目</strong>
+                  <small id="destination-path">正在获取当前项目目录…</small>
+                </div>
+                <div class="destination-actions">
+                  <button id="restore-directory" class="secondary-button" type="button" hidden>
+                    恢复上次目录
+                  </button>
+                  <button id="choose-directory" class="secondary-button" type="button">
+                    更改目录
+                  </button>
+                </div>
               </div>
-              <div class="destination-actions">
-                <button id="restore-directory" class="secondary-button" type="button" hidden>
-                  恢复上次目录
-                </button>
-                <button id="choose-directory" class="secondary-button" type="button">
-                  更改目录
-                </button>
-              </div>
-            </div>
-          </div>
-          <div class="submit-row">
-            <p id="download-readiness" class="download-readiness" role="status">粘贴链接即可开始</p>
-            <div class="submit-actions">
               <button
                 id="enqueue-button"
                 class="secondary-button"
@@ -384,6 +428,11 @@
               >
                 加入下载队列
               </button>
+            </details>
+          </div>
+          <div class="submit-row">
+            <p id="download-readiness" class="download-readiness" role="status"></p>
+            <div class="submit-actions">
               <button
                 id="download-button"
                 class="download-button"
@@ -412,87 +461,6 @@
             允许并重新检测
           </button>
         </section>
-        <details id="environment-details" class="environment-details">
-          <summary>
-            <span>下载环境</span
-            ><span id="environment-status" class="environment-status" data-state="checking"
-              >检查中</span
-            ><span class="disclosure-arrow" aria-hidden="true">⌄</span>
-          </summary>
-          <section class="version-card" aria-labelledby="version-title">
-            <div class="version-card-heading">
-              <div>
-                <span class="step-label">下载引擎</span>
-                <h2 id="version-title">版本状态</h2>
-              </div>
-              <button
-                id="refresh-versions"
-                class="text-button"
-                type="button"
-                title="重新检测 yt-dlp、ffmpeg 与官方版本"
-              >
-                刷新环境
-              </button>
-            </div>
-            <div class="version-grid" aria-live="polite">
-              <div>
-                <span>运行环境版本</span>
-                <b id="installed-ytdlp-version">检查中…</b>
-              </div>
-              <div>
-                <span>官方最新版</span>
-                <b id="latest-ytdlp-version">检查中…</b>
-              </div>
-            </div>
-            <p id="version-comparison" class="version-comparison" data-state="checking">
-              正在读取 yt-dlp 与 GitHub Release…
-            </p>
-          </section>
-
-          <section id="setup-card" class="setup-card" aria-labelledby="setup-title" hidden>
-            <div class="setup-card-topline">
-              <span class="setup-card-icon" aria-hidden="true">⚙</span>
-              <div>
-                <span class="step-label">环境准备</span>
-                <h2 id="setup-title">初始化下载环境</h2>
-                <p id="setup-status">正在检查 yt-dlp 与 ffmpeg…</p>
-              </div>
-            </div>
-            <p id="setup-help" class="setup-help">
-              可直接安装/更新；遇到特殊环境时再使用隔离 AI Task。
-            </p>
-            <ol id="setup-progress" class="setup-progress" aria-live="polite" hidden></ol>
-            <pre id="setup-result" class="task-result" hidden></pre>
-            <div class="task-model-picker" data-task-model-picker hidden>
-              <label>
-                <span>AI Provider</span>
-                <select data-task-provider aria-label="AI Provider"></select>
-              </label>
-              <label>
-                <span>模型</span>
-                <select data-task-model aria-label="AI 模型"></select>
-              </label>
-              <small data-task-model-help
-                >模型配置由 CodeShell Host 提供，不会向面板暴露密钥。</small
-              >
-            </div>
-            <div class="setup-actions">
-              <button id="setup-update-button" class="setup-button" type="button" disabled>
-                <span aria-hidden="true">↻</span>
-                <span id="setup-update-label">一键安装 / 更新</span>
-              </button>
-              <button
-                id="setup-ai-button"
-                class="secondary-button setup-ai-button"
-                type="button"
-                disabled
-              >
-                <span aria-hidden="true">✦</span>
-                <span id="setup-ai-label">AI 初始化 / 修复</span>
-              </button>
-            </div>
-          </section>
-        </details>
       </div>
 
       <div
@@ -506,7 +474,6 @@
         <section class="task-card task-overview" aria-labelledby="task-overview-title">
           <div class="section-heading">
             <div>
-              <span class="step-label">所有任务</span>
               <h2 id="task-overview-title">下载任务</h2>
             </div>
             <div class="task-overview-heading-actions">
@@ -623,6 +590,74 @@
             刷新模型
           </button>
         </section>
+        <section id="queue-section" class="queue-section" tabindex="-1" aria-labelledby="queue-title">
+          <div class="section-heading compact">
+            <div>
+              <h2 id="queue-title">下载队列</h2>
+            </div>
+            <button id="queue-clear" class="text-button" type="button" disabled>清除已结束</button>
+          </div>
+          <p id="library-status" class="library-status" role="status" aria-live="polite"></p>
+          <div id="shared-queue-controls" class="shared-queue-controls" hidden>
+            <p id="shared-queue-state" class="queue-summary" role="status"></p>
+            <div id="shared-queue-actions" class="queue-toolbar-actions" hidden>
+              <button id="shared-start-pending" class="secondary-button" type="button" disabled>
+                开始待下载任务
+              </button>
+              <button id="shared-queue-pump" class="secondary-button" type="button">继续队列</button>
+              <button id="shared-queue-toggle" class="secondary-button" type="button">
+                暂停队列
+              </button>
+            </div>
+          </div>
+          <details id="queue-settings" class="queue-settings">
+            <summary>
+              <span>队列设置与明细</span><span id="queue-settings-summary">同时下载 2 项</span
+              ><span class="disclosure-arrow" aria-hidden="true">⌄</span>
+            </summary>
+            <div id="shared-queue-settings" hidden>
+              <label class="queue-concurrency"
+                ><span>同时下载</span>
+                <select id="shared-concurrency" aria-label="项目下载并行数">
+                  <option value="1">1 个</option>
+                  <option value="2" selected>2 个</option>
+                  <option value="3">3 个</option>
+                  <option value="4">4 个</option>
+                </select>
+              </label>
+              <p class="queue-resume-note">
+                聊天、终端与面板共用此设置。暂停队列只停止新任务入场；正在下载的任务可单独取消。
+              </p>
+            </div>
+            <div id="legacy-queue-controls">
+              <p class="queue-resume-note" id="legacy-queue-label">账号下载与旧版队列</p>
+              <label class="queue-concurrency"
+                ><span>同时下载</span>
+                <select id="queue-concurrency" aria-label="同时下载数量">
+                  <option value="1">1 个 · 顺序下载</option>
+                  <option value="2">2 个</option>
+                  <option value="3" selected>3 个</option>
+                  <option value="4">4 个</option>
+                </select>
+              </label>
+              <div class="queue-toolbar">
+                <p id="queue-summary" class="queue-summary" aria-live="polite">
+                  暂无任务 · 最多同时下载 3 项
+                </p>
+                <div class="queue-toolbar-actions">
+                  <button id="queue-restore" class="secondary-button" type="button" disabled>
+                    全部下载
+                  </button>
+                  <button id="queue-pause" class="secondary-button" type="button" disabled>
+                    全部暂停
+                  </button>
+                </div>
+              </div>
+              <p class="queue-resume-note">暂停会保留已下载的部分，继续时自动尝试续传。</p>
+            </div>
+            <div id="queue-list" class="queue-list"></div>
+          </details>
+        </section>
       </div>
 
       <div
@@ -688,92 +723,6 @@
           </div>
         </section>
       </div>
-
-      <section id="queue-section" class="queue-section" tabindex="-1" aria-labelledby="queue-title">
-        <div class="section-heading compact">
-          <div>
-            <span class="step-label">关闭面板后继续下载</span>
-            <h2 id="queue-title">后台任务 <span id="queue-count" class="count-tag">0</span></h2>
-          </div>
-          <button id="queue-clear" class="text-button" type="button" disabled>清除已结束</button>
-        </div>
-        <p id="queue-overview-summary" class="queue-summary" role="status">还没有下载任务</p>
-        <p id="library-status" class="library-status" role="status" aria-live="polite"></p>
-        <div id="shared-queue-controls" class="shared-queue-controls" hidden>
-          <p id="shared-queue-state" class="queue-summary" role="status"></p>
-          <div id="shared-queue-actions" class="queue-toolbar-actions" hidden>
-            <button id="shared-start-pending" class="secondary-button" type="button" disabled>
-              开始待下载任务
-            </button>
-            <button id="shared-queue-pump" class="secondary-button" type="button">继续队列</button>
-            <button id="shared-queue-toggle" class="secondary-button" type="button">
-              暂停队列
-            </button>
-          </div>
-        </div>
-        <details id="queue-settings" class="queue-settings">
-          <summary>
-            <span>队列设置</span><span id="queue-settings-summary">同时下载 2 项</span
-            ><span class="disclosure-arrow" aria-hidden="true">⌄</span>
-          </summary>
-          <div id="shared-queue-settings" hidden>
-            <label class="queue-concurrency"
-              ><span>同时下载</span>
-              <select id="shared-concurrency" aria-label="项目下载并行数">
-                <option value="1">1 个</option>
-                <option value="2" selected>2 个</option>
-                <option value="3">3 个</option>
-                <option value="4">4 个</option>
-              </select>
-            </label>
-            <p class="queue-resume-note">
-              聊天、终端与面板共用此设置。暂停队列只停止新任务入场；正在下载的任务可单独取消。
-            </p>
-          </div>
-          <div id="legacy-queue-controls">
-            <p class="queue-resume-note" id="legacy-queue-label">账号下载与旧版队列</p>
-            <label class="queue-concurrency"
-              ><span>同时下载</span>
-              <select id="queue-concurrency" aria-label="同时下载数量">
-                <option value="1">1 个 · 顺序下载</option>
-                <option value="2">2 个</option>
-                <option value="3" selected>3 个</option>
-                <option value="4">4 个</option>
-              </select>
-            </label>
-            <div class="queue-toolbar">
-              <p id="queue-summary" class="queue-summary" aria-live="polite">
-                暂无任务 · 最多同时下载 3 项
-              </p>
-              <div class="queue-toolbar-actions">
-                <button id="queue-restore" class="secondary-button" type="button" disabled>
-                  全部下载
-                </button>
-                <button id="queue-pause" class="secondary-button" type="button" disabled>
-                  全部暂停
-                </button>
-              </div>
-            </div>
-            <p class="queue-resume-note">暂停会保留已下载的部分，继续时自动尝试续传。</p>
-          </div>
-        </details>
-        <div id="queue-list" class="queue-list"></div>
-      </section>
-
-      <p id="environment-cache-status" class="library-status" role="status"></p>
-      <footer class="runtime-footer">
-        <div>
-          <span id="ytdlp-dot" class="status-dot"></span>
-          <span>yt-dlp</span>
-          <b id="ytdlp-status">检查中</b>
-        </div>
-        <div>
-          <span id="ffmpeg-dot" class="status-dot"></span>
-          <span>ffmpeg</span>
-          <b id="ffmpeg-status">检查中</b>
-        </div>
-        <span class="local-only">视频文件保存在项目运行设备的所选目录</span>
-      </footer>
     </main>
 
     <script src="./app.js" type="module"></script>

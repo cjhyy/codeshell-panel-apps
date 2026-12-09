@@ -1,14 +1,58 @@
 ---
 name: video-download-cli
-description: Search, inspect and download public videos from Chat or a terminal, and manage the project's shared download tasks without keeping the Mimi Download panel open.
+description: 帮我下载这个视频、下载视频、视频下载，支持 B站、YouTube、字幕和播放列表。Download video, inspect links, search videos and track downloads in Mimi Download.
 ---
 
 # Mimi Download from Chat
 
-Use the selected package's CLI for public-video requests. The panel and CLI share
-project download records and queue settings; opening the panel is optional.
-Honor an explicit request to operate in the panel. Saved Host-account downloads
-use the authorized panel workflow instead.
+## Desktop panel
+
+For video requests in interactive Desktop sessions, use the structured `Panel`
+tool. Invoke the installed Mimi Download panel with `action="invoke"`,
+`panel_id="video-download"`, `tool_name` and JSON `arguments`. Use the stable
+ID returned by `action="list"` on hosts that qualify it as `panel-app:video-download`.
+Invocation opens the panel automatically.
+
+1. For a search request, call `find_videos` and poll `get_video_search_results`.
+   For a new download link, call `inspect_video` with `{"url":"<video URL>"}`
+   and the requested playlist mode. If the requested URL is already set, metadata
+   inspection is optional. When inspection returns `running`, poll
+   `get_video_download_context` at `activity.pollAfterMs` until it settles.
+   Wait before inspecting again, changing URLs or submitting. Read any final
+   inspection error and determine whether the requested metadata is still needed.
+2. For requested quality, subtitles or playlist range, read `configuration`
+   and call `apply_video_download_config` with the required `format`, `playlist`
+   and `subtitles` fields plus the requested options. Preserve unspecified
+   settings. This tool does not set a URL or choose a Cookie account.
+3. Check the URL, `activity.canSubmit` and `activity.blockingReasons`.
+   Poll through temporary busy states. For missing or outdated dependencies,
+   use `update_video_download_dependencies`. If it returns `busy`, wait for
+   the current operation to finish before requesting setup. On `running`, poll
+   `get_video_download_context` at `activity.pollAfterMs` and read the
+   terminal result or error in `initialization.directSetup`. Use `refresh_video_download_dependencies` to recheck
+   local readiness after a repair. An unavailable release lookup still permits
+   a direct update. Honor Host approvals and use the isolated AI setup flow
+   if the reported failure needs it.
+4. For an explicit download request, call `start_video_download` with `{}`
+   once the panel can submit. Retain the returned `queueId` for each URL.
+   Poll `get_video_download_context` with `{"queueId":"<returned ID>"}`
+   at `activity.pollAfterMs` until the item completes, fails, stops or reaches
+   a specific obstacle needing user action. For an explicit submit-only request,
+   verify the receipt. If the user requires a pending task with no worker start,
+   use the panel’s **加入下载队列** control. The start tool admits work automatically.
+5. Report the terminal state and output paths from `files`, checking
+   `filesComplete` and `filesTruncated`. Read the error on failure. For a
+   missing or stale task, check `queueTruncated` and `sharedObservation`
+   (freshness, errors, truncation and warnings). If a shared worker's
+   `cliJobId` is known, its read-only CLI status can verify the outcome.
+   The panel's `cli:` prefix is not part of a CLI UUID. Report an unconfirmed
+   outcome if it cannot be verified. Never resubmit on a lost receipt.
+
+## CLI fallback
+
+Use the selected package's CLI when the Panel tool or host is unavailable
+(headless or TUI), or when the user explicitly requests CLI. Saved Host-account
+downloads require the authorized panel workflow.
 
 Resolve `../../..` from `${CODESHELL_SKILL_DIR}`. Confirm that package's
 `.codeshell-panel/panel.json` has id `video-download` and use its
@@ -58,26 +102,6 @@ operation and key, never to create a new key and repeat the download. Reusing a
 key with changed content is rejected. An incomplete original record is retained
 for investigation. Read a failure before considering the retry workflow below;
 do not automatically resubmit failed work.
-
-When using Panel tools, metadata inspection is optional unless the request needs
-it. `inspect_video` can return `status: "running"` after its short wait while the
-inspection continues. Poll `get_video_download_context` at `activity.pollAfterMs`
-while pending; do not repeat inspection, change the URL or call
-`start_video_download` during that inspection. Check `activity.canSubmit` and
-`activity.blockingReasons` before submitting. A temporary busy response means
-wait and query again, not repeatedly attempt submission or stop the whole task.
-After submission, retain `queueId` and pass it to `get_video_download_context`
-to follow that item to its final state. Use its `files` and `filesComplete` to
-assess outputs; `filesTruncated` means the response is only a file summary. On an
-inspection failure, read the returned error and decide whether metadata is still
-needed before retrying; a download failure must not trigger a blind resubmission.
-Panel context contains the latest observed shared tasks, not a forced worker
-query. Check `sharedObservation` for freshness, read errors, truncation and
-warnings, and `queueTruncated` for response limits. If a tracked ID disappears or
-observation fails, read the matching CLI task with `status --job <cliJobId>`
-where available; never pass the panel's `cli:` prefix as a CLI UUID. Otherwise
-report that its outcome cannot be confirmed. Missing or stale records prove
-neither failure nor completion and never justify resubmission.
 
 The queue defaults to two concurrent tasks. `queue` reads its revision; applying
 `queue --input-file` requires that `expectedRevision`, `paused` and `maxConcurrent`

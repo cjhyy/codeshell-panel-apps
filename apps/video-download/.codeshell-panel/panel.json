@@ -1,7 +1,7 @@
 {
   "schemaVersion": 2,
   "id": "video-download",
-  "version": "0.24.3",
+  "version": "0.25.0",
   "title": {
     "default": "Mimi Download",
     "en": "Mimi Download",
@@ -26,7 +26,7 @@
     "tools": [
       {
         "name": "inspect_video",
-        "description": "Set an optional video URL and inspect metadata with local yt-dlp when titles, formats or playlist entries are needed. Inspection is optional for downloading. This can return status='running' while inspection continues: poll get_video_download_context at activity.pollAfterMs until it finishes. Do not repeat inspection, change the URL or call start_video_download while it is running. Read any final error before deciding whether to retry.",
+        "description": "Set the requested http(s) URL in the panel and inspect its title, formats and optional playlist entries. To download a new URL, call this before start_video_download. If inspection returns running, poll get_video_download_context at activity.pollAfterMs. Wait for inspection to finish before changing the URL or submitting. Read any final error before retrying.",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -46,7 +46,7 @@
       },
       {
         "name": "get_video_download_context",
-        "description": "Read inspection/errors, activity.canInspect/canSubmit, blockingReasons and pollAfterMs, plus task status, terminal and bounded file summaries. Filter by queueId to track a submission. Check queueTruncated, filesTruncated and sharedObservation freshness/errors/truncation; a missing ID is not completion. Track downloads until completion, explicit failure or a specific user-action obstacle. Busy/running/queued are not final. For explicit submit-only requests, verify submission instead.",
+        "description": "Read initialization.directSetup, inspection/errors, activity.canSubmit, blockingReasons and pollAfterMs. Use the submitted queueId to track status, terminal and files. Check filesTruncated, queueTruncated and sharedObservation freshness/errors. A missing ID does not confirm completion. Poll queued or running work until completion, explicit failure or a specific user-action obstacle. For explicit submit-only requests, verify submission.",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -70,6 +70,16 @@
           "additionalProperties": false
         },
         "readOnly": true
+      },
+      {
+        "name": "update_video_download_dependencies",
+        "description": "Install, update or repair yt-dlp and ffmpeg through the panel’s direct setup. Uses the official release and verifies local dependencies. Never submits a media download. With status=running, poll get_video_download_context.initialization.directSetup at activity.pollAfterMs for the result or error. A busy receipt means setup has not started.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": false
+        },
+        "readOnly": false
       },
       {
         "name": "apply_video_download_config",
@@ -128,7 +138,7 @@
       },
       {
         "name": "start_video_download",
-        "description": "Add the current URL with its settings, selected Cookie authorization and destination. Starts automatically unless paused. Invoke only for an explicit download request. Check get_video_download_context activity.canSubmit first; if busy, poll instead of repeatedly submitting. Retain queueId and track its final state and files. A started/queued receipt is not completion. Do not blindly resubmit an existing task.",
+        "description": "Submit the URL already set by inspect_video with the current settings, Cookie authorization and destination. Takes no URL argument. Invoke only for an explicit download request when get_video_download_context reports activity.canSubmit. If busy, poll. Keep queueId and track its terminal state and files. A queued or started receipt is not completion. Never blindly resubmit.",
         "inputSchema": {
           "type": "object",
           "properties": {},

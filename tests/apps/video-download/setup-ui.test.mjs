@@ -191,7 +191,11 @@ async function openSetupPanel(t, environment) {
                     ? { available: false, error: "probe-failed" }
                     : { available: true, version: "8.1.1" },
                 },
-                ...(input.includeLatest ? { latest: { version: "2026.09.17" } } : {}),
+                ...(input.includeLatest ? {
+                  latest: environment.latestUnavailable
+                    ? { version: null, error: "latest-unavailable" }
+                    : { version: "2026.09.17" },
+                } : {}),
               },
             };
           } else {
@@ -231,12 +235,15 @@ async function openSetupPanel(t, environment) {
   await page.waitForFunction(
     () =>
       window.__panelTools?.get_video_download_context &&
+      document.querySelector("#installed-ytdlp-version").textContent !== "尚未确认" &&
       !document.querySelector("#setup-update-button").disabled,
   );
   return page;
 }
 
 async function runSetup(page) {
+  if (!(await page.locator("#environment-details").evaluate((node) => node.open)))
+    await page.locator("#runtime-badge").click();
   const before = await page.evaluate(() => window.__spawns.length);
   await page.locator("#setup-update-button").click();
   await page.waitForFunction(
@@ -351,6 +358,9 @@ test("a completed installer cannot report success when dependency verification r
   });
   await runSetup(page);
   await assertRecheckFailed(page, /下载环境复检未通过：ffmpeg 尚未就绪/);
+  const { initialization } = await page.evaluate(() => window.__panelTools.get_video_download_context());
+  assert.equal(initialization.directSetup.status, "failed");
+  assert.match(initialization.directSetup.error, /ffmpeg 尚未就绪/);
 });
 
 test("AI setup completion preserves a failed recheck and suppresses its claimed success", async (t) => {
@@ -398,3 +408,56 @@ for (const failure of ["directory error", "incomplete dependency"]) {
     }
   });
 }
+
+for (const latestUnavailable of [true, false]) {
+  test(`direct update stays reachable when latest lookup is ${latestUnavailable ? "unavailable" : "current"}`, async (t) => {
+    const page = await openSetupPanel(t, {
+      ...nativeEnvironment,
+      latestUnavailable,
+      ytDlpVersion: latestUnavailable ? "2026.09.16" : "2026.09.17",
+    });
+    const latest = latestUnavailable ? "无法获取最新版本" : "2026.09.17";
+    await page.waitForFunction(
+      (value) => document.querySelector("#latest-ytdlp-version").textContent === value,
+      latest,
+    );
+    assert.equal(await page.locator("#environment-status").innerText(), latestUnavailable ? "检查失败" : "已就绪");
+    assert.equal(await page.locator("#environment-details").evaluate((node) => node.open), false);
+    await page.locator("#runtime-badge").focus();
+    await page.keyboard.press("Enter");
+    assert.equal(await page.locator("#setup-update-button").isVisible(), true);
+    assert.equal(await page.locator("#setup-update-button").isEnabled(), true);
+    assert.equal(await page.locator("#setup-update-label").innerText(), "重新检查并更新");
+    const spawns = await runSetup(page);
+    const latestUrl = "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest";
+    assert.ok(spawns.some(({ tool, args }) => tool === "curl" && args.includes(latestUrl)));
+    assert.equal(spawns.some(({ tool, args }) => tool === "yt-dlp" && args?.includes("-U")), latestUnavailable);
+    assert.match(await page.locator("#setup-result").innerText(), /本地安装 \/ 更新完成/);
+  });
+}
+
+test("chat starts direct setup once, can poll its result, and never submits media", async (t) => {
+  const page = await openSetupPanel(t, nativeEnvironment);
+  await page.waitForFunction(() => document.querySelector("#environment-status").dataset.state === "update");
+  assert.equal(await page.locator("#environment-status").isVisible(), true);
+  const receipts = await page.evaluate(async () => {
+    const update = window.__panelTools.update_video_download_dependencies;
+    return Promise.all([update({}), update({})]);
+  });
+  assert.deepEqual(receipts.map((item) => item.status), ["running", "running"]);
+  await page.waitForFunction(async () => {
+    const { initialization } = await window.__panelTools.get_video_download_context();
+    return initialization.directSetup.status === "completed";
+  });
+  const context = await page.evaluate(() => window.__panelTools.get_video_download_context());
+  assert.match(context.initialization.directSetup.result, /2026\.09\.17/);
+  assert.deepEqual(context.queue, []);
+  const spawns = await page.evaluate(() => window.__spawns);
+  const commands = spawns.filter((item) => item.executableHandle === "executable-yt-dlp");
+  assert.equal(commands.filter((item) => item.args.includes("-U")).length, 1);
+  assert(commands.every((item) => item.args.includes("--version") || item.args.includes("-U")));
+  await assert.rejects(
+    page.evaluate(() => window.__panelTools.update_video_download_dependencies({ url: "https://example.com" })),
+    /不接受参数/,
+  );
+});

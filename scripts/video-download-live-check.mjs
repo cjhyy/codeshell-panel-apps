@@ -164,6 +164,7 @@ const server = createServer(async (request, response) => {
         {
           ".html": "text/html; charset=utf-8",
           ".js": "text/javascript",
+          ".mjs": "text/javascript",
           ".css": "text/css",
           ".png": "image/png",
         }[extname(path)] || "application/octet-stream",
@@ -397,6 +398,8 @@ try {
     }
     assert.ok(peakConcurrentDownloads >= 2, "Both real yt-dlp downloads must overlap");
     passed("concurrent downloads produce two independent playable MP4 files");
+    await page.locator("#tab-task").click();
+    await page.locator("#queue-settings > summary").click();
     await page.locator(".queue-open").first().click();
     assert.equal(await page.locator(".history-highlight").count(), 1);
     assert.match(await page.locator("#history-jump-status").textContent(), /已定位/);
@@ -443,6 +446,7 @@ try {
     passed("audio-only mode runs real FFmpeg conversion and produces MP3");
     await page.locator("#quality-select").selectOption("best");
     await page.locator("#url-input").fill(`${origin}/media/lesson.html`);
+    await page.locator("#download-options > summary").click();
     await page.getByText("同时下载字幕", { exact: true }).click();
     assert.equal(await page.locator("#subtitle-toggle").isChecked(), true);
     await page.locator("#subtitle-language-preset").selectOption("en");
@@ -494,6 +498,9 @@ try {
     passed("real metadata for a new URL succeeds while the existing download remains running");
     await page.screenshot({ path: join(artifacts, "inspect-during-download.png"), fullPage: true });
   }
+  await page.locator("#tab-task").click();
+  if (!(await page.locator("#queue-settings").evaluate((node) => node.open)))
+    await page.locator("#queue-settings > summary").click();
   await page.locator(`[data-queue-id="${slow.id}"][data-queue-action="pause"]`).click();
   await page.waitForFunction(
     (id) =>
@@ -521,6 +528,9 @@ try {
     "Resumed output must exactly match the original media",
   );
   passed("continue resumes from a nonzero byte offset and produces the complete original video");
+  await page.locator("#tab-download").click();
+  if (!(await page.locator("#download-options").evaluate((node) => node.open)))
+    await page.locator("#download-options > summary").click();
   await page.locator("#choose-directory").click();
   await page.waitForFunction(
     () =>

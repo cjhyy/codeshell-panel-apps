@@ -5,6 +5,7 @@ import { mkdir, readFile } from "node:fs/promises";
 import { extname, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
+import { openDetails } from "./navigation.mjs";
 
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 const appDirectory = resolve(
@@ -381,7 +382,7 @@ async function openPanel(t, width = 1280, projectDirectoryError = "", concurrenc
     return (
       window.__panelTools?.get_video_download_context &&
       (projectDirectoryError
-        ? document.querySelector("#runtime-badge span").textContent === "请选择保存目录"
+        ? document.querySelector("#destination-path").textContent.includes("选择项目目录")
         : document.querySelector("#installed-ytdlp-version").textContent === "2026.09.17") &&
       !document.querySelector("#refresh-versions").disabled
     );
@@ -389,6 +390,7 @@ async function openPanel(t, width = 1280, projectDirectoryError = "", concurrenc
   if (concurrency !== null) {
     await openDetails(page, "queue-settings");
     await page.locator("#queue-concurrency").selectOption(String(concurrency));
+    await downloadForm(page);
   }
   return page;
 }
@@ -396,16 +398,16 @@ async function openPanel(t, width = 1280, projectDirectoryError = "", concurrenc
 const readState = (page) => page.evaluate(() => window.__panelTools.get_video_download_context());
 const downloads = (page) => page.evaluate(() => structuredClone(window.__downloads));
 const row = (page, id) => page.locator(`.queue-item[data-queue-id="${id}"]`);
-const action = (page, id, name) =>
+const queueAction = (page, id, name) =>
   page.locator(`[data-queue-id="${id}"][data-queue-action="${name}"]`);
+
+async function clickQueueAction(page, id, name) {
+  await openDetails(page, "queue-settings");
+  await queueAction(page, id, name).click();
+}
 const taskRow = (page, id) => page.locator(`.task-overview-item[data-task-id="${id}"]`);
 const taskAction = (page, id, name) => taskRow(page, id).locator(`[data-task-action="${name}"]`);
 
-async function openDetails(page, id) {
-  const details = page.locator(`#${id}`);
-  if (!(await details.evaluate((node) => node.open)))
-    await details.locator(":scope > summary").click();
-}
 
 async function downloadForm(page) {
   if (!(await page.locator("#url-input").isVisible())) {
@@ -521,6 +523,7 @@ async function addDownload(page, url, { start = true } = {}) {
   await downloadForm(page);
   const before = (await readState(page)).queue.length;
   await page.locator("#url-input").fill(url);
+  if (!start) await openDetails(page, "download-options");
   await page.locator(start ? "#download-button" : "#enqueue-button").click();
   await page.waitForFunction(
     (count) => document.querySelectorAll(".queue-item").length === count,
@@ -611,6 +614,7 @@ test("downloads stay serial and each queued item keeps its original settings and
   await page.locator("#subtitle-mode").selectOption("manual");
   await page.locator("#subtitle-language-preset").selectOption("en");
   await setToggle(page, "subtitle-embed", false);
+  await openDetails(page, "download-options");
   await page.locator("#choose-directory").click();
   await page.locator("#download-button").click();
   const second = (await readState(page)).queue[1];
@@ -637,6 +641,7 @@ test("downloads stay serial and each queued item keeps its original settings and
   await page.evaluate(() => {
     window.__nextDirectory = { handle: "directory-third", name: "Other", path: "/fixture/other" };
   });
+  await openDetails(page, "download-options");
   await page.locator("#choose-directory").click();
   await completeDownload(page, firstProcess.processId);
   const [, secondProcess] = await waitForDownloads(page, 2);
@@ -684,6 +689,7 @@ test("an unavailable project grant requires a chosen directory instead of silent
   await page.locator("#url-input").fill(firstUrl);
   assert.equal(await page.locator("#download-button").isDisabled(), true);
   assert.equal((await downloads(page)).length, 0);
+  await openDetails(page, "download-options");
   await page.locator("#choose-directory").click();
   assert.equal((await readState(page)).destination.path, "/fixture/second");
   await page.locator("#download-button").click();
@@ -701,8 +707,7 @@ test("pause, remove, resume, cancel and clear keep unfinished work intact", asyn
   await page.locator("#queue-pause").click();
   await waitForStatus(page, first.id, "paused");
   await waitForStatus(page, second.id, "paused");
-  await downloadForm(page);
-  await action(page, third.id, "remove").click();
+  await clickQueueAction(page, third.id, "remove");
   assert.equal(await row(page, third.id).count(), 0);
   assert.equal(
     await page.locator("#queue-clear").isDisabled(),
@@ -715,16 +720,17 @@ test("pause, remove, resume, cancel and clear keep unfinished work intact", asyn
   await completeDownload(page, resumed.processId);
   await waitForStatus(page, first.id, "completed");
   const [, , secondProcess] = await waitForDownloads(page, 3);
+  await openDetails(page, "queue-settings");
   await page.locator("#queue-clear").click();
   assert.equal(await row(page, first.id).count(), 0);
   assert.equal(await row(page, second.id).count(), 1);
   const fourth = await addDownload(page, "https://www.youtube.com/watch?v=queue-fourth");
-  await downloadForm(page);
-  await action(page, second.id, "cancel").click();
+  await clickQueueAction(page, second.id, "cancel");
   await waitForStatus(page, second.id, "cancelled");
   await waitForDownloads(page, 4);
   await waitForStatus(page, fourth.id, "running");
   assert.ok((await downloads(page)).every((item) => item.args.at(-1) !== thirdUrl));
+  await openDetails(page, "queue-settings");
   await page.locator("#queue-clear").click();
   assert.equal(await row(page, second.id).count(), 0);
   assert.equal(await row(page, fourth.id).count(), 1);
@@ -748,8 +754,7 @@ test("failed entries preserve their error as the queue advances and can be retri
   assert.ok(secondProcess.args.includes("--extract-audio"));
   assert.ok(failed.error, "Starting another item must not erase the failed entry's diagnostic");
   assert.ok((await row(page, first.id).innerText()).includes(failed.error));
-  await downloadForm(page);
-  await action(page, first.id, "retry").click();
+  await clickQueueAction(page, first.id, "retry");
   assert.equal(
     (await downloads(page)).length,
     2,
@@ -792,8 +797,7 @@ test("Cookie retry authorizes the original account again and denied authorizatio
   await openDetails(page, "download-options");
   await page.locator("#cookie-refresh").click();
   await page.locator("#cookie-select").selectOption("account-next");
-  await downloadForm(page);
-  await action(page, first.id, "retry").click();
+  await clickQueueAction(page, first.id, "retry");
   const [, retriedProcess] = await waitForDownloads(page, 2);
   const authorizations = await page.evaluate(() =>
     window.__calls.filter(({ method }) => method === "credentials.cookies.authorizeProcess"),
@@ -815,8 +819,7 @@ test("Cookie retry authorizes the original account again and denied authorizatio
   await page.evaluate(() => {
     window.__denyCookieAuthorization = true;
   });
-  await downloadForm(page);
-  await action(page, first.id, "retry").click();
+  await clickQueueAction(page, first.id, "retry");
   await page.waitForFunction((id) => {
     const item = document.querySelector(`.queue-item[data-queue-id="${id}"]`);
     return (
@@ -841,8 +844,7 @@ test("cancellation while spawn is pending cancels that process before advancing 
   const first = await addDownload(page, firstUrl);
   const [firstProcess] = await waitForDownloads(page, 1);
   const second = await addDownload(page, secondUrl);
-  await downloadForm(page);
-  await action(page, first.id, "cancel").click();
+  await clickQueueAction(page, first.id, "cancel");
   assert.equal((await readState(page)).download.status, "cancelling");
   assert.equal(
     await page.evaluate(
@@ -875,8 +877,7 @@ test("a rejected deferred cancellation leaves the process running and the next i
   const first = await addDownload(page, firstUrl);
   const [firstProcess] = await waitForDownloads(page, 1);
   const second = await addDownload(page, secondUrl);
-  await downloadForm(page);
-  await action(page, first.id, "cancel").click();
+  await clickQueueAction(page, first.id, "cancel");
   assert.equal((await readState(page)).download.status, "cancelling");
   await page.evaluate((id) => window.__heldSpawns[id](), firstProcess.processId);
   await page.waitForFunction((id) => {
@@ -946,8 +947,8 @@ for (const width of [340, 620, 1280]) {
     await addDownload(page, `https://www.youtube.com/watch?v=${"pending-video-".repeat(28)}`);
     for (const tab of ["download", "task", "history"]) {
       await page.locator(`[data-tab="${tab}"]`).click();
-      assert.equal(await page.locator("#queue-list").isVisible(), tab !== "task");
-      assert.equal(await row(page, first.id).isVisible(), tab !== "task");
+      assert.equal(await page.locator("#queue-list").isVisible(), tab === "task");
+      assert.equal(await row(page, first.id).isVisible(), tab === "task");
       const dimensions = await page.evaluate(() => ({
         viewport: innerWidth,
         page: document.documentElement.scrollWidth,
@@ -976,6 +977,7 @@ test("default concurrency starts three downloads and refills an out-of-order com
   const processes = await waitForDownloads(page, 3);
   const state = await readState(page);
   assert.equal(state.runningCount, 3);
+  assert.equal(await page.locator("#task-tab-indicator").innerText(), "3");
   assert.deepEqual(
     state.queue.map((item) => item.status),
     ["running", "running", "running", "queued"],
@@ -1013,13 +1015,11 @@ test("interleaved download chunks retain each task's title, progress, log and fi
       ["Beta", 75],
     ],
   );
-  await downloadForm(page);
-  await action(page, second.id, "open").click();
+  await clickQueueAction(page, second.id, "open");
   assert.match(await page.locator("#task-log").textContent(), /beta-only/);
   assert.doesNotMatch(await page.locator("#task-log").textContent(), /alpha-only/);
   assert.equal(await page.locator("#task-title").textContent(), "Beta");
-  await downloadForm(page);
-  await action(page, first.id, "open").click();
+  await clickQueueAction(page, first.id, "open");
   assert.match(await page.locator("#task-log").textContent(), /alpha-only/);
   assert.doesNotMatch(await page.locator("#task-log").textContent(), /beta-only/);
   await completeDownload(page, b.processId, { title: "Beta" });
@@ -1045,10 +1045,8 @@ test("cancelling a non-selected concurrent task leaves the others running and pe
   const first = await addDownload(page, firstUrl);
   const second = await addDownload(page, secondUrl);
   const [a, b] = await waitForDownloads(page, 2);
-  await downloadForm(page);
-  await action(page, first.id, "open").click();
-  await downloadForm(page);
-  await action(page, second.id, "cancel").click();
+  await clickQueueAction(page, first.id, "open");
+  await clickQueueAction(page, second.id, "cancel");
   await waitForStatus(page, second.id, "cancelled");
   await waitForStatus(page, first.id, "running");
   const cancelled = await page.evaluate(() =>
@@ -1057,8 +1055,7 @@ test("cancelling a non-selected concurrent task leaves the others running and pe
       .map((call) => call.args.processId),
   );
   assert.deepEqual(cancelled, [b.processId]);
-  await downloadForm(page);
-  await action(page, second.id, "retry").click();
+  await clickQueueAction(page, second.id, "retry");
   const all = await waitForDownloads(page, 3);
   await completeDownload(page, all[2].processId);
   await waitForStatus(page, second.id, "completed");
@@ -1121,8 +1118,7 @@ test("a completed queue entry clears history filters, highlights its record and 
   await page.locator('[data-tab="history"]').click();
   await page.locator("#history-search").fill("no such title");
   await page.locator("#history-filter").selectOption("missing");
-  await downloadForm(page);
-  await action(page, second.id, "open").click();
+  await clickQueueAction(page, second.id, "open");
   const target = page.locator(`.history-item[data-history-id="${second.id}"]`);
   assert.equal(await target.isVisible(), true);
   assert.match(await target.getAttribute("class"), /history-highlight/);
@@ -1130,7 +1126,8 @@ test("a completed queue entry clears history filters, highlights its record and 
   assert.equal(await page.locator("#history-filter").inputValue(), "all");
   assert.equal(await target.evaluate((element) => element === document.activeElement), true);
   await downloadForm(page);
-  await action(page, first.id, "open").focus();
+  await openDetails(page, "queue-settings");
+  await queueAction(page, first.id, "open").focus();
   await page.keyboard.press("Enter");
   assert.equal(await page.locator(".history-highlight").getAttribute("data-history-id"), first.id);
   await page.screenshot({ path: resolve(artifacts, "queue-history-jump.png"), fullPage: true });
@@ -1138,8 +1135,7 @@ test("a completed queue entry clears history filters, highlights its record and 
     .locator(`.history-item[data-history-id="${first.id}"] .history-menu > summary`)
     .click();
   await page.locator(`[data-history-id="${first.id}"][data-history-action="delete"]`).click();
-  await downloadForm(page);
-  await action(page, first.id, "open").click();
+  await clickQueueAction(page, first.id, "open");
   assert.match(await page.locator("#history-jump-status").textContent(), /记录已被清除/);
 });
 
@@ -1148,8 +1144,7 @@ test("the agent can cancel a specified task while another task is selected", asy
   const first = await addDownload(page, firstUrl);
   const second = await addDownload(page, secondUrl);
   await waitForDownloads(page, 2);
-  await downloadForm(page);
-  await action(page, first.id, "open").click();
+  await clickQueueAction(page, first.id, "open");
   const result = await page.evaluate(
     (queueId) => window.__panelTools.cancel_video_download({ queueId }),
     second.id,
@@ -1244,12 +1239,10 @@ test("retrying an early failure ignores that attempt's delayed spawn receipt", a
   await page.evaluate(() => {
     window.__holdNextDownload = true;
   });
-  await downloadForm(page);
-  await action(page, item.id, "retry").click();
+  await clickQueueAction(page, item.id, "retry");
   const [, retry] = await waitForDownloads(page, 2);
   await page.evaluate((id) => window.__heldSpawns[id](), old.processId);
-  await downloadForm(page);
-  await action(page, item.id, "cancel").click();
+  await clickQueueAction(page, item.id, "cancel");
   assert.equal(
     await page.evaluate(
       () => window.__calls.filter((call) => call.method === "process.cancel").length,
@@ -1283,8 +1276,7 @@ test("an individual pause frees one slot and resume keeps the original settings 
       }),
     a.processId,
   );
-  await downloadForm(page);
-  await action(page, first.id, "open").click();
+  await clickQueueAction(page, first.id, "open");
   await page.locator("#pause-button").click();
   await waitForStatus(page, first.id, "paused");
   await waitForDownloads(page, 3);
@@ -1297,8 +1289,7 @@ test("an individual pause frees one slot and resume keeps the original settings 
     0,
     "Pausing creates no terminal record",
   );
-  await downloadForm(page);
-  await action(page, first.id, "open").click();
+  await clickQueueAction(page, first.id, "open");
   assert.equal(await page.locator("#pause-button").textContent(), "继续下载");
   await page.locator("#pause-button").click();
   await waitForStatus(page, first.id, "queued");
@@ -1316,19 +1307,17 @@ test("resume remains disabled until pause is confirmed by process exit", async (
   await page.evaluate(() => {
     window.__holdCancellation = true;
   });
-  await downloadForm(page);
-  await action(page, first.id, "pause").click();
+  await clickQueueAction(page, first.id, "pause");
   await waitForStatus(page, first.id, "running");
   assert.match(await row(page, first.id).textContent(), /正在暂停/);
-  assert.equal(await action(page, first.id, "pause").isDisabled(), true);
+  assert.equal(await queueAction(page, first.id, "pause").isDisabled(), true);
   assert.equal(await page.locator("#queue-restore").isDisabled(), true);
   await page.evaluate(
     (processId) => window.__emit("process.exit", { processId, code: null }),
     a.processId,
   );
   await waitForStatus(page, first.id, "paused");
-  await downloadForm(page);
-  await action(page, first.id, "resume").click();
+  await clickQueueAction(page, first.id, "resume");
   await waitForDownloads(page, 2);
 });
 
@@ -1364,8 +1353,7 @@ test("pause while spawn is pending targets the late process and ignores its dela
   });
   const item = await addDownload(page, firstUrl);
   const [old] = await waitForDownloads(page, 1);
-  await downloadForm(page);
-  await action(page, item.id, "pause").click();
+  await clickQueueAction(page, item.id, "pause");
   assert.equal(
     await page.evaluate(
       () => window.__calls.filter((call) => call.method === "process.cancel").length,
@@ -1374,8 +1362,7 @@ test("pause while spawn is pending targets the late process and ignores its dela
   );
   await page.evaluate((id) => window.__heldSpawns[id](), old.processId);
   await waitForStatus(page, item.id, "paused");
-  await downloadForm(page);
-  await action(page, item.id, "resume").click();
+  await clickQueueAction(page, item.id, "resume");
   const [, resumed] = await waitForDownloads(page, 2);
   await completeDownload(page, old.processId, { code: 1, error: "ERROR: old paused process" });
   await waitForStatus(page, item.id, "running");
@@ -1394,8 +1381,7 @@ test("continuing one task after pause all leaves every other task paused", async
   await page.waitForFunction(
     () => document.querySelectorAll('.queue-item[data-state="paused"]').length === 3,
   );
-  await downloadForm(page);
-  await action(page, state.queue[1].id, "resume").click();
+  await clickQueueAction(page, state.queue[1].id, "resume");
   await waitForDownloads(page, 4);
   assert.deepEqual(
     (await readState(page)).queue.map((item) => item.status),
@@ -1416,8 +1402,7 @@ test("pause all during resume authorization wins over the late preparation resul
   await page.locator("#download-button").click();
   await waitForDownloads(page, 1);
   const first = (await readState(page)).queue[0];
-  await downloadForm(page);
-  await action(page, first.id, "pause").click();
+  await clickQueueAction(page, first.id, "pause");
   await waitForStatus(page, first.id, "paused");
   await page.evaluate(() => {
     const call = window.codeshellPanel.call.bind(window.codeshellPanel);
@@ -1509,6 +1494,7 @@ test("task overview shows every concurrent task, preserves focus and selects ind
   await taskAction(page, items[1].id, "resume").click();
   const resumed = await waitForDownloads(page, 4);
   assert.equal(resumed[3].args.at(-1), secondUrl);
+  await openDetails(page, "queue-settings");
   await page.locator("#queue-clear").click();
   assert.equal(await taskRow(page, items[0].id).count(), 0);
   assert.equal(await page.locator(".task-overview-item").count(), 2);
@@ -1613,6 +1599,7 @@ test("a saved task uses merged formats when ffmpeg becomes available before it s
   const saved = await addDownload(page, firstUrl, { start: false });
   await waitForStatus(page, saved.id, "pending");
   await page.evaluate(() => window.__unavailable.delete("ffmpeg"));
+  await openDetails(page, "environment-details");
   await page.locator("#refresh-versions").click();
   await page.waitForFunction(() => {
     const button = document.querySelector("#refresh-versions");
@@ -1621,8 +1608,7 @@ test("a saved task uses merged formats when ffmpeg becomes available before it s
       document.querySelector("#quality-select option[value=audio]:not([disabled])")
     );
   });
-  await downloadForm(page);
-  await action(page, saved.id, "resume").click();
+  await clickQueueAction(page, saved.id, "resume");
   const [process] = await waitForDownloads(page, 1);
   assert.equal(process.args[process.args.indexOf("--format") + 1], "bv*+ba/b");
   assert.ok(
@@ -1645,10 +1631,10 @@ test("save-only queue items stay pending while explicit downloads start and comp
   await waitForStatus(page, immediate.id, "completed");
   await waitForStatus(page, saved.id, "pending");
   assert.equal((await downloads(page)).length, 1);
+  await openDetails(page, "queue-settings");
   await page.locator("#queue-clear").click();
   assert.equal((await readState(page)).queue.length, 1);
-  await downloadForm(page);
-  await action(page, saved.id, "resume").click();
+  await clickQueueAction(page, saved.id, "resume");
   const started = await waitForDownloads(page, 2);
   assert.equal(started[1].args.at(-1), firstUrl);
 });
@@ -1658,6 +1644,7 @@ test("saved batches support individual start and download-all with the configure
   await page.locator("#url-input").fill([firstUrl, secondUrl, thirdUrl].join("\n"));
   assert.match(await page.locator("#download-button").textContent(), /立即下载 · 3 条/);
   assert.equal(await page.locator("#enqueue-button").textContent(), "加入队列 · 3 条");
+  await openDetails(page, "download-options");
   await page.locator("#enqueue-button").click();
   await page.waitForFunction(
     () => document.querySelectorAll('.queue-item[data-state="pending"]').length === 3,
@@ -1716,8 +1703,7 @@ test("continue all never restarts completed or cancelled downloads", async (t) =
   const items = (await readState(page)).queue;
   await completeDownload(page, a.processId);
   await waitForStatus(page, items[0].id, "completed");
-  await downloadForm(page);
-  await action(page, items[1].id, "cancel").click();
+  await clickQueueAction(page, items[1].id, "cancel");
   await waitForStatus(page, items[1].id, "cancelled");
   await openDetails(page, "queue-settings");
   await page.locator("#queue-pause").click();
@@ -1932,8 +1918,7 @@ test("error cards identify their video and operation, stay dismissed and reopen 
   );
   assert.equal(await page.locator("#error-analysis").isVisible(), false);
   assert.equal((await readState(page)).queue.length, 3);
-  await downloadForm(page);
-  await action(page, first.id, "details").click();
+  await clickQueueAction(page, first.id, "details");
   assert.equal(await page.locator("#error-source-title").textContent(), "Blender 入门：基础建模");
   assert.equal((await readState(page)).lastFailure.queueId, first.id);
   assert.match(await page.locator("#error-summary").textContent(), /first video needs login/);
@@ -1953,13 +1938,10 @@ test("error cards identify their video and operation, stay dismissed and reopen 
   }
   await taskAction(page, second.id, "details").click();
   assert.equal(await page.locator("#error-source-url").textContent(), secondUrl);
-  await downloadForm(page);
-  await action(page, third.id, "details").click();
+  await clickQueueAction(page, third.id, "details");
   assert.equal(await page.locator("#error-analysis").isVisible(), false);
-  await downloadForm(page);
-  await action(page, first.id, "details").click();
-  await downloadForm(page);
-  await action(page, first.id, "retry").click();
+  await clickQueueAction(page, first.id, "details");
+  await clickQueueAction(page, first.id, "retry");
   await waitForDownloads(page, 4);
   assert.equal(await page.locator("#error-analysis").isVisible(), false);
 });
@@ -2036,8 +2018,7 @@ test("closing an error during AI creation cancels its late receipt and stays clo
   );
   await finishAnalysis(page, "analysis-1", "停止后迟到的回复");
   assert.equal(await page.locator("#error-analysis").isVisible(), false);
-  await downloadForm(page);
-  await action(page, first.id, "details").click();
+  await clickQueueAction(page, first.id, "details");
   assert.equal(await page.locator("#error-analysis-result").isVisible(), false);
   assert.match(await page.locator("#error-analysis-help").textContent(), /已停止/);
 });
@@ -2085,8 +2066,7 @@ test("saved failed tasks recover their own error details after reopening without
       !document.querySelector("#refresh-versions").disabled,
   );
   assert.equal(await page.locator("#error-analysis").isVisible(), false);
-  await downloadForm(page);
-  await action(page, job.id, "details").click();
+  await clickQueueAction(page, job.id, "details");
   assert.equal(await page.locator("#error-source-title").textContent(), "重新打开后可查看的错误");
   assert.equal(await page.locator("#error-source-url").textContent(), firstUrl);
   assert.match(await page.locator("#error-summary").textContent(), /saved task network failure/);
@@ -2100,8 +2080,7 @@ test("successful retry replaces failure and history navigation highlights expire
   const [a, b] = await waitForDownloads(page, 2);
   await completeDownload(page, a.processId, { code: 1 });
   await waitForStatus(page, first.id, "failed");
-  await downloadForm(page);
-  await action(page, first.id, "retry").click();
+  await clickQueueAction(page, first.id, "retry");
   const resumed = (await waitForDownloads(page, 3))[2];
   await completeDownload(page, resumed.processId, {
     title: "Getting started - Blender for complete beginners",
@@ -2109,8 +2088,7 @@ test("successful retry replaces failure and history navigation highlights expire
   await waitForStatus(page, first.id, "completed");
   assert.equal((await readState(page)).queue.find((job) => job.id === first.id).error, null);
   assert.equal(await page.locator("#error-analysis").isVisible(), false);
-  await downloadForm(page);
-  await action(page, first.id, "open").click();
+  await clickQueueAction(page, first.id, "open");
   assert.equal(await page.locator(".history-item").count(), 1);
   assert.match(await page.locator(".history-status").textContent(), /已完成/);
   assert.equal(await page.locator(".history-highlight").count(), 1);
@@ -2122,12 +2100,10 @@ test("successful retry replaces failure and history navigation highlights expire
   await completeDownload(page, b.processId, { title: "Another completed video" });
   await waitForStatus(page, second.id, "completed");
   assert.equal(await page.locator(".history-highlight").count(), 0);
-  await downloadForm(page);
-  await action(page, first.id, "open").click();
+  await clickQueueAction(page, first.id, "open");
   await page.locator("#history-search").fill("Getting started");
   assert.equal(await page.locator(".history-highlight").count(), 0);
-  await downloadForm(page);
-  await action(page, first.id, "open").click();
+  await clickQueueAction(page, first.id, "open");
   await page.locator('[data-tab="download"]').click();
   await page.locator('[data-tab="history"]').click();
   assert.equal(await page.locator(".history-highlight").count(), 0);
@@ -2147,7 +2123,7 @@ for (const name of ["yt-dlp", "ffmpeg"]) {
     );
     assert.equal(failed.ready, false);
     assert.equal(name === "yt-dlp" ? failed.ytDlp : failed.ffmpeg, false);
-    assert.notEqual(await page.locator("#runtime-badge").getAttribute("data-state"), "ready");
+    assert.notEqual(await page.locator("#environment-status").getAttribute("data-state"), "current");
     assert.match(await page.locator("#version-comparison").textContent(), /无法正常运行/);
     await page.locator("#url-input").fill(firstUrl);
     if (name === "yt-dlp") {
@@ -2169,7 +2145,7 @@ for (const name of ["yt-dlp", "ffmpeg"]) {
       window.__panelTools.refresh_video_download_dependencies(),
     );
     assert.equal(repaired.ready, true);
-    assert.equal(await page.locator("#runtime-badge").getAttribute("data-state"), "ready");
+    assert.equal(await page.locator("#environment-status").getAttribute("data-state"), "current");
     assert.equal(await page.locator("#download-button").isDisabled(), false);
   });
 }
@@ -2184,7 +2160,7 @@ test("an unavailable release server does not mark working local tools broken", a
   );
   assert.equal(result.ready, true);
   assert.match(result.versions.error, /GitHub/);
-  assert.equal(await page.locator("#runtime-badge").getAttribute("data-state"), "ready");
+  assert.equal(await page.locator("#environment-status").getAttribute("data-state"), "error");
 });
 
 for (const width of [390, 1440]) {
@@ -2282,8 +2258,7 @@ test("durable UI recovers a missing start reply and removes only after cancellin
   await page.waitForFunction(
     () => window.__calls.filter((call) => call.method === "tasks.find").length >= 2,
   );
-  await downloadForm(page);
-  await action(page, item.id, "remove").click();
+  await clickQueueAction(page, item.id, "remove");
   await page.waitForFunction(() => Object.values(window.__nativeJobs)[0]?.status === "cancelled");
   assert.equal(await page.evaluate(() => Object.keys(window.__nativeJobs).length), 1);
   assert.equal((await downloads(page)).length, 0);
@@ -2315,6 +2290,7 @@ for (const width of [390, 1440]) {
     assert.match(await row.locator(".queue-package").innerText(), /仅供查看.*重新添加/);
     assert.match(await page.locator(".history-package").first().textContent(), /1\.2\.0/);
     assert.equal(await page.evaluate(() => window.__calls.filter(({ method }) => method === "tasks.retry").length), 0);
+    await openDetails(page, "queue-settings");
     await row.screenshot({ path: resolve(artifacts, `package-history-${width}.png`) });
     assert.equal(await row.evaluate((node) => node.scrollWidth <= node.clientWidth + 1), true);
     await page.evaluate(() => {
@@ -2343,8 +2319,7 @@ test("durable UI pause-all then resume-one leaves the other download stopped", a
     null,
     { timeout: 15000 },
   );
-  await downloadForm(page);
-  await action(page, first.id, "resume").click();
+  await clickQueueAction(page, first.id, "resume");
   await page.waitForFunction(
     () =>
       Object.values(window.__nativeJobs).filter((job) => job.status === "queued").length === 1 &&
@@ -2387,7 +2362,7 @@ for (const width of [390, 1440]) {
       localStorage.setItem("fixture-native-jobs", JSON.stringify(window.__nativeJobs));
     });
     await page.reload();
-    await page.waitForSelector('.queue-item[data-state="failed"]');
+    await page.waitForSelector('.queue-item[data-state="failed"]', { state: "attached" });
     const row = page.locator('.queue-item[data-state="failed"]').first();
     await page.locator("#url-input").fill(firstUrl);
     await page.evaluate(() => {
@@ -2398,6 +2373,7 @@ for (const width of [390, 1440]) {
     await openDetails(page, "download-options");
     await page.locator("#cookie-refresh").click();
     await page.locator("#cookie-select").selectOption("replacement");
+    await openDetails(page, "queue-settings");
     await row.locator('[data-queue-action="retry"]').click();
     await page.waitForFunction(() => window.__calls.some((call) => call.method === "tasks.retry"));
     assert.equal(
@@ -2411,8 +2387,8 @@ for (const width of [390, 1440]) {
       job.sequence++;
       window.__emit("tasks.changed", structuredClone(job));
     });
-    await page.waitForSelector('.queue-item[data-state="failed"]');
-    await downloadForm(page);
+    await page.waitForSelector('.queue-item[data-state="failed"]', { state: "attached" });
+    await openDetails(page, "queue-settings");
     await page.locator('[data-queue-action="retry-account"]').first().click();
     await page.waitForFunction(() => Object.keys(window.__nativeJobs).length === 2, null, {
       timeout: 15000,
@@ -2448,7 +2424,7 @@ test("denied background account submission never falls back to an anonymous or p
   await page.locator("#cookie-refresh").click();
   await page.locator("#cookie-select").selectOption("private");
   await page.locator("#download-button").click();
-  await page.waitForSelector('.queue-item[data-state="failed"]');
+  await page.waitForSelector('.queue-item[data-state="failed"]', { state: "attached" });
   const starts = await page.evaluate(() =>
     window.__calls.filter((call) => call.method === "tasks.start"),
   );
@@ -2620,9 +2596,11 @@ test("stable project scope keeps narrow-screen saves and native downloads across
   await page.locator("#download-button").click();
   // Enqueued links stay manual until their own Start action is selected.
   await downloadForm(page);
+  await openDetails(page, "queue-settings");
   await page.locator('#queue-list [data-queue-action="resume"]').first().click();
   await page.waitForFunction(() => Object.keys(window.__nativeJobs).length === 2);
   await downloadForm(page);
+  await openDetails(page, "queue-settings");
   await page.locator('#queue-list [data-queue-action="resume"]').first().click();
   await page.waitForFunction(() => Object.keys(window.__nativeJobs).length === 3).catch(async (error) => {
     console.error("stable-scope queue fixture", await page.evaluate(() => ({ jobs: window.__nativeJobs, calls: window.__calls, form: document.querySelector("#form-error")?.textContent, status: document.querySelector("#library-status")?.textContent, queue: document.querySelector("#queue-list")?.innerText })));

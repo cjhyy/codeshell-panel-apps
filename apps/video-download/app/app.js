@@ -38,7 +38,7 @@ import {
   parseGitHubLatestRelease,
   parseGitHubRelease,
   parseYtDlpVersionOutput,
-  shouldOfferSetup,
+  needsDependencySetup,
 } from "./version.js";
 
 const projectBinding = window.codeshellPanel
@@ -50,11 +50,8 @@ const previewMode = !panel;
 const elements = {
   tabs: [...document.querySelectorAll(".panel-tab")],
   tabPages: [...document.querySelectorAll("[data-tab-page]")],
-  downloadTabIndicator: document.querySelector("#download-tab-indicator"),
   taskTabIndicator: document.querySelector("#task-tab-indicator"),
   historyTabIndicator: document.querySelector("#history-tab-indicator"),
-  runtimeBadge: document.querySelector("#runtime-badge"),
-  setupCard: document.querySelector("#setup-card"),
   setupStatus: document.querySelector("#setup-status"),
   setupHelp: document.querySelector("#setup-help"),
   setupProgress: document.querySelector("#setup-progress"),
@@ -135,7 +132,6 @@ const elements = {
   queuePause: document.querySelector("#queue-pause"),
   queueClear: document.querySelector("#queue-clear"),
   ytdlpDot: document.querySelector("#ytdlp-dot"),
-  ytdlpStatus: document.querySelector("#ytdlp-status"),
   ffmpegDot: document.querySelector("#ffmpeg-dot"),
   ffmpegStatus: document.querySelector("#ffmpeg-status"),
   installedYtDlpVersion: document.querySelector("#installed-ytdlp-version"),
@@ -210,6 +206,7 @@ let consentWaitShown = false;
 let consentWaitTimer;
 let setupSubmissionPending = false;
 let directSetupRunning = false;
+let directSetupReceipt = { status: "idle" };
 let directSetupProcessJob = null;
 let directSetupCancelled = false;
 let setupTaskId = "";
@@ -229,6 +226,7 @@ let lastFailure = null;
 let history = [];
 let dependencyProbeJob = null;
 let versionRefreshPending = false;
+let pendingLatestLookups = 0;
 let versionRefreshError = "";
 let taskModelCatalog = { defaultModel: "", models: [] };
 let taskModelsLoading = false;
@@ -630,7 +628,8 @@ function renderTaskModelPickers() {
     providers.push({ id: item.providerId, label: item.provider });
   }
   const supported = previewMode || Number(context.apiVersion) >= 9;
-  for (const picker of elements.taskModelPickers) picker.hidden = !supported;
+  for (const picker of elements.taskModelPickers)
+    picker.hidden = !supported || (models.length === 0 && Boolean(picker.closest("#setup-card")));
   for (const select of elements.taskProviderSelects) {
     select.replaceChildren();
     if (providers.length === 0) {
@@ -742,65 +741,22 @@ function activateTab(name, options = {}) {
 }
 
 function setTabIndicator(element, label = "", state = "") {
-  element.textContent = label;
+  if (element.textContent !== label) element.textContent = label;
   element.hidden = !label;
   if (state) element.dataset.state = state;
   else delete element.dataset.state;
 }
 
 function updateTabIndicators() {
-  const setupNeeded = !environmentConsentDeclined && shouldOfferSetup({
-    dependenciesChecked,
-    hasYtDlp: dependencyReady(runtime.ytDlp),
-    hasFfmpeg: dependencyReady(runtime.ffmpeg),
-    installedYtDlpVersion: runtime.ytDlp?.version,
-    latestYtDlpVersion: runtime.latestYtDlpVersion,
-  });
-  setTabIndicator(
-    elements.downloadTabIndicator,
-    executionConsentDeclined() ? "!" : setupNeeded ? "设置" : "",
-    executionConsentDeclined() || setupNeeded ? "danger" : "",
-  );
-
-  const taskState = elements.taskStateIcon.dataset.state;
-  const active = allTasks().filter((job) => job.running);
-  if (active.length) {
-    const visible = currentJob?.running ? currentJob : active[0];
-    const progress =
-      active.length > 1
-        ? `${active.length} 项`
-        : Number.isFinite(visible.percent)
-          ? `${Math.round(visible.percent)}%`
-          : "进行中";
-    setTabIndicator(elements.taskTabIndicator, progress);
-  } else if (lastFailure || taskState === "failed") {
-    setTabIndicator(elements.taskTabIndicator, "!", "danger");
-  } else if (taskState === "completed") {
-    setTabIndicator(elements.taskTabIndicator, "✓", "success");
-  } else {
-    setTabIndicator(elements.taskTabIndicator);
-  }
+  const running = allTasks().filter((job) => job.running).length;
+  setTabIndicator(elements.taskTabIndicator, running ? String(running) : "");
+  elements.taskTabIndicator.setAttribute("aria-label", `${running} 项正在下载`);
 
   setTabIndicator(
     elements.historyTabIndicator,
     allHistory().length ? String(allHistory().length) : "",
     allHistory().length ? "success" : "",
   );
-}
-
-function setRuntimeBadge(state, label) {
-  elements.runtimeBadge.dataset.state = state;
-  elements.runtimeBadge.querySelector("span").textContent =
-    {
-      Checking: "检查中",
-      "Choose folder": "请选择保存目录",
-      "Local ready": "已就绪",
-      "Setup needed": "待初始化",
-      Unavailable: "不可用",
-      "Permission needed": "需要允许运行",
-      Limited: "部分可用",
-      Preview: "界面预览",
-    }[label] || label;
 }
 
 function setDependency(dot, label, available, detail) {
@@ -872,18 +828,15 @@ function renderEnvironmentProgress() {
     (notConfirmed
       ? ENVIRONMENT_NOT_CONFIRMED_MESSAGE
       : `${environmentCheckError}。请点击“重试检查”。`);
-  const summary = document.querySelector("#environment-status");
-  summary.dataset.state = failed ? "error" : "checking";
-  summary.textContent = label;
-  setRuntimeBadge(failed ? "error" : "loading", notConfirmed ? "Permission needed" : label);
   for (const [dot, status] of [
-    [elements.ytdlpDot, elements.ytdlpStatus],
+    [elements.ytdlpDot, elements.installedYtDlpVersion],
     [elements.ffmpegDot, elements.ffmpegStatus],
   ]) {
     dot.dataset.state = failed ? "error" : "loading";
     status.textContent = failed ? (notConfirmed ? "未获允许运行" : "检查未完成") : label;
   }
-  elements.installedYtDlpVersion.textContent = runtime.ytDlp?.version || "尚未确认";
+  elements.installedYtDlpVersion.textContent =
+    runtime.ytDlp?.version || (notConfirmed ? "未获允许运行" : "尚未确认");
   elements.versionComparison.dataset.state = failed ? "error" : "checking";
   elements.versionComparison.textContent = detail;
   document.querySelector("#download-readiness").textContent = detail;
@@ -893,11 +846,6 @@ function renderEnvironmentProgress() {
     : failed
       ? "重试检查"
       : label;
-  // A pending or failed check is not evidence that an executable is missing.
-  if (
-    !setupTaskId && !directSetupRunning && !setupSubmissionPending &&
-    !setupTaskActivity.length && !setupTaskResult
-  ) elements.setupCard.hidden = true;
 }
 
 function renderVersionInfo() {
@@ -905,30 +853,32 @@ function renderVersionInfo() {
   const latest = runtime.latestYtDlpVersion || "";
   const environment = document.querySelector("#environment-status");
   const comparison = compareYtDlpVersions(installed, latest);
-  environment.dataset.state =
-    !dependenciesChecked || versionRefreshPending
-      ? "checking"
-      : !dependencyReady(runtime.ytDlp)
-        ? "error"
-        : !dependencyReady(runtime.ffmpeg) || comparison === -1
-          ? "update"
-          : "current";
-  environment.textContent =
-    !dependenciesChecked || versionRefreshPending
-      ? "正在检查"
-      : !dependencyReady(runtime.ytDlp)
-        ? dependencyCheckFailed(runtime.ytDlp)
-          ? `下载器${dependencyCheckLabel(runtime.ytDlp)}`
-          : "需要安装"
-        : !dependencyReady(runtime.ffmpeg)
-          ? dependencyCheckFailed(runtime.ffmpeg)
-            ? `转换工具${dependencyCheckLabel(runtime.ffmpeg)}`
-            : "缺少转换工具"
-          : comparison === -1
-            ? "有更新"
-            : comparison === 0
-              ? "✓ 最新稳定版"
-              : "✓ 可以下载";
+  let state = "current";
+  let label = "已就绪";
+  if (previewMode) {
+    state = "preview";
+    label = "界面预览";
+  } else if (environmentCheckError && !environmentProgress) {
+    state = "error";
+    label = executionConsentDeclined() ? "需要允许运行" : "检查未完成";
+  } else if (environmentProgress || !dependenciesChecked || versionRefreshPending || directSetupRunning) {
+    state = "checking";
+    label = directSetupRunning ? "准备中" : "检查中";
+  } else if (dependencyCheckFailed(runtime.ytDlp) || dependencyCheckFailed(runtime.ffmpeg)) {
+    state = "error";
+    label = "检查失败";
+  } else if (!dependencyReady(runtime.ytDlp) || !dependencyReady(runtime.ffmpeg)) {
+    state = "missing";
+    label = "缺少依赖";
+  } else if (comparison === -1) {
+    state = "update";
+    label = "有更新";
+  } else if (!latest) {
+    state = pendingLatestLookups ? "checking" : "error";
+    label = pendingLatestLookups ? "检查中" : "检查失败";
+  }
+  environment.dataset.state = state;
+  if (environment.textContent !== label) environment.textContent = label;
   elements.installedYtDlpVersion.textContent = !dependencyReady(runtime.ytDlp)
     ? dependenciesChecked
       ? dependencyCheckFailed(runtime.ytDlp)
@@ -937,8 +887,9 @@ function renderVersionInfo() {
       : "检查中…"
     : installed || (versionRefreshPending ? "检查中…" : "暂不可用");
   elements.latestYtDlpVersion.textContent =
-    latest || (versionRefreshPending ? "检查中…" : "暂不可用");
+    latest || (versionRefreshError ? "无法获取最新版本" : "尚未确认");
   elements.refreshVersions.disabled =
+    directSetupRunning ||
     versionRefreshPending ||
     dependencyRefreshPending ||
     Boolean(hasRunningDownloads() || inspectionJob?.running || queueSubmissionPending);
@@ -2108,7 +2059,7 @@ function renderQualityOptions(video = inspectedVideo) {
       ? video.isPlaylist
         ? "播放列表会按每条视频的实际可用画质下载。"
         : `已按视频实际清晰度更新；最高 ${video.maxHeight ? `${video.maxHeight}p` : "未知"}。`
-      : "获取视频信息后，会根据实际可用清晰度更新选项。";
+      : "";
 }
 
 function renderDownloadOptionsSummary() {
@@ -2118,7 +2069,7 @@ function renderDownloadOptionsSummary() {
     elements.cookieSelect.value ? "使用登录账号" : "",
   ].filter(Boolean);
   const summary = document.querySelector("#download-options-summary");
-  summary.textContent = enabled.length ? enabled.join(" · ") : "播放列表、字幕与账号";
+  summary.textContent = enabled.length ? enabled.join(" · ") : "播放列表、字幕、账号与保存位置";
   summary.dataset.active = String(enabled.length > 0);
 }
 
@@ -2357,7 +2308,7 @@ function renderDownloadList() {
   elements.downloadList.hidden = false;
 }
 
-function clearInspectedVideo(message = "粘贴链接后先读取标题、时长和可用清晰度") {
+function clearInspectedVideo(message = "") {
   inspectionResult = null;
   inspectedVideo = null;
   inspectedBatch = new Map();
@@ -2612,78 +2563,38 @@ function renderSetupCard() {
   const missingFfmpeg = !dependencyReady(runtime.ffmpeg);
   const updateAvailable =
     compareYtDlpVersions(runtime.ytDlp?.version, runtime.latestYtDlpVersion) === -1;
-  const setupNeeded = !environmentConsentDeclined && shouldOfferSetup({
-    dependenciesChecked,
-    hasYtDlp: !missingYtDlp,
-    hasFfmpeg: !missingFfmpeg,
-    installedYtDlpVersion: runtime.ytDlp?.version,
-    latestYtDlpVersion: runtime.latestYtDlpVersion,
-  });
   const setupActive = Boolean(setupTaskId) || directSetupRunning || setupSubmissionPending;
-  const showSetupCard = Boolean(
-    setupNeeded ||
-    setupActive ||
-    setupSubmissionPending ||
-    setupRequestError ||
-    setupTaskResult ||
-    setupTaskActivity.length,
-  );
-  elements.setupCard.hidden = !showSetupCard;
-  const environment = document.querySelector("#environment-details");
-  if (showSetupCard && !environment.dataset.setupRevealed) {
-    environment.open = true;
-    environment.dataset.setupRevealed = "true";
-  }
   updateTabIndicators();
-  if (!showSetupCard) return;
 
-  elements.setupStatus.textContent = dependencyRefreshPending
-    ? "正在重新检查下载环境…"
-    : dependencyCheckFailed(runtime.ytDlp)
-      ? `yt-dlp ${dependencyCheckLabel(runtime.ytDlp)}，请点击“刷新环境”复检。`
-      : dependencyCheckFailed(runtime.ffmpeg)
-        ? `ffmpeg ${dependencyCheckLabel(runtime.ffmpeg)}，请点击“刷新环境”复检。`
-        : missingYtDlp && missingFfmpeg
-          ? "缺少 yt-dlp 和 ffmpeg"
-          : missingYtDlp
-            ? "缺少 yt-dlp，暂时无法下载"
-            : missingFfmpeg
-              ? "缺少 ffmpeg，音频提取和格式合并受限"
-              : updateAvailable
-                ? `yt-dlp 有新版本：${runtime.ytDlp.version} → ${runtime.latestYtDlpVersion}`
-                : setupNeeded
-                  ? "下载环境可以重新检查"
-                  : "下载环境已就绪";
-  const processBusy = Boolean(
-    hasRunningDownloads() ||
-    inspectionJob?.running ||
-    dependencyProbeJob?.running ||
-    queueSubmissionPending ||
-    auxiliaryBusy ||
-    completionPending,
-  );
-  elements.setupUpdateButton.disabled =
-    Boolean(setupTaskId) ||
-    setupSubmissionPending ||
-    (!directSetupRunning && (processBusy || dependencyRefreshPending));
-  elements.setupUpdateLabel.textContent = directSetupRunning
-    ? "取消安装 / 更新"
-    : dependencyRefreshPending
-      ? "正在复检…"
-      : dependencyCheckFailed(runtime.ytDlp) || dependencyCheckFailed(runtime.ffmpeg)
-        ? "一键修复"
-        : missingYtDlp || missingFfmpeg
-          ? "一键安装"
-          : updateAvailable
-            ? "一键更新"
-            : "重新检查";
+  const failedTool = [
+    ["yt-dlp", runtime.ytDlp],
+    ["ffmpeg", runtime.ffmpeg],
+  ].find(([, dependency]) => dependencyCheckFailed(dependency));
+  const missing = [missingYtDlp && "yt-dlp", missingFfmpeg && "ffmpeg"].filter(Boolean);
+  let detail = "";
+  let action = "重新检查并更新";
+  if (directSetupRunning) {
+    action = "取消安装 / 更新";
+  } else if (dependencyRefreshPending) {
+    action = "正在复检…";
+  } else if (dependenciesChecked && !environmentCheckError) {
+    if (failedTool) {
+      const [name, dependency] = failedTool;
+      detail = `${name} ${dependencyCheckLabel(dependency)}，可刷新环境或修复。`;
+      action = "一键修复";
+    } else if (missing.length) {
+      detail = `缺少 ${missing.join(" 和 ")}`;
+      action = "一键安装";
+    } else if (updateAvailable) {
+      action = "一键更新";
+    }
+  }
+  elements.setupStatus.textContent = detail;
+  const processBusy = setupProcessBusy();
+  elements.setupUpdateButton.disabled = !directSetupRunning && processBusy;
+  elements.setupUpdateLabel.textContent = action;
   elements.setupAiButton.disabled =
-    directSetupRunning ||
-    (!setupTaskId &&
-      (processBusy ||
-        dependencyRefreshPending ||
-        setupSubmissionPending ||
-        taskModelCatalog.models.length === 0));
+    directSetupRunning || (!setupTaskId && (processBusy || taskModelCatalog.models.length === 0));
   elements.setupAiLabel.textContent = setupSubmissionPending
     ? "正在创建 AI Task…"
     : setupTaskId
@@ -2709,8 +2620,7 @@ function renderSetupCard() {
           ? setupActivityText(currentStep)
           : "独立 Task 正在使用内置 Skill 检查并修复依赖；完成后面板会自动复检。";
   } else {
-    elements.setupHelp.textContent =
-      "一键安装/更新不使用 AI；特殊环境可选择上方 Provider 和模型，让隔离 AI Task 修复。";
+    elements.setupHelp.textContent = "";
   }
 }
 
@@ -2774,16 +2684,12 @@ function updateActionAvailability() {
         : !dependenciesChecked || dependencyRefreshPending || versionRefreshPending
           ? "正在检查下载环境，完成后即可操作。"
           : !dependencyReady(runtime.ytDlp)
-            ? "请展开下方「下载环境」安装或复检下载器。"
+            ? "请展开「下载环境」安装或复检下载器。"
             : publicNeedsService && !sharedServiceReady
               ? "共享下载服务尚未就绪，请在任务页刷新后重试。"
               : !runtime.directory?.handle
-                ? "请选择保存目录。"
-                : !validUrl
-                  ? "先粘贴链接，或使用 AI 找视频。"
-                  : hasRunningDownloads()
-                    ? `正在下载 ${runningDownloads().length} 项；立即下载会自动等待空位，加入队列后需手动开始。`
-                    : `${linkCount} 条链接 · 立即下载按并行数开始，加入队列仅保存任务。`;
+                ? "请在「更多选项」选择保存目录。"
+                : "";
   elements.inspectButton.disabled = !ready || !validUrl || inspectionIsBusy();
   elements.inspectButton.textContent = inspectionJob?.running
     ? "正在获取…"
@@ -3835,24 +3741,10 @@ function renderQueue() {
   ).length;
   const paused = tasks.filter((item) => item.status === "paused").length;
   const runningCount = tasks.filter((job) => job.running).length;
-  const activeCount = waiting + runningCount + paused;
-  document.querySelector("#queue-jump-count").textContent = String(activeCount);
-  document.querySelector("#queue-jump").dataset.active = String(activeCount > 0);
-  document.querySelector("#queue-count").textContent = String(tasks.length);
   elements.queueSummary.textContent = tasks.length
     ? `${runningCount ? `${runningCount} 项下载中 · ` : ""}${waiting} 项等待 · ${paused ? `${paused} 项已暂停 · ` : ""}${settled} 项已结束${queuePaused ? " · 队列已暂停" : ""}`
     : `暂无任务 · 最多同时下载 ${maxConcurrent} 项`;
   const stopping = runningDownloads().some((item) => item.pauseRequested || item.cancelRequested);
-  document.querySelector("#queue-overview-summary").textContent = tasks.length
-    ? [
-        runningCount ? `${runningCount} 项下载中` : "",
-        waiting ? `${waiting} 项等待` : "",
-        paused ? `${paused} 项已暂停` : "",
-        settled ? `${settled} 项已结束` : "",
-      ]
-        .filter(Boolean)
-        .join(" · ")
-    : "还没有下载任务";
   updateQueueControls();
   const existing = new Map(
     [...elements.queueList.querySelectorAll(".queue-item")].map((row) => [
@@ -3862,20 +3754,6 @@ function renderQueue() {
   );
   const taskIds = new Set(tasks.map((job) => job.queueId));
   for (const [id, row] of existing) if (!taskIds.has(id)) row.remove();
-  if (!tasks.length) {
-    if (elements.queueList.querySelector(".queue-empty")) return;
-    elements.queueList.replaceChildren();
-    const empty = document.createElement("p");
-    empty.className = "queue-empty";
-    const title = document.createElement("strong");
-    title.textContent = "让聊天帮你开始";
-    const help = document.createElement("span");
-    help.textContent = "在聊天中说「帮我下载这个视频」，任务和下载记录会自动出现在这里。";
-    empty.append(title, help);
-    elements.queueList.append(empty);
-    return;
-  }
-  elements.queueList.querySelector(".queue-empty")?.remove();
   for (const [index, item] of tasks.entries()) {
     const row = document.createElement("article");
     row.className = "queue-item";
@@ -5183,7 +5061,8 @@ function videoContextForAgent({ queueId } = {}) {
         }
       : null,
     initialization: {
-      needed: shouldOfferSetup({
+      directSetup: directSetupReceipt,
+      needed: !environmentCheckError && needsDependencySetup({
         dependenciesChecked,
         hasYtDlp: dependencyReady(runtime.ytDlp),
         hasFfmpeg: dependencyReady(runtime.ffmpeg),
@@ -5211,6 +5090,7 @@ function videoContextForAgent({ queueId } = {}) {
       ytDlpVersion: {
         installed: runtime.ytDlp?.version || null,
         latest: runtime.latestYtDlpVersion,
+        lookupError: runtime.latestYtDlpVersion ? null : versionRefreshError || null,
         updateAvailable:
           compareYtDlpVersions(runtime.ytDlp?.version, runtime.latestYtDlpVersion) === -1,
       },
@@ -5596,6 +5476,7 @@ async function readLatestYtDlpRelease(platform, directory) {
   const latest = release.version;
   if (!latest) throw new Error("GitHub yt-dlp 最新版标签无法识别");
   runtime.latestYtDlpVersion = latest;
+  versionRefreshError = "";
   renderVersionInfo();
   return { latest, release };
 }
@@ -5742,6 +5623,8 @@ async function ensureLatestYtDlp(platform, arch, libc, managedBin) {
   try {
     ({ latest, release } = await readLatestYtDlpRelease(platform, managedBin));
   } catch (error) {
+    runtime.latestYtDlpVersion = null;
+    versionRefreshError = "可以稍后重试官方版本查询。";
     // A working local yt-dlp must not block the remaining setup, such as a missing ffmpeg.
     if (!dependencyReady(runtime.ytDlp)) throw error;
     const detail = sanitizeDiagnosticText(
@@ -5931,23 +5814,31 @@ function setupRecheckFailure(result) {
   return `下载环境复检未通过：${missing || "依赖"} 尚未就绪，请修复后重试。`;
 }
 
-async function requestDirectSetup() {
-  if (directSetupRunning) {
-    directSetupCancelled = true;
-    const processId = directSetupProcessJob?.id;
-    if (processId) await panel.call("process.cancel", { processId }).catch(() => undefined);
-    return;
-  }
-  if (
-    setupTaskId ||
+function setupProcessBusy() {
+  return Boolean(
+    initializationPending ||
     setupSubmissionPending ||
-    hasRunningDownloads() ||
+    setupTaskId ||
+    allTasks().some((item) => item.running) ||
     inspectionJob?.running ||
+    dependencyProbeJob?.running ||
+    dependencyRefreshPending ||
+    versionRefreshPending ||
+    pendingLatestLookups ||
     auxiliaryBusy ||
     completionPending ||
     queueSubmissionPending
-  )
-    return;
+  );
+}
+
+async function cancelDirectSetup() {
+  directSetupCancelled = true;
+  const processId = directSetupProcessJob?.id;
+  if (processId) await panel.call("process.cancel", { processId }).catch(() => undefined);
+}
+
+async function requestDirectSetup({ resumeQueue = true } = {}) {
+  if (directSetupRunning || setupProcessBusy()) return;
   if (previewMode) {
     setupTaskActivity = [
       { kind: "plan", status: "completed", message: "已查询 yt-dlp 官方最新版", at: Date.now() },
@@ -5958,6 +5849,7 @@ async function requestDirectSetup() {
     return;
   }
   directSetupRunning = true;
+  directSetupReceipt = { status: "running" };
   directSetupCancelled = false;
   setupRequestError = "";
   setupTaskResult = "";
@@ -5978,24 +5870,31 @@ async function requestDirectSetup() {
     await ensureFfmpeg(system.platform, system.arch, managedBin);
     if (directSetupCancelled) throw new Error("安装 / 更新已取消");
     const recheck = await refreshRuntimeDependencies({ force: true });
+    if (directSetupCancelled) throw new Error("安装 / 更新已取消");
     const recheckError = setupRecheckFailure(recheck);
     if (recheckError) throw new Error(recheckError);
     const ytDlpSummary = ytDlp.skipped
       ? `未能查询 yt-dlp 最新版，保留当前 ${runtime.ytDlp?.version || "可用版本"}，可稍后重试`
       : `yt-dlp ${runtime.ytDlp?.version || "已验证"}`;
     setupTaskResult = `本地安装 / 更新完成。${ytDlpSummary}；ffmpeg ${runtime.ffmpeg?.handle ? "已就绪" : "需要处理"}。`;
+    directSetupReceipt = { status: "completed", result: setupTaskResult };
     pushSetupActivity("下载环境复检完成", "completed", "plan");
   } catch (error) {
     setupRequestError = sanitizeDiagnosticText(
       error instanceof Error ? error.message : String(error),
       500,
     );
+    directSetupReceipt = {
+      status: directSetupCancelled ? "cancelled" : "failed",
+      error: setupRequestError,
+    };
     pushSetupActivity(setupRequestError, "failed", "error");
   } finally {
     directSetupRunning = false;
     directSetupProcessJob = null;
     updateActionAvailability();
-    void runNextDownload();
+    // The button may resume admitted work. The dependency-only agent tool never pumps the queue.
+    if (resumeQueue) void runNextDownload();
   }
 }
 
@@ -6411,7 +6310,7 @@ function renderDependencyHealth() {
   const ffReady = dependencyReady(runtime.ffmpeg);
   setDependency(
     elements.ytdlpDot,
-    elements.ytdlpStatus,
+    elements.installedYtDlpVersion,
     ytReady,
     dependencyCheckFailed(runtime.ytDlp)
       ? dependencyCheckLabel(runtime.ytDlp)
@@ -6424,16 +6323,6 @@ function renderDependencyHealth() {
     dependencyCheckFailed(runtime.ffmpeg)
       ? dependencyCheckLabel(runtime.ffmpeg)
       : runtime.ffmpeg?.version || (ffReady ? "已就绪" : "未安装"),
-  );
-  setRuntimeBadge(
-    !ytReady ? "error" : ffReady ? "ready" : "loading",
-    !ytReady
-      ? environmentConsentDeclined
-        ? "Permission needed"
-        : "Setup needed"
-      : ffReady
-        ? "Local ready"
-        : "Limited",
   );
   renderQualityOptions(inspectedVideo);
 }
@@ -6501,15 +6390,16 @@ function applyEnvironmentSnapshot(snapshot) {
 async function refreshVersionInfo({ force = false } = {}) {
   if (!previewMode && context.availableMethods?.includes("process.resolveEntry")) {
     if (!runtime.ytDlp?.handle) return { installed: null, latest: null };
-    if (force) versionRefreshPending = true;
+    pendingLatestLookups++;
+    updateActionAvailability();
     try {
       const snapshot = await environmentClient.read({ refresh: force, includeLatest: true });
-      applyEnvironmentSnapshot(snapshot);
       runtime.latestYtDlpVersion = snapshot.latest?.version || null;
-      versionRefreshError = snapshot.latest?.error ? "暂时无法查询最新版；本地下载不受影响。" : "";
+      versionRefreshError = runtime.latestYtDlpVersion ? "" : "可以直接运行更新，重新查询官方版本。";
       renderVersionInfo();
       return { installed: runtime.ytDlp?.version, latest: runtime.latestYtDlpVersion };
     } catch (error) {
+      runtime.latestYtDlpVersion = null;
       versionRefreshError = error.message;
       renderVersionInfo();
       return {
@@ -6518,7 +6408,7 @@ async function refreshVersionInfo({ force = false } = {}) {
         error: error.message,
       };
     } finally {
-      versionRefreshPending = false;
+      pendingLatestLookups--;
       updateActionAvailability();
     }
   }
@@ -6535,7 +6425,6 @@ async function refreshVersionInfo({ force = false } = {}) {
     versionRefreshError = "";
     versionRefreshPending = false;
     renderDependencyHealth();
-    if (!runtime.directory?.handle) setRuntimeBadge("loading", "Choose folder");
     renderVersionInfo();
     return { installed: null, latest: null };
   }
@@ -6594,7 +6483,7 @@ async function refreshVersionInfo({ force = false } = {}) {
     versionRefreshError = errors.join("；");
     renderDependencyHealth();
     updateActionAvailability();
-    void runNextDownload();
+    if (!directSetupRunning) void runNextDownload();
   }
   return {
     installed: runtime.ytDlp.version || null,
@@ -6641,8 +6530,7 @@ async function refreshRuntimeDependencies({ force = false, initialization = fals
   environmentCheckError = "";
   environmentConsentDeclined = false;
   setEnvironmentProgress("tools", "正在查找下载工具…");
-  setRuntimeBadge("loading", "Checking");
-  setDependency(elements.ytdlpDot, elements.ytdlpStatus, dependencyReady(runtime.ytDlp), "检测中…");
+  setDependency(elements.ytdlpDot, elements.installedYtDlpVersion, dependencyReady(runtime.ytDlp), "检测中…");
   setDependency(
     elements.ffmpegDot,
     elements.ffmpegStatus,
@@ -6666,7 +6554,6 @@ async function refreshRuntimeDependencies({ force = false, initialization = fals
     }
     if (!runtime.ytDlp) {
       dependencyErrorActive = true;
-      setRuntimeBadge("error", "Setup needed");
       showError("没有找到 yt-dlp；可以使用上方的一键安装。");
     } else if (dependencyErrorActive) {
       showError("");
@@ -6690,7 +6577,7 @@ async function refreshRuntimeDependencies({ force = false, initialization = fals
       applyEnvironmentSnapshot(snapshot);
       versions = { installed: runtime.ytDlp?.version || null, latest: runtime.latestYtDlpVersion };
       // Remote update discovery has an independent cache and never blocks local readiness.
-      void refreshVersionInfo();
+      if (!directSetupRunning) void refreshVersionInfo();
     } else versions = await refreshVersionInfo();
     const ready = runtime.ytDlp?.verified === true && runtime.ffmpeg?.verified === true;
     if (!ready) setupTaskResult = "";
@@ -6721,8 +6608,7 @@ async function refreshRuntimeDependencies({ force = false, initialization = fals
       }
     }
     const label = notConfirmed ? "未获允许运行" : "不可用";
-    setRuntimeBadge("error", notConfirmed ? "Permission needed" : "Unavailable");
-    setDependency(elements.ytdlpDot, elements.ytdlpStatus, false, label);
+    setDependency(elements.ytdlpDot, elements.installedYtDlpVersion, false, label);
     setDependency(elements.ffmpegDot, elements.ffmpegStatus, false, label);
     versionRefreshPending = false;
     versionRefreshError = notConfirmed
@@ -6739,9 +6625,8 @@ async function refreshRuntimeDependencies({ force = false, initialization = fals
     dependencyRefreshPending = false;
     environmentProgress = null;
     renderDependencyHealth();
-    if (!runtime.directory?.handle) setRuntimeBadge("loading", "Choose folder");
     updateActionAvailability();
-    void runNextDownload();
+    if (!directSetupRunning) void runNextDownload();
   }
 }
 
@@ -6765,7 +6650,17 @@ function registerAgentTools() {
     if (!args || typeof args !== "object" || Array.isArray(args) || Object.keys(args).length) {
       throw new Error("refresh_video_download_dependencies 不接受参数");
     }
+    if (directSetupRunning) return { ready: false, error: "正在安装或更新依赖，请等待复检。" };
     return refreshRuntimeDependencies({ force: true });
+  });
+  panel.registerTool("update_video_download_dependencies", async (args = {}) => {
+    if (!args || typeof args !== "object" || Array.isArray(args) || Object.keys(args).length) {
+      throw new Error("update_video_download_dependencies 不接受参数");
+    }
+    if (directSetupRunning) return directSetupReceipt;
+    if (setupProcessBusy()) return { status: "busy", pollAfterMs: 1000 };
+    void requestDirectSetup({ resumeQueue: false });
+    return directSetupReceipt;
   });
   panel.registerTool("apply_video_download_config", async (args = {}) => applyConfiguration(args));
   panel.registerTool("start_video_download", async () => startDownloadForAgent());
@@ -6820,10 +6715,9 @@ async function initializeRuntimeOnce() {
     runtime.ytDlp = { handle: "preview-ytdlp" };
     runtime.ffmpeg = { handle: "preview-ffmpeg" };
     setDestination({ handle: "preview-directory", name: "当前项目（预览）", path: "项目目录" });
-    setDependency(elements.ytdlpDot, elements.ytdlpStatus, true, "已就绪");
+    setDependency(elements.ytdlpDot, elements.installedYtDlpVersion, true, "已就绪");
     setDependency(elements.ffmpegDot, elements.ffmpegStatus, true, "已就绪");
     dependenciesChecked = true;
-    setRuntimeBadge("ready", "Preview");
     updateSessionContext({ apiVersion: 10 });
     renderQualityOptions(null);
     renderCookieAccounts();
@@ -6963,8 +6857,7 @@ async function initializeRuntimeOnce() {
     environmentProgress = null;
     environmentCheckError = sanitizeDiagnosticText(error?.message || String(error), 500);
     dependenciesChecked = false;
-    setRuntimeBadge("error", "Unavailable");
-    setDependency(elements.ytdlpDot, elements.ytdlpStatus, false, "不可用");
+    setDependency(elements.ytdlpDot, elements.installedYtDlpVersion, false, "不可用");
     setDependency(elements.ffmpegDot, elements.ffmpegStatus, false, "不可用");
     showError(error instanceof Error ? error.message : String(error));
   }
@@ -6988,9 +6881,7 @@ elements.urlInput.addEventListener("input", () => {
   clearInspectedVideo(
     linkCount > 1
       ? `已识别 ${linkCount} 条链接；可逐条核对视频信息，加入下载队列会包含全部。`
-      : linkCount === 1
-        ? "链接已就绪，点击“获取视频信息”查看标题和清晰度。"
-        : undefined,
+      : "",
   );
   scheduleCookieAccountsRefresh();
   updateActionAvailability();
@@ -7023,10 +6914,6 @@ document.querySelector("#cancel-inspect").addEventListener("click", () => void c
 document
   .querySelector("#retry-inspect")
   .addEventListener("click", () => void inspectVideo({ retryFailed: true }));
-document.querySelector("#open-video-search").addEventListener("click", () => {
-  activateTab("search", { focus: true });
-  document.querySelector("[data-search-query]")?.focus();
-});
 document.querySelector("#task-add-download").addEventListener("click", () => {
   activateTab("download", { focus: true });
   elements.urlInput.focus();
@@ -7034,10 +6921,6 @@ document.querySelector("#task-add-download").addEventListener("click", () => {
 document.querySelector("#task-empty-add").addEventListener("click", () => {
   activateTab("download", { focus: true });
   elements.urlInput.focus();
-});
-document.querySelector("#queue-jump").addEventListener("click", () => {
-  activateTab("task", { focus: true });
-  document.querySelector("#page-task").scrollIntoView({ block: "start" });
 });
 elements.cookieRefresh.addEventListener("click", () => void refreshCookieAccounts());
 elements.cookieLogin.addEventListener("click", () => void loginAndSaveCookie());
@@ -7089,7 +6972,10 @@ elements.refreshVersions.addEventListener("click", retryEnvironmentCheck);
 document
   .querySelector("#execution-consent-retry")
   .addEventListener("click", retryEnvironmentCheck);
-elements.setupUpdateButton.addEventListener("click", requestDirectSetup);
+elements.setupUpdateButton.addEventListener("click", () => {
+  if (directSetupRunning) void cancelDirectSetup();
+  else void requestDirectSetup();
+});
 elements.setupAiButton.addEventListener("click", requestAiSetup);
 elements.analyzeErrorButton.addEventListener("click", requestAiErrorAnalysis);
 document.querySelector("#dismiss-error").addEventListener("click", dismissError);

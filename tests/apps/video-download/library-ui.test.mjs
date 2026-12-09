@@ -5,6 +5,7 @@ import { mkdir, readFile } from "node:fs/promises";
 import { extname, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
+import { openDetails } from "./navigation.mjs";
 
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 const appDirectory = resolve(
@@ -396,6 +397,7 @@ async function openPanel(t, { width = 1100, colorScheme = "light", concurrency =
   if (concurrency !== null) {
     await openDetails(page, "queue-settings");
     await page.locator("#queue-concurrency").selectOption(String(concurrency));
+    await downloadForm(page);
   }
   return page;
 }
@@ -410,11 +412,6 @@ async function ready(page) {
 }
 const readState = (page) => page.evaluate(() => window.__panelTools.get_video_download_context());
 const downloads = (page) => page.evaluate(() => structuredClone(window.__downloads));
-async function openDetails(page, id) {
-  const details = page.locator(`#${id}`);
-  if (!(await details.evaluate((node) => node.open)))
-    await details.locator(":scope > summary").click();
-}
 
 async function downloadForm(page) {
   if (!(await page.locator("#url-input").isVisible()))
@@ -790,6 +787,7 @@ test("metadata failure, retry and cancellation affect only inspection during a d
 test("save-only tasks survive reopening, stay deduplicated and require explicit start", async (t) => {
   const page = await openPanel(t);
   await page.locator("#url-input").fill(firstUrl);
+  await openDetails(page, "download-options");
   await page.locator("#enqueue-button").click();
   await page.waitForFunction(() => document.querySelector('.queue-item[data-state="pending"]'));
   const saved = (await readState(page)).queue[0];
@@ -798,6 +796,7 @@ test("save-only tasks survive reopening, stay deduplicated and require explicit 
   assert.equal((await downloads(page)).length, 0);
   assert.equal((await readState(page)).queue[0].status, "pending");
   await page.locator("#url-input").fill(firstUrl);
+  await openDetails(page, "download-options");
   await page.locator("#enqueue-button").click();
   assert.equal((await readState(page)).queue.length, 1);
   assert.equal((await downloads(page)).length, 0);
@@ -814,6 +813,7 @@ test("saving another copy preserves the save-only choice through duplicate revie
   await completeDownload(page, (await downloads(page))[0].processId);
   await downloadForm(page);
   await page.waitForFunction(() => !document.querySelector("#enqueue-button").disabled);
+  await openDetails(page, "download-options");
   await page.locator("#enqueue-button").click();
   await page.waitForFunction(() => !document.querySelector("#duplicate-review").hidden);
   await page.locator('[data-duplicate-action="copy"]').click();
@@ -821,6 +821,7 @@ test("saving another copy preserves the save-only choice through duplicate revie
   assert.equal((await downloads(page)).length, 1);
   const pending = (await readState(page)).queue.find((item) => item.status === "pending");
   await downloadForm(page);
+  await openDetails(page, "queue-settings");
   await page.locator(`[data-queue-id="${pending.id}"][data-queue-action="resume"]`).click();
   await page.waitForFunction(() => window.__downloads.length === 2);
   assert.match((await downloads(page))[1].args.join(" "), /copy-/);
@@ -1183,6 +1184,7 @@ test("the same video can be downloaded to a different selected output directory"
   await page.waitForFunction(() => window.__downloads.length === 1);
   await completeDownload(page, (await downloads(page))[0].processId);
   await downloadForm(page);
+  await openDetails(page, "download-options");
   await page.locator("#choose-directory").click();
   await addDownload(page);
   await page.waitForFunction(() => window.__downloads.length === 2);
@@ -1192,6 +1194,7 @@ test("the same video can be downloaded to a different selected output directory"
 
 test("selected download directory restores a fresh grant without another picker after reload", async (t) => {
   const page = await openPanel(t);
+  await openDetails(page, "download-options");
   await page.locator("#choose-directory").click();
   await page.waitForFunction(
     () =>
@@ -1217,9 +1220,11 @@ test("selected download directory restores a fresh grant without another picker 
 
 test("older Hosts still offer manual re-selection for remembered directories", async (t) => {
   const page = await openPanel(t);
+  await openDetails(page, "download-options");
   await page.locator("#choose-directory").click();
   await page.evaluate(() => localStorage.setItem("fixture.legacyHost", "true"));
   await page.reload();
+  await openDetails(page, "download-options");
   await page.locator("#restore-directory").waitFor({ state: "visible" });
   assert.match(await page.locator("#destination-path").textContent(), /\/fixture\/other/);
   assert.equal(await page.locator("#download-button").isDisabled(), true);
@@ -1678,6 +1683,7 @@ for (const [width, colorScheme] of [
         }),
       process.processId,
     );
+    await openDetails(page, "queue-settings");
     await page.waitForFunction(() => {
       const track = document.querySelector(".queue-progress");
       const fill = track?.querySelector("span");
@@ -1691,7 +1697,7 @@ for (const [width, colorScheme] of [
     for (const tab of ["download", "task", "search", "history"]) {
       await page.locator(`[data-tab="${tab}"]`).click();
       await page.evaluate(() => window.scrollTo(0, 0));
-      assert.equal(await page.locator("#queue-list").isVisible(), tab !== "task");
+      assert.equal(await page.locator("#queue-list").isVisible(), tab === "task");
       assert.equal(await page.locator(".tab-page:not([hidden])").count(), 1);
       const overflow = await page.evaluate(() => document.documentElement.scrollWidth > innerWidth);
       assert.equal(overflow, false, `${tab} overflows`);
@@ -1701,16 +1707,16 @@ for (const [width, colorScheme] of [
         animations: "disabled",
       });
     }
-    await page.locator("#queue-jump").click();
+    await page.locator("#tab-task").click();
     assert.equal(await page.locator("#page-task").isVisible(), true);
-    assert.equal(await page.locator("#queue-list").isVisible(), false);
+    assert.equal(await page.locator("#queue-list").isVisible(), true);
     await page.locator('[data-tab="task"]').click();
     await page.locator("#task-add-download").click();
     assert.equal(
       await page.locator("#url-input").evaluate((node) => document.activeElement === node),
       true,
     );
-    await page.locator("#open-video-search").click();
+    await page.locator("#tab-search").click();
     assert.equal(await page.locator("#page-search").isVisible(), true);
   });
 }
@@ -1926,6 +1932,7 @@ test("paused tasks survive reload, block duplicates and resume without a second 
     old.processId,
   );
   await downloadForm(page);
+  await openDetails(page, "queue-settings");
   await page.locator('[data-queue-action="pause"]').click();
   await page.waitForFunction(() => document.querySelector('.queue-item[data-state="paused"]'));
   await page.reload();
@@ -1938,6 +1945,7 @@ test("paused tasks survive reload, block duplicates and resume without a second 
   assert.equal((await readState(page)).queue.length, 1);
   assert.equal((await downloads(page)).length, 0);
   await downloadForm(page);
+  await openDetails(page, "queue-settings");
   await page.locator('[data-queue-action="resume"]').click();
   await page.waitForFunction(() => window.__downloads.length === 1);
   const [resumed] = await downloads(page);
