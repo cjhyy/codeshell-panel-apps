@@ -60,7 +60,7 @@ export function compareYtDlpVersions(installed, latest) {
   return 0;
 }
 
-export function shouldOfferSetup({
+export function needsDependencySetup({
   dependenciesChecked,
   hasYtDlp,
   hasFfmpeg,

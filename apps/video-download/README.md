@@ -1,22 +1,23 @@
 # Mimi Download
 
-Mimi Download 0.24.3 provides one project download runtime for Chat, the Node CLI
+Mimi Download 0.25.0 provides one project download runtime for Chat, the Node CLI
 and the panel. Public downloads saved inside the project share task IDs,
 configuration, queue settings, progress and files. Opening a panel observes those
 records; it does not own or keep the worker alive.
 
 ## Download from Chat, a terminal or the panel
 
-Ask Chat to search or download a video. The selected package's
-`video-download-cli` Runtime Skill supplies the exact installed command. Chat
-uses the current conversation to interpret the request and rank public search
-results; the CLI has no separate model connection or credentials.
+Desktop Chat uses Mimi Download's panel tools to inspect links, apply requested
+settings, submit downloads and track the returned task IDs through completion.
+The bilingual `video-download-cli` skill also covers the installed CLI for
+headless sessions and explicit terminal requests.
 
 The panel retains batch links, metadata inspection, playlist selection, quality
 preferences, MP3, human/automatic subtitles, language presets, AI search and error
-analysis. Paste up to 100 links. **Download now** admits work to the project queue;
-**Add to queue** saves a pending task without starting a worker. Optional playlist, subtitle and account controls live under **More options**;
-quality and destination remain visible. Start pending work explicitly
+analysis. Paste up to 100 links. **Download now** admits work to the project queue.
+Open **More options** to set playlist range, subtitles, account or destination.
+Its **Add to queue** button saves a pending task for a later start. The Tasks tab shows a running count
+and contains the queue settings and details. Start pending work explicitly
 from the task card or **Start pending downloads**. Existing matches and actual
 output files are checked before treating a video as already downloaded.
 
@@ -102,7 +103,10 @@ Host private data directories. Node >=22 is offered to supported yt-dlp versions
 as an explicit JavaScript runtime; website access still depends on current
 yt-dlp/EJS support and the network.
 
-**Install / Update** remains a deterministic, model-free workflow using official
+Open the header’s environment chip for **Install / Update**, including when
+local tools are ready or the latest-version lookup failed. Chat can run the same
+operation with `update_video_download_dependencies` and poll
+`initialization.directSetup` for its result. Direct setup uses official
 GitHub releases, verified asset digests and the Host-managed executable directory.
 Windows can fall back from curl to PowerShell; Windows/Linux use the official
 FFmpeg build and macOS uses Homebrew. **AI Initialize / Repair** is optional and
@@ -260,10 +264,10 @@ Reopening the panel starts a new observation attempt. Network and ordinary helpe
 errors are not treated as a refusal of execution permission.
 
 A spawn request that is still pending after a short grace period shows an inline
-notice above the environment details asking the user to complete any Host
+notice on the download tab asking the user to complete any Host
 confirmation. A refusal is identified only by the structured
 `EXECUTION_NOT_CONFIRMED` code: yt-dlp and ffmpeg are then shown as **未获允许运行**
-(unverified, not missing), install/repair is not offered, and **允许并重新检测**
-requests confirmation again. AI search reports the same cause once instead of a
+until the next successful check. The environment chip still exposes direct setup.
+**允许并重新检测** requests confirmation again. AI search reports the same cause once instead of a
 per-platform tool failure. Host `REVOKED` bridge errors keep their code but are
 shown in Chinese as a project-trust or Panel-binding problem.

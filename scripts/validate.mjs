@@ -5631,7 +5631,7 @@ async function validatePackage(packagePath) {
       `${packagePath}: version comparison mismatch`,
     );
     assert.equal(
-      versionHelpers.shouldOfferSetup({
+      versionHelpers.needsDependencySetup({
         dependenciesChecked: true,
         hasYtDlp: true,
         hasFfmpeg: true,
@@ -5639,10 +5639,10 @@ async function validatePackage(packagePath) {
         latestYtDlpVersion: "2026.08.19",
       }),
       true,
-      `${packagePath}: an outdated yt-dlp must keep one-click setup visible`,
+      `${packagePath}: an outdated yt-dlp must flag setup as needed`,
     );
     assert.equal(
-      versionHelpers.shouldOfferSetup({
+      versionHelpers.needsDependencySetup({
         dependenciesChecked: true,
         hasYtDlp: true,
         hasFfmpeg: true,
@@ -5650,7 +5650,7 @@ async function validatePackage(packagePath) {
         latestYtDlpVersion: "2026.08.19",
       }),
       false,
-      `${packagePath}: current dependencies must hide one-click setup`,
+      `${packagePath}: current dependencies must not flag setup as needed`,
     );
     assert.match(
       appScript,

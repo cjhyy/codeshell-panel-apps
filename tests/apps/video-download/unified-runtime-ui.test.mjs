@@ -5,6 +5,7 @@ import { mkdir, readFile } from "node:fs/promises";
 import { extname, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
+import { openDetails } from "./navigation.mjs";
 
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 // During parallel integration the application may be served from the task's
@@ -507,6 +508,7 @@ async function ready(page) {
 async function addDownload(page, { saveOnly = false } = {}) {
   await page.locator('[data-tab="download"]').click();
   await page.locator("#url-input").fill(videoUrl);
+  if (saveOnly) await openDetails(page, "download-options");
   await page.locator(saveOnly ? "#enqueue-button" : "#download-button").click();
 }
 const sharedCalls = (page, action) =>
@@ -531,7 +533,7 @@ test("mobile startup names pending Host, task and record reads without claiming 
     });
     await page.waitForFunction(() => window.__startupWaiting > 0);
     await page.waitForFunction(
-      (label) => document.querySelector("#environment-status").textContent === label,
+      (label) => document.querySelector("#refresh-versions").textContent === label,
       label,
     );
     await page.locator('[data-tab="task"]').click();
@@ -551,7 +553,7 @@ test("a pending AI model list does not block the download environment", async (t
     startupFault: { method: "agent.task.models" },
   });
   assert((await page.evaluate(() => window.__startupWaiting)) > 0);
-  assert.equal(await page.locator("#environment-status").textContent(), "✓ 最新稳定版");
+  assert.equal(await page.locator("#environment-status").textContent(), "已就绪");
   await page.evaluate(() => window.__releaseStartup());
 });
 
@@ -584,7 +586,7 @@ test("pending native startup names the request and rejection requires a visible 
       waitForReady: false,
     });
     await page.waitForFunction(() => window.__startupWaiting > 0);
-    assert.equal(await page.locator("#environment-status").textContent(), "正在请求运行…");
+    assert.equal(await page.locator("#refresh-versions").textContent(), "正在请求运行…");
     assert.match(await page.locator("#download-readiness").textContent(), /如有确认，请在宿主界面完成/);
     assert.equal(await page.locator("#refresh-versions").isDisabled(), true);
     // A spawn still pending after the short grace period is waiting on the Host prompt.
@@ -603,7 +605,7 @@ test("pending native startup names the request and rejection requires a visible 
     assert.equal(await notice.getAttribute("data-state"), "declined");
     assert.equal(await notice.isVisible(), true);
     assert.match(await notice.textContent(), /需要先允许 Mimi Download 在电脑上运行 node/);
-    for (const id of ["#ytdlp-status", "#ffmpeg-status"])
+    for (const id of ["#installed-ytdlp-version", "#ffmpeg-status"])
       assert.equal(await page.locator(id).textContent(), "未获允许运行");
     assert.equal(await page.locator("#runtime-badge span").textContent(), "需要允许运行");
     assert.equal(await page.locator("#setup-card").isHidden(), true);
@@ -634,7 +636,7 @@ test("initialization retry shares a coordinator refresh already started by a tas
   await page.waitForFunction(() => window.__startupWaiting === 1);
   await page.locator("#environment-details > summary").click();
   await page.locator("#refresh-versions").click();
-  await page.waitForFunction(() => document.querySelector("#environment-status").textContent === "正在读取下载记录…");
+  await page.waitForFunction(() => document.querySelector("#refresh-versions").textContent === "正在读取下载记录…");
   await page.waitForTimeout(600); // Beyond the coordinator's normal 450ms call spacing.
   assert.equal(await page.evaluate(() => window.__startupWaiting), 1);
   await page.evaluate(() => window.__releaseStartup());
@@ -650,7 +652,7 @@ test("an accepted environment process shows checking and a Host timeout clears t
     waitForReady: false,
   });
   await page.waitForFunction(() => window.__startupWaiting > 0);
-  assert.equal(await page.locator("#environment-status").textContent(), "正在检测 yt-dlp 与 ffmpeg…");
+  assert.equal(await page.locator("#refresh-versions").textContent(), "正在检测 yt-dlp 与 ffmpeg…");
   await page.evaluate(() => window.__releaseStartup({ code: "TIMEOUT", message: "Host request timed out" }));
   await page.waitForFunction(() => !document.querySelector("#refresh-versions").disabled);
   assert.equal(await page.locator("#environment-status").textContent(), "检查未完成");
@@ -665,8 +667,8 @@ test("a timed-out version check is distinct from a missing tool and refresh can 
   const page = await openPanel(t);
   await page.locator("#environment-details > summary").click();
   for (const [failure, status, setup] of [
-    ["timeout", "下载器检查超时", /yt-dlp 检查超时.*刷新环境/],
-    ["not-found", "需要安装", /缺少 yt-dlp/],
+    ["timeout", "检查失败", /yt-dlp 检查超时.*刷新环境/],
+    ["not-found", "缺少依赖", /缺少 yt-dlp/],
   ]) {
     await page.evaluate((failure) => {
       window.__environmentFailure = failure;
@@ -687,7 +689,7 @@ test("a timed-out version check is distinct from a missing tool and refresh can 
   });
   await page.locator("#refresh-versions").click();
   await ready(page);
-  assert.equal(await page.locator("#environment-status").textContent(), "✓ 最新稳定版");
+  assert.equal(await page.locator("#environment-status").textContent(), "已就绪");
   assert.ok(
     await page.evaluate(() =>
       window.__environmentCalls.some((input) => input.action === "refresh"),
@@ -702,6 +704,10 @@ for (const width of [390, 1280])
     await page.locator('[data-tab="task"]').click();
     const row = page.locator(`[data-task-id="cli:${chatId}"]`);
     await row.waitFor();
+    assert.equal(await page.locator("#task-tab-indicator").isVisible(), true);
+    assert.equal(await page.locator("#task-tab-indicator").textContent(), "1");
+    const update = await page.evaluate(() => window.__tools.update_video_download_dependencies({}));
+    assert.equal(update.status, "busy", "direct setup waits for the observed Chat worker");
     assert.equal(await page.locator("#task-title").textContent(), "Chat fixture video");
     assert.match(await row.innerText(), /Chat fixture video.*42%/s);
     await mkdir(resolve(root, "artifacts/video-download/unified-runtime"), { recursive: true });
@@ -724,6 +730,7 @@ for (const width of [390, 1280])
     const history = page.locator(`.history-item[data-history-id="cli:${chatId}"]`);
     await history.waitFor();
     assert.match(await history.textContent(), /聊天/);
+    assert.equal(await page.locator("#task-tab-indicator").isHidden(), true);
     assert.equal(await page.locator("#cli-jobs").count(), 0);
     assert.equal(
       await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
@@ -1219,15 +1226,16 @@ test("a late service read after project invalidation never publishes another pro
   assert.equal((await hostCalls(page, "tasks.start")).length, 0);
 });
 
-test("polling preserves a focused active-task action in the download sidebar", async (t) => {
+test("polling preserves a focused active-task action in queue details", async (t) => {
   const page = await openPanel(t);
   await page.evaluate(() => window.__addChatJob());
   const row = page.locator(`.queue-item[data-queue-id="cli:${chatId}"]`);
+  await openDetails(page, "queue-settings");
   const cancel = row.locator('[data-queue-action="cancel"]');
   await cancel.waitFor();
   await cancel.focus();
   await cancel.evaluate((node) => {
-    window.__focusedSidebarAction = node;
+    window.__focusedQueueAction = node;
   });
   const reads = (await sharedCalls(page, "list")).length;
   await page.waitForFunction(
@@ -1235,7 +1243,7 @@ test("polling preserves a focused active-task action in the download sidebar", a
     reads,
   );
   assert.equal(
-    await cancel.evaluate((node) => node === window.__focusedSidebarAction),
+    await cancel.evaluate((node) => node === window.__focusedQueueAction),
     true,
     "incoming progress must reuse the keyboard target instead of rebuilding the active queue row",
   );
@@ -1272,7 +1280,11 @@ for (const width of [390, 760, 1280])
       await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
       true,
     );
+    for (const id of ["destination-name", "enqueue-button", "queue-section", "execution-consent-notice"])
+      assert.equal(await page.locator(`#${id}`).isVisible(), false, id);
+    await openDetails(page, "download-options");
     assert.equal(await page.locator("#destination-name").isVisible(), true);
+    assert.equal(await page.locator("#enqueue-button").isVisible(), true);
     assert.equal(await page.locator("#quality-select").isVisible(), true);
   });
 
@@ -1300,7 +1312,7 @@ for (const width of [390, 1280])
   test(`task navigation shows each task once and keeps its Chat source visible at ${width}px`, async (t) => {
     const page = await openPanel(t, { width, height: 900 });
     await page.evaluate(() => window.__addChatJob());
-    await page.locator("#queue-jump").click();
+    await page.locator("#tab-task").click();
     await page.locator("#page-task").waitFor({ state: "visible" });
     const row = page.locator(`.task-overview-item[data-task-id="cli:${chatId}"]`);
     await row.waitFor();
@@ -1331,7 +1343,7 @@ for (const width of [390, 1280])
 
 test("an empty Tasks page offers an actionable start without an idle detail panel", async (t) => {
   const page = await openPanel(t);
-  await page.locator("#queue-jump").click();
+  await page.locator("#tab-task").click();
   await page.locator("#page-task").waitFor({ state: "visible" });
   assert.equal(await page.locator("#task-card").isVisible(), false);
   assert.equal(await page.locator("#task-overview-empty").isVisible(), true);

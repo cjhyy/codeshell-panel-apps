@@ -1,11 +1,15 @@
 ---
 name: video-download-setup
-description: Initialize, repair, or update the local yt-dlp and ffmpeg dependencies used by the Mimi Download Panel App. Use when the user clicks the panel's one-click initialization action, asks to initialize or update the downloader, or the panel reports that yt-dlp or ffmpeg is missing, unavailable, outdated, or failing dependency checks. Always resolve the latest stable yt-dlp release from the official GitHub repository, update or install yt-dlp first, use the official standalone binary when Python is unavailable, then update or install ffmpeg.
+description: 更新、安装或修复 yt-dlp、ffmpeg 下载环境。Install, update or repair Mimi Download dependencies when tools are missing, outdated or fail checks.
 ---
 
 # Mimi Download Setup
 
-Run setup only inside the isolated Task created by `panel-app:video-download`.
+In an interactive Desktop chat, invoke `update_video_download_dependencies` on
+Mimi Download. Poll `get_video_download_context` at `activity.pollAfterMs`
+and read `initialization.directSetup` for its result or error.
+
+Run the following AI-assisted setup only inside the isolated Task created by `panel-app:video-download`.
 This Skill prepares the local runtime for the panel; it does not read the
 current conversation and it does not download media.
 
