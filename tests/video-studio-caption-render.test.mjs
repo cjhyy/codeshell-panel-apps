@@ -28,8 +28,9 @@ async function captionTransportFixture(t, define = {}, home) {
     import { Writable, PassThrough } from "node:stream";
     export const children = [];
     export const control = { reply: false, resetOnKill: false, holdClose: false };
-    export function spawn() {
+    export function spawn(executable, args) {
       const child = new EventEmitter();
+      child.args = args;
       child.exitCode = null; child.signalCode = null; child.kills = [];
       const output = new PassThrough();
       const input = new Writable({ write(chunk, encoding, done) {
@@ -111,6 +112,22 @@ async function captionTransportFixture(t, define = {}, home) {
     context,
     request: { width: 320, height: 180, fontSize: 18, texts: ["字幕"] },
   };
+}
+
+for (const platform of ["darwin", "linux", "win32"]) {
+  test(`temporary ${platform} render profiles isolate macOS keychain access without changing sandbox flags`, async (t) => {
+    const fixture = await captionTransportFixture(t, { "process.platform": JSON.stringify(platform) });
+    fixture.control.reply = true;
+    try {
+      await fixture.renderer.render(fixture.request, fixture.context);
+      const { args } = fixture.children[0];
+      assert.equal(args.includes("--use-mock-keychain"), platform === "darwin");
+      assert.ok(args.some((arg) => arg.startsWith("--user-data-dir=")));
+      assert.ok(!args.includes("--no-sandbox"));
+    } finally {
+      await fixture.renderer.close(fixture.context.jobId);
+    }
+  });
 }
 
 test("Linux caption discovery prefers packaged Chrome and retains Chromium fallback", async (t) => {
