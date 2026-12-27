@@ -262,6 +262,25 @@ test("file errors distinguish empty input, encoding and JSON syntax without echo
   assert.equal((await run(args)).result.value, 6);
 });
 
+test("diagnostics keep error codes without echoing private arguments or paths", async (t) => {
+  const { project, run } = await fixture(t);
+  const marker = "PRIVATE_MARKER";
+  for (const [args, code] of [
+    [["counter", `--key=${marker}`], "INVALID_ARGUMENT"],
+    [["counter", "--input-file", "file.json", marker], "INVALID_ARGUMENT"],
+    [["counter", "--input-file", join(project, marker)], "ENOENT"],
+    [["counter", "--input-file", "missing.json"], "ENOENT"],
+  ]) {
+    const { status, error } = await run(args);
+    assert.equal(status, code === "INVALID_ARGUMENT" ? 2 : 1);
+    assert.equal(error.code, code);
+    assert.match(error.message, /counter|--input-file/);
+    assert.ok(!error.message.includes(marker));
+    assert.ok(!error.message.includes(project));
+    await assert.rejects(main(args, { cwd: project }), { code, message: error.message });
+  }
+});
+
 test("invalid commands, duplicate options, malformed or oversized input fail as structured JSON", async (t) => {
   const { run, project } = await fixture(t);
   for (const args of [

@@ -3,6 +3,7 @@ import { constants } from "node:fs";
 import { open, realpath, stat } from "node:fs/promises";
 import { basename, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { getSystemErrorMap } from "node:util";
 import { incrementCount } from "../counter.mjs";
 
 const invalid = (message) => Object.assign(new Error(message), { code: "INVALID_ARGUMENT" });
@@ -27,7 +28,13 @@ const operations = [
 const catalog = { operations, inputExamples: { counter: { value: 5, amount: 4 } } };
 
 async function readInput(path) {
-  const handle = await open(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+  const handle = await open(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0)).catch(
+    ({ code, errno }) => {
+      // Native error messages include the resolved path. Keep just the system reason.
+      const reason = getSystemErrorMap().get(errno)?.[1] ?? "check the path and permissions";
+      throw Object.assign(new Error(`Cannot open --input-file (${reason})`), { code });
+    },
+  );
   try {
     if (!(await handle.stat()).isFile()) throw invalid("input-file must be a regular file");
     const bytes = Buffer.alloc(16 * 1024 + 1);
@@ -73,11 +80,12 @@ export async function main(argv, { cwd = process.cwd() } = {}) {
   const allowed =
     command === "context" ? ["--project"] : command === "counter" ? ["--input-file"] : [];
   const options = {};
-  while (args.length) {
-    const name = args.shift(),
-      value = args.shift();
-    if (!allowed.includes(name) || Object.hasOwn(options, name) || !value || value.startsWith("--"))
-      throw invalid(`Invalid option: ${name ?? ""}`);
+  for (let index = 0; index < args.length; index += 2) {
+    const name = args[index];
+    const value = args[index + 1];
+    if (!allowed.includes(name)) throw invalid(`Unexpected argument ${index + 1} after ${command}`);
+    if (Object.hasOwn(options, name)) throw invalid(`Duplicate option ${name}`);
+    if (!value || value.startsWith("--")) throw invalid(`${name} requires a value`);
     options[name] = value;
   }
   if (command === "ops") return { ok: true, result: catalog };
