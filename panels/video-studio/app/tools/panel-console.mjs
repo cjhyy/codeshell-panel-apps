@@ -103,15 +103,25 @@ async function identity(path) {
   return [info.dev, info.ino].join(":");
 }
 
-// Keep completions tied to this installation's public schemas instead of duplicating a registry.
+// Completion and focused help share the installed CLI's public operation list.
+// Never execute a command (even with a help flag) to discover its parameters.
 function publicCommands({ result }, extra) {
   const prefix = Array.isArray(result) ? "run " : "";
   const operations = Array.isArray(result) ? result : (result.commands ?? result.operations ?? []);
-  const words = operations
-    .map((operation) => (typeof operation === "string" ? operation : operation.name))
-    .filter((name) => typeof name === "string" && /^[a-z][a-z0-9._/-]*$/iu.test(name))
-    .map((name) => prefix + name);
-  return [...new Set(["ops", ...extra, ...words])];
+  const commands = new Map(["ops", ...extra].map((command) => [command, { command }]));
+  for (const operation of operations) {
+    const name = typeof operation === "string" ? operation : operation.name;
+    if (typeof name !== "string" || !/^[a-z][a-z0-9._/-]*$/iu.test(name)) continue;
+    const command = prefix + name;
+    commands.set(command, {
+      command,
+      description: operation.description,
+      readOnly: operation.readOnly ?? result.readOnlyCommands?.includes(name),
+      inputSchema: operation.inputSchema ?? result.inputSchemas?.[name],
+      inputExample: result.inputExamples?.[name] ?? result.inputs?.[name],
+    });
+  }
+  return commands;
 }
 
 // Only human terminals get line editing and in-memory history. Piped input stays byte bounded.
@@ -139,7 +149,7 @@ export async function runConsole(name, invoke, { extra = [], example = ["ops"] }
     const launch = "node console.mjs [--project 项目目录]";
     const help = {
       usage:
-        ":commands 列出命令，ops 查看参数，:status 查看项目，:quit 退出。含空格的参数可用单引号、双引号或 JSON 数组。",
+        ":commands 列出命令，:help 命令名 查看单个命令，ops 查看全部参数，:status 查看项目，:quit 退出。含空格的参数可用单引号、双引号或 JSON 数组。",
       example,
       maxLineBytes: lineLimit,
     };
@@ -158,7 +168,9 @@ export async function runConsole(name, invoke, { extra = [], example = ["ops"] }
     const discover = async () =>
       (commands ??= publicCommands(await invoke(["ops"], project), extra));
     if (interactive) {
-      const choices = [...(await discover()), ":commands", ":status", ":help", ":quit"];
+      const names = [...(await discover()).keys()];
+      const choices = [...names, ":commands", ":status", ":help", ":quit"];
+      const lookups = names.map((command) => ":help " + command);
       process.stderr.write(
         name +
           " · " +
@@ -177,7 +189,12 @@ export async function runConsole(name, invoke, { extra = [], example = ["ops"] }
         prompt: name + "> ",
         historySize: 32,
         removeHistoryDuplicates: true,
-        completer: (line) => [choices.filter((choice) => choice.startsWith(line)), line],
+        completer: (line) => [
+          (line.startsWith(":help ") ? lookups : choices).filter((choice) =>
+            choice.startsWith(line),
+          ),
+          line,
+        ],
       });
       // Raw-mode terminals deliver Ctrl+C to readline. Forward it to the same
       // cancellation handlers as a signal from a non-interactive parent.
@@ -204,8 +221,14 @@ export async function runConsole(name, invoke, { extra = [], example = ["ops"] }
         if (error) throw error;
         if (text === ":status") await write({ ok: true, result: { panel: name, project } });
         else if ([":help", "-h", "--help"].includes(text)) await write({ ok: true, result: help });
-        else if (text === ":commands")
-          await write({ ok: true, result: { commands: await discover() } });
+        else if (/^:help\s/u.test(text)) {
+          const command = text.slice(5).trim().replace(/\s+/gu, " ");
+          const detail = (await discover()).get(command);
+          if (!detail)
+            throw invalid("找不到这个命令。请从 :commands 中选择完整命令名，不要附加参数。");
+          await write({ ok: true, result: detail });
+        } else if (text === ":commands")
+          await write({ ok: true, result: { commands: [...(await discover()).keys()] } });
         else if (text) await write(await invoke(argumentsFor(text), project));
       } catch (error) {
         await write(failure(error));

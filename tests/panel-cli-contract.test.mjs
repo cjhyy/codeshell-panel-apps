@@ -37,6 +37,17 @@ const workflows = {
   "starter-panel": ["context"],
 };
 
+// These lookups include writes, media work and network operations. Looking
+// them up must be inert, even inside a resident process with a valid project.
+const helpQueries = {
+  "design-studio": "run brief",
+  "job-hunt-hq": "run save_candidate_context",
+  "quant-lab": "backtest",
+  "video-download": "download",
+  "video-studio": "init",
+  "starter-panel": "counter",
+};
+
 for (const [source, id, executable, skillId] of packages) {
   test(`${id}: installed package discovers its CLI without a webview or development dependencies`, async (t) => {
     const root = await mkdtemp(join(tmpdir(), "panel-cli-contract-"));
@@ -125,6 +136,10 @@ for (const [source, id, executable, skillId] of packages) {
         ":help",
         "--help",
         "-h",
+        ":help " + helpQueries[id],
+        ":help _worker",
+        ":help " + helpQueries[id] + " --project ..",
+        ":commands",
         ":quit",
         "ops",
       ].join("\n"),
@@ -135,7 +150,7 @@ for (const [source, id, executable, skillId] of packages) {
       .trim()
       .split("\n")
       .map((line) => JSON.parse(line));
-    assert.equal(receipts.length, 11);
+    assert.equal(receipts.length, 15);
     assert.deepEqual(receipts[0], {
       ok: true,
       result: { panel: id, project: await realpath(project) },
@@ -155,6 +170,30 @@ for (const [source, id, executable, skillId] of packages) {
     assert.equal(receipts[8].result.launch, undefined, "switching projects requires a new console");
     assert.deepEqual(receipts[9], receipts[8]);
     assert.deepEqual(receipts[10], receipts[8]);
+    const details = receipts[11].result;
+    const name = helpQueries[id].split(" ").at(-1);
+    assert.equal(receipts[11].ok, true);
+    assert.equal(details.command, helpQueries[id]);
+    const catalog = result.result;
+    const descriptions = Array.isArray(catalog)
+      ? catalog
+      : (catalog.commands ?? catalog.operations);
+    const operation = descriptions.find((item) => item.name === name);
+    if (id === "video-download") {
+      assert.deepEqual(details.inputExample, catalog.inputs.download);
+      assert.equal(details.readOnly, undefined);
+    } else {
+      assert.ok(details.inputSchema);
+      assert.deepEqual(details.inputSchema, operation?.inputSchema ?? catalog.inputSchemas[name]);
+      if (id === "quant-lab") {
+        assert.deepEqual(details.inputExample, catalog.inputExamples.backtest);
+        assert.equal(details.readOnly, true);
+      } else assert.equal(details.readOnly, operation.readOnly);
+    }
+    assert.equal(details.commands, undefined);
+    for (const failure of receipts.slice(12, 14))
+      assert.equal(failure.error.code, "INVALID_ARGUMENT");
+    assert.deepEqual(receipts[14], receipts[7]);
     assert.ok(commands.every((name) => !name.startsWith("_")));
     assert.ok(commands.includes(example[0] === "run" ? example.slice(0, 2).join(" ") : example[0]));
     assert.ok(workflows[id].includes(example.join(" ")));

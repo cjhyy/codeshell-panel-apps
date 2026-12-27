@@ -58,7 +58,7 @@ its supported commands and data-sharing boundary.
 node -- "<selected-package>/app/tools/console.mjs" --project "<current-project>"
 ```
 
-输入 `:commands` 速览命令，`ops` 查看完整参数，`:status` 核对项目，`:help` 查看输入方式，`:quit` 退出。
+输入 `:commands` 速览命令，`:help counter` 查看单个命令的参数，`ops` 查看完整参数，`:status` 核对项目，`:quit` 退出。
 交互终端支持 Tab 补全和上下键查找本次输入。
 普通参数按空白分隔，文件名含空格时用引号包住，例如 `counter --input-file "counter data.json"`。
 也可以用 JSON 字符串数组，例如

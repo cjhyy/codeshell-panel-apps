@@ -55,7 +55,7 @@ code-shell panel console demo-counter
 ```
 
 进入后输入 `:help` 查看控制台用法，输入 `:status` 核对面板和项目，输入 `context` 试运行。
-`:commands` 列出命令，`ops` 查看参数。按 Tab 补全。每行一条命令，含空格的参数用单引号、双引号或 JSON 数组传入。
+`:commands` 列出命令，`:help counter` 查看计数参数，`ops` 查看全部参数。按 Tab 补全。每行一条命令，含空格的参数用单引号、双引号或 JSON 数组传入。
 
 控制台启动后项目固定。切换时输入 `:quit` 退出，在终端运行
 `code-shell panel console demo-counter --project "/path/to/另一个项目"`。更新安装包后也要重新启动。
