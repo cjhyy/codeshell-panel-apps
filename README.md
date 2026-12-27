@@ -45,6 +45,24 @@ render a movie. Media processing, live connections and other operations still
 require the prerequisites documented by each package. See each app's README for
 its supported commands and data-sharing boundary.
 
+### 常驻 CLI 和启动偏好
+
+在新版 CodeShell 桌面端的「扩展 → 面板」中，选中已绑定的项目，点击「复制常驻 CLI 命令」。
+在自己的终端运行这条命令即可连续操作同一项目。也可以直接指定已安装并经确认的包目录。
+
+```sh
+node -- "<selected-package>/app/tools/console.mjs" --project "<current-project>"
+```
+
+输入 `ops` 查看本面板的操作，`:status` 核对项目，`:help` 查看输入方式，`:quit` 退出。
+普通参数按空白分隔，文件名含空格时用 JSON 字符串数组，例如
+`["counter","--input-file","counter data.json"]`（Starter）。每行只执行一次，返回一行 JSON。
+终端不会展开变量或管道。切换项目或更新安装包后请退出再打开。
+
+「启动时自动打开面板」默认关闭，按项目和面板分别保存。打开后，首次进入该项目的本地会话时会恢复面板。
+有后台服务的面板还可选关闭、按需或随 CodeShell 启动。后台服务与手动打开的终端分别管理。
+详见[启动和常驻运行说明](docs/panel-startup.md)。
+
 ## Install from GitHub
 
 In CodeShell, open **Extensions → Panel Apps → From GitHub**, then enter:

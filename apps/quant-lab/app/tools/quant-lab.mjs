@@ -538,7 +538,7 @@ export async function runQuantLab(command, input, { project = process.cwd() } = 
   return { ok: true, command, package: selectedPackage, result };
 }
 
-export async function main(argv = process.argv.slice(2)) {
+export async function main(argv = process.argv.slice(2), { readStdin = true } = {}) {
   let command,
     project = process.cwd(),
     inputFile;
@@ -574,7 +574,7 @@ export async function main(argv = process.argv.slice(2)) {
   } else {
     const chunks = [];
     let bytes = 0;
-    if (!process.stdin.isTTY)
+    if (readStdin && !process.stdin.isTTY)
       for await (const chunk of process.stdin) {
         bytes += chunk.length;
         if (bytes > INPUT_BYTES)

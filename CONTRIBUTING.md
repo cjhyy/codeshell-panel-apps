@@ -248,6 +248,14 @@ and no provider credentials. It also checks the declared Runtime Skill points
 to the bundled CLI. Add domain-specific subprocess tests to the owning app suite
 for actual reads/writes, malformed inputs, revision conflicts and prerequisites.
 
+The optional interactive entry lives at `app/tools/console.mjs`. Delegate to the
+same package's public CLI with a fixed project root. Reserve stdin for one line
+per request, keep progress on stderr, and never execute shell source or replay
+failed writes. Update `shared/panel-console.mjs` once, run
+`node scripts/sync-panel-console.mjs`, then rebuild Video Studio. The offline
+gate checks all six copies. Document terminal use in the package's Runtime Skill.
+See [panel startup](docs/panel-startup.md) for lifetime and authorization boundaries.
+
 ## System boundary
 
 This repository is exclusively for Desktop Panel Apps. Packages must not

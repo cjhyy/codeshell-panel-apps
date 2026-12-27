@@ -156,3 +156,11 @@ files, atomic publication, SHA-256 CAS and the project-root
 may leave its lock. Verify that no CLI writer is active before manually removing
 it, and never clear it merely because a command timed out. This protocol is for
 participating CLI writers; never hand-edit a live CLI slot concurrently.
+
+## Interactive terminal
+
+For an operator who wants to keep this CLI open, use the same selected package
+and project with `node -- "<package>/app/tools/console.mjs" --project "<project>"`.
+Type `:status` to check the root, `ops` to discover commands, and `:quit` to exit.
+Omit `--project` on each subsequent line. Pass arguments containing spaces as a
+JSON array of strings. Use the one-shot CLI for non-interactive agent calls.

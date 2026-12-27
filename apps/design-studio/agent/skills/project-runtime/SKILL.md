@@ -113,3 +113,11 @@ project-root `.design-studio-write.lock`, and all file commits use the Host's
 parent directory. Locks wait up to five seconds and release only their acquired
 device/inode; stale locks are never automatically removed. Verify no writer is
 active before manually removing a crash-left lock.
+
+## Interactive terminal
+
+For an operator who wants to keep this CLI open, use the same selected package
+and project with `node -- "<package>/app/tools/console.mjs" --project "<project>"`.
+Type `:status` to check the root, `ops` to discover commands, and `:quit` to exit.
+Omit `--project` on each subsequent line. Pass arguments containing spaces as a
+JSON array of strings. Use the one-shot CLI for non-interactive agent calls.

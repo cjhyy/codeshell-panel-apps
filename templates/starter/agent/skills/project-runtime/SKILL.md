@@ -25,3 +25,11 @@ claim Host trust, permissions, account access or a remote workspace mapping.
 The CLI writes one JSON envelope to stdout (`ok` and `result` or `error`). A
 nonzero exit code means failure. Input is limited to 16 KiB. Do not search another
 installed version, a development checkout or the network for a replacement.
+
+## Interactive terminal
+
+For an operator who wants to keep this CLI open, use the same selected package
+and project with `node -- "<package>/app/tools/console.mjs" --project "<project>"`.
+Type `:status` to check the root, `ops` to discover commands, and `:quit` to exit.
+Omit `--project` on each subsequent line. Pass arguments containing spaces as a
+JSON array of strings. Use the one-shot CLI for non-interactive agent calls.

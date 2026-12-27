@@ -3,10 +3,10 @@
   "builder": "esbuild@0.28.2",
   "entry": "src/main.ts",
   "files": {
-    ".codeshell-panel/panel.json": "29615a48c7014e43cc6dbb2386e5f2d7a5dc66aacddf0ce05aae26c10368307e",
+    ".codeshell-panel/panel.json": "49a78e3f268d459101f942ffbf90661921982fe6af882b7b02b2dd19744540ad",
     "agent/skills/editor-v2/SKILL.md": "21812b375d4994d18162ba4087ec0c8a00b1c01f191285ca09aeabf056fac7fa",
     "agent/skills/narration-workflow/SKILL.md": "23c63ea09d8055246608601cb068d4489e03e91a74924ab541288760b66c4b78",
-    "agent/skills/project-runtime/SKILL.md": "f9f95ec07d2f0c382f1bd2c1784a13e6d987fc80fa906aa96f3dbaa1a9c59813",
+    "agent/skills/project-runtime/SKILL.md": "e920db14a59237fc40444eee5f9d06318fba935b37437515331df2ee12c6475c",
     "agent/skills/tts-setup/SKILL.md": "8ab87da83a5b38641e6f2f5422f2dff7bfd5ac0d1a4f6f7b2c3a06f8484a1038",
     "agent/skills/video-init/references/material-review.md": "744ad764246e8a15a23d35701103a1fd23052ba72dfceb92cc7a5ff497e89a68",
     "agent/skills/video-init/references/workflow-state.md": "ffacf4cd991f6db15ecc0a0bf799dfb8179c927f4f3c7ff1fde90e80ff7f050d",
@@ -37,11 +37,13 @@
     "app/runtimes/editor-renderer.mjs": "1d7515ea658834acb634003f577a95d0f306830e5d55fd86fcfff57b6bdc18c6",
     "app/style.css": "5c4daf130e7271f9eb88a2ff11c3b641d397a32960b9acb11a608e64efcb24be",
     "app/tools/audio-separation.mjs": "87617222a59745343ac2f7863bf57c13e54ca2f6a9655479e4c7b14d2aea6451",
+    "app/tools/console.mjs": "0f7b752124349929d6ca23e8b2aa50ed3023d23aa1275d77d62607da2a7538cb",
     "app/tools/editor-runtime.mjs": "45e064e609458f04a992cf2b4d9d56c798d1e8e1b3d96296937c2540da568cf8",
     "app/tools/editor-sync.mjs": "a2a10cc438fb83244f14a8e7ee2979be640132358d5cff7b787cbfb3e4df70c5",
     "app/tools/folder-scan.mjs": "524b085b5cbb4c5750ba7345b22711fb314ea5338a67822752a95cc150613d25",
     "app/tools/media-runtime.mjs": "6e5a9dc0b910fdc0bb1e45684f4d3194c2502927bcc25e8c0e6e3b9fb46811cb",
-    "app/tools/video-studio.mjs": "bfb0ffd5cb0b7153c8901ed037a1770d64a42f23e9eab64e0bcf4566b28f4951",
+    "app/tools/panel-console.mjs": "e673562ebcdbabfe79b757f6315ed6b8640eb5453f41ed043fde358b521e901d",
+    "app/tools/video-studio.mjs": "874aed254414fc658495e8261a31a7f66913a6ceadbaf837fddd266ac6c127b5",
     "app/tools/voice-runtime.mjs": "43229bc9c285484b3fed83866110f3bd121964ec27c9d954eae3e9392f4546d6",
     "README.md": "19d558fa202de9122119a7ac941859e73d84d9c671d304eb4855f4254480bc96"
   }

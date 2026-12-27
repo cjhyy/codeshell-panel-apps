@@ -179,3 +179,11 @@ The create-only plan cannot be extended through these commands. State, bounded t
 belong to that project. A changed package halts the plan. Active locks are never
 removed by age; damaged locks/state fail visibly. No network fetching, continuous
 monitoring, agent development loop or OS timer is installed by these commands.
+
+## Interactive terminal
+
+For an operator who wants to keep this CLI open, use the same selected package
+and project with `node -- "<package>/app/tools/console.mjs" --project "<project>"`.
+Type `:status` to check the root, `ops` to discover commands, and `:quit` to exit.
+Omit `--project` on each subsequent line. Pass arguments containing spaces as a
+JSON array of strings. Use the one-shot CLI for non-interactive agent calls.

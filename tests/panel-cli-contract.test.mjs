@@ -1,8 +1,20 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { cp, mkdtemp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { once } from "node:events";
+import {
+  cp,
+  mkdtemp,
+  mkdir,
+  readFile,
+  readdir,
+  realpath,
+  rename,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import test from "node:test";
 
@@ -15,6 +27,15 @@ const packages = [
   ["panels/video-studio", "video-studio", "video-studio.mjs", "project-runtime"],
   ["templates/starter", "starter-panel", "starter.mjs", "project-runtime"],
 ];
+
+const workflows = {
+  "design-studio": ["run brief --input-file req.json"],
+  "job-hunt-hq": ["init", "run get_job_search_context --input-file scope.json"],
+  "quant-lab": ["presets"],
+  "video-download": ["jobs"],
+  "video-studio": ["init", "inspect"],
+  "starter-panel": ["context"],
+};
 
 for (const [source, id, executable, skillId] of packages) {
   test(`${id}: installed package discovers its CLI without a webview or development dependencies`, async (t) => {
@@ -31,6 +52,7 @@ for (const [source, id, executable, skillId] of packages) {
     const skillPath = `agent/skills/${skillId}/SKILL.md`;
     assert.ok(manifest.agent.skills.includes(skillPath), "Runtime Skill must be declared");
     const skill = await readFile(join(installed, skillPath), "utf8");
+    assert.ok(skill.includes("app/tools/console.mjs"), "Skill should document the terminal entry");
     assert.ok(
       skill.includes(`app/tools/${executable}`),
       "Runtime Skill must locate its bundled CLI",
@@ -68,6 +90,175 @@ for (const [source, id, executable, skillId] of packages) {
     const result = JSON.parse(stdout);
     assert.equal(result.ok, true);
     assert.ok(result.result && typeof result.result === "object");
+    const consolePath = join(installed, "app/tools/console.mjs");
+    const session = execute(
+      process.execPath,
+      ["--require", guard, consolePath, "--project", project],
+      {
+        cwd: root,
+        env: { HOME: root, PATH: "" },
+        timeout: 15000,
+        maxBuffer: 2 * 1024 * 1024,
+      },
+    );
+    session.child.stdin.end(
+      [
+        ":status",
+        "ops",
+        "[invalid",
+        "_worker",
+        "ops --project ..",
+        "x".repeat(16385),
+        '["ops"]',
+        ":quit",
+        "ops",
+      ].join("\n"),
+    );
+    const response = await session;
+    assert.equal(response.stderr, "");
+    const receipts = response.stdout
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    assert.equal(receipts.length, 7);
+    assert.deepEqual(receipts[0], {
+      ok: true,
+      result: { panel: id, project: await realpath(project) },
+    });
+    assert.deepEqual(receipts[1], result);
+    for (const failure of receipts.slice(2, 6)) assert.equal(failure.ok, false);
+    assert.deepEqual(
+      receipts[6],
+      result,
+      "errors leave the same console ready for another command",
+    );
     assert.deepEqual(await readdir(project), [], "ops must not initialize project state");
+
+    // Actual package operations run only in this disposable project. No credentials or network.
+    if (id === "design-studio") {
+      await writeFile(join(project, "brief.md"), "# Test\n## Goals\n- Show the project list\n");
+      await writeFile(join(project, "req.json"), '{"path":"brief.md"}');
+    }
+    if (id === "job-hunt-hq")
+      await writeFile(join(project, "scope.json"), '{"scope":"career_sources"}');
+    const run = execute(
+      process.execPath,
+      ["--require", guard, "--", consolePath, "--project", project],
+      {
+        cwd: root,
+        env: { HOME: root, PATH: "" },
+        timeout: 15000,
+      },
+    );
+    run.child.stdin.end([...workflows[id], "missing-operation", ":status", ":quit"].join("\n"));
+    const replies = (await run).stdout
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    assert.equal(replies.length, workflows[id].length + 2);
+    assert.deepEqual(replies.pop(), receipts[0], "the project survives every command");
+    assert.equal(replies.pop().ok, false);
+    for (const reply of replies) assert.equal(reply.ok, true, JSON.stringify(reply.error));
+    const last = replies.at(-1).result;
+    if (id === "design-studio") assert.deepEqual(last.goals, ["Show the project list"]);
+    if (id === "job-hunt-hq") assert.equal(last.project.hasSnapshot, true);
+    if (id === "video-studio") assert.equal(last.revision, replies[0].result.revision);
+    if (id === "quant-lab") assert.ok(last.presets.length);
+    if (id === "video-download") assert.deepEqual(last.jobs, []);
+    if (id === "starter-panel") assert.equal(last.root, await realpath(project));
   });
 }
+
+test("the resident console preserves paths with spaces, CRLF and final commands without a newline", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "console project ")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await writeFile(join(root, "counter data.json"), '{"value": 4, "amount": 3}');
+  const file = new URL("../templates/starter/app/tools/console.mjs", import.meta.url);
+  const session = execute(process.execPath, [fileURLToPath(file)], {
+    cwd: root,
+    env: { HOME: root, PATH: "" },
+    timeout: 5000,
+  });
+  session.child.stdin.end('["counter","--input-file","counter data.json"]\r\ncontext');
+  const { stdout } = await session;
+  const receipts = stdout
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  assert.equal(receipts.length, 2);
+  assert.equal(receipts[0].result.value, 7);
+  assert.equal(receipts[1].result.root, root);
+});
+
+for (const replaced of ["project", "entry"]) {
+  test(`the console exits before dispatch if the ${replaced} has been replaced`, async (t) => {
+    const root = await mkdtemp(join(tmpdir(), "console-identity-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const project = join(root, "project");
+    const tools = join(root, "starter/app/tools");
+    const entry = join(tools, "console.mjs");
+    await mkdir(project);
+    await cp(new URL("../templates/starter", import.meta.url), join(root, "starter"), {
+      recursive: true,
+    });
+    const run = execute(process.execPath, [entry, "--project", project], {
+      cwd: root,
+      env: { HOME: root, PATH: "" },
+      timeout: 10000,
+    });
+    const finished = run.catch((error) => error);
+    run.child.stdin.write(":status\n");
+    await once(run.child.stdout, "data");
+    const target = replaced === "project" ? project : entry;
+    await rename(target, target + ".old");
+    if (replaced === "project") await mkdir(target);
+    else await writeFile(target, "");
+    run.child.stdin.end("context\ncontext\n");
+    const result = await finished;
+    assert.equal(result.code, 1);
+    const receipts = result.stdout
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    assert.deepEqual(
+      receipts.map((item) => item.ok),
+      [true, false],
+    );
+  });
+}
+
+test(
+  "a cancelled command cannot dispatch the next buffered request",
+  { skip: process.platform === "win32" },
+  async (t) => {
+    const root = await mkdtemp(join(tmpdir(), "console-stop-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const entry = join(root, "entry.mjs");
+    const adapter = new URL("../shared/panel-console.mjs", import.meta.url).href;
+    await writeFile(
+      entry,
+      `
+    import { runConsole } from ${JSON.stringify(adapter)};
+    await runConsole("test", async ([command]) => {
+      if (command === "first") await new Promise(resolve => {
+        process.once("SIGTERM", resolve);
+        process.stderr.write("ready");
+      });
+      return { ok: true, command };
+    });
+  `,
+    );
+    const run = execute(process.execPath, [entry], {
+      cwd: root,
+      env: { HOME: root, PATH: "" },
+      timeout: 10000,
+    });
+    const finished = run.catch((error) => error);
+    run.child.stdin.write("first\nsecond\n");
+    await once(run.child.stderr, "data");
+    run.child.kill("SIGTERM");
+    const result = await finished;
+    assert.equal(result.code, 143);
+    assert.deepEqual(JSON.parse(result.stdout), { ok: true, command: "first" });
+  },
+);

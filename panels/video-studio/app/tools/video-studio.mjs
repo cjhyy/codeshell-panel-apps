@@ -2328,6 +2328,8 @@ var require_yazl = __commonJS({
 
 // native/project-cli.ts
 import { randomUUID as randomUUID21 } from "node:crypto";
+import { realpath as realpath8 } from "node:fs/promises";
+import { pathToFileURL } from "node:url";
 import { resolve as resolve9 } from "node:path";
 
 // src/ids.ts
@@ -22817,6 +22819,9 @@ function parse(argv) {
   return { command, options: options2 };
 }
 async function runProjectCli(argv, cwd = process.cwd()) {
+  const [major, minor] = process.versions.node.split(".").map(Number);
+  if (major < 20 || major === 20 && minor < 10)
+    throw cliError("NODE_VERSION", "Video Studio CLI 需要 Node.js 20.10 或更新版本");
   const { command, options: options2 } = parse(argv);
   if (command === "ops")
     return {
@@ -23012,19 +23017,21 @@ async function runProjectCli(argv, cwd = process.cwd()) {
   };
   return ["edit", "import", "export"].includes(command) ? store.withLock(execute) : execute();
 }
-try {
-  const [major, minor] = process.versions.node.split(".").map(Number);
-  if (major < 20 || major === 20 && minor < 10)
-    throw cliError("NODE_VERSION", "Video Studio CLI 需要 Node.js 20.10 或更新版本");
-  process.stdout.write(`${JSON.stringify(bounded2(await runProjectCli(process.argv.slice(2))))}
-`);
-} catch (error) {
-  const rawCode = error?.code, code = typeof rawCode === "string" ? rawCode.slice(0, 100) : "OPERATION_FAILED";
-  process.stdout.write(
-    `${JSON.stringify({ ok: false, error: { code, message: error instanceof Error ? error.message.slice(0, 1e3) : "CLI 操作未完成" } })}
+var invoked = process.argv[1] && await realpath8(process.argv[1]).catch(() => null);
+if (invoked && pathToFileURL(invoked).href === import.meta.url) {
+  try {
+    process.stdout.write(
+      `${JSON.stringify(bounded2(await runProjectCli(process.argv.slice(2))))}
 `
-  );
-  process.exitCode = ["INVALID_INPUT", "INVALID_ARGUMENT", "INPUT_LIMIT"].includes(code) ? 2 : code === "REVISION_CONFLICT" || code === "OUTPUT_EXISTS" ? 3 : code === "PROJECT_BUSY" ? 4 : 1;
+    );
+  } catch (error) {
+    const rawCode = error?.code, code = typeof rawCode === "string" ? rawCode.slice(0, 100) : "OPERATION_FAILED";
+    process.stdout.write(
+      `${JSON.stringify({ ok: false, error: { code, message: error instanceof Error ? error.message.slice(0, 1e3) : "CLI 操作未完成" } })}
+`
+    );
+    process.exitCode = ["INVALID_INPUT", "INVALID_ARGUMENT", "INPUT_LIMIT"].includes(code) ? 2 : code === "REVISION_CONFLICT" || code === "OUTPUT_EXISTS" ? 3 : code === "PROJECT_BUSY" ? 4 : 1;
+  }
 }
 export {
   runProjectCli

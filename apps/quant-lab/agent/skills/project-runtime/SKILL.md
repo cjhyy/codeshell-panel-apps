@@ -151,3 +151,11 @@ state and final receipt. Active locks are never removed by age; package changes,
 corrupt records and unsafe paths halt/fail visibly. Each plan defaults to 24 hours from creation, or an explicitly earlier deadline.
 The create-only plan cannot be extended through these commands. Actual time is reported; daily-bar observation is not strategy validation
 and these commands do not imply a completed 24-hour run.
+
+## Interactive terminal
+
+For an operator who wants to keep this CLI open, use the same selected package
+and project with `node -- "<package>/app/tools/console.mjs" --project "<project>"`.
+Type `:status` to check the root, `ops` to discover commands, and `:quit` to exit.
+Omit `--project` on each subsequent line. Pass arguments containing spaces as a
+JSON array of strings. Use the one-shot CLI for non-interactive agent calls.

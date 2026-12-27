@@ -154,3 +154,11 @@ add this flag merely to hide an authorization warning. `doctor --slots` also lis
 legacy worker locks without a slot; their exact id/attempt/token can be passed to
 `recover-slot` only after confirming the old process tree ended. Live or unknown
 PIDs are never reclaimed, including after a boot identity change.
+
+## Interactive terminal
+
+For an operator who wants to keep this CLI open, use the same selected package
+and project with `node -- "<package>/app/tools/console.mjs" --project "<project>"`.
+Type `:status` to check the root, `ops` to discover commands, and `:quit` to exit.
+Omit `--project` on each subsequent line. Pass arguments containing spaces as a
+JSON array of strings. Use the one-shot CLI for non-interactive agent calls.
