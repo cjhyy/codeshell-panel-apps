@@ -21,6 +21,133 @@ async function residentLayers(t, options) {
   return fixture(t, { ...options, initialSource: JSON.stringify(design) });
 }
 
+test("IME choices stay in layer search and canvas text until an explicit command", async t => {
+  const f = await residentLayers(t);
+  const { page } = f;
+  await page.setViewportSize({ width: 320, height: 568 });
+  await page.locator("#toggle-layers").click();
+  const search = page.locator("#layer-filter");
+  await search.fill("title");
+  await search.dispatchEvent("keydown", { key: "Escape", isComposing: true });
+  assert.equal(await search.isVisible(), true);
+  await search.dispatchEvent("keydown", { key: "ArrowDown", keyCode: 229 });
+  assert.equal(await search.evaluate(el => el === document.activeElement), true);
+  await search.press("Enter");
+  assert.equal(await page.locator('.layer-row[data-id="title"]').getAttribute("aria-selected"), "true");
+  await page.locator("#stage").press("Enter");
+  const editor = page.locator("#inline-text-editor");
+  await editor.fill("中文正文");
+  await editor.dispatchEvent("keydown", { key: "Enter", ctrlKey: true, keyCode: 229 });
+  await editor.dispatchEvent("keydown", { key: "Escape", keyCode: 229 });
+  await editor.dispatchEvent("keydown", { key: "o", ctrlKey: true, isComposing: true });
+  assert.equal(await page.locator("#files-dialog").isVisible(), false);
+  assert.equal(await editor.isVisible(), true);
+  assert.equal((await canvasNode(page, "title")).text, "Original");
+  assert.equal(f.calls.some(call => call.method === "workspace.writeText"), false);
+  await editor.press("Control+Enter");
+  assert.equal((await canvasNode(page, "title")).text, "中文正文");
+  assert.deepEqual(f.errors, []);
+});
+
+test("IME Enter in page rename keeps the field focused until a separate Enter commits", async t => {
+  const f = await residentLayers(t);
+  const { page } = f;
+  await page.locator("#manage-pages").click();
+  const name = page.locator("#pages-list input");
+  await name.selectText();
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send("Input.imeSetComposition", { text: "shou", selectionStart: 4, selectionEnd: 4 });
+  await page.keyboard.press("Enter");
+  assert.equal(await name.evaluate(el => document.activeElement === el), true);
+  assert.equal(await page.locator("#save-state").textContent(), "已保存");
+  await cdp.send("Input.insertText", { text: "首页" });
+  await page.keyboard.press("Enter");
+  await page.waitForFunction(() => document.querySelector("#pages-list input").getAttribute("aria-label").startsWith("首页"));
+  assert.equal(await name.inputValue(), "首页");
+  assert.deepEqual(f.errors, []);
+});
+
+test("IME cancellation restores selected characters and an unchanged candidate can commit after hiding", async t => {
+  const f = await residentLayers(t, { clock: true });
+  const { page } = f;
+  const name = page.locator("#prop-document-name");
+  const cdp = await page.context().newCDPSession(page);
+  await name.focus();
+  await name.evaluate(el => el.setSelectionRange(1, 4));
+  await cdp.send("Input.imeSetComposition", { text: "zhong", selectionStart: 5, selectionEnd: 5 });
+  await page.keyboard.press("Escape");
+  await cdp.send("Input.imeSetComposition", { text: "", selectionStart: 0, selectionEnd: 0 });
+  await page.clock.runFor(1200);
+  assert.equal(await name.inputValue(), "First");
+  assert.deepEqual(await name.evaluate(el => [el.selectionStart, el.selectionEnd]), [1, 4]);
+  for (const startedHidden of [false, true]) {
+    if (startedHidden) await page.evaluate(() => window.showPanel(false));
+    await cdp.send("Input.imeSetComposition", { text: "zhong", selectionStart: 5, selectionEnd: 5 });
+    if (!startedHidden) await page.evaluate(() => window.showPanel(false));
+    await cdp.send("Input.insertText", { text: "中文" });
+    await page.evaluate(() => window.showPanel(true));
+    await page.clock.runFor(1200);
+    assert.equal(await name.inputValue(), "First");
+    assert.deepEqual(await name.evaluate(el => [el.selectionStart, el.selectionEnd]), [1, 4]);
+  }
+  assert.equal(f.calls.some(c => c.method === "workspace.writeText" || c.value?.record), false);
+  await name.selectText();
+  await cdp.send("Input.imeSetComposition", { text: "中文", selectionStart: 2, selectionEnd: 2 });
+  await page.evaluate(() => { window.showPanel(false); window.showPanel(true); });
+  await cdp.send("Input.insertText", { text: "中文" });
+  await page.clock.runFor(1200);
+  await page.evaluate(() => window.codeshellPanel.call("workspace.info", {}));
+  assert.equal(savedName(f), "中文");
+  assert.deepEqual(f.errors, []);
+});
+
+for (const field of ["prop-document-name", "prop-name", "prop-text"]) {
+  test(`IME preedit in ${field} stays out of autosave and recovery until committed`, async t => {
+    const f = await residentLayers(t, { clock: true });
+    const { page } = f;
+    if (field !== "prop-document-name") await page.locator('.layer-row[data-id="title"]').click();
+    const input = page.locator("#" + field);
+    await input.selectText();
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send("Input.imeSetComposition", { text: "zhong", selectionStart: 5, selectionEnd: 5 });
+    await page.clock.runFor(1200);
+    await page.evaluate(() => window.codeshellPanel.call("workspace.info", {}));
+    assert.equal(f.calls.some(c => c.method === "workspace.writeText" || c.value?.record), false);
+    assert.equal(await input.inputValue(), "zhong");
+    await cdp.send("Input.insertText", { text: "中文" });
+    await page.keyboard.press("Tab");
+    await page.clock.runFor(1200);
+    await page.waitForFunction(() => document.querySelector("#save-state").textContent === "已保存");
+    const writes = f.calls.filter(c => c.method === "workspace.writeText");
+    assert.equal(writes.length, 1);
+    const design = JSON.parse(writes[0].content);
+    const node = design.pages[0].children.find(child => child.id === "title");
+    assert.equal(field === "prop-document-name" ? design.name : field === "prop-name" ? node.name : node.text, "中文");
+    assert.deepEqual(f.errors, []);
+  });
+}
+
+test("IME candidates cannot rename or recolor a design token after cancellation", async t => {
+  const design = JSON.parse(source("First"));
+  design.tokens = { colors: [{ name: "Accent", value: "#131313" }] };
+  const f = await fixture(t, { clock: true, initialSource: JSON.stringify(design) });
+  const { page } = f;
+  const cdp = await page.context().newCDPSession(page);
+  const inputs = page.locator("#color-tokens input");
+  for (const [index, candidate] of ["zhong", "#123456"].entries()) {
+    const input = inputs.nth(index);
+    await input.selectText();
+    await cdp.send("Input.imeSetComposition", { text: candidate, selectionStart: candidate.length, selectionEnd: candidate.length });
+    await page.clock.runFor(1200);
+    await cdp.send("Input.imeSetComposition", { text: "", selectionStart: 0, selectionEnd: 0 });
+    assert.equal(await input.inputValue(), index ? "#131313" : "Accent");
+  }
+  await page.clock.runFor(1200);
+  await page.evaluate(() => window.codeshellPanel.call("workspace.info", {}));
+  assert.equal(f.calls.some(c => c.method === "workspace.writeText" || c.value?.record), false);
+  assert.deepEqual(f.errors, []);
+});
+
 test("resident panel blocks hidden shortcuts before focused layers or the window can edit and autosave", async t => {
   const f = await residentLayers(t, { clock: true });
   const { page } = f;

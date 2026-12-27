@@ -204,6 +204,33 @@ test("startup picker ignores IME confirmation, then opens the chosen file on Ent
   assert.deepEqual(f.errors, []);
 });
 
+test("a Chinese IME confirmation cannot submit the file dialog or open its first match", async t => {
+  const target = "designs/中文 设计.codesign.json";
+  const f = await fixture(t, { extraFiles: [[target, source("中文")]] });
+  const { page } = f;
+  await page.keyboard.press("Control+o");
+  await page.locator("#files-list .file-row").first().waitFor();
+  const search = page.locator("#design-file-search");
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send("Input.imeSetComposition", { text: "中", selectionStart: 1, selectionEnd: 1 });
+  // Some webviews omit isComposing on a key before compositionend.
+  await search.dispatchEvent("keydown", { key: "ArrowDown", code: "ArrowDown" });
+  assert.equal(await search.evaluate(el => document.activeElement === el), true);
+  await page.keyboard.press("Enter");
+  assert.equal(await page.locator("#files-dialog").isVisible(), true);
+  await cdp.send("Input.insertText", { text: "中文" });
+  for (const type of ["rawKeyDown", "keyUp"])
+    await cdp.send("Input.dispatchKeyEvent", { type, key: "Enter", code: "Enter", windowsVirtualKeyCode: 229 });
+  await page.evaluate(() => window.codeshellPanel.call("workspace.info", {}));
+  assert.equal(await search.inputValue(), "中文");
+  assert.equal(await search.evaluate(el => document.activeElement === el), true);
+  assert.equal(f.calls.some(call => call.method === "workspace.readText" && call.path === target), false);
+  await page.keyboard.press("Enter");
+  await page.waitForFunction(path => document.querySelector("#document-path").value === path, target);
+  noWrites(f);
+  assert.deepEqual(f.errors, []);
+});
+
 test("startup picker provides keyboard access to fresh, distinguishable paths in the narrow file drawer", async t => {
   const f = await fixture(t, { blank: true, extraFiles: manyFiles() });
   const { page } = f;

@@ -2623,7 +2623,7 @@ function renderTokens() {
         )
       );
     };
-    name.addEventListener("input", () => {
+    bindModelInput(name, "input", () => {
       const candidate = name.value.slice(0, 80);
       const valid = validTokenName(candidate);
       name.dataset.invalid = String(!valid);
@@ -2652,7 +2652,7 @@ function renderTokens() {
     value.maxLength = 7;
     value.spellcheck = false;
     value.setAttribute("aria-label", `${token.name} 色值`);
-    value.addEventListener("input", () => {
+    bindModelInput(value, "input", () => {
       const valid = validHex(value.value);
       value.dataset.invalid = String(!valid);
       if (!valid) return;
@@ -6432,8 +6432,17 @@ async function submitElementComment() {
   });
 }
 
+// Inspector inputs modify the document immediately. Keep IME candidates local
+// to the field until compositionend, including across the autosave debounce.
+function bindModelInput(input, eventName, apply) {
+  input.addEventListener(eventName, (event) => {
+    if (eventName === "input" && composition?.target === input) composition.apply = apply;
+    else if (!event.isComposing) apply();
+  });
+}
+
 function bindPropertyInput(input, update, eventName = "input", layoutEffect = "none") {
-  input.addEventListener(eventName, () => {
+  bindModelInput(input, eventName, () => {
     const node = selectedNode();
     if (!node || isEffectivelyLocked(node)) return;
     const previousNodes = design.canvas.mode === "infinite" ? clone(design.nodes) : null;
@@ -6480,7 +6489,7 @@ function bindPropertyInput(input, update, eventName = "input", layoutEffect = "n
 }
 
 function bindCanvasInput(input, update, eventName = "input") {
-  input.addEventListener(eventName, () => {
+  bindModelInput(input, eventName, () => {
     update(input.value);
     markChanged();
   });
@@ -6576,6 +6585,7 @@ bindPropertyInput(propertyInputs.text, (node, value) => {
   if (node.type === "text") setTextNodeValue(node, value, { affinity: selection?.affinity ?? "before", selection });
 });
 propertyInputs.text.addEventListener("beforeinput", () => {
+  if (composition?.target === propertyInputs.text && textInputSelections.has(propertyInputs.text)) return;
   const start = propertyInputs.text.selectionStart, end = propertyInputs.text.selectionEnd;
   textInputSelections.set(propertyInputs.text, { start, end, affinity: start === end ? "before" : "after" });
 });
@@ -7231,11 +7241,12 @@ elements.inlineTextEditor.addEventListener("keydown", (event) => {
 elements.inlineTextEditor.addEventListener("blur", () => finishInlineTextEdit());
 elements.inlineTextEditor.addEventListener("beforeinput", () => {
   if (inlineTextEdit) {
+    if (composition?.target === elements.inlineTextEditor && inlineTextEdit.selection) return;
     const start = elements.inlineTextEditor.selectionStart, end = elements.inlineTextEditor.selectionEnd;
     inlineTextEdit.selection = { start, end, affinity: start === end ? "before" : "after" };
   }
 });
-elements.inlineTextEditor.addEventListener("input", () => {
+bindModelInput(elements.inlineTextEditor, "input", () => {
   if (!inlineTextEdit?.draft) return;
   try {
     const selection = inlineTextEdit.selection;
@@ -7578,16 +7589,61 @@ elements.path.addEventListener("change", () => {
   void refreshRepoFilesPanel();
 });
 
+let composition = null;
+function startComposition({ target }) {
+  if (typeof target.value !== "string") return;
+  composition = {
+    target, value: target.value, start: target.selectionStart, end: target.selectionEnd,
+    workspaceEpoch, documentEpoch, pageId: design.activePageId, selectedId, suspended: !panelVisible(),
+  };
+  textInputSelections.delete(target);
+  if (target === elements.inlineTextEditor && inlineTextEdit) inlineTextEdit.selection = undefined;
+}
+window.addEventListener("compositionstart", startComposition, true);
+window.addEventListener("compositionupdate", (event) => {
+  if (event.target !== composition?.target) startComposition(event);
+  else if (panelVisible()) composition.suspended = false;
+}, true);
+window.addEventListener("compositionend", ({ target, data }) => {
+  if (target !== composition?.target) return;
+  const finished = composition;
+  composition = null;
+  if (!interactionIsCurrent(finished) || selectedId !== finished.selectedId) return;
+  const { value, start, end } = finished;
+  // Chromium may remove the original selection on cancellation. Its IME
+  // beforeinput is also non-cancelable, even if the Host has hidden us.
+  if (!panelVisible() || (data === "" && start < end && target.value === value.slice(0, start) + value.slice(end))) {
+    target.value = value;
+    if (start != null) target.setSelectionRange(start, end);
+    if ([elements.fileSearch, elements.repoFileSearch, elements.layerFilter].includes(target))
+      target.dispatchEvent(new Event("input"));
+  } else if (value !== target.value) finished.apply?.();
+}, true);
+window.addEventListener("focusout", ({ target }) => {
+  if (target === composition?.target) composition = null;
+}, true);
+
 // A mounted Host panel can be hidden while the browser still has focus.
 // Capture before layer shortcuts, native text insertion and Space activation.
 const pressedPanelKeys = new Set();
 function guardPanelInput(event) {
   if (panelVisible()) {
+    // A Host hide may interrupt a composition without sending compositionend.
+    if (composition?.suspended && !event.isComposing && event.keyCode !== 229 && event.type !== "keyup")
+      composition = null;
     if (event.type === "beforeinput") return;
     if (event.type === "keydown" && !event.repeat) pressedPanelKeys.add(event.code);
     const pressed = pressedPanelKeys.has(event.code);
     if (event.type === "keyup") pressedPanelKeys.delete(event.code);
-    if (pressed) return;
+    if (pressed) {
+      // A final key may carry only 229, even after compositionend. Suppress
+      // implicit form submission and search clearing, but allow text input.
+      if (event.type === "keydown" && (event.isComposing || event.keyCode === 229 || composition?.target === event.target)) {
+        if (event.key === "Enter" || event.key === "Escape") event.preventDefault();
+        event.stopImmediatePropagation();
+      }
+      return;
+    }
   }
   event.preventDefault();
   event.stopImmediatePropagation();
@@ -7764,6 +7820,7 @@ window.addEventListener("keyup", (event) => {
 });
 
 function cancelPanelGestures() {
+  if (composition) composition.suspended = true;
   pressedPanelKeys.clear();
   spacePressed = false;
   lastTextPointer = null;

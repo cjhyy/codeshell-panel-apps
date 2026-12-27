@@ -262,9 +262,15 @@ test("layer comments save before submitting stable target context and the exact 
   await f.page.keyboard.press("c");
   await clickCanvasNode(f.page, "heading");
   assert.match(await f.page.locator("#element-comment-target").textContent(), /Card \/ Heading.*heading/);
-  await f.page.locator("#element-comment-request").fill("让标题更突出");
-  await f.page.locator("#element-comment-request").press("Control+Enter");
+  const comment = f.page.locator("#element-comment-request");
+  await comment.fill("候选");
+  await comment.dispatchEvent("keydown", { key: "Enter", code: "Enter", ctrlKey: true, keyCode: 229 });
+  assert.equal(await f.page.locator("#submit-element-comment").isDisabled(), false);
+  assert.equal(f.calls.some(call => ["workspace.writeText", "agent.submitPrompt"].includes(call.method)), false);
+  await comment.fill("让标题更突出");
+  await comment.press("Control+Enter");
   await f.page.waitForFunction(() => !document.querySelector("#element-comment").open);
+  assert.equal(f.calls.filter(call => call.method === "agent.submitPrompt").length, 1);
   const submitted = f.calls.find(call => call.method === "agent.submitPrompt");
   assert.ok(submitted); assert.equal(submitted.displayText, "让标题更突出");
   assert.match(submitted.prompt, /Home \(page-1\)/); assert.match(submitted.prompt, /"id": "heading"/);
