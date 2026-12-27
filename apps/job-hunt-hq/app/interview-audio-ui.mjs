@@ -22,12 +22,13 @@ export async function transcriptAnswer(job, current) {
 export function createInterviewAudioUI({
   root,
   scope,
+  polling,
   source,
   apply,
   notify,
   questionTitle = () => "原练习题",
 }) {
-  const tasks = createInterviewAudioTasks({ call: scope.call, check: scope.check });
+  const tasks = createInterviewAudioTasks({ call: polling.call, check: scope.check });
   const section = document.createElement("section");
   section.className = "interview-cloud-audio";
   const node = (tag, text) => {
@@ -51,10 +52,7 @@ export function createInterviewAudioUI({
   const assetLabel = node("label", "已保存的项目音频");
   assetLabel.htmlFor = assets.id;
   const rows = document.createElement("div");
-  let closed = false,
-    working = false,
-    refreshPending = null,
-    timer;
+  let closed = false, working = false;
   let choices = [],
     files = [],
     jobs = new Map(),
@@ -193,33 +191,14 @@ export function createInterviewAudioUI({
     moreTasks.hidden = taskOffset === null;
     controls();
   }
-  function refresh({ more = false } = {}) {
-    if (refreshPending) return refreshPending;
-    if (!active()) return Promise.resolve();
-    clearTimeout(timer);
-    refreshPending = (async () => {
-      const page = await tasks.list(more ? taskOffset || 0 : 0);
-      check();
-      if (!more) jobs.clear();
-      for (const job of page.jobs) jobs.set(job.id, job);
-      taskOffset = page.nextOffset;
-      renderJobs();
-    })().finally(() => {
-      refreshPending = null;
-      if (
-        active() &&
-        [...jobs.values()].some((job) => ["queued", "running", "cancelling"].includes(job.status))
-      )
-        timer = setTimeout(
-          () =>
-            void refresh().catch((error) => {
-              if (active()) status.textContent = error.message;
-            }),
-          5000,
-        );
-    });
-    return refreshPending;
-  }
+  const refresh = polling.watch(jobs, async ({ more = false }, current) => {
+    const page = await tasks.list(more ? taskOffset || 0 : 0, current);
+    if (!current() || !active()) return;
+    if (!more) jobs.clear();
+    for (const job of page.jobs) jobs.set(job.id, job);
+    taskOffset = page.nextOffset;
+    renderJobs();
+  }, error => { if (active()) status.textContent = error.message; });
   async function refreshFiles(more = false) {
     const page = await tasks.resources(more ? resourceOffset || 0 : 0);
     check();
@@ -310,7 +289,6 @@ export function createInterviewAudioUI({
     render: controls,
     close() {
       closed = true;
-      clearTimeout(timer);
       section.remove();
     },
   };

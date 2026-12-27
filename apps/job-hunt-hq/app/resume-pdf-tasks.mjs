@@ -91,11 +91,12 @@ export function createResumePdfTasks({ call, check = () => {} }) {
       void operation.finally(() => operations.delete(input.requestKey)).catch(() => {});
       return operation;
     },
-    async list({ offset = 0, limit = 50 } = {}) {
+    async list({ offset = 0, limit = 50 } = {}, current = () => true) {
       const page = await invoke("tasks.list", { offset, limit });
       if (!Array.isArray(page)) throw new Error("无法读取 PDF 任务历史。");
       const jobs = [];
       for (const summary of page) {
+        if (!current()) break;
         if (summary.entry?.name !== ENTRY) continue;
         const saved = cache.get(summary.id);
         jobs.push(saved && saved.sequence === summary.sequence && saved.status === summary.status

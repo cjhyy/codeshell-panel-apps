@@ -65,6 +65,12 @@ async function fixture(t, options = {}) {
         project.files['job-hunt-panel.json'].resume.markdown = '# Example Candidate\n\nexample@example.com\n\n## 项目经验\n\n- 完成公开项目功能';
         project.files['job-hunt-panel.json'].resume.claimEvidence = [{ claim: '完成公开项目功能', status: 'verified', importance: 'core', whyItMatters: '实际功能', sources: [{ kind: 'user', label: '本人确认', locator: '用户输入', evidence: 'PRIVATE EVIDENCE' }], interviewQuestions: [{ question: 'PRIVATE INTERVIEW QUESTION' }] }];
       }
+      if (options.runningTasks) project.tasks = {
+        pdf: { id: "pdf", entry: { name: "resume-pdf" }, status: "running", sequence: 1, createdAt: 1,
+          input: { request: { source: { resumeId: "resume-" + id, updatedAt: "2026-01-01T00:00:00Z" } } } },
+        audio: { id: "audio", entry: { name: "interview-transcribe" }, status: "running", sequence: 1, createdAt: 1,
+          input: { request: { action: "interview-transcribe", assetId: "asset-" + "a".repeat(64), source: { questionId: "question-" + id } } } },
+      };
       if (options.missingSnapshots?.includes(id)) delete project.files['job-hunt-panel.json'];
     }
     let current = 'a'; const listeners = [], calls = [], tools = {};
@@ -84,7 +90,20 @@ async function fixture(t, options = {}) {
       readOffline: options.readOffline, contextOffline: options.contextOffline, getContextCalls: 0 };
     if (options.lifecycle) {
       const watches = new Map(), schedule = window.setInterval, cancel = window.clearInterval;
+      const polls = new Map(), scheduleOnce = window.setTimeout, cancelOnce = window.clearTimeout;
       let sequence = 0;
+      window.setTimeout = (run, delay, ...args) => {
+        if (delay !== 5000) return scheduleOnce(run, delay, ...args);
+        polls.set(--sequence, run);
+        return sequence;
+      };
+      window.clearTimeout = id => { if (!polls.delete(id)) cancelOnce(id); };
+      window.__fixture.pollCount = () => polls.size;
+      window.__fixture.poll = () => {
+        const callbacks = [...polls.values()];
+        polls.clear();
+        callbacks.forEach(callback => callback());
+      };
       window.setInterval = (run, delay, ...args) => {
         if (delay !== 15_000) return schedule(run, delay, ...args);
         watches.set(--sequence, run);
@@ -2360,6 +2379,139 @@ test("live project refresh does not accept a corrupt jobs field as an empty job 
   assert.equal(await page.locator("#project-sync-conflict").isVisible(), true);
   assert.equal(await page.locator("#job-list .job-card").count(), 2);
   assert.equal(await page.evaluate(() => window.__fixture.calls.some(c => c.method === "workspace.writeText")), false);
+});
+
+test("idle project switches keep distinct drafts without accumulating duplicate recovery copies", async t => {
+  const page = await fixture(t, { scoped: true, lifecycle: true, pdfTasks: true, audioTasks: true });
+  await ready(page);
+  const change = async id => {
+    await page.evaluate(id => window.__fixture.switch(id), id);
+    await ready(page);
+  };
+  const records = () => page.evaluate(() => Object.keys(localStorage).filter(key => key.startsWith("job-hunt-critical-drafts-v2:")).length);
+  for (let i = 0; i < 10; i++) await change(i % 2 ? "a" : "b");
+  assert.equal(await records(), 0);
+  const saved = await backup(page);
+  assert.equal(saved.detached.length, 2);
+  assert.deepEqual(saved.detached.map(item => item.drafts.interviewDraft.answer).sort(), ["draft-a", "draft-b"]);
+  const counts = await page.evaluate(() => {
+    const host = window.__fixture;
+    return [host.listenerCount(), host.watchCount(), host.pollCount(),
+      host.calls.filter(call => call.method === "tasks.list").length,
+      host.calls.filter(call => call.method === "workspace.writeText" ||
+        call.method === "storage.compareAndSet" && call.params.key !== "job-hunt-draft-owner-v1").length];
+  });
+  assert.deepEqual(counts, [1, 1, 0, 11, 0]);
+  // Switch back before project B's first read finishes. This visit must not
+  // manufacture an empty draft or shadow a write from another window.
+  await page.evaluate(() => { window.__fixture.hold = "workspace.readText"; window.__fixture.switch("b"); });
+  await page.waitForFunction(() => Boolean(window.__fixture.release), undefined, { timeout: 2000 });
+  await page.evaluate(() => { window.__fixture.hold = null; window.__fixture.switch("a"); window.__fixture.release(); });
+  await ready(page);
+  assert.equal(await records(), 0);
+  await page.locator("#career-add").click();
+  await page.locator('[data-career-field="title"]').fill("Example new draft");
+  for (const id of ["b", "a", "b", "a"]) await change(id);
+  assert.equal(await records(), 1);
+  assert.equal(await page.locator('[data-career-field="title"]').inputValue(), "Example new draft");
+  assert.equal((await backup(page)).detached.length, 3);
+});
+
+test("idle task polling shares one project list and suspends across hide, cache and context changes", async t => {
+  const page = await fixture(t, { scoped: true, lifecycle: true, pdfTasks: true, audioTasks: true, runningTasks: true });
+  await ready(page);
+  const counts = () => page.evaluate(() => {
+    const host = window.__fixture;
+    return [host.watchCount(), host.pollCount(), host.calls.filter(c => c.method === "tasks.list").length];
+  });
+  assert.deepEqual(await counts(), [1, 1, 1]);
+  for (let i = 0; i < 4; i++) {
+    await page.evaluate(() => {
+      const host = window.__fixture;
+      host.hide(true);
+      window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+      host.hide(false);
+      window.dispatchEvent(new Event("focus"));
+      host.poll();
+    });
+    assert.deepEqual(await counts(), [0, 0, 1 + i]);
+    await page.evaluate(() => {
+      const host = window.__fixture;
+      window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+      window.dispatchEvent(new Event("focus"));
+      host.poll();
+    });
+    assert.deepEqual(await counts(), [1, 1, 2 + i]);
+  }
+  await page.evaluate(() => { window.__fixture.hide(true); window.__fixture.switch("b"); });
+  await ready(page);
+  assert.deepEqual(await counts(), [0, 0, 5]);
+  await page.evaluate(() => window.__fixture.hide(false));
+  assert.deepEqual(await counts(), [1, 1, 6]);
+  await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: false })));
+  assert.deepEqual(await counts(), [0, 0, 6]);
+  assert.equal(await page.evaluate(() => window.__fixture.calls.some(c => ["workspace.writeText", "tasks.start",
+    "tasks.cancel", "tasks.retry", "credentials.connections.list", "resources.open"].includes(c.method))), false);
+});
+
+test("idle task polling abandons a late list before fetching receipts and catches up exactly once on return", async t => {
+  const page = await fixture(t, { scoped: true, lifecycle: true, pdfTasks: true, audioTasks: true, runningTasks: true });
+  await ready(page);
+  await page.evaluate(() => {
+    const host = window.__fixture;
+    const { audio, pdf } = host.projects.a.tasks;
+    audio.status = "cancelled";
+    pdf.status = "succeeded"; pdf.completedAt = 1000;
+    const sha256 = "a".repeat(64), assetId = "asset-" + sha256;
+    pdf.result = { artifacts: [{ role: "pdf", bytes: 321, sha256, assetId, mimeType: "application/pdf", asset: { id: assetId } }] };
+    host.hold = "tasks.list";
+    host.poll();
+  });
+  await page.waitForFunction(() => Boolean(window.__fixture.release), undefined, { timeout: 2000 });
+  const counts = () => page.evaluate(() => {
+    const host = window.__fixture;
+    return [host.pollCount(), ...["tasks.list", "tasks.get", "workspace.writeText"].map(method => host.calls.filter(c =>
+      c.method === method && (method !== "workspace.writeText" || c.params.path === "job-hunt-panel.json")).length)];
+  });
+  await page.evaluate(() => {
+    const host = window.__fixture;
+    host.hide(true); host.hold = null; host.release();
+  });
+  assert.deepEqual(await counts(), [0, 2, 2, 0]);
+  await page.evaluate(() => { window.__fixture.hide(false); window.dispatchEvent(new Event("focus")); });
+  await page.waitForFunction(() => window.__fixture.projects.a.files["job-hunt-panel.json"].resume.pdfExports?.length === 1,
+    undefined, { timeout: 2500 });
+  assert.deepEqual(await counts(), [0, 3, 4, 1]);
+});
+
+test("idle task polling does not replay a failed PDF receipt until a manual retry", async t => {
+  const page = await fixture(t, { scoped: true, lifecycle: true, pdfTasks: true, audioTasks: true, runningTasks: true });
+  await ready(page);
+  await page.evaluate(() => {
+    const host = window.__fixture;
+    const jobs = host.projects.a.tasks;
+    const sha256 = "b".repeat(64), assetId = "asset-" + sha256;
+    jobs.finished = { ...structuredClone(jobs.pdf), id: "finished", status: "succeeded", completedAt: 2000,
+      result: { artifacts: [{ role: "pdf", bytes: 321, sha256, assetId, mimeType: "application/pdf", asset: { id: assetId } }] } };
+    host.failWrites = true;
+    host.poll();
+  });
+  const status = page.locator('.resume-pdf-tasks [role="status"]');
+  await page.waitForFunction(() => document.querySelector('.resume-pdf-tasks [role="status"]').textContent.includes("失败"),
+    undefined, { timeout: 2000 });
+  await page.evaluate(() => { window.__fixture.failWrites = false; });
+  for (let i = 0; i < 3; i++) await page.evaluate(() => window.__fixture.poll());
+  const writes = () => page.evaluate(() => window.__fixture.calls.filter(c =>
+    c.method === "workspace.writeText" && c.params.path === "job-hunt-panel.json").length);
+  assert.equal(await writes(), 1);
+  assert.match(await status.textContent(), /失败/);
+  await page.locator('.side-nav [data-view-target="resumes"]').click();
+  await page.locator('[data-resume-workspace="files"]').click();
+  await page.locator(".resume-pdf-tasks").getByRole("button", { name: "刷新任务" }).click();
+  await page.waitForFunction(() => window.__fixture.projects.a.files["job-hunt-panel.json"].resume.pdfExports?.length === 1,
+    undefined, { timeout: 2500 });
+  assert.equal(await writes(), 2);
+  assert.equal(await page.evaluate(() => window.__fixture.calls.some(c => c.method === "tasks.retry")), false);
 });
 
 test("resident panel restarts one watcher after a cached page returns, without losing the current editor", async t => {

@@ -210,11 +210,12 @@ export function createInterviewAudioTasks({ call, check = () => {} }) {
       void operation.finally(() => pending.delete(input.requestKey)).catch(() => {});
       return operation;
     },
-    async list(offset = 0) {
+    async list(offset = 0, current = () => true) {
       const page = await invoke("tasks.list", { offset, limit: 20 });
       if (!Array.isArray(page)) throw new Error("转写任务列表无法读取。");
       const jobs = [];
       for (const summary of page) {
+        if (!current()) break;
         if (summary.entry?.name !== ENTRY) continue;
         const stored = cache.get(summary.id);
         jobs.push(

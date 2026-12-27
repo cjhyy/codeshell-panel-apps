@@ -19,7 +19,9 @@ import { parseDraftBackup, MAX_DRAFT_BACKUP_BYTES } from "./draft-backup.mjs";
 import { createDraftStorage, LEGACY_DRAFT_KEY } from "./draft-storage.mjs";
 import { prepareResumePdfTask, supportsResumePdfTasks } from "./resume-pdf-tasks.mjs";
 import { createResumePdfUI } from "./resume-pdf-ui.mjs";
+import { createProjectTaskPolling } from "./project-task-polling.mjs";
 let resumePdfUI = null;
+let projectTaskPolling = null;
 let resumePdfExportSequence = 0;
 import {
   assessJobOpportunity,
@@ -1488,6 +1490,7 @@ let projectReady = false;
 let draftImportPending = null;
 let draftImportBusy = false;
 let draftStorage = null;
+let lastDraftRecovery = null;
 const detachedDrafts = [];
 function currentProject() {
   const epoch = projectEpoch;
@@ -1532,6 +1535,7 @@ let projectSnapshotRequestedVersion = 0;
 let projectSnapshotCommittedVersion = 0;
 let activeSnapshotCheck = null;
 let projectSnapshotWatchTimer = null;
+let pageSuspended = false;
 let projectReadInterrupted = false;
 let sessionSubmissionPending = false;
 let activeChannelVerificationProviderId = "";
@@ -3583,8 +3587,12 @@ function criticalDraftRecoverySnapshot(source = state) {
 }
 
 function saveCriticalDraftRecovery(source = state) {
+  const drafts = criticalDraftRecoverySnapshot(source);
+  const key = JSON.stringify(drafts);
+  if (!draftStorage || key === lastDraftRecovery) return;
   try {
-    draftStorage?.retain(criticalDraftRecoverySnapshot(source));
+    draftStorage.retain(drafts);
+    lastDraftRecovery = key;
   } catch (error) {
     draftStatus(`浏览器备份未保存：${error.message}。请下载草稿备份。`);
   }
@@ -4314,10 +4322,11 @@ function pauseProjectSnapshotWatch() {
   clearInterval(projectSnapshotWatchTimer);
   projectSnapshotWatchTimer = null;
   activeSnapshotCheck = null;
+  projectTaskPolling?.pause();
 }
 
 function startProjectSnapshotWatch() {
-  if (projectSnapshotWatchTimer !== null || document.hidden || !projectReady ||
+  if (projectSnapshotWatchTimer !== null || document.hidden || pageSuspended || !projectReady ||
       document.querySelector(".app-shell").inert || !window.codeshellPanel?.call || !context.cwd) return;
   projectSnapshotWatchTimer = setInterval(() => {
     void checkProjectSnapshotRevision();
@@ -4325,9 +4334,10 @@ function startProjectSnapshotWatch() {
 }
 
 function resumeProjectSnapshotWatch() {
-  if (document.hidden) return;
+  if (document.hidden || pageSuspended) return;
   if (projectEpoch === 0) return void connectInitialProject();
   startProjectSnapshotWatch();
+  projectTaskPolling?.resume();
   void checkProjectSnapshotRevision();
 }
 
@@ -16937,6 +16947,7 @@ function bindEvents() {
   window.addEventListener("focus", resumeProjectSnapshotWatch);
   window.addEventListener("online", resumeProjectSnapshotWatch);
   window.addEventListener("pageshow", event => {
+    pageSuspended = false;
     if (event.persisted) resumeProjectSnapshotWatch();
   });
   document.addEventListener("visibilitychange", () => {
@@ -16951,16 +16962,28 @@ function bindEvents() {
     }
   });
   window.addEventListener("pagehide", (event) => {
+    pageSuspended = true;
     pauseProjectSnapshotWatch();
     stopPanelAudioRecording({ discard: true });
-    if (!event.persisted) interviewAudioUI?.close();
+    if (!event.persisted) {
+      interviewAudioUI?.close();
+      resumePdfUI?.close();
+      projectTaskPolling = null;
+    }
   });
 }
 
 async function activateProject(next, { restoreBrowserDrafts = true, keepSnapshotRecovery = false } = {}) {
-  if (draftStorage) {
+  if (draftStorage && projectReady && lastDraftRecovery !== null) {
     saveCriticalDraftRecovery();
-    detachedDrafts.push({ cwd: context.cwd, sessionId: context.sessionId, drafts: criticalDraftRecoverySnapshot() });
+    const { cwd, sessionId } = context;
+    const { owner } = draftStorage;
+    const drafts = criticalDraftRecoverySnapshot();
+    const key = JSON.stringify(drafts);
+    if (!detachedDrafts.some(item => item.owner === owner && item.cwd === cwd &&
+        item.sessionId === sessionId && JSON.stringify(item.drafts) === key)) {
+      detachedDrafts.push({ cwd, sessionId, owner, drafts });
+    }
   }
   closeResumeDirectories();
   projectEpoch++;
@@ -16982,9 +17005,11 @@ async function activateProject(next, { restoreBrowserDrafts = true, keepSnapshot
   const scope = currentProject();
   projectReady = false;
   draftStorage = null;
+  lastDraftRecovery = null;
   clearTimeout(saveTimer);
   clearTimeout(projectSnapshotTimer);
   pauseProjectSnapshotWatch();
+  projectTaskPolling = null;
   projectReadInterrupted = false;
   projectSnapshotSaveInFlight = null;
   projectSnapshotRequestedVersion = projectSnapshotCommittedVersion = 0;
@@ -17029,7 +17054,11 @@ async function activateProject(next, { restoreBrowserDrafts = true, keepSnapshot
       if (state.jobs.some(isOngoingApplication)) state.activeView = "today";
       else if (state.resume.source === "cli" && state.resume.markdown) state.activeView = "resumes";
     }
-    if (!restoreBrowserDrafts) store.retain(criticalDraftRecoverySnapshot());
+    const loadedDrafts = criticalDraftRecoverySnapshot();
+    if (!restoreBrowserDrafts) store.retain(loadedDrafts);
+    // A visit is not an edit. Switching away must not mint another browser
+    // writer record for a draft already read from the Host or local recovery.
+    lastDraftRecovery = JSON.stringify(loadedDrafts);
     draftStatus(projectContext.snapshotRestoreNotice
       ? "项目已恢复；旧草稿未自动覆盖，仍可下载草稿备份。"
       : store.backup().legacyRaw
@@ -17044,6 +17073,7 @@ async function activateProject(next, { restoreBrowserDrafts = true, keepSnapshot
       revealJobSelection({ fromList: true, focus: false });
     }
     startProjectSnapshotWatch();
+    projectTaskPolling = createProjectTaskPolling(scope, document.hidden || pageSuspended);
     if (supportsInterviewAudioTasks(context)) {
       const audioSource = () => panelInterviewStage && !panelInterviewStage.saving ? {
         questionId: panelInterviewStage.currentQuestionId,
@@ -17052,7 +17082,7 @@ async function activateProject(next, { restoreBrowserDrafts = true, keepSnapshot
         language: String(context.locale || "zh-CN").toLowerCase().startsWith("zh") ? "zh" : "en",
       } : null;
       interviewAudioUI = createInterviewAudioUI({
-        root: document.querySelector("#interview-cloud-audio-root"), scope, source: audioSource, notify,
+        root: document.querySelector("#interview-cloud-audio-root"), scope, polling: projectTaskPolling, source: audioSource, notify,
         questionTitle: (id) => state.questionBank.find(question => question.id === id)?.question || "原练习题（已不可用）",
         apply: (answer, expected) => {
           scope.check();
@@ -17068,8 +17098,8 @@ async function activateProject(next, { restoreBrowserDrafts = true, keepSnapshot
     if (supportsResumePdfTasks(context)) {
       let pdfReceiptsDirty = false;
       resumePdfUI = createResumePdfUI({
-        root: elements.resumeFilesWorkspace, scope, notify,
-        saveReceipts: async (receipts) => {
+        root: elements.resumeFilesWorkspace, scope, polling: projectTaskPolling, notify,
+        saveReceipts: async (receipts, retry) => {
           scope.check();
           let changed = false;
           for (const { resumeId, ...receipt } of receipts) {
@@ -17080,7 +17110,10 @@ async function activateProject(next, { restoreBrowserDrafts = true, keepSnapshot
               changed = true;
             }
           }
-          if (!changed && !pdfReceiptsDirty) return;
+          // A second running task keeps the list live. Its polls must not
+          // silently replay a failed receipt write for an unchanged export.
+          if (!projectContext.snapshotDirty) pdfReceiptsDirty = false;
+          if (!changed && (!pdfReceiptsDirty || !retry)) return !pdfReceiptsDirty;
           pdfReceiptsDirty = true;
           if (changed) { persist(); renderResume(); renderResumeWorkspace(); }
           const saved = await writeProjectSnapshot();
