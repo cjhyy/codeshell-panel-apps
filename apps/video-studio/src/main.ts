@@ -1529,6 +1529,7 @@ function views() {
     taskStarting,
     mediaImporting,
     saveText,
+    saveConflict: editorSession?.getState().saveState === "conflict",
     projectError,
     aiPrompt,
     aiMessage,
@@ -1685,6 +1686,8 @@ function refreshEditorSaveStatus(): void {
     } as const
   )[state.saveState];
   projectError = state.error?.message ?? "";
+  const warning = studio.querySelector<HTMLElement>("[data-save-conflict]");
+  if (warning) warning.hidden = state.saveState !== "conflict";
   updateSave();
 }
 function stop(): void {
@@ -2261,7 +2264,7 @@ function renderStudioShell(): void {
     const previous = [...studio.children].find((element) =>
       child.id ? element.id === child.id : element.className === child.className,
     );
-    if (sameDocument && previous?.matches("#plan-dialog[open]")) continue;
+    if (sameDocument && previous?.matches("#plan-dialog[open], [data-save-conflict]")) continue;
     if (sameDocument && previous?.classList.contains("topbar")) refreshStudioHeader(previous, child);
     else if (previous) previous.replaceWith(child);
     else studio.append(child);
@@ -4132,6 +4135,7 @@ async function action(name: string, id?: string): Promise<void> {
     case "open-project":
       $("#project-input").click();
       break;
+    case "save-conflict-copy":
     case "download-current-project":
     case "save-project":
       download(
@@ -5328,10 +5332,14 @@ document.addEventListener(
   true,
 );
 window.addEventListener("beforeunload", (event) => {
+  // The native name field commits on change, which may not fire before closing a tab.
+  const name = studio.querySelector<HTMLInputElement>("#project-name:focus");
   if (
     exporting ||
     projectSwitching ||
     mediaImporting ||
+    (name && name.value !== name.defaultValue) ||
+    editorSession?.getState().dirty ||
     saveText === "保存中…" ||
     saveText === "保存失败"
   ) {
@@ -6849,7 +6857,6 @@ async function boot(): Promise<void> {
       )
         render();
     });
-    saveText = "已就绪";
   } catch (error) {
     if (!storageDiscovered || !editorSession) storageDiscoveryError = userFacingError(error);
     projectError = userFacingError(error);

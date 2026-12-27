@@ -1544,6 +1544,123 @@ async function chooseProjectJSON(page) {
   return choosing;
 }
 
+/** Two real pages share the same IndexedDB storage. Each session keeps its own history. */
+async function sharedStudioWindows(t) {
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const errors = [];
+  t.after(async () => {
+    await context.close();
+    assert.deepEqual(errors, []);
+  });
+  const open = async () => {
+    const page = await context.newPage();
+    page.setDefaultTimeout(10000);
+    page.on("pageerror", (error) => errors.push(error.message));
+    await page.goto(url);
+    await page.locator("#editor-workspace").waitFor({ state: "attached" });
+    return page;
+  };
+  return { context, open };
+}
+const windowState = (page) => page.evaluate(() => __mainReadAudit.session().getState());
+const windowDocument = (page) => page.evaluate(() => __mainReadAudit.session().read());
+const waitForSaveState = (page, expected) =>
+  page.waitForFunction((value) => __mainReadAudit.session().getState().saveState === value, expected);
+
+test("shared studio windows opening empty storage can create only one current document", async (t) => {
+  const { context, open } = await sharedStudioWindows(t);
+  // Let both pages read revision zero before either autosave timer fires.
+  const now = Date.now();
+  await context.clock.install({ time: new Date(now) });
+  await context.clock.pauseAt(new Date(now + 8000));
+  const windows = [await open(), await open()];
+  for (const page of windows) {
+    assert.equal((await windowState(page)).storageRevision, 0);
+    assert.equal(await page.locator("#save-state").textContent(), "等待保存");
+  }
+  await context.clock.runFor(500);
+  await context.clock.resume();
+  const results = [];
+  for (const page of windows) {
+    await page.waitForFunction(() =>
+      ["saved", "conflict"].includes(__mainReadAudit.session().getState().saveState));
+    results.push(await windowState(page));
+  }
+  assert.deepEqual(results.map((state) => state.saveState).sort(), ["conflict", "saved"]);
+  const winner = windows[results.findIndex((state) => state.saveState === "saved")];
+  const loser = windows[results.findIndex((state) => state.saveState === "conflict")];
+  assert.equal((await windowState(winner)).storageRevision, 1);
+  assert.equal(await winner.locator("[data-save-conflict]").isVisible(), false);
+  assert.equal(await loser.locator("[data-save-conflict]").isVisible(), true);
+  assert.deepEqual(await windowDocument(await open()), await windowDocument(winner));
+});
+
+test("shared studio windows protect pending edits and offer a local backup after a CLI handoff conflict", async (t) => {
+  const { file, run, initial } = await cliExchangeProject();
+  const { open } = await sharedStudioWindows(t);
+  const a = await open();
+  await waitForSaveState(a, "saved");
+  await oldAction(a, "projects").click();
+  await (await chooseProjectJSON(a)).setFiles(file);
+  await a.waitForFunction((id) =>
+    __mainReadAudit.session().getState().identity.documentId === id &&
+    document.querySelector("#project-input").value === "", initial.id);
+  const b = await open();
+  assert.deepEqual(await windowDocument(a), await windowDocument(b));
+  const base = (await windowState(a)).storageRevision;
+  assert.equal((await windowState(b)).storageRevision, base);
+  const name = b.locator("#project-name");
+  const leavingBlocked = (page) => page.evaluate(() =>
+    !window.dispatchEvent(new Event("beforeunload", { cancelable: true })));
+  await name.focus();
+  assert.equal(await leavingBlocked(b), false);
+  await name.fill("本窗口的修改");
+  assert.equal((await windowState(b)).dirty, false, "A rename is committed only on change");
+  assert.equal(await leavingBlocked(b), true, "Keep a focused rename before it reaches the session");
+  const pending = await a.evaluate(() => {
+    const session = __mainReadAudit.session();
+    for (const name of ["快速改名", "已保存的修改"])
+      session.dispatch([{ type: "project.rename", name }], session.getState().identity, "改名");
+    const leaving = new Event("beforeunload", { cancelable: true });
+    window.dispatchEvent(leaving);
+    return { prevented: leaving.defaultPrevented, state: session.getState().saveState };
+  });
+  await waitForSaveState(a, "saved");
+  assert.equal((await windowState(a)).storageRevision, base + 1, "The rapid edits share one save");
+  assert.equal(await leavingBlocked(a), false);
+  await name.press("Tab");
+  await waitForSaveState(b, "conflict");
+  assert.equal((await windowState(b)).dirty, true);
+  assert.deepEqual(pending, { prevented: true, state: "pending" });
+  await name.fill("本窗口继续修改");
+  await name.press("Tab");
+  const local = await windowDocument(b);
+  const durable = await windowDocument(a);
+  assert.equal(local.revision, durable.revision);
+  assert.equal(local.name, "本窗口继续修改");
+  assert.equal(durable.name, "已保存的修改");
+  await oldAction(b, "projects").click();
+  await (await chooseProjectJSON(b)).setFiles(file);
+  await b.waitForFunction(() => document.querySelector("#project-input").value === "");
+  assert.match(await b.locator('#plan-dialog [role="alert"]').innerText(), /冲突/);
+  await b.keyboard.press("Escape");
+  const alert = b.locator("[data-save-conflict]");
+  assert.equal(await alert.isVisible(), true);
+  assert.match(await alert.innerText(), /版本冲突.*自动保存.*JSON（不含素材）/);
+  assert.equal(await alert.evaluate((el) => el.scrollWidth <= el.clientWidth), true);
+  const downloading = b.waitForEvent("download");
+  await alert.getByRole("button", { name: "备份本窗口" }).click();
+  assert.deepEqual(JSON.parse(await readFile(await (await downloading).path(), "utf8")), local);
+  assert.deepEqual(await windowDocument(await open()), durable);
+  assert.equal((await run("inspect")).revision, initial.revision);
+  const warned = b.waitForEvent("dialog");
+  await b.close({ runBeforeUnload: true });
+  const prompt = await warned;
+  assert.equal(prompt.type(), "beforeunload");
+  await prompt.dismiss();
+  assert.deepEqual(await windowDocument(b), local);
+});
+
 test("CLI exchange preserves a desktop edit made while the JSON file chooser was open", async (t) => {
   const { file, run, initial } = await cliExchangeProject();
   const page = await openPage(t);

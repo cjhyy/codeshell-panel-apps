@@ -39,6 +39,7 @@ export interface ViewState {
   readonly playing: boolean;
   readonly mediaImporting: boolean;
   readonly saveText: string;
+  readonly saveConflict?: boolean;
   readonly projectError: string;
   readonly aiPrompt: string;
   readonly aiMessage: string;
@@ -229,6 +230,10 @@ export function createViews(state: ViewState) {
           )}
         </div>
       </header>
+      <div class="project-save-conflict" data-save-conflict role="alert" ${state.saveConflict ? "" : "hidden"}>
+        <span><strong>版本冲突</strong>　自动保存已暂停。请备份工程 JSON（不含素材）后重新打开面板。</span>
+        ${button("save-conflict-copy", "备份本窗口", "download")}
+      </div>
       <main
         class="workspace ${source ? "source-mode" : tab === "voiceover" ? "voice-mode" : ""}"
         data-narrow-panel="${narrowPanel}"

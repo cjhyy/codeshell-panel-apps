@@ -287,6 +287,26 @@ h3 {
   color: #939c96;
   white-space: nowrap;
 }
+.project-save-conflict:not([hidden]) {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 14px;
+  background: #392b1d;
+  color: #f7daaf;
+  border-bottom: 1px solid #78542d;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.project-save-conflict button {
+  flex: none;
+  min-height: 36px;
+}
+#studio:has(> .project-save-conflict:not([hidden])) .save-indicator i {
+  background: #e4b46f;
+}
 .workspace {
   flex: 1;
   min-height: 0;
