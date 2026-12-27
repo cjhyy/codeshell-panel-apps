@@ -16,6 +16,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { generateDemoBars } from "../../../apps/quant-lab/app/engine.mjs";
+import { main } from "../../../apps/quant-lab/app/tools/quant-lab.mjs";
 import {
   createEmptyNotes,
   createNote,
@@ -392,6 +393,88 @@ test("an explicit empty request cannot silently select default notes", async t =
   assert.equal(f.invoke("notes", undefined, {
     expected: 2, args: ["--input-file", "request.json"],
   }).error.code, "INVALID_INPUT");
+});
+
+test("read-only CLI errors locate bad inputs without quoting private keys, paths or arguments", async t => {
+  const f = await fixture(t);
+  const marker = "PRIVATE_MARKER";
+  const request = join(f.project, "request.json");
+  const args = ["--summary", "--input-file", "request.json"];
+  const reject = (command, options, code, location) => {
+    const receipt = f.invoke(command, undefined, { args: options, expected: 2 });
+    assert.equal(receipt.ok, false);
+    assert.equal(receipt.error.code, code);
+    assert.equal(Object.hasOwn(receipt, "result"), false);
+    assert.ok(!JSON.stringify(receipt).includes(marker));
+    assert.ok(!receipt.error.message.includes(f.project));
+    assert.match(receipt.error.message, location);
+  };
+  await writeFile(request, JSON.stringify({ [marker]: "unknown" }));
+  reject("notes", args, "INVALID_INPUT", /input.*unknown field/u);
+  await writeFile(request, JSON.stringify({ item: { rule: { [marker]: true } } }));
+  reject("watch", args.slice(1), "INVALID_INPUT", /input\.item\.rule/u);
+  await writeFile(request, JSON.stringify({ path: `${marker}.json` }));
+  reject("notes", args, "FILE_NOT_FOUND", /input\.path/u);
+  reject("notes", ["--input-file", `${marker}.json`], "FILE_NOT_FOUND", /--input-file/u);
+  reject("notes", ["--summary", `--invalid=${marker}`], "INVALID_ARGUMENT", /argument 3/iu);
+  reject("notes", [marker], "INVALID_ARGUMENT", /argument 2/iu);
+  await writeFile(request, JSON.stringify({ ledger: "ledger.json" }));
+  await writeFile(join(f.project, "ledger.json"), JSON.stringify({
+    format: "codeshell.portfolio-transactions", version: 1, baseCurrency: "CNY",
+    accounts: [{ [marker]: true }], instruments: [], transactions: [],
+  }));
+  await mkdir(join(f.project, "portfolio"));
+  await writeFile(join(f.project, "portfolio/journal.json"), serializeNotes(createEmptyNotes("2026-10-01T00:00:00Z")));
+  reject("notes", args.slice(1), "INVALID_INPUT", /accounts\[0\].*unknown field/u);
+});
+
+test("a malformed journal or request never looks empty and the same CLI instance can retry safely", async t => {
+  const f = await fixture(t);
+  const marker = "PRIVATE_MARKER";
+  const request = join(f.project, "request.json");
+  const path = join(f.project, "journal.json");
+  const read = () => main(["notes", "--summary", "--project", f.project, "--input-file", "request.json"]);
+  const reject = async location => {
+    const before = await snapshot(f.project);
+    await assert.rejects(read(), error => {
+      assert.equal(error.code, "INVALID_INPUT");
+      assert.ok(!error.message.includes(marker));
+      assert.match(error.message, location);
+      return true;
+    });
+    assert.deepEqual(await snapshot(f.project), before);
+  };
+  await writeFile(request, `{"path":${marker}}`);
+  await reject(/JSON/u);
+  await writeFile(request, JSON.stringify({ path: marker.repeat(23) + ".json" }));
+  await assert.rejects(read(), error => {
+    // A filesystem may reject this component before the existence check.
+    assert.ok(["ENAMETOOLONG", "FILE_NOT_FOUND", "EINVAL"].includes(error.code));
+    assert.match(error.message, /input\.path/u);
+    assert.ok(!error.message.includes(marker) && !error.message.includes(f.project));
+    return true;
+  });
+  await writeFile(request, '{"path":"journal.json"}');
+  await writeFile(path, `{"entries":[${marker}]}`);
+  await reject(/invalid-json.*\$notes/u);
+  const doc = createEmptyNotes("2026-10-01T00:00:00Z");
+  const note = createNote({ title: "本地样本", body: marker, tags: [],
+    links: [{ type: "transaction", transactionId: "sample" }] }, { id: "note-1", now: doc.updatedAt });
+  doc.entries.push(note);
+  for (const [object, location] of [[doc, /\$notes/u], [note, /\$notes\.entries\[0\]/u],
+    [note.links[0], /\$notes\.entries\[0\]\.links\[0\]/u]]) {
+    const key = `field.${marker}\nprivate`;
+    object[key] = true;
+    await writeFile(path, JSON.stringify(doc));
+    await reject(location);
+    delete object[key];
+  }
+  await writeFile(path, JSON.stringify({ ...doc, entries: [{ ...note, title: marker }] }));
+  await reject(/fingerprint-mismatch.*entries\[0\]\.fingerprint/u);
+  await writeFile(path, serializeNotes(doc));
+  assert.deepEqual((await read()).result.entries, [{ id: "note-1", title: "本地样本" }]);
+  await writeFile(path, serializeNotes(createEmptyNotes(doc.updatedAt)));
+  assert.equal((await read()).result.total, 0);
 });
 
 test("project paths use the same portable filename rules as the panel", async t => {

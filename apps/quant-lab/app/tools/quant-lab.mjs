@@ -237,9 +237,9 @@ function validate(value, schema, path = "input", depth = 0) {
   if (schema.type === "object") {
     if (!value || typeof value !== "object" || Array.isArray(value))
       throw failure("INVALID_INPUT", `${path}: object required`);
-    for (const key of Object.keys(value)) {
+    for (const [index, key] of Object.keys(value).entries()) {
       if (!Object.hasOwn(schema.properties, key))
-        throw failure("INVALID_INPUT", `${path}.${key}: unknown field`);
+        throw failure("INVALID_INPUT", `${path}: unknown field at property ${index + 1}`);
       validate(value[key], schema.properties[key], `${path}.${key}`, depth + 1);
     }
     for (const key of schema.required)
@@ -278,7 +278,7 @@ function projectPath(value) {
   return value;
 }
 
-async function readProjectFile(root, value, maximum) {
+async function readProjectFile(root, value, maximum, location) {
   projectPath(value);
   let current = root;
   let handle;
@@ -321,8 +321,12 @@ async function readProjectFile(root, value, maximum) {
       throw failure("INVALID_INPUT", "File must contain valid UTF-8 text");
     }
   } catch (error) {
+    // Native filesystem errors can include both the private request value and
+    // the absolute project directory. Report only the public input location.
     if (error.code === "ENOENT")
-      throw failure("FILE_NOT_FOUND", `Project file is missing: ${value}`);
+      throw failure("FILE_NOT_FOUND", `${location}: project file is missing`);
+    if (error.syscall && error.code)
+      throw failure(error.code, `${location}: could not read the project file`);
     throw error;
   } finally {
     await handle?.close();
@@ -406,6 +410,24 @@ function validateConfiguration(input) {
   }
 }
 
+function validationMessage(error) {
+  // Both document validators append unknown JSON keys verbatim to the path.
+  // Keep only the schema-defined container and its array indices. A key may
+  // itself contain dots, line breaks, or fragments of the original file.
+  if (error.name === "NotesValidationError" && error.code === "unknown-field") {
+    const path = /^\$notes(?:\.entries\[\d{1,4}\](?:\.links\[\d{1,2}\])?)?(?=\.)/u.exec(error.path)?.[0];
+    return `unknown-field at ${path ?? "$notes"}: field is not allowed`;
+  }
+  if (error.name === "PortfolioValidationError" && error.issues.some(issue => issue.code === "unknown-field")) {
+    return error.issues.map(({ path, code, message }) => {
+      if (code === "unknown-field")
+        path = /^(?:accounts|instruments|transactions)\[\d+\](?:\.source)?(?=\.)/u.exec(path)?.[0] ?? "$";
+      return `${path}: ${message}`;
+    }).join("; ");
+  }
+  return error.message;
+}
+
 function notesSummary(entries, page) {
   const total = entries.length;
   const totalPages = Math.max(1, Math.ceil(total / NOTES_PAGE_SIZE));
@@ -457,7 +479,7 @@ export async function runQuantLab(command, input, { project = process.cwd(), not
       },
     };
   if (!Object.hasOwn(schemas, command))
-    throw failure("INVALID_ARGUMENT", `Unknown command: ${command ?? "(missing)"}; use ops`);
+    throw failure("INVALID_ARGUMENT", "A supported command is required; use ops");
   validate(input, schemas[command]);
   validateConfiguration(input);
   if (command === "presets") return { ok: true, command, package: selectedPackage, result: { presets: RESEARCH_PRESETS, note: "实验规则，不承诺收益；cn 默认双边各5.5bps/滑点10bps，us为1/5bps，均为研究假设。" } };
@@ -485,9 +507,9 @@ export async function runQuantLab(command, input, { project = process.cwd(), not
       let bars, metadata = null;
       if (input.csv) {
         if (!input.csv.toLowerCase().endsWith(".csv")) throw failure("INVALID_PATH", "csv must name a .csv file");
-        bars = parseOhlcvCsv(await readProjectFile(root, input.csv, DATA_BYTES));
+        bars = parseOhlcvCsv(await readProjectFile(root, input.csv, DATA_BYTES, "input.csv"));
         let sidecar;
-        try { sidecar = await readProjectFile(root, input.csv.replace(/\.csv$/i, ".meta.json"), INPUT_BYTES); }
+        try { sidecar = await readProjectFile(root, input.csv.replace(/\.csv$/i, ".meta.json"), INPUT_BYTES, "input.csv metadata"); }
         catch (error) { if (error.code !== "FILE_NOT_FOUND") throw error; }
         if (sidecar !== undefined) metadata = parseResearchMetadata(sidecar, bars);
       }
@@ -495,7 +517,7 @@ export async function runQuantLab(command, input, { project = process.cwd(), not
     } else if (command === "portfolio") {
       const path = input.ledger ?? "portfolio/transactions.json";
       const { ledger, fingerprint } = parseTransactions(
-        await readProjectFile(root, path, DATA_BYTES),
+        await readProjectFile(root, path, DATA_BYTES, input.ledger ? "input.ledger" : path),
       );
       result = {
         path,
@@ -511,12 +533,12 @@ export async function runQuantLab(command, input, { project = process.cwd(), not
       if (notesPage !== undefined && input.ledger)
         throw failure("INVALID_INPUT", "notes --summary 不使用账本，请移除 ledger 或使用完整 notes");
       const path = input.path ?? NOTES_PATH;
-      const document = parseNotes(await readProjectFile(root, path, MAX_NOTES_BYTES));
+      const document = parseNotes(await readProjectFile(root, path, MAX_NOTES_BYTES, input.path ? "input.path" : NOTES_PATH));
       if (notesPage !== undefined) {
         result = { path, ...notesSummary(document.entries, notesPage) };
       } else {
         const ledger = input.ledger
-          ? parseTransactions(await readProjectFile(root, input.ledger, DATA_BYTES)).ledger
+          ? parseTransactions(await readProjectFile(root, input.ledger, DATA_BYTES, "input.ledger")).ledger
           : undefined;
         result = {
           path,
@@ -527,7 +549,7 @@ export async function runQuantLab(command, input, { project = process.cwd(), not
     } else {
       if (!input.csv.toLowerCase().endsWith(".csv"))
         throw failure("INVALID_PATH", "csv must name a .csv file");
-      const bars = parseOhlcvCsv(await readProjectFile(root, input.csv, DATA_BYTES));
+      const bars = parseOhlcvCsv(await readProjectFile(root, input.csv, DATA_BYTES, "input.csv"));
       if (bars.length > MAX_BARS)
         throw failure("INPUT_TOO_LARGE", `CSV accepts at most ${MAX_BARS} bars`);
       const dataset = {
@@ -592,7 +614,7 @@ export async function runQuantLab(command, input, { project = process.cwd(), not
       }
     }
   } catch (error) {
-    if (error.name?.endsWith("ValidationError")) throw failure("INVALID_INPUT", error.message);
+    if (error.name?.endsWith("ValidationError")) throw failure("INVALID_INPUT", validationMessage(error));
     if (error.code) throw error;
     throw failure("INVALID_INPUT", error.message);
   }
@@ -621,7 +643,7 @@ export async function main(argv = process.argv.slice(2), { readStdin = true } = 
         page = Number(value);
       } else inputFile = value;
     } else if (!command && (token === "--help" || !token.startsWith("-"))) command = token;
-    else throw failure("INVALID_ARGUMENT", `Unknown argument: ${token}`);
+    else throw failure("INVALID_ARGUMENT", `Unknown argument ${index + 1}; use ops`);
   }
   if (used.has("--page") && !used.has("--summary"))
     throw failure("INVALID_ARGUMENT", "请使用 notes --summary --page N");
@@ -641,7 +663,7 @@ export async function main(argv = process.argv.slice(2), { readStdin = true } = 
     } catch {
       throw failure("INVALID_PATH", "The selected project directory is unavailable");
     }
-    text = await readProjectFile(root, inputFile, INPUT_BYTES);
+    text = await readProjectFile(root, inputFile, INPUT_BYTES, "--input-file");
     if (!text.trim()) throw failure("INVALID_INPUT", "--input-file must contain a JSON object");
   } else {
     const chunks = [];
