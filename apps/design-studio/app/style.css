@@ -1839,7 +1839,8 @@ dialog::backdrop {
 
 .repo-files-panel {
   display: grid;
-  grid-template-rows: auto auto minmax(0, 1fr) auto;
+  grid-template-rows: auto auto minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr);
   overflow: hidden;
 }
 
@@ -1850,42 +1851,19 @@ dialog::backdrop {
 .repo-files-heading {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+  gap: 5px;
   border-bottom: 1px solid var(--line);
-  padding: 11px 10px;
-}
-
-.repo-files-heading div {
-  min-width: 0;
-}
-
-.repo-files-heading strong,
-.repo-files-heading span {
-  display: block;
-}
-
-.repo-files-heading strong {
-  font-size: 12px;
-}
-
-.repo-files-heading span {
-  margin-top: 3px;
-  overflow: hidden;
-  color: var(--faint);
-  font-size: 10px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  padding: 8px;
 }
 
 .repo-files-heading button {
   flex: 0 0 auto;
-  height: 26px;
+  height: 34px;
   border-radius: 6px;
   padding: 0 7px;
-  color: var(--muted);
+  color: var(--text);
   background: var(--surface-2);
-  font-size: 10px;
+  font-size: 12px;
 }
 
 .repo-files-heading button:hover {
@@ -1895,34 +1873,19 @@ dialog::backdrop {
 
 .repo-files-summary {
   border-bottom: 1px solid var(--line);
-  padding: 8px 10px;
+  padding: 6px 10px;
   color: var(--muted);
-  font-size: 10px;
+  font-size: 11px;
   line-height: 1.4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .repo-files-list {
   align-content: start;
   grid-auto-rows: min-content;
   min-height: 0;
-}
-
-.repo-files-footer {
-  display: grid;
-  gap: 7px;
-  border-top: 1px solid var(--line);
-  padding: 9px 10px 10px;
-}
-
-.repo-files-footer button {
-  width: 100%;
-}
-
-.repo-files-footer span {
-  color: var(--faint);
-  font-size: 10px;
-  line-height: 1.4;
-  text-align: center;
 }
 
 .dialog-card footer {
@@ -2188,7 +2151,7 @@ dialog::backdrop {
 
   .document-switcher {
     max-width: 100%;
-    height: 23px;
+    height: 28px;
     padding: 0 3px;
   }
 
@@ -2209,6 +2172,7 @@ dialog::backdrop {
 
   .topbar {
     z-index: 10;
+    grid-template-columns: auto minmax(0, 1fr) auto;
     gap: 5px;
     padding: 0 5px;
   }

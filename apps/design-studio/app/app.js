@@ -199,10 +199,12 @@ const elements = {
   filesDialog: document.querySelector("#files-dialog"),
   shortcutsDialog: document.querySelector("#shortcuts-dialog"),
   filesList: document.querySelector("#files-list"),
+  fileSearch: document.querySelector("#design-file-search"),
   workspaceSummary: document.querySelector("#workspace-summary"),
   newDocument: document.querySelector("#new-document"),
   repoFilesTab: document.querySelector("#repo-files-tab"),
   repoFilesList: document.querySelector("#repo-files-list"),
+  repoFileSearch: document.querySelector("#repo-file-search"),
   repoFilesSummary: document.querySelector("#repo-files-summary"),
   refreshRepoFiles: document.querySelector("#refresh-repo-files"),
   repoNewDocument: document.querySelector("#repo-new-document"),
@@ -431,6 +433,7 @@ let warnedExternalVersion = null;
 let fileDiscoveryCache = null;
 let fileDiscoveryCachedAt = 0;
 let fileDialogInventory = null;
+let repoFileInventory = null;
 let fileSwitchPending = null;
 const recentlyOpenedDesigns = new Map();
 let workspaceEpoch = 0;
@@ -1342,6 +1345,7 @@ function updateDirtyState() {
   } else if (warnedExternalVersion) {
     setSaveState(dirty ? "外部变更 · 本地有修改" : "源文件已在外部变更", "error");
   } else if (dirty) setSaveState("有修改", "dirty");
+  else if (!currentSourcePath) setSaveState("未保存");
   else setSaveState("已保存", "saved");
 }
 
@@ -4764,8 +4768,9 @@ function repoFilesSummary(workspace, discovery) {
 function updateDocumentTitle() {
   const title = document.querySelector("#document-title");
   const path = currentSourcePath ?? elements.path.value.trim();
-  if (title) title.textContent = designFileName(path);
-  elements.openFiles.title = `${path || "未命名设计"} · 点击切换文件 (⌘O)`;
+  const empty = !currentSourcePath && !dirty && path === DEFAULT_PATH;
+  if (title) title.textContent = empty ? "打开设计" : designFileName(path);
+  elements.openFiles.title = empty ? "打开项目设计文件 (⌘O / Ctrl+O)" : `${path || "未命名设计"} · 点击切换文件 (⌘O / Ctrl+O)`;
 }
 
 function recentDesignScope() {
@@ -4801,22 +4806,27 @@ function fileSwitchStatus(message, kind = "idle") {
   status.dataset.kind = kind;
 }
 
-function renderFileDialogInventory() {
-  if (!fileDialogInventory?.files || fileDialogInventory.epoch !== workspaceEpoch) return;
-  const query = document.querySelector("#design-file-search")?.value ?? "";
-  const files = visibleDesignFiles(fileDialogInventory.files, {
+function renderFileInventory(closeDialog) {
+  const inventory = closeDialog ? fileDialogInventory : repoFileInventory;
+  if (!inventory?.files || inventory.epoch !== workspaceEpoch) return;
+  const query = (closeDialog ? elements.fileSearch : elements.repoFileSearch).value.trim();
+  const files = visibleDesignFiles(inventory.files, {
     query,
-    activePath: currentSourcePath ?? elements.path.value.trim(),
+    activePath: currentSourcePath,
     recent: recentlyOpenedDesigns.get(recentDesignScope()),
   });
-  renderDesignFileRows(elements.filesList, files, { closeDialog: true, filtered: Boolean(query.trim()) });
-  fileSwitchStatus(query.trim() ? `${files.length} 个匹配文件` : "最近打开的文件优先；切换前会保存当前修改。");
+  const list = closeDialog ? elements.filesList : elements.repoFilesList;
+  renderDesignFileRows(list, files, { closeDialog, filtered: Boolean(query) });
+  const count = `${files.length} 个匹配文件`;
+  if (closeDialog) fileSwitchStatus(query ? count : "↑↓ 选择，回车打开。切换前自动保存。");
+  else elements.repoFilesSummary.textContent = query ? `${count} · ${inventory.summary}` : inventory.summary;
 }
 
 function renderDesignFileRows(container, files, { closeDialog = false, filtered = false } = {}) {
   const expectedEpoch = workspaceEpoch;
   const inventory = closeDialog ? fileDialogInventory : null;
   container.replaceChildren();
+  container.scrollTop = 0;
   if (!files.length) {
     const empty = document.createElement("div");
     empty.className = "files-empty";
@@ -4824,11 +4834,13 @@ function renderDesignFileRows(container, files, { closeDialog = false, filtered 
     container.append(empty);
     return;
   }
-  const activePath = currentSourcePath ?? elements.path.value.trim();
   for (const file of files) {
-    const active = file.path === activePath;
+    // A blank canvas has a proposed save path but no open file. The CLI can
+    // create that path while this panel stays mounted.
+    const active = file.path === currentSourcePath;
     const button = document.createElement("button");
     button.type = "button";
+    button.tabIndex = file === files[0] ? 0 : -1;
     button.className = "file-row";
     button.dataset.active = String(active);
     button.role = "option";
@@ -4836,6 +4848,7 @@ function renderDesignFileRows(container, files, { closeDialog = false, filtered 
     if (active) button.setAttribute("aria-current", "page");
     const icon = document.createElement("span");
     icon.className = "file-icon";
+    icon.setAttribute("aria-hidden", "true");
     icon.textContent = active ? "✓" : "D";
     const copy = document.createElement("span");
     copy.className = "file-copy";
@@ -4857,12 +4870,14 @@ function renderDesignFileRows(container, files, { closeDialog = false, filtered 
     size.textContent =
       `${file.path === DEFAULT_PATH ? "默认 · " : ""}` +
       `${formatBytes(logicalBytes)}${storageLabel}`;
+    button.title = `${file.path} · ${size.textContent}`;
     button.append(icon, copy, size);
     button.addEventListener("click", () => {
       if (expectedEpoch !== workspaceEpoch || workspaceLoading || !button.isConnected) return;
       if (fileSwitchPending?.epoch === workspaceEpoch) return;
-      if (active) {
+      if (file.path === currentSourcePath) {
         if (closeDialog) elements.filesDialog.close();
+        else closeFileDrawer();
         return;
       }
       const transition = { epoch: expectedEpoch, fromPicker: closeDialog, applied: false };
@@ -4875,7 +4890,7 @@ function renderDesignFileRows(container, files, { closeDialog = false, filtered 
         .then((opened) => {
           if (expectedEpoch !== workspaceEpoch || !opened) return;
           if (closeDialog && !cancelled()) elements.filesDialog.close();
-          return refreshRepoFilesPanel();
+          else if (!closeDialog) closeFileDrawer();
         })
         .catch((error) => {
           if (expectedEpoch !== workspaceEpoch || !closeDialog || inventory !== fileDialogInventory) return;
@@ -4889,6 +4904,10 @@ function renderDesignFileRows(container, files, { closeDialog = false, filtered 
           if (expectedEpoch !== workspaceEpoch || (closeDialog && inventory !== fileDialogInventory)) return;
           container.removeAttribute("aria-busy");
           for (const row of container.querySelectorAll("button")) row.disabled = false;
+          if (document.activeElement === document.body) {
+            if (button.isConnected) button.focus();
+            else if (!closeDialog && !elements.repoFilesTab.hidden) elements.repoFileSearch.focus();
+          }
         });
     });
     container.append(button);
@@ -4913,18 +4932,18 @@ async function loadDesignFileInventory({ force = false } = {}) {
 
 async function refreshRepoFilesPanel({ force = false } = {}) {
   const operationWorkspaceEpoch = workspaceEpoch;
+  const request = { epoch: operationWorkspaceEpoch, files: null };
+  repoFileInventory = request;
   elements.repoFilesSummary.textContent = "正在读取 Repo…";
   elements.repoFilesList.replaceChildren();
   try {
     const inventory = await loadDesignFileInventory({ force });
-    if (workspaceEpoch !== operationWorkspaceEpoch) return;
-    elements.repoFilesSummary.textContent = inventory.summary;
-    renderDesignFileRows(elements.repoFilesList, visibleDesignFiles(inventory.discovery.files, {
-      activePath: currentSourcePath ?? elements.path.value.trim(),
-      recent: recentlyOpenedDesigns.get(recentDesignScope()),
-    }));
+    if (request !== repoFileInventory) return;
+    request.files = inventory.discovery.files;
+    request.summary = inventory.summary;
+    renderFileInventory(false);
   } catch (error) {
-    if (workspaceEpoch !== operationWorkspaceEpoch) return;
+    if (request !== repoFileInventory) return;
     elements.repoFilesSummary.textContent = "无法读取 Repo 设计文件";
     const empty = document.createElement("div");
     empty.className = "files-empty";
@@ -4947,18 +4966,17 @@ async function showFiles() {
   elements.filesList.replaceChildren();
   elements.filesList.removeAttribute("aria-busy");
   elements.workspaceSummary.textContent = "正在读取工作区…";
-  const search = document.querySelector("#design-file-search");
-  if (search) search.value = "";
+  elements.fileSearch.value = "";
   fileDialogInventory = request;
   fileSwitchStatus("正在读取文件…");
   elements.filesDialog.showModal();
-  search?.focus();
+  elements.fileSearch.focus();
   try {
     const inventory = await loadDesignFileInventory({ force: true });
     if (request !== fileDialogInventory || !elements.filesDialog.open) return;
     elements.workspaceSummary.textContent = inventory.summary;
     request.files = inventory.discovery.files;
-    renderFileDialogInventory();
+    renderFileInventory(true);
   } catch (error) {
     if (request !== fileDialogInventory || !elements.filesDialog.open) return;
     elements.workspaceSummary.textContent = "无法读取工作区";
@@ -7046,7 +7064,7 @@ function activateInspectorTab(button, { focus = false } = {}) {
   document.querySelector("#design-tab").hidden = button.dataset.tab !== "design";
   document.querySelector("#delivery-tab").hidden = button.dataset.tab !== "delivery";
   elements.repoFilesTab.hidden = button.dataset.tab !== "files";
-  if (button.dataset.tab === "files") void refreshRepoFilesPanel();
+  if (button.dataset.tab === "files") showRepoFilesPanel();
   if (focus) button.focus();
 }
 for (const [index, button] of inspectorTabs.entries()) {
@@ -7293,24 +7311,45 @@ elements.openFiles.addEventListener("click", () => void showFiles());
 elements.filesDialog.addEventListener("close", () => {
   if (!elements.filesDialog.open) releaseDismissedFileOpen();
 });
-document.querySelector("#design-file-search")?.addEventListener("input", renderFileDialogInventory);
-document.querySelector("#design-file-search")?.addEventListener("keydown", (event) => {
-  if (!["ArrowDown", "Enter"].includes(event.key)) return;
-  event.preventDefault();
-  const first = elements.filesList.querySelector(".file-row:not(:disabled)");
-  if (event.key === "Enter") first?.click();
-  else first?.focus();
-});
-elements.filesList.addEventListener("keydown", (event) => {
-  if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
-  const rows = [...elements.filesList.querySelectorAll(".file-row:not(:disabled)")];
-  if (!rows.length) return;
-  event.preventDefault();
-  const index = rows.indexOf(event.target.closest(".file-row"));
-  const next = event.key === "Home" ? 0 : event.key === "End" ? rows.length - 1
-    : Math.max(0, Math.min(rows.length - 1, index + (event.key === "ArrowDown" ? 1 : -1)));
-  rows[next]?.focus();
-});
+function bindFileNavigation(search, list) {
+  const render = () => renderFileInventory(list === elements.filesList);
+  const options = () => [...list.querySelectorAll(".file-row:not(:disabled)")];
+  search.addEventListener("input", render);
+  search.addEventListener("keydown", (event) => {
+    if (event.isComposing) return;
+    if (event.key === "Escape" && search.value) {
+      event.preventDefault();
+      search.value = "";
+      render();
+      return;
+    }
+    if (!["ArrowDown", "ArrowUp", "Enter"].includes(event.key)) return;
+    event.preventDefault();
+    const rows = options();
+    if (event.key === "Enter") rows[0]?.click();
+    else rows.at(event.key === "ArrowUp" ? -1 : 0)?.focus();
+  });
+  // One Tab stop for the list, including after pointer selection.
+  list.addEventListener("focusin", (event) => {
+    if (!event.target.matches(".file-row")) return;
+    const previous = list.querySelector('.file-row[tabindex="0"]');
+    if (previous) previous.tabIndex = -1;
+    event.target.tabIndex = 0;
+  });
+  list.addEventListener("keydown", (event) => {
+    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+    const rows = options();
+    if (!rows.length) return;
+    event.preventDefault();
+    const index = rows.indexOf(event.target);
+    if (event.key === "ArrowUp" && index === 0) return search.focus();
+    const next = event.key === "Home" ? 0 : event.key === "End" ? rows.length - 1
+      : index + (event.key === "ArrowDown" ? 1 : -1);
+    rows[next]?.focus();
+  });
+}
+bindFileNavigation(elements.fileSearch, elements.filesList);
+bindFileNavigation(elements.repoFileSearch, elements.repoFilesList);
 elements.refreshRepoFiles.addEventListener(
   "click",
   () => void refreshRepoFilesPanel({ force: true }),
@@ -7368,8 +7407,11 @@ elements.openDelivery.addEventListener("click", () => {
 elements.designFromPrd.addEventListener("click", () => void submitProductBriefToAgent());
 elements.generateFrontend.addEventListener("click", () => void generateFrontendFromPanel());
 elements.compareImplementation.addEventListener("click", () => void compareFrontendFromPanel());
-elements.toggleInspector.addEventListener("click", () => {
-  setResponsivePanel("inspector", !elements.workspace.classList.contains("inspector-open"));
+elements.toggleInspector.addEventListener("click", (event) => {
+  const open = !elements.workspace.classList.contains("inspector-open");
+  setResponsivePanel("inspector", open);
+  if (open && !elements.repoFilesTab.hidden) showRepoFilesPanel();
+  if (open && !event.detail) inspectorTabs.find(tab => tab.classList.contains("active"))?.focus();
 });
 elements.toggleLayers.addEventListener("click", () => {
   setResponsivePanel("layers", !elements.workspace.classList.contains("layers-open"));
@@ -7396,6 +7438,19 @@ elements.compactActions.addEventListener("toggle", () => {
 document.addEventListener("pointerdown", (event) => {
   if (!elements.compactActions.contains(event.target)) elements.compactActions.open = false;
 });
+
+function showRepoFilesPanel() {
+  // A preceding open confirmation can cover the only visible row in landscape.
+  if (elements.toast.dataset.kind === "idle") elements.toast.hidden = true;
+  void refreshRepoFilesPanel({ force: true });
+}
+
+function closeFileDrawer() {
+  if (elements.repoFilesTab.hidden || !window.matchMedia("(max-width: 680px)").matches ||
+      !elements.workspace.classList.contains("inspector-open")) return;
+  setResponsivePanel("inspector", false);
+  elements.toggleInspector.focus();
+}
 
 function setResponsivePanel(panel, open) {
   for (const name of ["inspector", "layers"]) {
@@ -7771,6 +7826,7 @@ function updateContext(next) {
     fileDiscoveryCache = null;
     fileDiscoveryCachedAt = 0;
     fileDialogInventory = null;
+    repoFileInventory = null;
     fileSwitchPending = null;
     checkingExternalChange = null;
     lastExternalCheckAt = 0;
@@ -7780,7 +7836,8 @@ function updateContext(next) {
     elements.filesList.removeAttribute("aria-busy");
     elements.repoFilesList.replaceChildren();
     elements.repoFilesList.removeAttribute("aria-busy");
-    document.querySelector("#design-file-search").value = "";
+    elements.fileSearch.value = "";
+    elements.repoFileSearch.value = "";
     saveAsDialog.close();
     saveAsPath.value = "";
     saveAsStatus.textContent = "";
@@ -8094,10 +8151,14 @@ async function restoreRecovery(
   return true;
 }
 
+function startupBlankDocument() {
+  const repoName = workspaceInfo?.name ?? context.cwd?.split("/").filter(Boolean).at(-1) ?? "Repo";
+  return createBlankDocument(`${repoName} design`);
+}
+
 function resetToRepoBlankDocument() {
   cancelInteraction();
-  const repoName = workspaceInfo?.name ?? context.cwd?.split("/").filter(Boolean).at(-1) ?? "Repo";
-  design = createBlankDocument(`${repoName} design`);
+  design = startupBlankDocument();
   recoveryBaseDocument = clone(design);
   advanceDocumentEpoch();
   clearSelection();
@@ -8116,7 +8177,9 @@ function resetToRepoBlankDocument() {
   currentPersistenceMode = "single";
   warnedExternalVersion = null;
   elements.path.value = DEFAULT_PATH;
-  savedSnapshot = "";
+  // The untouched startup canvas is a clean editing baseline. It has no
+  // disk version and must not create recovery records on hide or unload.
+  savedSnapshot = serializeEditorState();
   resetHistory();
   updateDirtyState();
   pristineBlankSnapshot = { documentEpoch, path: elements.path.value, source: serializeDesign() };
@@ -8173,10 +8236,18 @@ async function initializeWorkspaceDocument(expectedWorkspaceEpoch = workspaceEpo
       if (
         await restoreRecovery(recovery, expectedWorkspaceEpoch, initializationWorkspaceIdentity)
       ) {
-        setRepoLinkState("Repo · 已恢复", "linked");
-        return;
-      }
-      if (recovery !== null && recovery !== undefined)
+        // Old builds journaled the untouched startup canvas on hide. Only this
+        // exact, successfully replayed placeholder may yield to file discovery.
+        const placeholder = !dirty && !currentSourcePath && !stagedFigmaBinding &&
+          recovery.version === 1 && recovery.path === DEFAULT_PATH &&
+          recovery.baseRevision === null && recovery.baseModifiedAt === null &&
+          isEmptyDesignOperationRecord(recovery.record) &&
+          JSON.stringify(recovery.baseDocument) === JSON.stringify(startupBlankDocument());
+        if (!placeholder) {
+          setRepoLinkState("Repo · 已恢复", "linked");
+          return;
+        }
+      } else if (recovery !== null && recovery !== undefined)
         throw new Error("恢复记录格式或项目不匹配；原记录已保留，请先备份核对。");
     } catch (error) {
       assertWorkspaceEpoch(expectedWorkspaceEpoch);
@@ -8219,6 +8290,7 @@ async function initializeWorkspaceDocument(expectedWorkspaceEpoch = workspaceEpo
     if (expectedWorkspaceEpoch === workspaceEpoch) {
       setWorkspaceLoading(false);
       document.querySelector("#recovery-reload").disabled = false;
+      if (!repoFileInventory && context.trusted === true) void refreshRepoFilesPanel();
     }
   }
 }
@@ -10637,7 +10709,6 @@ async function initialize() {
     setRepoLinkState("Repo 读取失败", "error");
     notify(error instanceof Error ? error.message : "无法读取 Repo 设计文件", "error");
   }
-  await refreshRepoFilesPanel({ force: true });
 }
 
 portableBackupUI = mountPortableBackup({

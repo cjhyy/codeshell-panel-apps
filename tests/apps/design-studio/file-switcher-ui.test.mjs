@@ -30,6 +30,200 @@ async function switchProject(f) {
     document.querySelector("#prop-document-name").value === "B first");
 }
 
+const defaultPath = "designs/design.codesign.json";
+const experiment = number => `designs/landing-pages/experiment-${String(number).padStart(2, "0")}/front.codesign.json`;
+const manyFiles = () => new Map(Array.from({ length: 45 }, (_, i) => [experiment(i + 1), source("Experiment " + (i + 1))]));
+const noWrites = f => assert.deepEqual(f.calls.filter(call => call.method === "workspace.writeText"), []);
+
+test("startup picker leaves an untouched project clean across hiding and reopening after CLI creation", async t => {
+  const f = await fixture(t, { blank: true, visible: false });
+  const { page } = f;
+  await page.setViewportSize({ width: 320, height: 568 });
+  await page.evaluate(() => window.showPanel(true));
+  await page.waitForFunction(() => document.querySelector("#repo-files-list .files-empty"));
+  assert.equal(await page.locator("#save-state").textContent(), "未保存");
+  assert.equal(await page.locator("#document-title").textContent(), "打开设计");
+  assert.equal(await page.locator("#document-title").evaluate(el => el.scrollWidth === el.clientWidth), true);
+  assert.equal((await page.evaluate(() => window.tools.get_design_metadata())).dirty, false);
+  assert.equal(f.calls.filter(call => call.method === "workspace.list").length, 1);
+  await page.keyboard.press("Control+o");
+  await page.locator("#files-list .files-empty").waitFor();
+  await page.keyboard.press("Escape");
+  await page.evaluate(() => window.showPanel(false));
+  await page.evaluate(() => window.codeshellPanel.call("workspace.info", {}));
+  assert.equal(f.calls.some(call => call.method === "storage.compareAndSet" && call.value?.record), false);
+  assert.equal(await page.evaluate(() => window.dispatchEvent(new Event("beforeunload", { cancelable: true }))), true);
+  f.files.set(`/project/A:${defaultPath}`, source("From the terminal"));
+  await page.reload({ timeout: 4000 });
+  await page.waitForFunction(() => !document.querySelector(".workspace").inert);
+  await page.evaluate(() => window.showPanel(true));
+  assert.equal(await page.locator("#prop-document-name").inputValue(), "From the terminal");
+  assert.equal(await page.locator("#save-state").textContent(), "已保存");
+  noWrites(f);
+  assert.deepEqual(f.errors, []);
+});
+
+for (const empty of [true, false]) {
+  test(`startup picker ${empty ? "ignores an older, untouched placeholder" : "protects a real restored edit"} when the CLI filled its destination`, async t => {
+    const f = await fixture(t, { blank: true, clock: true });
+    const { page } = f;
+    await f.rename("Keep my draft");
+    await page.evaluate(() => window.showPanel(false));
+    await page.evaluate(() => window.codeshellPanel.call("workspace.info", {}));
+    const journal = [...f.records.values()].find(record => record?.record);
+    assert.ok(journal?.record.operations.length);
+    // Leave A before seeding a previous session so unload cannot write over it.
+    await page.evaluate(() => window.switchAutosaveProject("/project/B"));
+    await page.waitForFunction(() => !document.querySelector(".workspace").inert);
+    // Older versions wrote the same baseline with no operations on first hide.
+    if (empty) journal.record.operations = [];
+    f.files.set(`/project/A:${defaultPath}`, source("CLI default"));
+    await page.reload({ timeout: 4000 });
+    await page.waitForFunction(() => !document.querySelector(".workspace").inert);
+    assert.equal(await page.locator("#prop-document-name").inputValue(), empty ? "CLI default" : "Keep my draft");
+    if (!empty) {
+      await page.keyboard.press("Control+o");
+      const row = page.locator("#files-list .file-row");
+      await row.waitFor();
+      assert.equal(await row.getAttribute("aria-current"), null);
+      await page.keyboard.press("Enter");
+      await page.waitForFunction(() => document.querySelector("#file-switch-status").dataset.kind === "error",
+        undefined, { timeout: 1800 });
+      await page.keyboard.press("Escape");
+      await page.locator(".brand").click();
+      await page.keyboard.press("Control+z");
+      assert.equal(await page.locator("#prop-document-name").inputValue(), "A design");
+    }
+    noWrites(f);
+    assert.deepEqual(f.errors, []);
+  });
+}
+
+test("startup picker does not mistake a suggested draft destination for an open CLI document", async t => {
+  const f = await fixture(t, { blank: true });
+  const { page } = f;
+  f.files.set(`/project/A:${defaultPath}`, source("Created while mounted"));
+  await page.keyboard.press("Control+o");
+  const row = page.locator("#files-list .file-row");
+  await row.waitFor();
+  assert.equal(await row.getAttribute("aria-current"), null);
+  await page.keyboard.press("Enter");
+  await page.waitForFunction(() => !document.querySelector("#files-dialog").open);
+  assert.equal(await page.locator("#prop-document-name").inputValue(), "Created while mounted");
+  noWrites(f);
+  assert.deepEqual(f.errors, []);
+});
+
+test("startup picker keeps search, status and actions accessible while a long list scrolls on its own", async t => {
+  const f = await fixture(t, { blank: true, extraFiles: manyFiles() });
+  const { page } = f;
+  for (const viewport of [{ width: 320, height: 568 }, { width: 640, height: 320 }]) {
+    await page.setViewportSize(viewport);
+    await page.keyboard.press("Control+o");
+    await page.locator("#files-list .file-row").first().waitFor();
+    const list = page.locator("#files-list");
+    assert.equal(await list.getAttribute("role"), "listbox");
+    assert.equal(await list.evaluate(el => el.scrollHeight > el.clientHeight), true);
+    await page.keyboard.press("ArrowDown");
+    await page.keyboard.press("End");
+    assert.equal(await page.locator(":focus .file-copy span").textContent(), experiment(45));
+    for (const locator of ["#design-file-search", "#file-switch-status", "#files-list :focus", "#new-document"]) {
+      const box = await page.locator(locator).boundingBox();
+      assert.ok(box && box.y >= 0 && box.y + box.height <= viewport.height, locator);
+    }
+    assert.equal(await list.evaluate(el => el.scrollTop > 0 && el.scrollWidth === el.clientWidth), true);
+    await page.keyboard.press("Home");
+    await page.keyboard.press("ArrowUp");
+    assert.equal(await page.evaluate(() => document.activeElement.id), "design-file-search");
+    await page.keyboard.press("Tab");
+    await page.keyboard.press("Tab");
+    assert.equal(await page.evaluate(() => document.activeElement.id), "new-document");
+    await page.keyboard.press("Escape");
+  }
+  noWrites(f);
+  assert.deepEqual(f.errors, []);
+});
+
+test("startup picker ignores IME confirmation, then opens the chosen file on Enter", async t => {
+  const f = await setup(t);
+  const { page } = f;
+  await page.keyboard.press("Control+o");
+  await page.locator("#files-list .file-row").first().waitFor();
+  const search = page.locator("#design-file-search");
+  await search.fill("second");
+  await search.dispatchEvent("keydown", { key: "Enter", isComposing: true });
+  await page.evaluate(() => window.codeshellPanel.call("workspace.info", {}));
+  assert.equal(f.calls.some(call => call.method === "workspace.readText" && call.path === secondPath), false);
+  await search.press("Enter");
+  await page.waitForFunction(() => !document.querySelector("#files-dialog").open);
+  assert.equal(await page.locator("#document-path").inputValue(), secondPath);
+  noWrites(f);
+  assert.deepEqual(f.errors, []);
+});
+
+test("startup picker provides keyboard access to fresh, distinguishable paths in the narrow file drawer", async t => {
+  const f = await fixture(t, { blank: true, extraFiles: manyFiles() });
+  const { page } = f;
+  await page.setViewportSize({ width: 640, height: 320 });
+  await page.waitForFunction(() => document.querySelector("#repo-files-list .file-row"));
+  f.files.set(`/project/A:${experiment(46)}`, source("Added by CLI"));
+  await page.locator("#toggle-inspector").press("Enter");
+  assert.equal(await page.evaluate(() => document.activeElement.matches(".inspector-tab.active")), true);
+  await page.keyboard.press("End");
+  await page.keyboard.press("Tab");
+  assert.equal(await page.evaluate(() => document.activeElement.id), "repo-file-search");
+  const search = page.locator("#repo-file-search");
+  const list = page.locator("#repo-files-list");
+  await search.fill("EXPERIMENT-4");
+  await page.waitForFunction(() => document.querySelectorAll("#repo-files-list .file-row").length === 7,
+    undefined, { timeout: 1800 });
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("ArrowDown");
+  assert.equal(await page.locator(":focus .file-copy span").textContent(), experiment(41));
+  await page.keyboard.press("End");
+  assert.equal(await page.locator(":focus .file-copy span").textContent(), experiment(46));
+  assert.equal(await list.evaluate(el => {
+    const row = document.activeElement, path = row.querySelector(".file-copy span");
+    return el.scrollTop > 0 && el.clientHeight >= row.offsetHeight && el.clientWidth === el.scrollWidth &&
+      path.clientHeight === path.scrollHeight && path.clientWidth === path.scrollWidth;
+  }), true);
+  await page.keyboard.press("Enter");
+  await page.waitForFunction(() => document.querySelector("#prop-document-name").value === "Added by CLI",
+    undefined, { timeout: 1800 });
+  await page.waitForFunction(() => !document.querySelector(".workspace").classList.contains("inspector-open"),
+    undefined, { timeout: 1800 });
+  assert.equal(await page.evaluate(() => document.activeElement.id), "toggle-inspector");
+  noWrites(f);
+  assert.deepEqual(f.errors, []);
+});
+
+test("startup picker refreshes a reopened drawer and forgets its filter across projects", async t => {
+  const f = await setup(t);
+  const { page } = f;
+  await page.setViewportSize({ width: 360, height: 640 });
+  await page.locator("#toggle-inspector").click();
+  await page.locator("#repo-files-tab-button").click();
+  await page.locator("#repo-files-list .file-row").first().waitFor();
+  const search = page.locator("#repo-file-search");
+  await search.fill("experiment-12");
+  assert.equal(await page.locator("#repo-files-list .file-row").count(), 0);
+  await page.locator("#close-inspector").click();
+  f.files.set(`/project/A:${experiment(12)}`, source("CLI while closed"));
+  await page.locator("#toggle-inspector").click();
+  await page.locator("#repo-files-list .file-row").waitFor({ timeout: 1400 });
+  assert.equal(await search.inputValue(), "experiment-12");
+  await search.press("Escape");
+  assert.equal(await search.inputValue(), "");
+  assert.equal(await page.locator("#repo-files-list .file-row").count(), 3);
+  await search.fill("experiment-12");
+  await switchProject(f);
+  await page.locator("#repo-files-list .file-row").first().waitFor({ timeout: 1400 });
+  assert.equal(await search.inputValue(), "");
+  assert.equal(await page.locator("#repo-files-list .file-row").count(), 2);
+  noWrites(f);
+  assert.deepEqual(f.errors, []);
+});
+
 test("a moved source can be saved to a new path without losing edits, undo, or the moved file", async t => {
   const f = await setup(t);
   const { page, files } = f;

@@ -25,12 +25,13 @@
             type="button"
             title="切换设计文件 (⌘O)"
             aria-label="切换设计文件"
+            aria-keyshortcuts="Control+O Meta+O"
             aria-haspopup="dialog"
           >
             <svg class="document-icon" viewBox="0 0 20 20" aria-hidden="true">
               <path d="M5 2.5h6l4 4v11H5zM11 2.5v4h4" />
             </svg>
-            <span id="document-title">design</span>
+            <span id="document-title">打开设计</span>
             <span class="document-chevron" aria-hidden="true">⌄</span>
           </button>
           <span id="save-state" class="save-state" data-kind="idle" role="status" aria-live="polite">未保存</span>
@@ -1134,23 +1135,24 @@
             hidden
           >
             <div class="repo-files-heading">
-              <div>
-                <strong>Repo 设计文件</strong>
-                <span>designs/**/*.codesign.json</span>
-              </div>
+              <input
+                id="repo-file-search"
+                type="search"
+                aria-label="搜索项目设计文件"
+                aria-controls="repo-files-list"
+                placeholder="搜索文件名或路径"
+                autocomplete="off"
+              />
               <button id="refresh-repo-files" type="button" title="刷新 Repo 设计文件">刷新</button>
+              <button id="repo-new-document" type="button" aria-label="新建设计">新建</button>
             </div>
-            <div id="repo-files-summary" class="repo-files-summary">正在读取 Repo…</div>
+            <div id="repo-files-summary" class="repo-files-summary" role="status">正在读取 Repo…</div>
             <div
               id="repo-files-list"
               class="files-list repo-files-list"
               role="listbox"
               aria-label="Repo 设计文件"
             ></div>
-            <div class="repo-files-footer">
-              <button id="repo-new-document" class="button" type="button">＋ 新建设计</button>
-              <span>点击文件即可切换，当前文件会高亮显示。</span>
-            </div>
           </section>
         </aside>
       </section>
@@ -1189,12 +1191,12 @@
           <button class="dialog-close" value="cancel" aria-label="关闭">×</button>
         </header>
         <div id="workspace-summary" class="workspace-summary">正在读取工作区…</div>
-        <label class="file-search"><span class="sr-only">搜索设计文件</span><input id="design-file-search" type="search" placeholder="搜索文件名或路径" aria-label="搜索设计文件" autocomplete="off"></label>
+        <label class="file-search"><span class="sr-only">搜索设计文件</span><input id="design-file-search" type="search" placeholder="搜索文件名或路径" aria-label="搜索设计文件" aria-controls="files-list" autocomplete="off"></label>
         <p id="file-switch-status" role="status" aria-live="polite"></p>
-        <div id="files-list" class="files-list"></div>
+        <div id="files-list" class="files-list" role="listbox" aria-label="设计文件"></div>
         <footer>
           <button id="new-document" class="button" value="cancel" type="button">新建设计</button>
-          <p>文件保存在 <code>designs/</code>，可直接进入 Git 版本管理。</p>
+          <p>文件保存在 <code>designs/</code> 目录。</p>
         </footer>
       </form>
     </dialog>

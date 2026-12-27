@@ -1,10 +1,26 @@
-.file-search {
-  display: block;
-  margin: 0 14px 10px;
+#files-dialog .dialog-card {
+  max-height: min(598px, calc(100dvh - 26px));
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto auto auto auto minmax(0, 1fr) auto;
 }
 
-.file-search input {
+#files-dialog .workspace-summary {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+#new-document { white-space: nowrap; }
+
+.file-search {
+  display: block;
+  margin: 10px 14px;
+}
+
+.file-search input,
+#repo-file-search {
   width: 100%;
+  min-width: 0;
   height: 40px;
   border: 1px solid var(--line);
   border-radius: 9px;
@@ -14,20 +30,61 @@
   font: inherit;
 }
 
-.file-search input:focus-visible {
+#repo-file-search {
+  height: 34px;
+  padding: 0 8px;
+  font-size: 12px;
+}
+
+.file-search input:focus-visible,
+#repo-file-search:focus-visible {
   outline: 2px solid var(--accent-indicator);
   outline-offset: 2px;
 }
 
+#files-list {
+  min-height: 0;
+  align-content: start;
+  grid-auto-rows: min-content;
+}
+
+.files-list {
+  grid-template-columns: minmax(0, 1fr);
+  overscroll-behavior: contain;
+}
+
+.file-copy span,
+.files-empty {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.file-copy span {
+  color: var(--muted);
+  line-height: 1.35;
+}
+
+.repo-files-list .file-row {
+  grid-template-columns: 30px minmax(0, 1fr);
+  min-height: 48px;
+  padding: 6px;
+  gap: 7px;
+}
+
+.repo-files-list .file-size { display: none; }
+.repo-files-list .file-copy span { font-size: 11px; }
 #files-list .file-row { min-height: 56px; }
 #files-list .file-copy strong { font-size: 13px; }
 #files-list .file-copy span { font-size: 11px; }
 #files-list .file-size { white-space: nowrap; }
-#files-list[aria-busy="true"] { opacity: 0.65; }
+.files-list[aria-busy="true"] { opacity: 0.65; }
 
 #file-switch-status {
   margin: 0 14px 8px;
   min-height: 18px;
+  max-height: 4em;
+  overflow: auto;
+  overflow-wrap: anywhere;
   color: var(--muted);
   font-size: 12px;
 }
@@ -37,4 +94,20 @@
 @media (max-width: 680px) {
   #files-list .file-row { grid-template-columns: 30px minmax(0, 1fr); }
   #files-list .file-size { display: none; }
+}
+
+@media (pointer: coarse) {
+  #repo-file-search, .repo-files-heading button { height: 44px; }
+  .repo-files-heading button { min-width: 44px; }
+}
+
+@media (max-height: 420px) {
+  #files-dialog .dialog-kicker, #files-dialog footer p { display: none; }
+  #files-dialog .dialog-card header, #files-dialog .dialog-card footer { padding: 5px 12px; }
+  #files-dialog .workspace-summary { padding: 4px 12px; }
+  .file-search { margin: 6px 12px; }
+  #file-switch-status { margin-bottom: 0; max-height: 3em; }
+  .repo-files-heading { padding: 5px; }
+  .repo-files-summary { padding: 2px 8px; }
+  .repo-files-list { padding: 4px; }
 }
