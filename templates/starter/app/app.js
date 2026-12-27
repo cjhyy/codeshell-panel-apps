@@ -223,4 +223,6 @@ window.addEventListener("pagehide", disconnect);
 window.addEventListener("pageshow", (event) => {
   if (event.persisted) void connect();
 });
+document.querySelector("#startup").remove();
+document.querySelector("main").hidden = false;
 void connect();

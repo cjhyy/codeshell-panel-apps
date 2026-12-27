@@ -351,6 +351,21 @@ for (const width of [320, 390, 768])
     assert.equal(await page.locator("#count").textContent(), "1 次点击");
   });
 
+test("a blocked browser module shows preview instructions instead of inactive controls", async (t) => {
+  const page = await fixture(t, "preview", 280);
+  await page.route("**/app.js", (route) => route.abort(), { times: 1 });
+  await page.reload();
+  assert.match(await page.locator("body").innerText(), /README.*HTTP/);
+  assert.equal(await page.locator("#status").isVisible(), false);
+  assert.equal(await page.locator("#increment").isVisible(), false);
+
+  await page.reload();
+  assert.doesNotMatch(await page.locator("body").innerText(), /README.*HTTP/);
+  assert.equal(await page.locator("#workspace").innerText(), "浏览器预览");
+  await page.locator("#increment").tap();
+  assert.equal(await page.locator("#count").innerText(), "1 次点击");
+});
+
 test("standalone preview remains available without the Host bridge", async (t) => {
   const page = await fixture(t, "preview");
   await page.getByText("浏览器预览", { exact: true }).waitFor();
