@@ -90,6 +90,21 @@ test("counter help supplies a runnable file example matching the copied README",
   assert.ok(readme.includes(JSON.stringify(receipt)));
 });
 
+test("a missing relative counter file points to the active project's context", async (t) => {
+  const { root, project } = await fixture(t);
+  const file = "counter data.json";
+  const calculate = (cwd) => main(["counter", "--input-file", file], { cwd });
+  const { operations } = (await main(["ops"])).result;
+  assert.match(operations.find((op) => op.name === "counter").description, /relative.*context/i);
+  await writeFile(join(root, file), '{"value":9001}');
+  assert.equal((await calculate(root)).result.value, 9002);
+  await assert.rejects(calculate(project), { code: "ENOENT", message: /\bcontext\b/ });
+  const { result } = await main(["context"], { cwd: project });
+  assert.equal(result.root, await realpath(project));
+  await writeFile(join(result.root, file), '{"value":8}');
+  assert.equal((await calculate(project)).result.value, 9);
+});
+
 test("a renamed CLI prints its own entry name in usage", async (t) => {
   const { run, packageRoot } = await fixture(t);
   const cli = join(packageRoot, "app/tools/demo-counter.mjs");

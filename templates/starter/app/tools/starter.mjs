@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { constants } from "node:fs";
 import { open, realpath, stat } from "node:fs/promises";
-import { basename, resolve } from "node:path";
+import { basename, isAbsolute, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { getSystemErrorMap } from "node:util";
 import { incrementCount } from "../counter.mjs";
@@ -13,7 +13,7 @@ const operations = [
   {
     name: "counter",
     readOnly: true,
-    description: `Add amount to value without saving state. The sum must not exceed ${Number.MAX_SAFE_INTEGER}. Run ${counterUsage} with UTF-8 JSON up to 16 KiB.`,
+    description: `Return value + amount (max ${Number.MAX_SAFE_INTEGER}, no writes). ${counterUsage} reads UTF-8 JSON up to 16 KiB. Relative paths use the directory shown by context.`,
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -27,14 +27,15 @@ const operations = [
 ];
 const catalog = { operations, inputExamples: { counter: { value: 5, amount: 4 } } };
 
-async function readInput(path) {
-  const handle = await open(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0)).catch(
-    ({ code, errno }) => {
-      // Native error messages include the resolved path. Keep just the system reason.
-      const reason = getSystemErrorMap().get(errno)?.[1] ?? "check the path and permissions";
-      throw Object.assign(new Error(`Cannot open --input-file (${reason})`), { code });
-    },
-  );
+async function readInput(cwd, file) {
+  const flags = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0);
+  const handle = await open(resolve(cwd, file), flags).catch(({ code, errno }) => {
+    // Native error messages include the resolved path. Show the directory only on request.
+    const reason = getSystemErrorMap().get(errno)?.[1] ?? "check the path and permissions";
+    const hint =
+      code === "ENOENT" && !isAbsolute(file) ? ". Run context to check the base directory." : "";
+    throw Object.assign(new Error(`Cannot open --input-file (${reason})${hint}`), { code });
+  });
   try {
     if (!(await handle.stat()).isFile()) throw invalid("input-file must be a regular file");
     const bytes = Buffer.alloc(16 * 1024 + 1);
@@ -95,7 +96,7 @@ export async function main(argv, { cwd = process.cwd() } = {}) {
     return { ok: true, result: { root, runtime: "node", persistence: "none" } };
   }
   if (!options["--input-file"]) throw invalid("counter requires --input-file");
-  const input = await readInput(resolve(cwd, options["--input-file"]));
+  const input = await readInput(cwd, options["--input-file"]);
   if (
     !input ||
     typeof input !== "object" ||
