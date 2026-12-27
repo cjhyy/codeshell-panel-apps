@@ -14,7 +14,7 @@ const label = (title, field, value, { multiline = false, max = 3000, placeholder
   : `<input data-career-field="${field}" maxlength="${max}" value="${escape(value)}" placeholder="${escape(placeholder)}" />`}</label>`;
 const titleOf = (kind, record) => record.title || record.question || record.url || `${record.provider || "手动"}材料`;
 
-export function mountCareerLibrary({ root, getState, getScopeKey, setDraft, mutate, reviewPending, requestAgent, openSource, versionActions }) {
+export function mountCareerLibrary({ root, getState, getScopeKey, committedInput, setDraft, mutate, reviewPending, requestAgent, openSource, versionActions }) {
   let scopeKey, kind = "sources", search = "", status = "active", cursor = 0, selectedId = "", editor = null, dirty = false, busy = false, draftStamp = "";
   let base = null, lastRecord = null, conflict = null;
   root.innerHTML = `<header class="career-heading"><h1>经历与问答库</h1><button class="button button-primary" id="career-add" type="button">＋ 添加材料</button></header><div id="career-session-workspace"></div>
@@ -171,14 +171,14 @@ export function mountCareerLibrary({ root, getState, getScopeKey, setDraft, muta
     } catch (error) { if (expectedScope === getScopeKey()) message(`${error.message} 当前输入仍保留，可继续编辑或重试。`, true); }
     finally { if (expectedScope === getScopeKey()) { busy = false; updateBusy(); } }
   }
-  root.addEventListener("input", event => {
+  root.addEventListener("input", committedInput(event => {
     const field = event.target.dataset.careerField;
     if (field && editor) {
       editor[field] = LIST_FIELDS.has(field) ? event.target.value.split(/\n/).map(value => value.trim()).filter(Boolean) : event.target.value;
       if (kind === "sources" && field === "excerpt") delete editor.contentHash;
       dirty = true; keepDraft();
     }
-  });
+  }));
   root.addEventListener("change", event => {
     if (event.target.dataset.careerField && editor) {
       const field = event.target.dataset.careerField;

@@ -2631,6 +2631,140 @@ test("idle task polling does not replay a failed PDF receipt until a manual retr
   assert.equal(await page.evaluate(() => window.__fixture.calls.some(c => c.method === "tasks.retry")), false);
 });
 
+// Chromium emits real composing input events via CDP, including an input *before* compositionend.
+async function inputMethod(page) {
+  const client = await page.context().newCDPSession(page);
+  return {
+    compose: text => client.send("Input.imeSetComposition", {
+      text, selectionStart: text.length, selectionEnd: text.length,
+    }),
+    commit: text => client.send("Input.insertText", { text }),
+    async enter229() {
+      const key = { key: "Enter", code: "Enter", windowsVirtualKeyCode: 229, nativeVirtualKeyCode: 229 };
+      await client.send("Input.dispatchKeyEvent", { type: "keyDown", text: "\r", ...key });
+      await client.send("Input.dispatchKeyEvent", { type: "keyUp", ...key });
+    },
+  };
+}
+
+for (const kind of ["job", "resume"]) test("IME candidate keys preserve the CLI " + kind + " ID lookup", async t => {
+  const page = kind === "job" ? await applicationFixture(t) : await fixture(t, { scoped: true });
+  await ready(page);
+  if (kind === "resume") {
+    await page.locator('.side-nav [data-view-target="resumes"]').click();
+    await page.locator('[data-resume-workspace="versions"]').click();
+  }
+  const input = page.locator(kind === "job" ? "#job-search-query" : "#resume-version-search");
+  const id = kind === "job" ? "second" : "resume-a";
+  const ime = await inputMethod(page);
+  await input.fill(id);
+  await input.dispatchEvent("keydown", { key: "Enter", isComposing: true });
+  await ime.enter229();
+  assert.equal(await input.evaluate(field => document.activeElement === field), true);
+  await input.dispatchEvent("compositionstart");
+  await input.dispatchEvent("keydown", { key: "Enter" });
+  await input.dispatchEvent("compositionend");
+  assert.equal(await input.evaluate(field => document.activeElement === field), true);
+  await ime.compose("zhong");
+  for (const key of ["ArrowDown", "ArrowUp", "Escape"]) await page.keyboard.press(key);
+  await ime.compose("");
+  assert.equal(await input.inputValue(), id);
+  await input.press("Enter");
+  const target = kind === "job" ? "#job-detail-title" : ".resume-version-card";
+  assert.equal(await page.locator(target + ":focus").count(), 1);
+  assert.equal(await page.evaluate(() => window.__fixture.calls.some(c => c.method === "workspace.writeText")), false);
+});
+
+test("IME confirmation does not submit a career title or replace its recoverable draft with pinyin", async t => {
+  const page = await fixture(t, { scoped: true });
+  await ready(page);
+  await page.locator("#career-add").click();
+  await page.locator('[data-career-field="excerpt"]').fill("仅用于测试的材料");
+  const title = page.locator('[data-career-field="title"]');
+  await title.fill("标题");
+  const ime = await inputMethod(page);
+  await ime.compose("zhong");
+  await title.press("Enter");
+  await page.waitForFunction(() => window.__fixture.projects.a.storage["job-hunt-state-v1"]?.careerDraft?.record?.title === "标题",
+    undefined, { timeout: 2500 });
+  assert.equal(await title.evaluate(field => document.activeElement === field), true);
+  assert.equal(await page.evaluate(() => JSON.stringify(localStorage).includes("zhong")), false);
+  await ime.commit("中");
+  await ime.enter229();
+  assert.equal(await title.inputValue(), "标题中");
+  assert.equal(await page.evaluate(() => window.__fixture.calls.some(c => c.method === "workspace.writeText")), false);
+  await title.press("Enter");
+  await page.waitForFunction(() => window.__fixture.projects.a.files["job-hunt-panel.json"].sourceMaterials?.[0]?.title === "标题中",
+    undefined, { timeout: 2500 });
+});
+
+test("IME cancellation makes no resume revision and the final Chinese text saves exactly once", async t => {
+  const page = await fixture(t, { scoped: true, lifecycle: true });
+  await ready(page);
+  await page.locator('.side-nav [data-view-target="resumes"]').click();
+  await page.locator('[data-resume-mode="edit"]').click();
+  const editor = page.locator("#resume-editor");
+  await editor.press("End");
+  const ime = await inputMethod(page);
+  const writes = () => page.evaluate(() => window.__fixture.calls.filter(c => c.method === "workspace.writeText").length);
+  await ime.compose("zhong");
+  await page.evaluate(() => {
+    window.__fixture.setVisible(false);
+    window.__fixture.setVisible(true);
+  });
+  await page.waitForTimeout(650); // Let both the draft and the 500ms snapshot deadlines pass.
+  assert.equal(await editor.inputValue(), "# Resume azhong");
+  assert.equal(await writes(), 0);
+  assert.equal(await page.evaluate(() => JSON.stringify(localStorage).includes("zhong")), false);
+  await ime.compose("");
+  assert.equal(await editor.inputValue(), "# Resume a");
+  await page.waitForTimeout(650);
+  assert.equal(await writes(), 0);
+  await ime.compose("zhong");
+  await ime.commit("中");
+  await ime.enter229();
+  assert.equal(await editor.inputValue(), "# Resume a中");
+  await page.waitForFunction(() => window.__fixture.projects.a.files["job-hunt-panel.json"].resume.markdown === "# Resume a中",
+    undefined, { timeout: 2500 });
+  assert.equal(await writes(), 1);
+  await editor.press("Enter");
+  assert.equal(await editor.inputValue(), "# Resume a中\n");
+});
+
+test("IME Enter and Escape keep interview and session drafts open without submitting", async t => {
+  const page = await fixture(t, { scoped: true, audioTasks: true });
+  await ready(page);
+  const ime = await inputMethod(page);
+  await page.locator("#open-session-bridge").click();
+  await page.evaluate(() => {
+    window.__fixture.sendClicks = 0;
+    document.querySelector("#send-session-instruction").addEventListener("click", event => {
+      event.stopImmediatePropagation();
+      window.__fixture.sendClicks++;
+    }, { capture: true });
+  });
+  const instruction = page.locator("#session-instruction");
+  await instruction.fill("待核对");
+  await ime.compose("zhong");
+  await page.keyboard.press("Control+Enter");
+  await page.keyboard.press("Escape");
+  assert.equal(await page.evaluate(() => window.__fixture.sendClicks), 0);
+  assert.equal(await instruction.isVisible(), true);
+  await ime.commit("中");
+  await instruction.press("Escape");
+  await page.locator('.side-nav [data-view-target="interviews"]').click();
+  await page.locator("#quick-practice-interview-question").click();
+  const answer = page.locator("#panel-interview-answer");
+  await answer.fill("待补充的回答");
+  await ime.compose("zhong");
+  for (const key of ["Control+Enter", "Enter", "Escape"]) await page.keyboard.press(key);
+  assert.equal(await answer.isVisible(), true);
+  await ime.commit("中");
+  assert.equal(await answer.inputValue(), "待补充的回答中");
+  assert.equal(await page.evaluate(() => window.__fixture.calls.some(c =>
+    ["workspace.writeText", "tasks.start", "agent.submitPrompt"].includes(c.method))), false);
+});
+
 test("Host visibility pauses snapshot and task polling independently from the document", async t => {
   const page = await fixture(t, { lifecycle: true, scoped: true, hostContext: { visible: false },
     audioTasks: true, pdfTasks: true, runningTasks: true });

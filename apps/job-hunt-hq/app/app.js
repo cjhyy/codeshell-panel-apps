@@ -1540,6 +1540,7 @@ let activeSnapshotCheck = null;
 let projectSnapshotWatchTimer = null;
 let projectWatchResumeVersion = 0;
 let pageSuspended = false;
+let textComposition = null;
 let projectReadInterrupted = false;
 let sessionSubmissionPending = false;
 let activeChannelVerificationProviderId = "";
@@ -4222,6 +4223,9 @@ async function syncProjectContext({
 
 function hasUnsavedProjectEditors() {
   const draft = state.careerDraft;
+  const field = textComposition?.target;
+  if (field && (field === elements.resumeEditor || field.matches?.("[data-career-field]")) &&
+      field.value !== textComposition.before) return true;
   return Boolean((draft?.dirty && (!draft.id || !draft.base)) ||
     (resumeMode === "edit" && resumeManualEditRevisionStarted) || candidateProfileHasUnsavedChanges());
 }
@@ -5884,7 +5888,8 @@ function renderResume() {
     ? `PDF · ${formatDate(latestPdfExport.exportedAt)}${currentExportStatus.fresh ? "" : " · 已过期"}`
     : "尚未导出 PDF";
   elements.resumeExportStatus.title = latestPdfExport?.path || "";
-  elements.resumeEditor.value = hasResume ? state.resume.markdown : "";
+  if (textComposition?.target !== elements.resumeEditor)
+    elements.resumeEditor.value = hasResume ? state.resume.markdown : "";
   renderMarkdown(hasResume ? state.resume.markdown : "");
   renderResumeVariantReview();
   renderResumeQa();
@@ -15529,15 +15534,51 @@ function registerAgentTools(ready) {
   });
 }
 
+function composingText(event) {
+  return event.isComposing || event.keyCode === 229 || textComposition?.target === event.target;
+}
+
+function committedInput(handler) {
+  return event => {
+    // Chromium delivers the final text as a composing input before compositionend.
+    if (textComposition?.target === event.target) textComposition.commit ??= handler;
+    else if (!event.isComposing) handler(event);
+  };
+}
+
 function bindPanelKeydown(target, handler) {
   target.addEventListener("keydown", event => {
     // A forwarded shortcut can arrive after focus moved to the host or the page was suspended.
     if (panelHidden() || !document.hasFocus()) return;
+    if (composingText(event)) {
+      // An IME may report 229 after compositionend. Avoid a stray newline, implicit
+      // form submit, or the browser's clear-search and close-dialog actions.
+      if ((event.key === "Enter" && event.keyCode === 229 && event.target.matches?.("input, textarea")) ||
+          (event.key === "Escape" && event.target.closest?.('input[type="search"], dialog[open]')))
+        event.preventDefault();
+      return;
+    }
     handler(event);
   });
 }
 
 function bindEvents() {
+  document.addEventListener("compositionstart", ({ target }) => {
+    textComposition = { target, before: target.value };
+  }, true);
+  document.addEventListener("compositionend", event => {
+    if (textComposition?.target !== event.target) return;
+    const { before, commit } = textComposition;
+    textComposition = null;
+    if (event.target.value !== before) commit?.(event);
+  }, true);
+  document.addEventListener("focusout", event => {
+    if (textComposition?.target === event.target) textComposition = null;
+  }, true);
+  document.addEventListener("beforeinput", event => {
+    // Enter can implicitly submit a form even when its keydown was ignored.
+    if (event.inputType === "insertLineBreak" && composingText(event)) event.preventDefault();
+  }, true);
   document.querySelector("#skip-to-active-view").addEventListener("click", focusActiveViewHeading);
   window.addEventListener("resize", revealActiveNavigation);
   document.querySelector("#open-session-bridge").addEventListener("click", () => {
@@ -15731,7 +15772,7 @@ function bindEvents() {
     elements.jobSearchQuery.focus();
   });
 
-  elements.jobSearchQuery.addEventListener("input", () => {
+  elements.jobSearchQuery.addEventListener("input", committedInput(() => {
     // Keep an ID lookup exact even if a later external edit removes its target.
     const query = elements.jobSearchQuery.value.trim();
     jobSearchId = state.jobs.some(job => job.id === query) || /^job-[\w-]+$/u.test(query)
@@ -15741,10 +15782,10 @@ function bindEvents() {
     renderJobs();
     renderResume();
     renderInsights();
-  });
+  }));
 
   bindPanelKeydown(elements.jobSearchQuery, event => {
-    if (event.key !== "Enter" || event.isComposing || !jobSearchId) return;
+    if (event.key !== "Enter" || !jobSearchId) return;
     const job = state.jobs.find(item => item.id === jobSearchId);
     if (job) openJobInPool(job);
     else elements.jobList.querySelector("[role=status]")?.scrollIntoView({ block: "center" });
@@ -16180,7 +16221,7 @@ function bindEvents() {
   elements.panelInterviewMic.addEventListener("click", () => {
     void togglePanelAudioRecording();
   });
-  elements.panelInterviewAnswer.addEventListener("input", () => {
+  elements.panelInterviewAnswer.addEventListener("input", committedInput(() => {
     if (panelInterviewStage && !panelInterviewStage.saving) {
       panelInterviewStage.inputMode =
         panelInterviewStage.inputMode === "voice" || panelInterviewStage.inputMode === "mixed"
@@ -16189,7 +16230,7 @@ function bindEvents() {
       updatePanelInterviewDraft();
     }
     renderPanelInterviewStage();
-  });
+  }));
   bindPanelKeydown(elements.panelInterviewAnswer, (event) => {
     if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
       event.preventDefault();
@@ -16615,8 +16656,9 @@ function bindEvents() {
     });
   });
 
-  elements.resumeEditor.addEventListener("input", () => {
+  elements.resumeEditor.addEventListener("input", committedInput(() => {
     const markdown = elements.resumeEditor.value;
+    if (markdown === state.resume.markdown) return;
     const now = new Date().toISOString();
     if (
       !resumeManualEditRevisionStarted &&
@@ -16639,7 +16681,7 @@ function bindEvents() {
     refreshResumePublicationControls();
     persist();
     scheduleProjectSnapshotSave();
-  });
+  }));
 
   elements.generateResume.addEventListener("click", () => void generateBaseDraft());
   elements.resumeNextAction.addEventListener("click", runResumePipelineNextAction);
@@ -16850,9 +16892,9 @@ function bindEvents() {
       },
     });
   });
-  elements.resumeVersionSearch.addEventListener("input", renderVersions);
+  elements.resumeVersionSearch.addEventListener("input", committedInput(renderVersions));
   bindPanelKeydown(elements.resumeVersionSearch, event => {
-    if (event.key !== "Enter" || event.isComposing || !elements.resumeVersionSearch.value.trim()) return;
+    if (event.key !== "Enter" || !elements.resumeVersionSearch.value.trim()) return;
     const target = elements.resumeVersionList.querySelector(".resume-version-card, [role=status]");
     if (target?.matches(".resume-version-card")) target.focus({ preventScroll: true });
     target?.scrollIntoView({ block: "center" });
@@ -17066,6 +17108,7 @@ function bindEvents() {
 }
 
 async function activateProject(next, { restoreBrowserDrafts = true, keepSnapshotRecovery = false } = {}) {
+  textComposition = null;
   if (draftStorage && projectReady && lastDraftRecovery !== null) {
     saveCriticalDraftRecovery();
     const { cwd, sessionId } = context;
@@ -17559,6 +17602,7 @@ function requestCareerAgent(action, kind, id) {
   }).then(accepted => { if (!accepted) throw new Error("当前聊天尚未接收，请稍后重试"); });
 }
 careerLibraryUI = mountCareerLibrary({
+  committedInput,
   root: document.querySelector("#career-library-root"), getState: () => state, getScopeKey: () => projectEpoch,
   setDraft: draft => { state.careerDraft = normalizeCareerDraft(draft); persist(); },
   mutate: saveCareerRecord,
