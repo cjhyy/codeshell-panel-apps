@@ -74,6 +74,7 @@ test("CLI lists the shared manifest operations and reading an absent project nev
 });
 
 const countsCommand = ["run", "get_job_search_context", "--counts"];
+const summaryCommand = ["run", "get_job_search_context", "--summary"];
 
 test("CLI help and ops give a file-free, read-only start confined to the selected directory", async t => {
   const project = await tempProject(t);
@@ -88,9 +89,14 @@ test("CLI help and ops give a file-free, read-only start confined to the selecte
   assert.deepEqual(example, countsCommand);
   const { result: tools } = (await cli(["ops"], { cwd: nested })).json;
   assert.ok(tools.find(tool => tool.name === example[1]).description.includes(example.join(" ")));
+  assert.ok(tools.find(tool => tool.name === example[1]).description.includes(summaryCommand.join(" ")));
   const empty = (await cli(example, { cwd: nested })).json.result;
   assert.equal(empty.initialized, false);
   assert.ok(Object.values(empty.counts).every(value => value === 0));
+  const summaryEmpty = (await cli(summaryCommand, { cwd: nested })).json.result;
+  assert.equal(summaryEmpty.initialized, false);
+  assert.deepEqual(summaryEmpty.jobs.items, []);
+  assert.deepEqual(summaryEmpty.resumes.items, []);
   assert.deepEqual(await readdir(nested), []);
 
   const summary = (await run(project, "get_job_search_context", { scope: "summary" })).json.result;
@@ -101,6 +107,65 @@ test("CLI help and ops give a file-free, read-only start confined to the selecte
   assert.doesNotMatch(receipt.stdout, /private-|job-1|job-hunt-headless-test/);
   assert.equal(receipt.stderr, "");
   assert.deepEqual(await fileInventory(project), before);
+});
+
+test("CLI summary searches across sharded job and resume history without exposing private fields", async t => {
+  const project = await tempProject(t);
+  const jobs = Array.from({ length: 126 }, (_, i) => ({
+    id: "job-" + i, company: i === 125 ? "北岸" : "示例", title: "Frontend " + i, status: "saved",
+    salary: "private-salary", source: "private-source", description: "private-jd".repeat(400),
+    application: { note: "private-note" },
+  }));
+  const versions = Array.from({ length: 70 }, (_, i) => ({
+    versionId: "resume-" + i, title: i === 69 ? "北岸 Frontend" : "简历 " + i,
+    kind: "base", category: "private-category", markdown: "# private-markdown", notes: ["private-note"],
+  }));
+  const data = { schemaVersion: 2, careerLibraryMigrationVersion: 1, profile: { name: "private-name" },
+    jobs, selectedJobId: "job-0", resume: versions[0], versions };
+  const prepared = prepareProjectSnapshotDocuments(data);
+  assert.ok(prepared.shards.length > 1);
+  await writeProjectSnapshotDocuments(prepared, { scope: await createNodeWorkspaceScope(project) });
+  const before = await fileInventory(project);
+  const read = async (...args) => {
+    const receipt = await cli([...summaryCommand, ...args], { cwd: project });
+    assert.doesNotMatch(receipt.stdout + receipt.stderr, /private-|job-hunt-headless-test/);
+    return receipt.json.result;
+  };
+  const first = await read();
+  assert.equal(first.initialized, true);
+  for (const field of ["jobs", "resumes"]) {
+    assert.equal(first[field].items.length, 5);
+    assert.equal(first[field].nextCursor, 5);
+  }
+  assert.equal(first.jobs.total, jobs.length);
+  assert.equal(first.resumes.total, versions.length, "the active version is counted once");
+  const second = await read("--cursor", "5");
+  assert.equal(second.jobs.items[0].id, "job-5");
+  assert.equal(second.resumes.items[0].id, "resume-5");
+  const result = await read("--search", " 北岸  FRONTend ");
+  assert.deepEqual(result.jobs.items, [{ id: "job-125", company: "北岸", title: "Frontend 125", status: "saved" }]);
+  assert.deepEqual(result.resumes.items, [{ id: "resume-69", title: "北岸 Frontend", kind: "base", jobId: "" }]);
+  assert.equal(result.jobs.nextCursor, null);
+  assert.equal(result.resumes.nextCursor, null);
+  const hidden = await read("--search", "private-");
+  assert.equal(hidden.jobs.total + hidden.resumes.total, 0, "search cannot infer hidden content");
+  const exact = (await run(project, "get_job_search_context", { scope: "job", job_id: result.jobs.items[0].id })).json;
+  assert.equal(exact.result.job.description, jobs.at(-1).description, "explicit detail reads remain unchanged");
+  assert.deepEqual(await fileInventory(project), before);
+});
+
+test("CLI summary options cannot change a file request, a write command or the counts projection", async t => {
+  const project = await tempProject(t);
+  for (const args of [
+    [...countsCommand, "--summary"], [...countsCommand, "--search", "foo"],
+    [...summaryCommand, "--summary"], [...summaryCommand, "--trace", "fixture"],
+    [...summaryCommand, "--search", " "], [...summaryCommand, "--search", "a".repeat(201)],
+    [...summaryCommand, "--cursor", "-1"], [...summaryCommand, "--cursor", "1.5"],
+    ["init", "--summary"], ["run", "get_job_research_digest", "--summary"],
+  ]) await cli(args, { cwd: project, expectedExit: 2 });
+  await cli(summaryCommand, { cwd: project, input: { scope: "candidate" }, expectedExit: 2 });
+  await cli(["run", "save_candidate_context", "--summary"], { cwd: project, input: candidateInput, expectedExit: 2 });
+  assert.deepEqual(await readdir(project), []);
 });
 
 test("CLI counts cannot combine with input files, write commands or tracking flags", async t => {

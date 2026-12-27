@@ -35,7 +35,7 @@
     },
     "job-hunt": {
       "entry": "app/tools/job-hunt.mjs",
-      "sha256": "15d8b4b8e0ff2f4732f83e7687f6d4ee279f84ddd593ab15fc06aecfc0c69968"
+      "sha256": "8e97224de7bf641817e80965943bfc9d468e5624340d02cda4bff1031194e9c9"
     },
     "resume-pdf": {
       "entry": "app/tools/resume-pdf.mjs",

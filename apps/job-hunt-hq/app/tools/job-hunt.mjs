@@ -5,6 +5,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { jobHuntOperations } from "../ops/index.mjs";
+import { collectResumeRecords, resumeRecordId } from "../resume-model.mjs";
 import {
   applyOp,
   emptyProjectSnapshot,
@@ -21,12 +22,13 @@ const observationSchema = observationInputSchema(observationTaskSchema);
 
 const invalid = (message) => Object.assign(new Error(message), { code: "INVALID_ARGUMENT" });
 const countsCommand = "run get_job_search_context --counts";
-const countsDescription = `${countsCommand} 无需输入文件，只读当前项目的初始化状态和记录数量。改用 --input-file req.json 可按范围读取详情，可能包含私人资料。`;
+const summaryCommand = "run get_job_search_context --summary [--search 关键词] [--cursor N]";
+const contextDescription = `${countsCommand} 只读初始化状态和数量。${summaryCommand} 仅搜索并显示岗位和简历索引，每类最多 5 条，下一页使用 nextCursor。两种方式都无需输入文件。改用 --input-file req.json 读取详情，可能包含私人资料。`;
 const readDescriptions = {
-  get_job_search_context: countsDescription,
+  get_job_search_context: contextDescription,
   get_job_research_digest: "使用 --input-file req.json 读取已保存岗位和调研摘要，结果可能包含私人经历及问答原文。",
 };
-const usage = `job-hunt.mjs ops | ${countsCommand} [--project dir] | run <op> --input-file req.json [--project dir] [--session id] [--trace id] | init [--project dir] | observe --input-file req.json [--project dir]`;
+const usage = `job-hunt.mjs ops | ${countsCommand} [--project dir] | ${summaryCommand} [--project dir] | run <op> --input-file req.json [--project dir] [--session id] [--trace id] | init [--project dir] | observe --input-file req.json [--project dir]`;
 
 // Panel write operations reuse the manifest contract; CLI-only read operations declare their schema in the registry.
 export function validateToolInput(value, schema, path = "arguments") {
@@ -47,13 +49,14 @@ function parse(argv) {
       : command === "init"
         ? ["project"]
         : [];
+  if (operation === "get_job_search_context") allowed.push("search", "cursor");
   while (remaining.length) {
     const flag = remaining.shift();
-    if (flag === "--counts" && operation === "get_job_search_context" && !options.counts) {
-      options.counts = true;
+    const name = flag?.slice(2);
+    if (operation === "get_job_search_context" && ["--counts", "--summary"].includes(flag) && !options[name]) {
+      options[name] = true;
       continue;
     }
-    const name = flag?.slice(2);
     const value = remaining.shift();
     if (
       !flag?.startsWith("--") ||
@@ -65,16 +68,53 @@ function parse(argv) {
       throw invalid(`无效参数：${flag || ""}`);
     options[name] = value;
   }
-  if (options.counts) {
+  if ((options.search || options.cursor) && !options.summary)
+    throw invalid("--search 和 --cursor 仅用于 --summary");
+  if (options.counts || options.summary) {
+    if (options.counts && options.summary) throw invalid("--counts 和 --summary 只能选一种");
     if (options["input-file"] || options.session || options.trace)
-      throw invalid("--counts 不能与 --input-file、--session 或 --trace 混用");
+      throw invalid("只读索引不能与 --input-file、--session 或 --trace 混用");
+    if (options.search && (!options.search.trim() || options.search.length > 200))
+      throw invalid("--search 需要 1 到 200 个字符的关键词");
+    if (options.cursor && (!/^\d+$/u.test(options.cursor) || !Number.isSafeInteger(Number(options.cursor))))
+      throw invalid("--cursor 需要非负整数");
   } else if (["run", "observe"].includes(command) && !options["input-file"]) {
-    if (operation === "get_job_search_context") throw invalid(countsDescription);
+    if (operation === "get_job_search_context") throw invalid(contextDescription);
     throw invalid(`${command} 必须提供 --input-file`);
   }
   for (const key of ["session", "trace"])
     if (options[key]?.length > 100) throw invalid(`--${key} 最多 100 字符`);
   return { command, operation, options };
+}
+
+function catalogSummary(snapshot, { search = "", cursor = "0" }) {
+  const start = Number(cursor);
+  const limit = 5;
+  const terms = search.toLowerCase().split(/\s+/u).filter(Boolean);
+  const label = (value, max) => typeof value === "string" ? value.trim().slice(0, max) : "";
+  // Search only projected fields so hidden notes and document bodies cannot affect matches.
+  function page(records, project) {
+    const items = [];
+    let total = 0;
+    for (const record of records) {
+      const item = project(record);
+      const text = Object.values(item).join(" ").toLowerCase();
+      if (!terms.every(term => text.includes(term))) continue;
+      if (total >= start && items.length < limit) items.push(item);
+      total++;
+    }
+    const next = start + items.length;
+    return { items, total, cursor: Math.min(start, total), limit, nextCursor: next < total ? next : null };
+  }
+  return {
+    jobs: page(snapshot.jobs, job => ({
+      id: label(job.id, 100), company: label(job.company, 80),
+      title: label(job.title, 120), status: label(job.status, 40),
+    })),
+    resumes: page(collectResumeRecords(snapshot.resume, snapshot.versions), resume => ({
+      id: resumeRecordId(resume), title: resume.title, kind: resume.kind, jobId: resume.jobId,
+    })),
+  };
 }
 
 async function initialize(scope, now) {
@@ -120,7 +160,7 @@ async function initialize(scope, now) {
 
 export async function main(argv, { cwd = process.cwd() } = {}) {
   if (argv.length === 1 && ["--help", "-h", "help"].includes(argv[0]))
-    return { ok: true, result: { usage, example: countsCommand.split(" "), description: countsDescription } };
+    return { ok: true, result: { usage, example: countsCommand.split(" "), description: contextDescription } };
   const { command, operation, options } = parse(argv);
   const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
   const manifest = JSON.parse(
@@ -166,10 +206,11 @@ export async function main(argv, { cwd = process.cwd() } = {}) {
     tool = tools.find((item) => item.name === operation);
     if (!tool) throw invalid(`此版本不支持操作：${operation}`);
     op = jobHuntOperations[operation];
-    if (options.counts) {
+    if (options.counts || options.summary) {
       // Never discover an ancestor's project or pass CLI flags to the operation.
       const scope = await createNodeWorkspaceScope(resolve(cwd, options.project || "."));
       const { snapshot, previousSnapshot } = await readProjectSnapshot(scope, { allowMissingRoot: true });
+      if (options.summary) return { ok: true, result: { initialized: Boolean(previousSnapshot), ...catalogSummary(snapshot, options) } };
       const { result } = await op.run(snapshot, { scope: "summary" });
       return { ok: true, result: { initialized: Boolean(previousSnapshot), counts: result.counts } };
     }

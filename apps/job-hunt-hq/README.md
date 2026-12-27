@@ -23,11 +23,22 @@
 有多少条岗位、简历和经历记录。这个命令不需要请求文件或模型，不显示记录正文，也不写入文件。
 初次打开空目录会返回 `initialized: false` 和零计数。每次执行都会重新读取已保存的数据。
 
-在独立终端可以用同一命令。省略 `--project` 时，`--counts` 只检查当前目录，不向上查找。
+想找具体岗位或简历，在常驻控制台里运行以下命令。第二条示例筛选同时含有“北岸”和“前端”的记录。
+
+```text
+run get_job_search_context --summary
+run get_job_search_context --summary --search "北岸 前端"
+```
+
+`--summary` 每次各显示最多 5 个岗位和 5 份简历。要继续翻页，把任一非空的 `nextCursor`
+作为 `--cursor` 加在原命令末尾，例如 `--cursor 5`。搜索只匹配显示的字段，包括编号、
+公司、职位、阶段、简历标题、类型及关联岗位编号，忽略英文大小写。标题可能含姓名，共享屏幕时
+可只用 `--counts`。两种方式都不需要请求文件，独立终端省略 `--project` 时只读当前目录。
 
 ```sh
 node "<selected-package>/app/tools/job-hunt.mjs" --help
 node "<selected-package>/app/tools/job-hunt.mjs" run get_job_search_context --counts --project "<current-project>"
+node "<selected-package>/app/tools/job-hunt.mjs" run get_job_search_context --summary --search "北岸 前端" --project "<current-project>"
 ```
 
 内置 Skill 也可通过本地 Node CLI 读写当前项目。当前支持七个操作。
@@ -47,7 +58,9 @@ node "<selected-package>/app/tools/job-hunt.mjs" run get_job_search_context --co
 直接 Chat / TUI 通过 `project-runtime` Skill 使用项目当前选中的包：确认 `${CODESHELL_SKILL_DIR}/../../..` 下 manifest 与 CLI，再读取 `ops` 中的实际参数。需要 PATH 中的 Node.js ≥20.10；写入前必须在实际 CodeShell Bash 中确认 Host 注入的 `CODESHELL_WORKSPACE_WRITE_PROTOCOL=1`，不得自行设置。该能力由 CodeShell 0.9.36+ 提供，版本号不能代替探针。
 
 用 `ops` 查看输入规则。需要保存资料时才运行 `init`，它会创建缺失的项目文件和模板。
-读取详情时改用 `--input-file`，例如请求文件写入 `{"scope":"summary"}`。摘要可能含选中岗位和简历信息。
+读取详情时改用 `--input-file`，把查到的编号填入 `{"scope":"job","job_id":"岗位编号"}`
+或 `{"scope":"resume","resume_id":"简历编号"}`。原有 `{"scope":"summary"}` 是项目上下文，
+可能包含选中岗位、薪资和简历信息。
 
 ```sh
 node "<selected-package>/app/tools/job-hunt.mjs" ops
