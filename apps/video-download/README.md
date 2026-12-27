@@ -311,6 +311,18 @@ unsaved links for copying and discarding late results. Reopen to load the curren
 project. Accepted workers keep their original project. No background operation
 is restarted by opening, closing or migrating a panel.
 
+Host storage takes precedence, including when a project is empty. When the Host
+offers only browser storage, the panel separates queues, download history and
+saved searches by environment, project, execution root and directory. Older
+Hosts that omit project identity entirely retain their directory-only storage.
+An incomplete identity cannot open those records.
+
+Old global history and directory-only records stay in the original browser
+profile. A project with a verified identity never imports them automatically.
+To move items, verify the original environment and project in the previous
+installation, then copy only the links or search terms you want. Review any
+private URL parameters before pasting.
+
 ## Package architecture and validation
 
 - `app/tools/download-runtime.mjs`: shared media operations, worker lifecycle and service dispatch.

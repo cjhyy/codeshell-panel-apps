@@ -14,7 +14,7 @@ import {
   MAX_HISTORY,
   configurationKey,
 } from "./download-library.js";
-import { createProjectStorage } from "./project-storage.js";
+import { createProjectStorage, projectStorageMode } from "./project-storage.js";
 import { createProjectBinding, projectIdentity } from "./project-binding.js";
 import { createLibraryProcess, ENVIRONMENT_NOT_CONFIRMED_MESSAGE } from "./library-process.js";
 import { createDownloadService } from "./download-service.js";
@@ -272,19 +272,25 @@ const directoryGrants = new Map();
 const historyActionsPending = new Set();
 let openingDirectory = false;
 const libraryKey = "video-download.library.v2";
+const searchArchiveKey = "video-download.search-archive.v1";
+const searchPendingKey = "video-download.search-pending.v2";
+function storageContext() {
+  projectBinding?.assertCurrent();
+  return context;
+}
 const libraryStorage = createProjectStorage({
   panel,
   key: libraryKey,
   envelope: false,
-  getContext: () => context,
+  getContext: storageContext,
   getScope: () => libraryScope,
 });
 const searchArchiveStorage = createProjectStorage({
   panel,
-  key: "video-download.search-archive.v1",
+  key: searchArchiveKey,
   envelope: false,
   ready: searchScopeReady,
-  getContext: () => context,
+  getContext: storageContext,
   getScope: () => libraryScope,
 });
 const libraryStatus = document.querySelector("#library-status");
@@ -1025,23 +1031,20 @@ function renderVersionInfo() {
   }
 }
 
-function loadHistory() {
+function hasUnattributedRecords() {
+  // Inspect key names only. An unscoped record cannot prove which project owns it.
   try {
-    const saved = JSON.parse(localStorage.getItem("video-download.history.v1") || "[]");
-    return Array.isArray(saved)
-      ? saved
-          .filter(
-            (item) =>
-              item &&
-              typeof item === "object" &&
-              typeof item.url === "string" &&
-              Number.isFinite(item.finishedAt),
-          )
-          .slice(0, 8)
-      : [];
+    const keys = new Set(["video-download.history.v1", "video-download.search-pending.v1"]);
+    if (context.projectScope !== undefined || projectStorageMode(context, Boolean(panel)) !== "browser") {
+      for (const key of [libraryKey, searchArchiveKey, searchPendingKey]) keys.add(`${key}:${libraryScope}`);
+    }
+    for (let i = 0; i < localStorage.length; i++) {
+      if (keys.has(localStorage.key(i))) return true;
+    }
   } catch {
-    return [];
+    // A Host-backed project can load without access to browser storage.
   }
+  return false;
 }
 
 function saveHistory() {
@@ -1089,6 +1092,7 @@ async function saveLibrary() {
 
 async function loadLibrary() {
   libraryScope = context.cwd || runtime.directory?.path || "preview";
+  document.querySelector("#legacy-storage-notice").hidden = !hasUnattributedRecords();
   try {
     const raw = await libraryStorage.load();
     projectBinding?.assertCurrent();
@@ -1099,7 +1103,7 @@ async function loadLibrary() {
       queuePaused = saved.queuePaused;
       directoryPreference = saved.directoryPreference;
       maxConcurrent = saved.maxConcurrent;
-    } else history = loadHistory().map(storedRecord).filter(Boolean);
+    }
     if (
       directoryPreference?.path &&
       directoryIdentity(directoryPreference) !== directoryIdentity(runtime.directory)
@@ -7793,9 +7797,9 @@ const videoSearch = mountVideoSearch({
   },
   pendingStorage: createProjectStorage({
     panel,
-    key: "video-download.search-pending.v2",
+    key: searchPendingKey,
     ready: searchScopeReady,
-    getContext: () => context,
+    getContext: storageContext,
     getScope: () => libraryScope,
   }),
   archiveStorage: {

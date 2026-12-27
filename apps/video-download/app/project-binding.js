@@ -1,4 +1,5 @@
-import { projectStorageMode } from "./project-storage.js";
+import { projectIdentity, projectStorageMode } from "./project-storage.js";
+export { projectIdentity };
 
 // A reviewed Host projectScope identifies project data independently of the
 // selected chat. Older Hosts keep their conservative session binding.
@@ -29,23 +30,6 @@ async function callProcess(host, method, params) {
     code: error.code,
     ...(Number.isFinite(error.retryAfterMs) ? { retryAfterMs: error.retryAfterMs } : {}),
   });
-}
-
-export function projectIdentity(scope) {
-  if (!scope || typeof scope !== "object" || Array.isArray(scope) || scope.version !== 1)
-    return undefined;
-  const fields = [scope.environmentId, scope.projectId, scope.rootId];
-  if (
-    fields.some(
-      (value) =>
-        typeof value !== "string" ||
-        !value.trim() ||
-        value.length > 256 ||
-        /[\u0000-\u001f\u007f]/u.test(value),
-    )
-  )
-    return undefined;
-  return JSON.stringify([1, ...fields]);
 }
 
 export function createProjectBinding(host, { onInvalidated = () => {} } = {}) {

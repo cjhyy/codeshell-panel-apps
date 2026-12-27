@@ -62,6 +62,7 @@ async function openPanel(
     startupFault = null,
     waitForReady = true,
     initiallyHidden = false,
+    projectCases = {},
   } = {},
 ) {
   const context = await browser.newContext({ viewport: { width, height } });
@@ -85,7 +86,7 @@ async function openPanel(
     assert.deepEqual(errors, [], "The real panel must not throw or contact external services");
   });
   await page.addInitScript(
-    ({ chatId, hostId, videoUrl, denyNode, startupFault, initiallyHidden }) => {
+    ({ chatId, hostId, videoUrl, denyNode, startupFault, initiallyHidden, projectCases }) => {
       const handlers = {},
         processes = new Map();
       let nextProcess = 0,
@@ -274,11 +275,11 @@ async function openPanel(
         persist();
         return envelope(record);
       };
+      const projectCase = projectCases[location.search];
       const methods = [
         "process.resolveEntry",
         "process.find",
-        "storage.get",
-        "storage.set",
+        ...(projectCase?.browser ? [] : ["storage.get", "storage.set"]),
         "tasks.find",
         "credentials.cookies.listForTask",
         "credentials.cookies.list",
@@ -297,11 +298,12 @@ async function openPanel(
             sessionId: "fixture-session",
             theme: "light",
             availableMethods: methods,
-            projectScope: {
+            projectScope: projectCase?.legacy ? undefined : {
               version: 1,
               environmentId: "fixture-host",
               projectId: "fixture-project",
               rootId: "fixture-root",
+              ...projectCase?.scope,
             },
             capabilities: {
               tasks: {
@@ -506,7 +508,7 @@ async function openPanel(
         },
       };
     },
-    { chatId, hostId, videoUrl, denyNode, startupFault, initiallyHidden },
+    { chatId, hostId, videoUrl, denyNode, startupFault, initiallyHidden, projectCases },
   );
   await page.goto(baseUrl);
   if (!waitForReady) return page;
@@ -1595,6 +1597,101 @@ test("closing the view leaves an observed shared worker running without cancella
   assert.equal((await hostCalls(page, "tasks.cancel")).length, 0);
   assert.equal((await hostCalls(page, "process.cancel")).length, 0);
   assert.equal(await page.evaluate(() => window.__serviceCalls.length), before);
+});
+
+test("same-path browser recovery keeps queue, history and AI queries within one project identity", async (t) => {
+  const page = await openPanel(t, {
+    width: 390,
+    projectCases: {
+      "?A": { browser: true },
+      "?host": { browser: true, scope: { environmentId: "other-host" } },
+      "?project": { browser: true, scope: { projectId: "other-project" } },
+      "?root": { browser: true, scope: { rootId: "other-root" } },
+    },
+  });
+  const open = async (query) => {
+    await page.goto(baseUrl + query);
+    await ready(page);
+    await page.locator("[data-search-query]:enabled").waitFor({ state: "attached" });
+  };
+  await open("?A");
+  await page.evaluate(async () => {
+    const { createProjectStorage } = await import("/project-storage.js");
+    const panel = window.codeshellPanel;
+    const context = await panel.getContext();
+    const scope = context.cwd;
+    const storage = (key, envelope = false) => createProjectStorage({
+      panel, key, envelope, getContext: () => context, getScope: () => scope,
+    });
+    const pending = {
+      queueId: "same-id", url: "https://example.invalid/fixture", status: "pending", title: "Private A task",
+    };
+    await storage("video-download.library.v2").save({
+      version: 2, scope, queue: [pending],
+      history: [{ ...pending, status: "completed", title: "Private A history", finishedAt: 500 }],
+    });
+    const query = { query: "Private A search", platforms: ["youtube"], candidates: [] };
+    await storage("video-download.search-archive.v1").save({ scope, version: 1, records: [query] });
+    await storage("video-download.search-pending.v2", true).save(query);
+  });
+  for (const query of ["?A", "?host", "?project", "?root", "?native", "?A"]) {
+    await open(query);
+    const same = query === "?A";
+    assert.equal((await page.locator("#task-overview-list").textContent()).includes("Private A task"), same, query);
+    assert.equal((await page.locator("#history-list").textContent()).includes("Private A history"), same, query);
+    assert.equal((await page.locator("[data-search-library-list]").textContent()).includes("Private A search"), same, query);
+    assert.equal(await page.locator("[data-search-query]").inputValue(), same ? "Private A search" : "", query);
+    assert.deepEqual(await hostCalls(page, "agent.task.start"), []);
+    assert.deepEqual(await hostCalls(page, "tasks.start"), []);
+    assert.deepEqual(await page.evaluate(() => window.__serviceCalls.filter((item) => item.action !== "list")), []);
+  }
+});
+
+test("unattributed browser history stays untouched and Host snapshots take precedence", async (t) => {
+  const page = await openPanel(t, {
+    width: 320,
+    projectCases: {
+      "?browser": { browser: true },
+      "?legacy": { browser: true, legacy: true },
+    },
+  });
+  const old = await page.evaluate(() => {
+    const scope = "/fixture/project";
+    const row = { title: "Private directory history", url: "https://example.invalid/old", finishedAt: 100 };
+    const data = {
+      "video-download.history.v1": JSON.stringify([{ ...row, title: "Unscoped global" }]),
+      "video-download.search-pending.v1": JSON.stringify({ query: "Unscoped query", platforms: ["youtube"] }),
+      ["video-download.library.v2:" + scope]: JSON.stringify({ version: 2, scope, history: [row] }),
+      ["video-download.search-pending.v2:" + scope]: JSON.stringify({
+        scope, value: { query: "Private query", platforms: ["youtube"] },
+      }),
+    };
+    for (const [key, value] of Object.entries(data)) localStorage.setItem(key, value);
+    return data;
+  });
+  for (const query of ["", "?browser", "?legacy", "?host"]) {
+    if (query === "?host") await page.evaluate(() => {
+      localStorage.setItem("fixture.host.storage", JSON.stringify({
+        "video-download.library.v2": { version: 2, scope: "/fixture/project", history: [
+          { queueId: "host-id", title: "Current Host history", url: "https://example.invalid/current", finishedAt: 300 },
+        ] },
+      }));
+    });
+    await page.goto(baseUrl + query);
+    await ready(page);
+    await page.locator("[data-search-query]:enabled").waitFor({ state: "attached" });
+    const history = await page.locator("#history-list").textContent();
+    assert.doesNotMatch(history, /Unscoped global/);
+    assert.equal(history.includes("Private directory history"), query === "?legacy");
+    assert.equal(history.includes("Current Host history"), query === "?host");
+    assert.equal(await page.locator("[data-search-query]").inputValue(), query === "?legacy" ? "Private query" : "");
+    assert.equal(await page.locator("#legacy-storage-notice").isVisible(), true);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    assert.deepEqual(await page.evaluate((old) => Object.fromEntries(
+      Object.keys(old).map((key) => [key, localStorage.getItem(key)]),
+    ), old), old);
+    assert.deepEqual(await hostCalls(page, "storage.set"), []);
+  }
 });
 
 test("a late service read after project invalidation never publishes another project's tasks", async (t) => {

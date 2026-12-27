@@ -132,6 +132,41 @@ function versionedFixture() {
   };
 }
 
+test("incomplete project identity cannot fall back to path-only browser records", async () => {
+  const storage = createProjectStorage({
+    panel: {},
+    key: "pending",
+    getScope: () => "/one",
+    getContext: () => ({
+      cwd: "/one",
+      availableMethods: [],
+      projectScope: { version: 1, environmentId: "env", projectId: "project" },
+    }),
+  });
+  await assert.rejects(storage.load(), { code: "STORAGE_SCOPE_INVALID" });
+  await assert.rejects(storage.save({ query: "draft" }), { code: "STORAGE_SCOPE_INVALID" });
+});
+
+test("a late same-path snapshot cannot authorize a save for another execution root", async () => {
+  const f = versionedFixture();
+  let rootId = "one";
+  const storage = f.create({
+    getContext: () => ({
+      ...f.options.getContext(),
+      projectScope: { version: 1, environmentId: "env", projectId: "project", rootId },
+    }),
+  });
+  const original = f.panel.call;
+  f.panel.call = async (...args) => {
+    const result = await original(...args);
+    rootId = "two";
+    return result;
+  };
+  await assert.rejects(storage.load(), /项目已变化/);
+  await assert.rejects(storage.save({ query: "draft" }), /项目已变化/);
+  assert.deepEqual(f.calls.map((call) => call.method), ["storage.getSnapshot"]);
+});
+
 test("two devices reject stale saves until the losing device reloads", async () => {
   const f = versionedFixture();
   const desktop = f.create(),
