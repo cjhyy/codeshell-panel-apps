@@ -268,7 +268,7 @@ async function openPage(t, options = {}) {
             cwd: "/isolated/editor-main",
             ...structuredClone(window.__projectContext),
             theme: "dark",
-            visible: true,
+            visible: window.__projectContext.visible ?? true,
             capabilities: {
               tasks: { executionRevision: nativeScope().revision },
               bridge: {
@@ -345,8 +345,11 @@ async function openPage(t, options = {}) {
             return findNativeTask(args.requestKey);
           if (options.hostRecording) {
             const asset = options.hostRecording.asset;
-            if (method === "resources.recordVideo.capabilities")
+            if (method === "resources.recordVideo.capabilities") {
+              if (options.holdVideoCapabilities)
+                await new Promise((resolve) => { window.__releaseVideoCapabilities = resolve; });
               return options.hostRecording.videoCapabilities;
+            }
             if (method === "resources.recordVideo") {
               localStorage.setItem("editor-main-recording", JSON.stringify(asset));
               return {
@@ -610,10 +613,11 @@ async function openPage(t, options = {}) {
     },
   );
   await page.goto(url);
+  if (options.holdVideoCapabilities) return page;
   if (!options.failRead) {
     await page
       .locator("#editor-workspace")
-      .waitFor({ state: "visible" })
+      .waitFor({ state: options.projectContext?.visible === false ? "attached" : "visible" })
       .catch(async (error) => {
         throw new Error(
           `${error.message}\n${(await page.locator("body").innerText()).slice(0, 8000)}`,
@@ -3928,6 +3932,62 @@ async function cyclePanelVisibility(page, count = 1) {
   }, count);
   await settle(page);
 }
+
+async function showResidentStudio(page) {
+  await page.evaluate(() => {
+    window.__projectContext.visible = true;
+    for (const listener of window.__mainHost.events["context.changed"] ?? [])
+      listener({ visible: true });
+  });
+}
+
+async function verifyFirstSpace(page) {
+  assert.equal(await page.locator("#editor-workspace").isVisible(), true);
+  await page.keyboard.press("Space");
+  await page.waitForFunction(() =>
+    document.querySelector('[data-ew-action="play"]')?.getAttribute("aria-label") === "暂停");
+  await page.keyboard.press("Space");
+  await page.waitForFunction(() =>
+    document.querySelector('[data-ew-action="play"]')?.getAttribute("aria-label") === "播放");
+}
+
+test("hidden resident studio honors a show event while video capabilities are pending", async (t) => {
+  const page = await openPage(t, {
+    projectContext: { visible: false },
+    holdVideoCapabilities: true,
+    hostRecording: {
+      asset: { id: "unused" },
+      videoCapabilities: {
+        camera: true, screen: false, microphone: true, systemAudio: false,
+        maxDurationSeconds: 1200, maxBytes: 200 * 1024 * 1024,
+      },
+    },
+  });
+  await page.waitForFunction(() => !!window.__releaseVideoCapabilities);
+  await showResidentStudio(page);
+  await page.evaluate(() => window.__releaseVideoCapabilities());
+  await waitSaved(page);
+  await page.waitForFunction(() => window.__mainHost.calls.some(({ method, args }) =>
+    method === "media.document.get" && args.key === "video-studio-production"));
+  await verifyFirstSpace(page);
+  assert.equal((await saved(page)).revision, seed.revision);
+});
+
+test("hidden resident studio accepts the first Space while production tasks are restoring", async (t) => {
+  const page = await openPage(t, {
+    projectContext: { visible: false }, fullNativeAccess: true, holdProductionInitialize: true,
+  });
+  await page.waitForFunction(() => !!window.__releaseProductionInitialize);
+  const before = await saved(page);
+  assert.equal(await page.locator("#editor-workspace").isVisible(), false);
+  assert.deepEqual(await page.evaluate(() => window.__mainHost.calls.filter(({ method }) =>
+    ["tasks.start", "process.spawn", "resources.recordVideo", "resources.recordAudio"].includes(method))), []);
+  await showResidentStudio(page);
+  await verifyFirstSpace(page);
+  await page.evaluate(() => window.__releaseProductionInitialize());
+  await page.waitForFunction(() => window.__productionTaskLists >= 1);
+  assert.deepEqual(await saved(page), before);
+});
 
 test("resident studio preserves an unfinished rename and commits it once after repeated visibility changes", async (t) => {
   const page = await openPage(t);

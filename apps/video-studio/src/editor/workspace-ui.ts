@@ -57,6 +57,7 @@ import { editorAudioContentKey, editorVisualSourceKey } from "./playback-cache";
 
 export interface EditorWorkspaceOptions {
   layout?: "standalone" | "embedded";
+  initiallyVisible?: boolean;
   /** View-only preference; the provider serializes saves across mounted workspaces. */
   previewQuality?: {
     load(): unknown | Promise<unknown>;
@@ -216,6 +217,11 @@ export class EditorWorkspace {
     private readonly container: HTMLElement,
     private readonly options: EditorWorkspaceOptions,
   ) {
+    // The session publishes synchronously on subscribe. Skip its first seek when preloaded hidden.
+    if (options.initiallyVisible === false) {
+      this.visible = false;
+      container.hidden = true;
+    }
     this.sequenceId = options.session.read().activeSequenceId;
     container.classList.add("editor-workspace");
     container.classList.toggle("editor-workspace-embedded", options.layout === "embedded");

@@ -325,6 +325,7 @@ const previewQualityPreference = {
 };
 const library = new MediaLibrary({ resolveManagedUrl: (id) => resourcePreviewUrl(panel, id) });
 let panelVisible = true;
+let hostVisibilityReceived = false;
 let thumbnailObserver: IntersectionObserver | undefined;
 const visibleThumbnailCards = new Set<HTMLElement>();
 let sharedVoiceLibraryAvailable = false;
@@ -1705,23 +1706,25 @@ function suspendPreview(): void {
   library.suspend();
 }
 
+function resumePreview(): void {
+  // The editor can already accept shortcuts while background jobs are restoring.
+  if (!panelVisible || document.hidden || (!editorWorkspace && !productionBooted)) return;
+  editorWorkspace?.setVisible(editorVisible);
+  render();
+}
 window.addEventListener("pagehide", () => library.clear(), { once: true });
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) suspendPreview();
-  else if (panelVisible && productionBooted) {
-    editorWorkspace?.setVisible(editorVisible);
-    render();
-  }
+  else resumePreview();
 });
 panel?.on("context.changed", (payload) => {
   const visible = (payload as { visible?: boolean } | undefined)?.visible;
-  if (typeof visible !== "boolean" || visible === panelVisible) return;
+  if (typeof visible !== "boolean") return;
+  hostVisibilityReceived = true;
+  if (visible === panelVisible) return;
   panelVisible = visible;
   if (!visible) suspendPreview();
-  else if (!document.hidden && productionBooted) {
-    editorWorkspace?.setVisible(editorVisible);
-    render();
-  }
+  else resumePreview();
 });
 function assertEditable(): void {
   if (storageDiscoveryError) throw new Error("工程存储尚未连接，请重新打开面板后再编辑");
@@ -6339,6 +6342,7 @@ function mountEditorWorkspace(): void {
   editorRoot = root;
   studio.querySelector(".workspace")!.append(root);
   editorWorkspace = new EditorWorkspace(root, {
+    initiallyVisible: panelVisible && !document.hidden,
     previewQuality: previewQualityPreference,
     showInspector: () => showNarrowPanel("inspector"),
     showShortcuts: () => action("timeline-shortcuts"),
@@ -6697,6 +6701,8 @@ async function boot(): Promise<void> {
   let storageDiscovered = !panel;
   try {
     const initialContext = await panel?.getContext();
+    // A show/hide event may have arrived while the initial Host snapshot was in flight.
+    if (!hostVisibilityReceived) panelVisible = initialContext?.visible !== false;
     hostAudioRecordingAvailable = [
       "resources.recordAudio",
       "resources.list",
@@ -6725,7 +6731,6 @@ async function boot(): Promise<void> {
         hostVideoRecordingCapabilities = undefined;
       }
     }
-    panelVisible = initialContext?.visible !== false;
     sharedVoiceLibraryAvailable =
       Boolean(sharedVoiceLibrary) &&
       [
