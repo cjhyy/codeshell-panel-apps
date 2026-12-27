@@ -146,6 +146,10 @@ async function fixture(t, options = {}) {
           if (params.expectedRevision && params.expectedRevision !== previous.revision) throw new Error('revision conflict');
           project.files[params.path] = params.path.endsWith('.txt') ? params.content : JSON.parse(params.content);
           project.writtenText[params.path] = { content: params.content, value: JSON.stringify(project.files[params.path]) };
+          if (params.path === 'job-hunt-panel.json' && window.__fixture.holdRootAck) {
+            window.__fixture.holdRootAck = false;
+            await new Promise(resolve => { window.__fixture.releaseRootAck = resolve; });
+          }
           if (params.path === 'job-hunt-panel.json' && window.__fixture.loseRootAck) {
             window.__fixture.loseRootAck = false;
             throw new Error('lost root acknowledgement');
@@ -1796,3 +1800,116 @@ test("narrow job pool opens details and returns focus to the selected card witho
   assert.equal(await page.locator(".job-detail-secondary-actions").evaluate(actions =>
     actions.scrollWidth <= actions.clientWidth), true);
 });
+
+async function applicationFixture(t, status = "saved") {
+  const project = (company) => ({
+    schemaVersion: 2, updatedAt: "2026-01-01T00:00:00Z", careerLibraryMigrationVersion: 1,
+    jobs: ["first", "second"].map(id => ({
+      id, company, status, title: "岗位 " + id, location: "杭州",
+      description: "岗位职责：负责示例功能，改善日常使用体验。任职要求：熟悉协作与测试。".repeat(8),
+    })),
+    jobLeads: [{ id: "lead", company, title: "线索" }],
+    versions: [], profile: { name: "Example" },
+  });
+  const page = await fixture(t, { scoped: true, strictTools: true, projectSnapshots: { a: project("Alpha"), b: project("Beta") } });
+  await ready(page);
+  await page.locator('.side-nav [data-view-target="dashboard"]').click();
+  return page;
+}
+
+for (const action of ["triage", "progress", "delete", "lead", "reset"]) {
+  test("late job " + action + " failure cannot replace a second project's jobs or disable its controls", async t => {
+    const page = await applicationFixture(t, action === "triage" ? "inbox" : "saved");
+    if (action === "progress") {
+      await page.locator(".application-disclosure summary").click();
+      await page.locator("#application-note").fill("Alpha 待保存备注");
+    }
+    if (action === "delete") await page.locator("#delete-job").click();
+    if (action === "lead") {
+      await page.locator("#job-leads-panel summary").click();
+      page.once("dialog", dialog => dialog.accept());
+    }
+    if (action === "reset") {
+      await page.locator('.side-nav [data-view-target="materials"]').click();
+      await page.locator('[data-data-workspace="sync"]').click();
+      await page.locator("#reset-job-hunt-project").click();
+    }
+    const selectors = {
+      triage: "#job-detail-interest", progress: "#update-application", delete: "#confirm-delete-job",
+      lead: "[data-remove-job-lead-id]", reset: "#confirm-reset-job-hunt",
+    };
+    await page.evaluate(() => { window.__fixture.hold = "workspace.writeText"; });
+    await page.locator(selectors[action]).click({ timeout: 2500 });
+    await page.waitForFunction(() => Boolean(window.__fixture.release), undefined, { timeout: 3000 });
+    await page.evaluate(() => {
+      window.__fixture.hold = null;
+      window.__fixture.switch("b");
+    });
+    await ready(page);
+    await page.locator('.side-nav [data-view-target="dashboard"]').click();
+    assert.equal(await page.locator("#job-detail-company").textContent(), "Beta");
+    const enabled = await page.locator("#update-application").isEnabled();
+    await page.evaluate(async () => {
+      window.__fixture.failWrites = true;
+      window.__fixture.release();
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+    assert.equal(await page.locator("#job-detail-company").textContent(), "Beta");
+    assert.equal(enabled, true);
+    assert.match(await page.locator("#job-lead-list").textContent(), /Beta/u);
+    assert.equal(await page.locator("#application-note").inputValue(), "");
+    assert.equal(await page.evaluate(() =>
+      window.__fixture.calls.filter(c => c.id === "b" && c.method === "workspace.writeText").length), 0);
+  });
+}
+
+test("switching projects closes the pending job deletion even if both projects use the same job ID", async t => {
+  const page = await applicationFixture(t);
+  await page.locator("#delete-job").click();
+  assert.equal(await page.locator("#delete-job-dialog").isVisible(), true);
+  await page.evaluate(() => window.__fixture.switch("b"));
+  await ready(page);
+  assert.equal(await page.locator("#delete-job-dialog").isVisible(), false);
+});
+
+for (const committed of [false, true]) {
+  test("late application tool " + (committed ? "success" : "failure") + " cannot roll back a re-opened project", async t => {
+    const page = await applicationFixture(t);
+    await page.evaluate(committed => {
+      if (committed) window.__fixture.holdRootAck = true;
+      else window.__fixture.hold = "workspace.writeText";
+      window.__jobSave = window.__fixture.tools.update_application_progress({
+        job_id: "first", status: "applied", note: "Alpha 已投递",
+      }).then(() => "unexpected success", error => error.code || error.message);
+    }, committed);
+    await page.waitForFunction(committed => Boolean(committed ? window.__fixture.releaseRootAck : window.__fixture.release),
+      committed, { timeout: 3000 });
+    await page.evaluate(() => {
+      window.__fixture.hold = null;
+      window.__fixture.switch("b");
+    });
+    await ready(page);
+    await page.evaluate(committed => {
+      if (!committed) window.__fixture.projects.a.files["job-hunt-panel.json"].jobs[0].status = "interviewing";
+      window.__fixture.switch("a");
+    }, committed);
+    await ready(page);
+    await page.locator('.side-nav [data-view-target="dashboard"]').click();
+    const status = page.locator("#job-detail-status");
+    const expected = committed ? "已投递" : "面试中";
+    assert.equal(await status.textContent(), expected);
+    assert.equal(await page.evaluate(committed => {
+      if (committed) window.__fixture.releaseRootAck();
+      else {
+        window.__fixture.failWrites = true;
+        window.__fixture.release();
+      }
+      return window.__jobSave;
+    }, committed), "PROJECT_CHANGED");
+    assert.equal(await status.textContent(), expected);
+    assert.equal(await page.evaluate(() => window.__fixture.projects.a.files["job-hunt-panel.json"].jobs[0].status),
+      committed ? "applied" : "interviewing");
+    assert.equal(await page.evaluate(() =>
+      window.__fixture.calls.filter(c => c.id === "b" && c.method === "workspace.writeText").length), 0);
+  });
+}

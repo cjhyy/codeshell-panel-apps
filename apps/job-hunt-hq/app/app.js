@@ -2578,6 +2578,7 @@ function dashboardActionUsesAgent(action) {
 }
 
 async function triageJob(jobId, status) {
+  const scope = currentProject();
   const job = state.jobs.find((item) => item.id === jobId);
   if (!job || job.status !== "inbox" || !["saved", "archived"].includes(status)) return;
   const previousTriageState = {
@@ -2611,6 +2612,7 @@ async function triageJob(jobId, status) {
   persist();
   renderAll();
   const projectSaved = await writeProjectSnapshot();
+  if (!scope.active()) return;
   if (!projectSaved) {
     state.jobs = previousTriageState.jobs;
     state.workflowJobIds = previousTriageState.workflowJobIds;
@@ -12416,6 +12418,7 @@ function openDeleteJobDialog(job) {
 }
 
 async function confirmDeleteJob() {
+  const scope = currentProject();
   if (context.busy) return notify("当前 Session 正在执行，请稍后再删除", "error");
   if (projectContext.snapshotUnreadable) {
     return notify("项目快照当前无法读取，请先修复或备份后再删除", "error");
@@ -12456,6 +12459,7 @@ async function confirmDeleteJob() {
   persist();
   renderAll();
   const projectSaved = await writeProjectSnapshot();
+  if (!scope.active()) return;
   const label = `${result.removed.job.company || "公司待核验"} · ${result.removed.job.title || "职位待核验"}`;
   if (!projectSaved) {
     state = previousDeleteState.state;
@@ -12479,6 +12483,7 @@ async function confirmDeleteJob() {
 }
 
 async function removeJobLead(leadId) {
+  const scope = currentProject();
   if (context.busy) return notify("当前 Session 正在执行，请稍后再删除", "error");
   const lead = state.jobLeads.find((item) => item.id === leadId);
   if (!lead) return notify("这条线索已经不存在");
@@ -12488,7 +12493,9 @@ async function removeJobLead(leadId) {
   state.jobLeads = state.jobLeads.filter((item) => item.id !== leadId);
   persist();
   renderAll();
-  if (!(await writeProjectSnapshot())) {
+  const saved = await writeProjectSnapshot();
+  if (!scope.active()) return;
+  if (!saved) {
     state.jobLeads = previous;
     persist();
     renderAll();
@@ -12537,6 +12544,7 @@ async function completeJobLead(leadId) {
 }
 
 async function resetJobHuntWorkspace() {
+  const scope = currentProject();
   if (context.busy) return notify("当前 Session 正在执行，请结束后再清空", "error");
   if (projectContext.snapshotUnreadable || projectContext.snapshotConflict) {
     return notify("项目数据当前无法安全写入；请先重新读取或修复冲突，再清空面板", "error");
@@ -12576,15 +12584,17 @@ async function resetJobHuntWorkspace() {
   renderAll();
 
   try {
-    await hostCall("storage.set", {
+    await scope.call("storage.set", {
       key: STORAGE_KEY,
       value: compactPanelLocalState(state),
     });
     const saved = await writeProjectSnapshot();
+    if (!scope.active()) return;
     renderMaterials();
     if (!saved) throw new Error("无法重写当前项目的面板快照");
     notify("面板已清空；原始简历、经历、Repo 和项目文件均已保留");
   } catch (error) {
+    if (!scope.active()) return;
     state = previousResetState.state;
     activeSessionTraceId = previousResetState.activeSessionTraceId;
     activeChannelVerificationProviderId = previousResetState.activeChannelVerificationProviderId;
@@ -12601,13 +12611,14 @@ async function resetJobHuntWorkspace() {
         previousResetState.projectFlags.snapshotStorageMigrationPending;
     }
     try {
-      await hostCall("storage.set", {
+      await scope.call("storage.set", {
         key: STORAGE_KEY,
         value: compactPanelLocalState(state),
       });
     } catch {
       // The previous project snapshot remains authoritative even if local cache recovery fails.
     }
+    if (!scope.active()) return;
     renderAll();
     renderMaterials();
     notify(error instanceof Error ? error.message : "清空失败", "error");
@@ -14312,7 +14323,7 @@ function registerAgentTools(ready) {
   });
 
   register("update_application_progress", async (args = {}) => {
-    await ready;
+    const scope = currentProject();
     assertPlainObject(args, "update_application_progress");
     const jobId = cleanText(args.job_id, 100);
     const status = cleanText(args.status, 30);
@@ -14350,6 +14361,7 @@ function registerAgentTools(ready) {
     persist();
     renderAll();
     const projectSaved = await writeProjectSnapshot();
+    scope.check();
     if (!projectSaved) {
       state.jobs = previousApplicationState.jobs;
       state.statusFilter = previousApplicationState.statusFilter;
@@ -16582,6 +16594,7 @@ function bindEvents() {
     }
   });
   elements.updateApplication.addEventListener("click", async () => {
+    const scope = currentProject();
     const job = selectedJob();
     if (!job || applicationProgressSavePending) return;
     const previousApplicationState = {
@@ -16609,6 +16622,7 @@ function bindEvents() {
     persist();
     renderAll();
     const projectSaved = await writeProjectSnapshot();
+    if (!scope.active()) return;
     if (!projectSaved) {
       state.jobs = previousApplicationState.jobs;
       state.statusFilter = previousApplicationState.statusFilter;
@@ -16693,6 +16707,10 @@ async function activateProject(next, { restoreBrowserDrafts = true, keepSnapshot
   }
   closeResumeDirectories();
   projectEpoch++;
+  applicationProgressSavePending = false;
+  pendingDeleteJobId = "";
+  closeDialog("delete-job-dialog");
+  closeDialog("reset-dialog");
   careerMutationPending = false;
   candidateProfileSavePending = false;
   candidateProfileEditMode = false;
