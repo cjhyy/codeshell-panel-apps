@@ -73,6 +73,25 @@ p {
   gap: 6px;
 }
 
+#count-keys {
+  flex-basis: 100%;
+  margin: 0;
+  font-size: 12px;
+  line-height: 2;
+}
+
+kbd {
+  display: inline-block;
+  min-width: 1.6em;
+  border: 1px solid #c7d0e0;
+  border-radius: 4px;
+  padding: 0 4px;
+  font:
+    600 12px/1.5 ui-monospace,
+    monospace;
+  text-align: center;
+}
+
 .card {
   min-width: 0;
   padding: 14px;
@@ -160,7 +179,7 @@ button:disabled {
   cursor: default;
 }
 
-button:focus-visible {
+:focus-visible {
   outline: 2px solid #5865f2;
   outline-offset: 2px;
 }
@@ -181,6 +200,14 @@ button:focus-visible {
     border-color: #2a3445;
     background: #18202e;
     box-shadow: none;
+  }
+
+  kbd {
+    border-color: #465772;
+  }
+
+  :focus-visible {
+    outline-color: #9aa7ff;
   }
 
   .status,

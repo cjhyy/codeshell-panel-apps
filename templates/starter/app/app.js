@@ -1,6 +1,7 @@
 import { incrementCount } from "./counter.mjs";
 
 const workspace = document.querySelector("#workspace");
+const contextTitle = document.querySelector("#context-title");
 const status = document.querySelector("#status");
 const togglePath = document.querySelector("#toggle-path");
 const retry = document.querySelector("#retry");
@@ -22,15 +23,48 @@ reset.addEventListener("click", () => {
   increment.focus();
 });
 
+// Keep shortcuts local to the two buttons so typing in a new control stays native.
+document.querySelector(".actions").addEventListener("keydown", (event) => {
+  if (
+    (event.target !== increment && event.target !== reset) ||
+    event.target !== document.activeElement ||
+    event.target.isContentEditable ||
+    event.defaultPrevented ||
+    event.repeat ||
+    event.isComposing ||
+    event.keyCode === 229 ||
+    event.metaKey ||
+    event.ctrlKey ||
+    event.altKey ||
+    event.shiftKey
+  )
+    return;
+  const action = event.key === "ArrowUp" ? increment : event.key === "0" ? reset : null;
+  if (!action || action.disabled) return;
+  event.preventDefault();
+  action.click();
+});
+
+function showContextButton(button, visible) {
+  if (!visible && document.activeElement === button) contextTitle.focus({ preventScroll: true });
+  button.hidden = !visible;
+}
+
 function updatePath(expanded) {
   workspace.classList.toggle("expanded", expanded);
   togglePath.setAttribute("aria-expanded", String(expanded));
   togglePath.textContent = expanded ? "收起路径" : "展开路径";
-  togglePath.hidden =
-    !expanded && (!workspace.title || workspace.scrollWidth <= workspace.clientWidth);
+  showContextButton(
+    togglePath,
+    expanded || (workspace.title !== "" && workspace.scrollWidth > workspace.clientWidth),
+  );
 }
 
-togglePath.addEventListener("click", () => updatePath(!workspace.classList.contains("expanded")));
+togglePath.addEventListener("click", (event) => {
+  const expanded = !workspace.classList.contains("expanded");
+  updatePath(expanded);
+  if (expanded && event.detail === 0) workspace.focus();
+});
 new ResizeObserver(() => {
   if (!workspace.classList.contains("expanded")) updatePath(false);
 }).observe(workspace);
@@ -43,7 +77,7 @@ function showWorkspace(text, label, { path = "", trusted = false, canRetry = fal
   }
   status.textContent = label;
   status.dataset.ready = String(trusted);
-  retry.hidden = !canRetry;
+  showContextButton(retry, canRetry);
 }
 
 function renderContext(context) {

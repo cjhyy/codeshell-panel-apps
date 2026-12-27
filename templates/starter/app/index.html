@@ -20,10 +20,10 @@
 
       <section class="card context-card" aria-labelledby="context-title">
         <div class="context-heading">
-          <span class="label" id="context-title">当前工作区</span>
+          <span class="label" id="context-title" tabindex="-1">当前工作区</span>
           <span id="status" class="status" role="status" aria-live="polite">初始化</span>
         </div>
-        <strong id="workspace">正在连接…</strong>
+        <strong id="workspace" tabindex="-1">正在连接…</strong>
         <button
           id="toggle-path"
           class="secondary"
@@ -42,10 +42,18 @@
           <span class="label" id="count-title">本地交互示例</span>
           <strong id="count" aria-live="polite" aria-atomic="true">0 次点击</strong>
         </div>
-        <div class="actions">
-          <button id="reset" class="secondary" type="button" disabled>重置</button>
-          <button id="increment" type="button">试一下</button>
+        <div
+          class="actions"
+          role="group"
+          aria-labelledby="count-title"
+          aria-describedby="count-keys"
+        >
+          <button id="increment" type="button" aria-keyshortcuts="ArrowUp">试一下</button>
+          <button id="reset" class="secondary" type="button" aria-keyshortcuts="0" disabled>
+            重置
+          </button>
         </div>
+        <p id="count-keys">按 <kbd>Tab</kbd> 选中按钮，<kbd>↑</kbd> 加一，<kbd>0</kbd> 重置。</p>
       </section>
     </main>
     <script src="./app.js" type="module"></script>

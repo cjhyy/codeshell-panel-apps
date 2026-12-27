@@ -207,3 +207,146 @@ test("standalone preview remains available without the Host bridge", async (t) =
   assert.equal(await page.locator("#count").textContent(), "0 次点击");
   assert.equal(await reset.isDisabled(), true);
 });
+
+const focusId = (page) => page.evaluate(() => document.activeElement.id);
+
+test("keyboard retry retains a useful focus point without grabbing focus on later events", async (t) => {
+  const page = await fixture(t, "failure");
+  await page.keyboard.press("Tab");
+  assert.equal(await focusId(page), "retry");
+  await page.keyboard.press("Enter");
+  await page.locator("#retry").waitFor();
+  assert.equal(await focusId(page), "context-title");
+  await page.keyboard.press("Tab");
+  assert.equal(await focusId(page), "retry");
+  await page.keyboard.press("Tab");
+  assert.equal(await focusId(page), "increment");
+  await page.evaluate(() => window.__listeners["context.changed"]({ cwd: "/restored" }));
+  assert.equal(await focusId(page), "increment");
+});
+
+test("keyboard path expansion scrolls the path, keeps the tab order and handles project changes", async (t) => {
+  const page = await fixture(t, "pending", 320);
+  await page.evaluate(() =>
+    window.__initialContext({ cwd: "/项目/" + "很长的目录名/".repeat(100) }),
+  );
+  await page.keyboard.press("Tab");
+  assert.equal(await focusId(page), "toggle-path");
+  await page.keyboard.press("Enter");
+  assert.equal(await focusId(page), "workspace");
+  await page.keyboard.press("End");
+  await page.waitForFunction(() => document.querySelector("#workspace").scrollTop > 0);
+  await page.keyboard.press("Tab");
+  assert.equal(await focusId(page), "toggle-path");
+  await page.keyboard.press("Space");
+  assert.equal(await page.locator("#toggle-path").getAttribute("aria-expanded"), "false");
+  await page.evaluate(() => window.__listeners["context.changed"]({ cwd: "/short" }));
+  assert.equal(await focusId(page), "context-title");
+  await page.keyboard.press("Tab");
+  assert.equal(await focusId(page), "increment");
+});
+
+for (const colorScheme of ["light", "dark"])
+  test(`counter shortcuts are discoverable and local in a narrow ${colorScheme} panel`, async (t) => {
+    const page = await fixture(t, "preview", 320);
+    await page.emulateMedia({ colorScheme });
+    assert.equal(await page.locator("#count-keys").isVisible(), true);
+    assert.equal(await page.locator("#increment").getAttribute("aria-keyshortcuts"), "ArrowUp");
+    assert.equal(await page.locator("#reset").getAttribute("aria-keyshortcuts"), "0");
+    assert.equal(
+      await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
+      true,
+    );
+
+    const clicks = () => page.locator("#count").textContent();
+    await page.keyboard.press("ArrowUp");
+    assert.equal(await clicks(), "0 次点击");
+    await page.keyboard.press("Tab");
+    assert.equal(await focusId(page), "increment");
+    assert.ok(
+      await page.evaluate(() => {
+        const style = getComputedStyle(document.activeElement);
+        return style.outlineStyle !== "none" && parseFloat(style.outlineWidth) >= 2;
+      }),
+    );
+    await page.keyboard.press("ArrowUp");
+    assert.equal(await clicks(), "1 次点击");
+    await page.keyboard.press("Tab");
+    assert.equal(await focusId(page), "reset");
+    await page.keyboard.press("ArrowUp");
+    assert.equal(await clicks(), "2 次点击");
+    await page.keyboard.press("0");
+    assert.equal(await clicks(), "0 次点击");
+    assert.equal(await focusId(page), "increment");
+    await page.keyboard.press("Enter");
+    await page.keyboard.press("Space");
+    assert.equal(await clicks(), "2 次点击");
+  });
+
+test("shortcut keys ignore typing, modifier chords, IME, repeats and prior handlers", async (t) => {
+  const page = await fixture(t, "preview");
+  await page.locator("#increment").click();
+  const ignored = await page.evaluate(() => {
+    const current = document.activeElement;
+    const key = (element, value, init = {}) =>
+      element.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: value,
+          bubbles: true,
+          cancelable: true,
+          ...init,
+        }),
+      );
+    const results = [];
+    for (const value of ["ArrowUp", "0"]) {
+      for (const modifier of [
+        "metaKey",
+        "ctrlKey",
+        "shiftKey",
+        "altKey",
+        "repeat",
+        "isComposing",
+      ]) {
+        results.push(key(current, value, { [modifier]: true }));
+      }
+      results.push(key(current, value, { keyCode: 229 }));
+      current.addEventListener("keydown", (event) => event.preventDefault(), {
+        capture: true,
+        once: true,
+      });
+      key(current, value);
+    }
+    for (const tag of ["input", "textarea", "select", "div"]) {
+      const control = document.createElement(tag);
+      if (tag === "div") control.contentEditable = "true";
+      document.querySelector(".actions").append(control);
+      control.focus();
+      results.push(key(control, "ArrowUp"), key(control, "0"), key(current, "ArrowUp"));
+      control.remove();
+    }
+    current.contentEditable = "true";
+    current.focus();
+    results.push(key(current, "ArrowUp"), key(current, "0"));
+    return results.every(Boolean);
+  });
+  assert.equal(ignored, true);
+  assert.equal(await page.locator("#count").textContent(), "1 次点击");
+});
+
+test("repeated page restores keep one subscription and one action per keystroke", async (t) => {
+  const page = await fixture(t);
+  for (let i = 0; i < 3; ++i) {
+    await page.evaluate(() => {
+      window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+      window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+      window.__initialContext({ cwd: "/restored", trusted: true });
+    });
+    await page.locator("#increment").press("ArrowUp");
+    assert.equal(await page.locator("#count").textContent(), `${i + 1} 次点击`);
+    assert.equal(await page.evaluate(() => window.__subscriptions), 1);
+  }
+  await page.reload();
+  assert.equal(await page.locator("#count").textContent(), "0 次点击");
+  await page.locator("#increment").press("ArrowUp");
+  assert.equal(await page.locator("#count").textContent(), "1 次点击");
+});
