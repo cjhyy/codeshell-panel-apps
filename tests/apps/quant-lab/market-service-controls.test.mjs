@@ -5,13 +5,14 @@ import { extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
 import { createSharedMarketController } from "../../../apps/quant-lab/app/modules/market-service-client.mjs";
+import { createPanelHostCallScheduler } from "../../../apps/quant-lab/app/modules/panel-host-call-scheduler.mjs";
 
 const root = fileURLToPath(new URL("../../../apps/quant-lab/app/", import.meta.url));
 const services = ["get", "read", "configure", "control", "attach", "detach", "setDesired"]
   .map(method => "services." + method);
 const context = { availableMethods: services, capabilities: { services: { version: 1 } } };
 
-test("holdings without a ledger can inspect, choose and recover service modes without collecting", async t => {
+async function marketPage(t) {
   const browser = await chromium.launch();
   t.after(() => browser.close());
   const page = await browser.newPage({ viewport: { width: 360, height: 820 }, hasTouch: true });
@@ -30,25 +31,45 @@ test("holdings without a ledger can inspect, choose and recover service modes wi
   await page.addInitScript(context => {
     window.__quantLabTestHostCallLimits = { maxCalls: 10000, backgroundCalls: 10000, windowMs: 10 };
     const listeners = {};
-    const state = { desired: "off", desiredRevision: 4, configRevision: 0, phase: "stopped" };
+    const projects = {
+      A: { desired: "off", desiredRevision: 4, configRevision: 0, phase: "stopped" },
+      B: { desired: "always", desiredRevision: 2, configRevision: 0, phase: "paused" },
+    };
+    let project = "A", trusted = true, serviceAvailable = true, state = projects.A;
+    const current = () => ({
+      ...context, cwd: "/fixture", trusted, visible: true,
+      projectScope: { version: 1, environmentId: "fixture", projectId: project, rootId: "shared" },
+      availableMethods: [...(serviceAvailable ? context.availableMethods : []), "workspace.list", "storage.get", "storage.getSnapshot"],
+    });
+    window.switchMarket = (next, trust = true, available = true) => {
+      project = next;
+      state = projects[next];
+      trusted = trust;
+      serviceAvailable = available;
+      listeners["context.changed"](current());
+    };
+    window.keepOldEvent = () => {
+      const listener = listeners["services.changed"];
+      const event = { name: "market-feed", state: structuredClone(state) };
+      window.oldEvent = () => listener(event);
+    };
     window.changePhase = phase => {
       state.phase = phase;
-      listeners["services.changed"]({ name: "market-feed", state: structuredClone(state) });
+      listeners["services.changed"]?.({ name: "market-feed", state: structuredClone(state) });
     };
     window.calls = [];
     window.codeshellPanel = {
-      async getContext() {
-        return { ...context, cwd: "/fixture", trusted: true, visible: true,
-          availableMethods: [...context.availableMethods, "workspace.list", "storage.get", "storage.getSnapshot"] };
-      },
+      async getContext() { return current(); },
       on(name, fn) { listeners[name] = fn; return () => delete listeners[name]; },
       registerTool() {},
       async call(method, params) {
-        window.calls.push({ method, params });
+        window.calls.push({ method, params, project, trusted });
+        if (!trusted && method.startsWith("services.")) throw Error("PERMISSION_DENIED");
         if (method === "storage.get") return params.key.startsWith("activeTab.") ? "holdings" : null;
         if (method === "storage.getSnapshot") return { exists: false, value: null, revision: null };
         if (method === "workspace.list") return { entries: [] };
-        if (method === "services.attach") return { attachId: "fixture", state: structuredClone(state) };
+        if (method === "services.attach") return { attachId: project, state: structuredClone(state) };
+        if (method === "services.detach") return {};
         if (method === "services.read") return { unchanged: true };
         if (method === "services.configure") return { configRevision: ++state.configRevision };
         if (method === "services.setDesired") {
@@ -56,6 +77,12 @@ test("holdings without a ledger can inspect, choose and recover service modes wi
           state.desired = params.desired;
           state.desiredRevision++;
           state.phase = params.desired === "off" ? "stopped" : "running";
+          if (window.delayDesired) {
+            window.delayDesired = false;
+            const receipt = structuredClone(state);
+            await new Promise(resolve => { window.deliverReceipt = resolve; });
+            return receipt;
+          }
         } else if (method === "services.control") {
           state.phase = params.action === "pause" ? "paused" : "running";
         } else if (method !== "services.get") throw Error("Unexpected " + method);
@@ -64,11 +91,16 @@ test("holdings without a ledger can inspect, choose and recover service modes wi
     };
   }, context);
   await page.goto("https://quant-service.test/index.html");
+  await page.locator("#portfolio-empty").waitFor();
+  await page.waitForFunction(() => document.querySelector("#portfolio-background-updates").value === "off");
+  return { page, errors };
+}
+
+test("holdings without a ledger can inspect, choose and recover service modes without collecting", async t => {
+  const { page, errors } = await marketPage(t);
   const mode = page.locator("#portfolio-background-updates");
   const action = page.locator("#portfolio-quote-stop");
   const status = page.locator("#portfolio-service-state");
-  await page.locator("#portfolio-empty").waitFor();
-  await page.waitForFunction(() => document.querySelector("#portfolio-background-updates").value === "off");
   assert.equal(await action.isDisabled(), true);
   assert.equal(await page.evaluate(() => window.calls.some(c => c.method === "services.setDesired")), false);
   assert.ok(await page.locator(".portfolio-service").evaluate(el => el.scrollWidth <= el.clientWidth));
@@ -92,6 +124,73 @@ test("holdings without a ledger can inspect, choose and recover service modes wi
   assert.equal(calls.some(c => c.method === "process.spawn"), false);
   await page.locator("#portfolio-service-refresh").click();
   assert.deepEqual(await page.evaluate(n => window.calls.slice(n).map(c => c.method), calls.length), ["services.get"]);
+  assert.deepEqual(errors, []);
+});
+
+test("switching A → B → A fences delayed writes and callbacks from each prior attachment", async t => {
+  const { page, errors } = await marketPage(t);
+  const mode = page.locator("#portfolio-background-updates");
+  const status = page.locator("#portfolio-service-state");
+  await page.evaluate(() => { window.keepOldEvent(); window.delayDesired = true; });
+  await mode.selectOption("on-demand");
+  await page.waitForFunction(() => Boolean(window.deliverReceipt));
+  await page.evaluate(() => window.switchMarket("B"));
+  await page.waitForFunction(() => document.querySelector("#portfolio-service-state").textContent === "已暂停");
+  assert.equal(await mode.inputValue(), "always");
+  await page.evaluate(() => window.oldEvent());
+  assert.equal(await status.textContent(), "已暂停");
+  await page.evaluate(() => window.switchMarket("A"));
+  await page.waitForFunction(() => document.querySelector("#portfolio-background-updates").value === "on-demand");
+  await page.evaluate(() => { window.changePhase("paused"); window.deliverReceipt(); });
+  assert.equal(await status.textContent(), "已暂停");
+  assert.equal(await mode.isEnabled(), true);
+  assert.deepEqual(await page.evaluate(() => window.calls.filter(c => c.method === "services.setDesired").map(c => c.project)), ["A"]);
+  assert.deepEqual(errors, []);
+});
+
+test("trust loss during a change clears the controls and rechecks Host state only after recovery", async t => {
+  const { page, errors } = await marketPage(t);
+  const mode = page.locator("#portfolio-background-updates");
+  await page.evaluate(() => { window.delayDesired = true; });
+  await mode.selectOption("always");
+  await page.waitForFunction(() => Boolean(window.deliverReceipt));
+  await page.evaluate(() => {
+    window.switchMarket("A", false);
+    window.deliverReceipt();
+    window.changePhase("paused");
+  });
+  assert.equal(await mode.isDisabled(), true);
+  assert.equal(await mode.inputValue(), "");
+  assert.equal(await page.locator("#portfolio-quote-stop").isDisabled(), true);
+  assert.match(await page.locator("#portfolio-service-hint").innerText(), /信任/u);
+  await page.evaluate(() => window.switchMarket("A"));
+  await page.waitForFunction(() => document.querySelector("#portfolio-background-updates").value === "always");
+  assert.equal(await page.locator("#portfolio-service-state").textContent(), "已暂停");
+  await page.evaluate(() => window.switchMarket("A", true, false));
+  assert.equal(await mode.isDisabled(), true);
+  assert.equal(await mode.inputValue(), "");
+  await page.evaluate(() => window.switchMarket("A"));
+  await page.waitForFunction(() => document.querySelector("#portfolio-background-updates").value === "always");
+  assert.equal(await page.evaluate(() => window.calls.filter(c => c.method.startsWith("services.") && !c.trusted).length), 0);
+  assert.equal(await page.evaluate(() => window.calls.filter(c => c.method === "services.setDesired").length), 1);
+  assert.deepEqual(errors, []);
+});
+
+test("a cached page detaches once and reads the current service when restored", async t => {
+  const { page, errors } = await marketPage(t);
+  await page.locator("#portfolio-background-updates").selectOption("always");
+  await page.evaluate(() => {
+    window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+    window.changePhase("paused");
+    window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+  });
+  await page.waitForFunction(() => document.querySelector("#portfolio-service-state").textContent === "已暂停");
+  assert.equal(await page.locator("#portfolio-background-updates").inputValue(), "always");
+  assert.equal(await page.locator("#portfolio-quote-stop").innerText(), "继续行情");
+  const calls = await page.evaluate(() => window.calls);
+  assert.equal(calls.filter(c => c.method === "services.attach").length, 2);
+  assert.equal(calls.filter(c => c.method === "services.detach").length, 1);
+  assert.equal(calls.filter(c => c.method === "services.setDesired").length, 1);
   assert.deepEqual(errors, []);
 });
 
@@ -195,4 +294,204 @@ test("legacy page-only mode reflects persisted stop without launching or enablin
   await assert.rejects(controller.setDesired("always"), /更新 CodeShell/u);
   assert.deepEqual(calls, ["storage.getSnapshot"]);
   controller.dispose();
+});
+
+function serviceHarness({ initial, respond, getContext = () => context }) {
+  let listener, timer;
+  const calls = [], updates = [];
+  const state = { desired: "always", desiredRevision: 1, phase: "running", configRevision: 1, generation: 1, ...initial };
+  const controller = createSharedMarketController({
+    getContext, request: { cancel() {} }, symbols: () => [],
+    onUpdate: (_, status) => updates.push(status),
+    schedule: fn => { timer = fn; return 1; },
+    unschedule: () => { timer = null; },
+    onHostEvent: (_, callback) => { listener = callback; return () => { listener = null; }; },
+    async hostCall(method, params) {
+      calls.push({ method, params });
+      const custom = respond?.(method, params, state);
+      if (custom !== undefined) return custom;
+      if (method === "services.get") return structuredClone(state);
+      if (method === "services.read") return { unchanged: true };
+      if (method === "services.attach") return { attachId: "owner", state: structuredClone(state) };
+      if (method === "services.configure") return { configRevision: state.configRevision };
+      if (method === "services.detach") return {};
+      throw Error("Unexpected " + method);
+    },
+  });
+  return {
+    controller, state, calls, updates,
+    notify: () => listener({ name: "market-feed", state: structuredClone(state) }),
+    async poll() {
+      timer?.();
+      await new Promise(resolve => setImmediate(resolve));
+    },
+  };
+}
+
+test("a pause receipt cannot replace a newer same-generation resume from a second window", async () => {
+  let release;
+  const fixture = serviceHarness({
+    respond(method, params, state) {
+      if (method !== "services.control") return;
+      const paused = { ...state, phase: "paused", controls: [{ action: "pause", requestKey: params.requestKey }] };
+      return new Promise(resolve => { release = () => resolve(paused); });
+    },
+  });
+  fixture.controller.setActive(true);
+  await fixture.controller.refresh();
+  const pending = fixture.controller.pause(true);
+  fixture.state.phase = "paused";
+  fixture.notify();
+  fixture.state.phase = "starting";
+  fixture.notify();
+  release();
+  await pending;
+  assert.equal(fixture.updates.at(-1).phase, "starting");
+  fixture.controller.dispose();
+});
+
+test("failed first-use startup is not resubmitted on every timer tick", async () => {
+  const fixture = serviceHarness({
+    initial: { desired: "off", desiredRevision: 0, phase: "stopped" },
+    respond(method) {
+      if (method === "services.setDesired") throw Error("SERVICE_CAPACITY");
+    },
+  });
+  fixture.controller.setActive(true);
+  await fixture.controller.refresh();
+  await fixture.poll();
+  await fixture.poll();
+  assert.equal(fixture.calls.filter(call => call.method === "services.setDesired").length, 1);
+  assert.equal(fixture.updates.at(-1).desired, "off");
+  fixture.controller.dispose();
+});
+
+test("a stale window never writes old subscriptions over a newer Host configuration after a conflict", async () => {
+  const fixture = serviceHarness({
+    respond(method, params, state) {
+      if (method === "services.configure") {
+        state.configRevision++;
+        throw Error("SERVICE_CONFIG_CONFLICT");
+      }
+    },
+  });
+  fixture.controller.setActive(true);
+  await fixture.controller.refresh();
+  await fixture.poll();
+  assert.equal(fixture.calls.filter(call => call.method === "services.configure").length, 1);
+  assert.equal(fixture.updates.at(-1).failed, true);
+  fixture.controller.dispose();
+});
+
+test("a failed status check marks the state unknown until a confirmed read arrives", async () => {
+  let unavailable = false;
+  const fixture = serviceHarness({
+    respond(method) {
+      if (method === "services.get" && unavailable) throw Error("SERVICE_UNAVAILABLE");
+    },
+  });
+  await fixture.controller.inspect();
+  unavailable = true;
+  await assert.rejects(fixture.controller.inspect(), /SERVICE_UNAVAILABLE/u);
+  assert.equal(fixture.updates.at(-1).desired, undefined);
+  assert.equal(fixture.updates.at(-1).phase, undefined);
+  unavailable = false;
+  fixture.state.phase = "paused";
+  await fixture.controller.inspect();
+  assert.equal(fixture.updates.at(-1).phase, "paused");
+  fixture.controller.dispose();
+});
+
+test("revoking trust aborts scheduled controls even when the Host scheduler scope does not change", async () => {
+  let clock = 0, timer;
+  const calls = [];
+  const binding = { ...context, trusted: true };
+  const scheduler = createPanelHostCallScheduler({
+    currentScope: () => 1,
+    now: () => clock, maxCalls: 1, backgroundCalls: 1, windowMs: 100,
+    schedule: fn => { timer = fn; return fn; },
+    cancelSchedule: () => { timer = null; },
+    async invoke(method) {
+      calls.push(method);
+      return { desired: "off", desiredRevision: 4, configRevision: 0, phase: "stopped" };
+    },
+  });
+  const controller = createSharedMarketController({
+    hostCall: scheduler.call, getContext: () => binding, symbols: () => [],
+    request: { cancel() {} }, onUpdate() {},
+  });
+  controller.setActive(false);
+  await controller.inspect();
+  const pending = assert.rejects(controller.setDesired("always"), /切换/u);
+  assert.equal(scheduler.snapshot().queued, 1);
+  binding.trusted = false;
+  controller.setActive(false);
+  assert.equal(scheduler.snapshot().queued, 0);
+  binding.trusted = true;
+  controller.setActive(false);
+  clock = 200;
+  timer?.();
+  await pending;
+  assert.deepEqual(calls, ["services.get"]);
+  controller.dispose();
+});
+
+test("multiple windows converge and closing the last one never restarts a paused or stopped service", async () => {
+  const state = { desired: "always", desiredRevision: 3, configRevision: 1, generation: 1, phase: "running" };
+  const guests = new Set(), writes = [], detached = [], calls = [];
+  function open(guest) {
+    const updates = [];
+    const controller = createSharedMarketController({
+      getContext: () => context, request: { cancel() {} }, symbols: () => [],
+      schedule: () => 1, unschedule() {},
+      onUpdate: (_, value) => updates.push(value),
+      onHostEvent: (_, notify) => { guests.add(notify); return () => guests.delete(notify); },
+      async hostCall(method, params) {
+        calls.push([guest, method]);
+        if (method === "services.get") return structuredClone(state);
+        if (method === "services.read") return { unchanged: true };
+        if (method === "services.configure") return { configRevision: state.configRevision };
+        if (method === "services.attach") return { attachId: guest, state: structuredClone(state) };
+        if (method === "services.detach") { detached.push(params.attachId); return {}; }
+        if (method === "services.setDesired") {
+          assert.equal(params.expectedRevision, state.desiredRevision);
+          writes.push(params.desired);
+          state.desired = params.desired;
+          state.desiredRevision++;
+          state.phase = params.desired === "off" ? "stopped" : "running";
+        } else if (method === "services.control") {
+          writes.push(params.action);
+          state.phase = params.action === "pause" ? "paused" : "running";
+        } else throw Error(method);
+        for (const notify of guests) notify({ name: "market-feed", state: structuredClone(state) });
+        return structuredClone(state);
+      },
+    });
+    controller.setActive(true);
+    return { controller, latest: () => updates.at(-1) };
+  }
+  const a = open("A"), b = open("B");
+  await Promise.all([a.controller.refresh(), b.controller.refresh()]);
+  await a.controller.pause(true);
+  assert.equal(b.latest().phase, "paused");
+  a.controller.dispose();
+  b.controller.dispose();
+  assert.equal(guests.size, 0);
+  const reopened = open("C");
+  await reopened.controller.refresh();
+  assert.equal(reopened.latest().phase, "paused");
+  assert.equal(reopened.latest().desired, "always");
+  await reopened.controller.setDesired("off");
+  reopened.controller.dispose();
+  const final = open("D");
+  await final.controller.refresh();
+  assert.equal(final.latest().desired, "off");
+  final.controller.dispose();
+  // A late refresh scheduled before pagehide must not reacquire a guest.
+  const issued = calls.length;
+  await a.controller.refresh();
+  assert.deepEqual(calls.slice(issued), []);
+  assert.equal(guests.size, 0);
+  assert.deepEqual(detached, ["A", "B", "C", "D"]);
+  assert.deepEqual(writes, ["pause", "off"]);
 });

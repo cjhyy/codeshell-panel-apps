@@ -22,6 +22,7 @@ const phases = {
 function controlError(error) {
   const messages = {
     SERVICE_REVISION_CONFLICT: "其他窗口已修改启动方式，请核对后再操作。",
+    SERVICE_CONFIG_CONFLICT: "其他窗口已修改行情订阅。已保留最新订阅，请重新打开面板以同步项目数据。",
     SERVICE_UNAVAILABLE: "暂时无法连接后台服务，请稍后刷新。",
     SERVICE_CAPACITY: "后台服务已达上限，请关闭不需要的服务后重试。",
     PERMISSION_DENIED: "没有后台服务权限，请检查面板授权。",
@@ -49,7 +50,9 @@ export function bindMarketServiceControls({ controller, getContext, root = docum
 
   function render() {
     if (!mode || !action || !refresh || !status || !hint) return;
-    const supported = supportsMarketService(getContext());
+    const context = getContext();
+    const untrusted = context.trusted === false;
+    const supported = !untrusted && supportsMarketService(context);
     const paused = view.phase === "paused";
     const failed = view.phase === "failed";
     const known = supported && Object.hasOwn(modes, view.desired);
@@ -58,18 +61,20 @@ export function bindMarketServiceControls({ controller, getContext, root = docum
     mode.value = known ? view.desired : "";
     mode.disabled = busy || !known || restricted;
     setText(action, failed ? "重试启动" : paused ? "继续行情" : "暂停行情");
-    action.disabled = busy || (supported
+    action.disabled = busy || untrusted || (supported
       ? !known || view.desired === "off" || restricted
       : !view.fallbackControl);
     refresh.disabled = busy;
     refresh.hidden = !supported;
-    setText(status, busy ? "正在确认…" : supported
+    setText(status, untrusted ? "工作区未信任" : busy ? "正在确认…" : supported
       ? phases[view.phase] ?? "状态待确认"
       : paused ? "已暂停" : view.fallbackControl ? "仅页面内更新" : "后台服务不可用");
     status.dataset.tone = failed || restricted || error || view.failed ? "warning"
       : view.phase === "running" ? "running" : "";
     let detail = known ? modes[view.desired] : "请刷新状态，确认当前项目的启动方式。";
-    if (!supported) detail = "当前 CodeShell 不支持后台服务，关闭面板后无法继续更新。";
+    if (untrusted) detail = "请先信任当前工作区，再查看或调整行情服务。";
+    else if (view.blocked === "unavailable") detail = "后台服务暂不可用，恢复连接后将重新读取启动方式。";
+    else if (!supported) detail = "当前 CodeShell 不支持后台服务，关闭面板后无法继续更新。";
     else if (paused) detail = "暂停期间保留上次行情和启动方式。继续行情或切换启动方式可解除暂停。";
     else if (failed) detail = "服务已停止重试。检查后台服务权限和运行环境后，可手动重试启动。";
     setText(hint, error || (view.failed && controlError(view)) || detail);
@@ -106,6 +111,11 @@ export function bindMarketServiceControls({ controller, getContext, root = docum
   render();
   return {
     update(state) {
+      if (state.rebind) {
+        epoch++;
+        busy = false;
+        error = "";
+      }
       view = state;
       render();
     },

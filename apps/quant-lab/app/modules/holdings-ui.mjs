@@ -1829,6 +1829,12 @@ export function createHoldingsController({
   }
 
   globalThis.addEventListener?.("pagehide", () => quoteController.dispose?.());
+  globalThis.addEventListener?.("pageshow", (event) => {
+    if (!event.persisted) return;
+    serviceControls.reset();
+    quoteController.restoreFromCache?.();
+    quoteController.setActive(quotesActive);
+  });
   elements.analysisDetails?.addEventListener("toggle", () => { if (elements.analysisDetails.open) void ensureDetails(); });
   elements.dataNoticeDetails?.addEventListener("click", openDataDetails);
   elements.historySync?.addEventListener("click", () => void syncHistory());
