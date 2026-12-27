@@ -4516,6 +4516,7 @@ async function openDocument(path, { discardChanges = false, onOpened = () => {},
   const operationStateRevision = currentDesignStateRevision();
   const canApplyOpen = () => {
     assertWorkspaceEpoch(operationWorkspaceEpoch);
+    if (cancelled()) return false;
     if (
       documentEpoch !== operationDocumentEpoch ||
       currentSourcePath !== operationSourcePath ||
@@ -4524,7 +4525,7 @@ async function openDocument(path, { discardChanges = false, onOpened = () => {},
     ) {
       throw new Error("画布在打开文件期间发生了变化；已保留较新的本地状态");
     }
-    return !cancelled();
+    return true;
   };
   clearTimeout(recoveryTimer);
   setSaveState("打开中…", "opening");
@@ -4899,12 +4900,13 @@ function renderDesignFileRows(container, files, { closeDialog = false, query = "
         else closeFileDrawer();
         return;
       }
-      const transition = { epoch: expectedEpoch, fromPicker: closeDialog, applied: false };
+      const transition = { epoch: expectedEpoch, container, applied: false };
       fileSwitchPending = transition;
       container.setAttribute("aria-busy", "true");
       for (const row of container.querySelectorAll("button")) row.disabled = true;
       if (closeDialog) fileSwitchStatus("正在保存当前修改并切换文件…");
-      const cancelled = () => closeDialog && (inventory !== fileDialogInventory || !elements.filesDialog.open);
+      const cancelled = () => fileSwitchPending !== transition ||
+        (closeDialog && (inventory !== fileDialogInventory || !elements.filesDialog.open));
       void openDocument(file.path, { cancelled, onOpened: () => { transition.applied = true; } })
         .then((opened) => {
           if (expectedEpoch !== workspaceEpoch || !opened) return;
@@ -4912,14 +4914,15 @@ function renderDesignFileRows(container, files, { closeDialog = false, query = "
           else if (!closeDialog) closeFileDrawer();
         })
         .catch((error) => {
-          if (expectedEpoch !== workspaceEpoch || !closeDialog || inventory !== fileDialogInventory) return;
+          if (expectedEpoch !== workspaceEpoch || !closeDialog || cancelled()) return;
           fileSwitchStatus(isMissingDesignSidecar(error)
             ? `未找到 ${file.path} 或其依赖文件。当前设计已保留，请重新打开列表核对路径。`
             : error instanceof Error ? error.message : "切换失败，当前设计已保留", "error");
         })
         .finally(() => {
-          if (fileSwitchPending === transition && cancelled()) releaseDismissedFileOpen();
-          if (fileSwitchPending === transition) fileSwitchPending = null;
+          if (fileSwitchPending !== transition) return;
+          if (cancelled()) releasePendingFileOpen(container);
+          fileSwitchPending = null;
           if (expectedEpoch !== workspaceEpoch || (closeDialog && inventory !== fileDialogInventory)) return;
           container.removeAttribute("aria-busy");
           for (const row of container.querySelectorAll("button")) row.disabled = false;
@@ -4972,17 +4975,17 @@ async function refreshRepoFilesPanel({ force = false } = {}) {
   }
 }
 
-function releaseDismissedFileOpen() {
-  if (!fileSwitchPending?.fromPicker || fileSwitchPending.applied) return;
+function releasePendingFileOpen(container) {
+  if (fileSwitchPending?.container !== container || fileSwitchPending.applied) return;
   fileSwitchPending = null;
-  elements.filesList.removeAttribute("aria-busy");
+  container.removeAttribute("aria-busy");
   if (elements.saveState.dataset.kind === "opening") updateDirtyState();
 }
 
 async function showFiles() {
   const operationWorkspaceEpoch = workspaceEpoch;
   const request = { epoch: operationWorkspaceEpoch, files: null };
-  releaseDismissedFileOpen();
+  releasePendingFileOpen(elements.filesList);
   elements.filesList.replaceChildren();
   elements.filesList.removeAttribute("aria-busy");
   elements.workspaceSummary.textContent = "正在读取工作区…";
@@ -7329,10 +7332,15 @@ elements.repairQuality.addEventListener("click", () => {
 elements.exportSvg.addEventListener("click", () => void exportSvg());
 elements.openFiles.addEventListener("click", () => void showFiles());
 elements.filesDialog.addEventListener("close", () => {
-  if (!elements.filesDialog.open) releaseDismissedFileOpen();
+  if (!elements.filesDialog.open) releasePendingFileOpen(elements.filesList);
 });
 function bindFileNavigation(search, list) {
-  const render = () => renderFileInventory(list === elements.filesList);
+  const render = () => {
+    // Only a user changing this filter supersedes a pending choice. Autosave
+    // can also refresh the list while the selected file is still loading.
+    releasePendingFileOpen(list);
+    renderFileInventory(list === elements.filesList);
+  };
   const options = () => [...list.querySelectorAll(".file-row:not(:disabled)")];
   search.addEventListener("input", render);
   search.addEventListener("keydown", (event) => {

@@ -384,6 +384,44 @@ test("a new picker can open another file without waiting for a cancelled read", 
   assert.deepEqual(f.errors, []);
 });
 
+for (const drawer of [false, true]) {
+  test(`changing the ${drawer ? "drawer" : "picker"} filter supersedes a slow file open`, { timeout: 10000 }, async t => {
+    const original = "designs/项目/首页.codesign.json";
+    const archive = "designs/历史/" + original;
+    const f = await fixture(t, { extraFiles: [[original, source("原稿")], [archive, source("归档")]] });
+    const { page } = f;
+    await page.setViewportSize({ width: 320, height: 568 });
+    if (drawer) {
+      await page.locator("#toggle-inspector").click();
+      await page.locator("#repo-files-tab-button").click();
+    } else await page.keyboard.press("Control+o");
+    const list = page.locator(drawer ? "#repo-files-list" : "#files-list");
+    const search = page.locator(drawer ? "#repo-file-search" : "#design-file-search");
+    await list.locator(".file-row").first().waitFor();
+    const first = f.pauseCall("workspace.readText", ({path}) => path === archive);
+    await search.fill(archive);
+    await search.press("Enter");
+    await first.entered;
+    assert.equal(await list.getAttribute("aria-busy"), "true");
+    await search.fill(original);
+    assert.equal(await list.getAttribute("aria-busy"), null);
+    const next = f.pauseCall("workspace.readText", ({path}) => path === original);
+    await search.press("Enter");
+    await next.entered;
+    first.release();
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.equal(await page.locator("#document-path").inputValue(), initialPath);
+    assert.equal(await list.getAttribute("aria-busy"), "true");
+    assert.equal(await list.locator(".file-row").isDisabled(), true);
+    next.release();
+    await page.waitForFunction(path => document.querySelector("#document-path").value === path, original);
+    assert.equal(await page.locator("#prop-document-name").inputValue(), "原稿");
+    assert.equal(await page.locator("#save-state").textContent(), "已保存");
+    noWrites(f);
+    assert.deepEqual(f.errors, []);
+  });
+}
+
 test("a listed file moved before selection reports its path and leaves the current file untouched", async t => {
   const f = await setup(t);
   const { page } = f;
@@ -629,6 +667,9 @@ test("an indexed read finishing after the picker closes cannot replace newer loc
       if (method === "workspace.readText" && params.path === partPath && !window.openPartPaused) {
         window.openPartPaused = true;
         await new Promise(resolve => { window.releaseOpenPart = resolve; });
+        const result = await call(method, params);
+        window.openPartReturned = true;
+        return result;
       }
       return call(method, params);
     };
@@ -639,12 +680,11 @@ test("an indexed read finishing after the picker closes cannot replace newer loc
   await f.rename("Newer edit while the target page loads");
   assert.equal(await f.page.locator("#files-dialog").evaluate(dialog => dialog.open), false);
   await f.page.evaluate(() => window.releaseOpenPart());
-  await f.page.waitForFunction(path =>
-    document.querySelector("#file-switch-status")?.dataset.kind === "error" ||
-      document.querySelector("#document-path").value === path, secondPath);
+  await f.page.waitForFunction(() => window.openPartReturned && document.querySelector("#save-state").textContent === "已保存",
+    undefined, { timeout: 3000 });
+  assert.notEqual(await f.page.locator("#file-switch-status").getAttribute("data-kind"), "error");
   assert.equal(await f.page.locator("#document-path").inputValue(), initialPath);
   assert.equal(await f.page.locator("#prop-document-name").inputValue(), "Newer edit while the target page loads");
-  await f.page.waitForFunction(() => document.querySelector("#save-state").textContent === "已保存", undefined, { timeout: 3000 });
   assert.equal(JSON.parse(f.files.get(`/project/A:${initialPath}`)).name, "Newer edit while the target page loads");
   assert.equal(f.files.get(`/project/A:${secondPath}`), plan.primarySource);
   assert.deepEqual(f.errors, []);
