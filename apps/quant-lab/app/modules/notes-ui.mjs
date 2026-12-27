@@ -73,6 +73,7 @@ export function createNotesController({
     filterInstrument: byId("notes-filter-instrument"), filterTag: byId("notes-filter-tag"), filterLink: byId("notes-filter-link"),
   };
   const state = { file: null, document: null, draftLinks: [], saving: false, loading: false, readError: null };
+  let active = false, resumePending = false;
   let originalNote = null;
   let originalDraft = "";
   let composition = null;
@@ -212,6 +213,9 @@ export function createNotesController({
   }
 
   function renderList() {
+    const focused = document.activeElement;
+    const focusedId = focused?.closest?.("#notes-list .note-card")?.dataset.noteId;
+    let restoreFocus;
     elements.list.replaceChildren();
     const entries = filteredEntries().slice().sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt) || a.id.localeCompare(b.id));
     const completeness = state.document ? facts() : null;
@@ -264,13 +268,19 @@ export function createNotesController({
       actions.className = "note-actions";
       const edit = appendText(actions, "button", "编辑", "ghost-button");
       edit.type = "button";
+      edit.dataset.noteAction = "edit";
       edit.addEventListener("click", () => openForm(null, note));
       const remove = appendText(actions, "button", "删除", "ghost-button");
       remove.type = "button";
+      remove.dataset.noteAction = "delete";
+      if (focusedId === note.id)
+        restoreFocus = [edit, remove].find(button => button.dataset.noteAction === focused.dataset.noteAction);
       remove.addEventListener("click", () => void removeNote(note));
       card.append(actions);
       elements.list.append(card);
     }
+    // Restore the action by note ID, never by the row's old position.
+    if (active && focusedId && focused.dataset.noteAction) (restoreFocus ?? elements.filterId).focus();
   }
 
   function renderTimeline() {
@@ -352,6 +362,7 @@ export function createNotesController({
         state.saving = false;
         renderBusy();
         if (elements.form.hidden) elements.newButton.focus();
+        resumeIfIdle();
       }
     }
   }
@@ -377,22 +388,51 @@ export function createNotesController({
       if (currentEpoch() === expectedEpoch) {
         state.saving = false;
         renderBusy();
+        resumeIfIdle();
       }
     }
   }
 
-  async function load(expectedEpoch = currentEpoch(), { refresh = false } = {}) {
+  function resumeIfIdle() {
+    if (!active || !resumePending || state.loading || state.saving) return;
+    resumePending = false;
+    void load(currentEpoch(), { refresh: true, resumed: true });
+  }
+
+  function setActive(next) {
+    if (active === next) return;
+    active = next;
+    // Bootstrap owns the first read. A visible edge during a read or save
+    // requests a single follow-up without racing that operation.
+    if (active && (state.file || state.readError || state.loading)) {
+      resumePending = true;
+      resumeIfIdle();
+    }
+  }
+
+  async function load(expectedEpoch = currentEpoch(), { refresh = false, resumed = false } = {}) {
     if (!refresh) reset();
+    // Disabling a focused control removes focus in Chromium. Restore only
+    // the same action if the user has not moved elsewhere during this read.
+    const action = resumed && [elements.reload, elements.save].includes(document.activeElement)
+      ? document.activeElement : null;
+    const caption = action?.textContent;
     state.loading = true;
     renderBusy();
     const signal = referenceAbort.signal;
+    const stale = () => expectedEpoch !== currentEpoch() || signal.aborted || (resumed && (!active || resumePending));
     const base = context?.() ?? {};
-    setLive("正在读取本地笔记…");
+    if (!resumed) setLive("正在读取本地笔记…");
     try {
       const result = await loadNotes(hostCall, { expectedEpoch, currentEpoch });
-      if (expectedEpoch !== currentEpoch() || signal.aborted) return;
+      if (stale()) return;
+      if (resumed && !state.readError && result.file.content === state.file?.content) {
+        // Keep the latest write guard without rebuilding an unchanged list.
+        state.file = result.file;
+        return true;
+      }
       const linked = await readNoteReferences(result.document?.entries ?? [], { hostCall, expectedEpoch, currentEpoch, signal });
-      if (expectedEpoch !== currentEpoch() || signal.aborted) return;
+      if (stale()) return;
       referenceBase = base;
       references = linked.context;
       state.file = result.file;
@@ -409,7 +449,7 @@ export function createNotesController({
       onChange(facts());
       return true;
     } catch (error) {
-      if (expectedEpoch !== currentEpoch() || signal.aborted) return;
+      if (stale()) return;
       state.readError = error instanceof Error ? error.message : "notes read failed";
       setLive(`笔记读取失败，已暂停保存。${state.document ? "列表仍显示上次读取的内容。" : ""}${state.readError}`, "error");
       onChange(facts());
@@ -418,11 +458,15 @@ export function createNotesController({
       if (expectedEpoch === currentEpoch() && !signal.aborted) {
         state.loading = false;
         renderBusy();
+        if (active && action && !action.disabled && action.textContent === caption && document.activeElement === document.body)
+          action.focus({ preventScroll: true });
+        resumeIfIdle();
       }
     }
   }
 
   function reset() {
+    resumePending = false;
     composition = null;
     referenceAbort.abort(); referenceAbort = new AbortController();
     references = {}; referenceBase = {};
@@ -435,6 +479,9 @@ export function createNotesController({
     closeForm();
     renderBusy();
     elements.filterId.value = "";
+    elements.filterTag.value = "";
+    elements.filterInstrument.value = "";
+    elements.filterLink.value = "all";
     elements.list.replaceChildren();
     elements.timeline.replaceChildren();
     elements.count.textContent = "0 条";
@@ -484,5 +531,5 @@ export function createNotesController({
       if (!event.isComposing && composition?.control !== control) renderList();
     });
   }
-  return { load, reset, render, facts, prefill(link) { openForm(link); }, state };
+  return { load, reset, render, facts, setActive, prefill(link) { openForm(link); }, state };
 }

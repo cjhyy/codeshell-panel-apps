@@ -759,6 +759,7 @@ function syncSelectionActivity() {
   // the combined visible edge, before either controller checks freshness.
   if (resumed && context.trusted) void selectionRefresh.resume();
   checkVisibleConfiguration(resumed);
+  notesController?.setActive(current.visible && current.module === "notes" && context.trusted === true);
   if (resumed && current.ready && !bootstrap.has(current.module)) {
     void ensureActiveModule().then(scheduleBackgroundWatchRestore).catch(error => notify(error.message, "error"));
   }
