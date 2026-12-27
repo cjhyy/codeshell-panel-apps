@@ -226,6 +226,47 @@ test("resident panel blocks hidden shortcuts before focused layers or the window
   assert.deepEqual(f.errors, []);
 });
 
+test("returning to More in a narrow panel keeps keyboard navigation off the selected layer", async t => {
+  const f = await residentLayers(t, { clock: true });
+  const { page } = f;
+  const trigger = page.locator("#compact-actions summary");
+  const focused = () => trigger.evaluate(el => document.activeElement === el);
+  const writes = () => f.calls.filter(call => call.method === "workspace.writeText" && call.path === initialPath);
+  for (const [width, key] of [[320, "Enter"], [390, "Space"]]) {
+    await page.setViewportSize({ width, height: 568 });
+    await page.locator("#toggle-layers").click();
+    await page.locator('.layer-row[data-id="title"]').click();
+    await page.keyboard.press("Escape");
+    await page.keyboard.press("Shift+Tab");
+    await page.evaluate(() => { window.showPanel(false); window.showPanel(true); });
+    assert.equal(await focused(), true);
+    await page.keyboard.press(key);
+    assert.equal(await page.locator("#compact-actions").getAttribute("open"), "", key);
+    assert.equal(await page.locator("#inline-text-editor").isVisible(), false);
+    await page.keyboard.press("End");
+    await page.keyboard.press("Enter");
+    await page.locator("#shortcuts-dialog[open]").waitFor();
+    await page.keyboard.press("Escape");
+    assert.equal(await focused(), true);
+    for (const command of ["ArrowRight", "r", "Backspace", "Delete"]) await page.keyboard.press(command);
+    await page.clock.runFor(1200);
+    await page.evaluate(() => window.codeshellPanel.call("workspace.info", {}));
+    assert.equal(writes().length, 0);
+    assert.equal(await page.locator("#stage").getAttribute("data-cursor"), "select");
+    await page.keyboard.press("Control+o");
+    assert.equal(await page.locator("#design-file-search").evaluate(el => document.activeElement === el), true);
+    await page.keyboard.press("Escape");
+    assert.equal(await focused(), true);
+  }
+  await page.locator("#stage").press("ArrowRight");
+  await trigger.press("Control+s");
+  await page.waitForFunction(() => document.querySelector("#save-state").textContent === "已保存");
+  assert.equal(writes().length, 1);
+  const { children } = JSON.parse(writes()[0].content).pages[0];
+  assert.equal(children.find(node => node.id === "title").x, 421);
+  assert.deepEqual(f.errors, []);
+});
+
 async function indexedTitles(t, pageCount = 2) {
   const design = JSON.parse(source("First"));
   const title = { type: "text", name: "标题", y: 80, width: 160, height: 40, fill: "#333333",

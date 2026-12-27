@@ -7774,7 +7774,7 @@ window.addEventListener("keydown", (event) => {
   }
   const activeTag = document.activeElement?.tagName;
   const editing = ["INPUT", "TEXTAREA", "SELECT"].includes(activeTag);
-  const interactive = editing || activeTag === "BUTTON" || activeTag === "A";
+  const interactive = editing || activeTag === "BUTTON" || activeTag === "A" || activeTag === "SUMMARY";
   const command = event.metaKey || event.ctrlKey;
   const dialogOpen = Boolean(document.querySelector("dialog[open]"));
   if (dialogOpen) return;
