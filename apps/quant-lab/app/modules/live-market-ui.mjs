@@ -550,6 +550,16 @@ export function createLiveMarketController({
   let retryDelayMs = 0;
   let selectedIndexSymbol = null;
   let selectedSectorId = null;
+  const indexLists = [[elements.overviewIndexes, "liveIndexSymbol"], [elements.indexes, "liveIndexSymbol"]];
+  const sectorLists = [[elements.overviewSectors, "overviewSector"], [elements.sectors, "liveSector"]];
+  const initialLabels = [
+    elements.eyebrow, elements.title, elements.sectorsTitle, elements.rankingsTitle,
+    elements.headlinesEyebrow, elements.headlinesTitle, elements.attentionEyebrow,
+    elements.attentionTitle, elements.attentionSummary, elements.homeAttentionTitle,
+    elements.homeAttentionSummary, elements.anomalyTitle, elements.anomalyDisclosure,
+    elements.overviewIndexDetailName, elements.overviewIndexDetailTrend, elements.overviewIndexDetailRisk,
+    elements.overviewSectorDetailName, elements.overviewSectorDetailLeader, elements.overviewSectorDetailNote,
+  ].filter(Boolean).map(node => [node, node.textContent]);
   const processRecords = new Map();
   const finalizedProcessIds = new Set();
 
@@ -792,8 +802,8 @@ export function createLiveMarketController({
     elements.overviewIndexes.replaceChildren();
     elements.overviewSectors.replaceChildren();
     if (!snapshot) {
-      selectedSectorId = null;
-      if (elements.overviewSectorDetail) elements.overviewSectorDetail.hidden = true;
+      renderIndexDetail();
+      renderSectorDetail();
       elements.overviewSession.textContent = loading ? "正在读取行情" : "暂无行情快照";
       elements.overviewIndexes.append(
         ...Array.from({ length: 4 }, () => element("div", "market-home-skeleton")),
@@ -874,7 +884,12 @@ export function createLiveMarketController({
     if (!elements.overviewSectorDetail) return;
     const sector = snapshot?.sectors.find((item) => item.id === selectedSectorId) ?? null;
     if (!sector) {
+      selectedSectorId = null;
       elements.overviewSectorDetail.hidden = true;
+      elements.overviewSectorDetailStats.replaceChildren();
+      elements.overviewSectorDetailStock.disabled = true;
+      delete elements.overviewSectorDetailStock.dataset.liveSectorStock;
+      delete elements.overviewSectorDetailSelection.dataset.liveSectorSelection;
       return;
     }
     elements.overviewSectorDetail.hidden = false;
@@ -910,7 +925,9 @@ export function createLiveMarketController({
     if (!elements.overviewIndexDetail) return;
     const index = snapshot?.indexes.find((item) => item.symbol === selectedIndexSymbol) ?? null;
     if (!index) {
+      selectedIndexSymbol = null;
       elements.overviewIndexDetail.hidden = true;
+      elements.overviewIndexDetailStats.replaceChildren();
       return;
     }
     const reportItem = snapshot.report.items.find((item) =>
@@ -935,10 +952,19 @@ export function createLiveMarketController({
     elements.overviewIndexDetailRisk.textContent = reportItem?.risk ?? "没有合格历史时不估算均线、阶段或长期位置。";
   }
 
+  function markSelection(lists, selected) {
+    for (const [list, key] of lists) {
+      for (const button of list.querySelectorAll("button")) {
+        button.setAttribute("aria-pressed", String(button.dataset[key] === selected));
+      }
+    }
+  }
+
   function selectIndex(symbol) {
     if (!snapshot?.indexes.some((item) => item.symbol === symbol)) return false;
     selectedIndexSymbol = symbol;
-    renderOverview();
+    markSelection(indexLists, symbol);
+    renderIndexDetail();
     elements.overviewIndexDetail?.scrollIntoView({ behavior: "smooth", block: "nearest" });
     onIndex(snapshot.indexes.find((item) => item.symbol === symbol));
     return true;
@@ -947,7 +973,8 @@ export function createLiveMarketController({
   function selectSector(id) {
     if (!snapshot?.sectors.some((item) => item.id === id)) return false;
     selectedSectorId = id;
-    render();
+    markSelection(sectorLists, id);
+    renderSectorDetail();
     elements.overviewSectorDetail?.scrollIntoView({ behavior: "smooth", block: "nearest" });
     return true;
   }
@@ -1401,29 +1428,31 @@ export function createLiveMarketController({
     const button = event.target.closest("[data-live-instrument]");
     if (button) onStock(button.dataset.liveInstrument);
   });
-  elements.indexes.addEventListener("click", (event) => {
-    const button = event.target.closest("[data-live-index-symbol]");
-    if (button) selectIndex(button.dataset.liveIndexSymbol);
-  });
-  elements.overviewIndexes.addEventListener("click", (event) => {
-    const button = event.target.closest("[data-live-index-symbol]");
-    if (button) selectIndex(button.dataset.liveIndexSymbol);
-  });
-  elements.overviewIndexDetailClose?.addEventListener("click", () => {
+  function bindDetail(lists, select, closeButton, clear) {
+    // Remember only the originating list. A later snapshot may replace or reorder its buttons.
+    let origin = lists[0][0];
+    for (const [list, key] of lists) {
+      list.addEventListener("click", event => {
+        const value = event.target.closest("button")?.dataset[key];
+        if (!value || !select(value)) return;
+        origin = list;
+        if (event.detail === 0) closeButton?.focus({ preventScroll: true });
+      });
+    }
+    closeButton?.addEventListener("click", () => {
+      const selected = origin.querySelector('button[aria-pressed="true"]');
+      clear();
+      markSelection(lists, null);
+      selected?.focus();
+    });
+  }
+  bindDetail(indexLists, selectIndex, elements.overviewIndexDetailClose, () => {
     selectedIndexSymbol = null;
-    renderOverview();
+    renderIndexDetail();
   });
-  elements.overviewSectors.addEventListener("click", (event) => {
-    const button = event.target.closest("[data-overview-sector]");
-    if (button) selectSector(button.dataset.overviewSector);
-  });
-  elements.sectors.addEventListener("click", (event) => {
-    const button = event.target.closest("[data-live-sector]");
-    if (button) selectSector(button.dataset.liveSector);
-  });
-  elements.overviewSectorDetailClose?.addEventListener("click", () => {
+  bindDetail(sectorLists, selectSector, elements.overviewSectorDetailClose, () => {
     selectedSectorId = null;
-    render();
+    renderSectorDetail();
   });
   elements.overviewSectorDetailStock?.addEventListener("click", () => {
     const subject = elements.overviewSectorDetailStock.dataset.liveSectorStock;
@@ -1532,7 +1561,7 @@ export function createLiveMarketController({
       clearUiTimer();
       snapshot = null;
       onUpdate(null, { source: "reset" });
-      selectedSectorId = null;
+      for (const [node, text] of initialLabels) setLabel(node, text);
       lastDelta = null;
       lastRefreshFailed = false;
       loading = false;

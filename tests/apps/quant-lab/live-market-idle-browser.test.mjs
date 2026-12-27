@@ -5,7 +5,7 @@ import { chromium } from "playwright";
 
 const root = new URL("../../../apps/quant-lab/app/", import.meta.url);
 
-async function withOfflinePanel(check, { automatic = false, cache = null } = {}) {
+async function withOfflinePanel(check, { automatic = false, cache = null, readOnly = false } = {}) {
   const browser = await chromium.launch({ headless: true });
   try {
     const context = await browser.newContext({ offline: true, serviceWorkers: "block" });
@@ -22,13 +22,14 @@ async function withOfflinePanel(check, { automatic = false, cache = null } = {})
         path.endsWith(".css") ? "text/css" : "text/javascript";
       return route.fulfill({ body: await readFile(new URL(path, root)), contentType });
     });
-    await context.addInitScript(({ automatic, cache }) => {
+    await context.addInitScript(({ automatic, cache, readOnly }) => {
       const host = { cwd: "/fixture/idle", trusted: true, visible: true,
         availableMethods: ["storage.get", "workspace.list"] };
       const calls = [], intents = [], listeners = new Set(), intervals = new Map();
       const events = new EventTarget();
       let id = 0;
       window.__quantLabNow = "2026-10-28T02:00:00.000Z";
+      if (readOnly) window.__quantLabTestHostCallLimits = { now: () => Date.parse(window.__quantLabNow) };
       window.setInterval = (tick, ms) => {
         if (ms !== 1000) throw Error("Unexpected interval");
         intervals.set(++id, tick);
@@ -47,9 +48,11 @@ async function withOfflinePanel(check, { automatic = false, cache = null } = {})
         async call(method, params) {
           // Only simulate the read-local protocol, entirely in memory.
           if (cache && method === "process.spawn" && params.entryHandle === "fixture-cache" &&
-              params.args.includes("--read-local")) {
+              params.args.length === 5 && params.args[0] === "--stdout" && params.args[1] === "--read-local" &&
+              params.args[2] === "--persist-panel-data" && params.args[3] === "--collector-scope" &&
+              /^[a-f0-9]{64}$/u.test(params.args[4])) {
             calls.push("fixture-cache");
-            const processId = "fixture-cache";
+            const processId = "fixture-cache-" + calls.length;
             events.dispatchEvent(new CustomEvent("process.output", {
               detail: { processId, stream: "stdout", text: JSON.stringify(cache) },
             }));
@@ -60,7 +63,7 @@ async function withOfflinePanel(check, { automatic = false, cache = null } = {})
           if (method === "storage.get") return params.key.startsWith("selectionAutoRefresh.")
             ? { format: "quant.selection-refresh/1", enabled: automatic } : null;
           // Count attempted saves without persisting a value, even in memory.
-          if (method === "storage.set") { intents.push(params.key.split(".")[0]); return null; }
+          if (!readOnly && method === "storage.set") { intents.push(params.key.split(".")[0]); return null; }
           if (method === "workspace.list") return { entries: [] };
           if (method === "process.find") return cache ? { available: true, handle: "fake" } : { available: false };
           if (cache && method === "filesystem.getKnownDirectory") return { handle: "fake" };
@@ -81,6 +84,12 @@ async function withOfflinePanel(check, { automatic = false, cache = null } = {})
           host.visible = visible;
           for (const handler of listeners) handler({ ...host });
         },
+        switchProject(cwd, nextCache) {
+          host.cwd = cwd;
+          cache = nextCache;
+          this.tick(60);
+          this.showHost(true);
+        },
       };
       if (automatic) {
         const observer = new MutationObserver(records => {
@@ -90,7 +99,7 @@ async function withOfflinePanel(check, { automatic = false, cache = null } = {})
         });
         observer.observe(document, { subtree: true, attributes: true, attributeFilter: ["aria-busy"] });
       }
-    }, { automatic, cache });
+    }, { automatic, cache, readOnly });
     const page = await context.newPage();
     page.on("pageerror", error => unexpected.push(error.message));
     await page.goto("https://quant-idle.test/index.html");
@@ -102,6 +111,11 @@ async function withOfflinePanel(check, { automatic = false, cache = null } = {})
       automatic, { timeout: 6000 });
     await ready();
     await check(page, ready);
+    if (readOnly) {
+      const allowed = new Set(["storage.get", "workspace.list", "process.find",
+        "filesystem.getKnownDirectory", "process.resolveEntry", "fixture-cache"]);
+      for (const method of await page.evaluate(() => window.idle.calls)) assert.ok(allowed.has(method), method);
+    }
     assert.deepEqual(await page.evaluate(() => window.idle.calls.filter(method =>
       ["process.spawn", "tasks.start", "workspace.writeText", "agent.task.start"].includes(method))), []);
     assert.deepEqual(unexpected, []);
@@ -161,9 +175,77 @@ test("offline launch preserves an older intraday cache without calling it the la
       await ready();
       await check();
       assert.equal(await page.textContent("#live-market-title"), "A 股盘中快照");
-    }, { cache: intradayCache(date) });
+    }, { cache: intradayCache(date), readOnly: true });
   }
 });
+
+function indexedCache(price) {
+  const cache = intradayCache("2026-10-28");
+  cache.indexes.push({ symbol: "指数 000001", name: "上证指数", asOf: cache.asOf,
+    price, amount: 1, changePercent: 1 });
+  cache.sectors.push({ id: "new_sample", name: "模拟板块" + price, direction: "leading", amount: 1,
+    changePercent: 1, leaderName: "模拟成员", leaderSymbol: "SH000000" });
+  return cache;
+}
+
+test("offline market clears selected details when restoring another project", () =>
+  withOfflinePanel(async (page, ready) => {
+    const index = page.locator("#market-home-indexes button");
+    const detail = page.locator("#market-home-index-detail");
+    const market = page.locator('button[data-home-section="market"]');
+    await market.click();
+    assert.equal(await index.count(), 1);
+    await index.click();
+    assert.equal(await detail.isVisible(), true);
+    assert.match(await detail.textContent(), /1,111/u);
+    await page.click("#market-home-sectors button");
+    assert.equal(await page.isVisible("#market-home-sector-detail"), true);
+    await page.evaluate(() => { window.idle.showHost(false); window.idle.showHost(true); });
+    await ready();
+    assert.equal(await detail.isVisible(), true);
+    assert.match(await page.textContent("#market-home-sector-detail"), /模拟板块1111/u);
+    for (const [cwd, cache] of [["/fixture/empty", null], ["/fixture/other", indexedCache(2222)]]) {
+      await page.evaluate(() => window.idle.showHost(false));
+      await page.evaluate(([cwd, cache]) => window.idle.switchProject(cwd, cache), [cwd, cache]);
+      await page.waitForFunction(prefix => document.querySelector("#live-market-status").textContent.startsWith(prefix),
+        cache ? "已保留" : "暂无可用的本地行情快照", { timeout: 3000 });
+      await ready();
+      await market.click();
+      assert.equal(await detail.isVisible(), false);
+      assert.equal(await page.isVisible("#market-home-sector-detail"), false);
+      assert.doesNotMatch(await detail.textContent(), /1,111/u);
+      assert.doesNotMatch(await page.textContent("#market-home-sector-detail"), /模拟板块1111/u);
+      assert.equal(await page.locator('#market-home-overview [aria-pressed="true"]').count(), 0);
+      assert.equal(await page.locator("[data-live-sector-stock], [data-live-sector-selection]").count(), 0);
+      if (!cache) assert.equal(await page.textContent("#live-market-title"), "A 股实时盘面");
+    }
+    await index.click();
+    assert.equal(await detail.isVisible(), true);
+    assert.match(await detail.textContent(), /2,222/u);
+    assert.equal(await page.evaluate(() => window.idle.calls.filter(c => c === "fixture-cache").length), 2);
+  }, { cache: indexedCache(1111), readOnly: true }));
+
+test("offline market keyboard navigation preserves focus when opening and closing details", () =>
+  withOfflinePanel(async (page, ready) => {
+    await page.setViewportSize({ width: 320, height: 720 });
+    await page.click('button[data-home-section="market"]');
+    for (const [list, kind] of [["market-home-indexes", "index"], ["market-home-sectors", "sector"],
+      ["live-market-sector-list", "sector"]]) {
+      const button = page.locator(`#${list} button`);
+      const close = page.locator(`#market-home-${kind}-detail-close`);
+      assert.equal(await button.isVisible(), true);
+      await button.press("Enter");
+      assert.equal(await close.isVisible(), true);
+      assert.equal(await button.getAttribute("aria-pressed"), "true");
+      await page.evaluate(() => { window.idle.showHost(false); window.idle.showHost(true); });
+      await ready();
+      assert.equal(await close.evaluate(node => node === document.activeElement), true);
+      await close.press("Enter");
+      assert.equal(await close.isVisible(), false);
+      assert.equal(await button.getAttribute("aria-pressed"), "false");
+      assert.equal(await button.evaluate(node => node === document.activeElement), true);
+    }
+  }, { cache: indexedCache(1111), readOnly: true }));
 
 test("market clock preserves idle text selection and pauses while hidden", t =>
   withOfflinePanel(async (page, ready) => {
