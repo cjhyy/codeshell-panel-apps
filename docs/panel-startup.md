@@ -24,6 +24,17 @@
 
 ## 常驻 CLI
 
+安装了支持面板命令的 CodeShell CLI 后，在目标项目目录里运行以下命令即可查找并打开面板。
+将示例里的 `starter-panel` 换成列表中的面板 ID。两条命令都可加 `--project "<目录>"`。
+
+```sh
+code-shell panel list
+code-shell panel console starter-panel
+```
+
+终端使用项目绑定的安装版本。执行入口需要本机用户权限，不继承聊天里的模型密钥。
+在 Git 工作树中从所属项目读取面板绑定，操作仍使用传入的工作目录。
+
 在安装包中找到 `app/tools/console.mjs`。在当前项目目录运行以下命令，或使用桌面端复制的绝对路径。
 终端命令使用本机 Node.js 和当前用户权限，运行前请核对安装包和项目。关闭面板不影响该终端。
 

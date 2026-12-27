@@ -256,6 +256,12 @@ failed writes. Update `shared/panel-console.mjs` once, run
 gate checks all six copies. Document terminal use in the package's Runtime Skill.
 See [panel startup](docs/panel-startup.md) for lifetime and authorization boundaries.
 
+To check the built CodeShell CLI against every installed package, run
+`npm run test:host-console -- /absolute/path/to/codeshell` after both builds.
+The check installs into a temporary home, binds the apps to a disposable project,
+executes the real `code-shell panel list` and `panel console` commands, and unbinds
+the fixtures. No provider account is required.
+
 ## System boundary
 
 This repository is exclusively for Desktop Panel Apps. Packages must not

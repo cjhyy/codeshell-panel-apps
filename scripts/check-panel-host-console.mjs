@@ -1,0 +1,101 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { discoverProjects } from "./panel-projects.mjs";
+
+if (process.argv.length !== 3)
+  throw Error("Usage: node scripts/check-panel-host-console.mjs <built-codeshell-root>");
+const host = resolve(process.argv[2]);
+const entry = join(host, "dist/cli.js");
+assert.equal(
+  JSON.parse(await readFile(join(host, "package.json"), "utf8")).name,
+  "@cjhyy/code-shell",
+);
+await readFile(entry);
+
+// Isolate the actual installer before importing any Host code. The parent never writes
+// through a user-supplied HOME, and the child cannot opt itself into an existing one.
+if (!process.env.PANEL_CONSOLE_FIXTURE) {
+  const home = await realpath(await mkdtemp(join(tmpdir(), "panel-host-console-")));
+  try {
+    const state = join(home, ".code-shell");
+    const env = {
+      HOME: home,
+      USERPROFILE: home,
+      CODE_SHELL_HOME: state,
+      CODE_SHELL_TEST_HOME: state,
+      TMPDIR: home,
+      TEMP: home,
+      TMP: home,
+      PATH: process.env.PATH,
+      PANEL_CONSOLE_FIXTURE: "1",
+      CODE_SHELL_DISABLE_UPDATE_CHECK: "1",
+    };
+    if (process.platform === "win32") env.SystemRoot = process.env.SystemRoot;
+    const child = spawnSync(process.execPath, [fileURLToPath(import.meta.url), host], {
+      cwd: home,
+      env,
+      stdio: "inherit",
+      timeout: 180000,
+    });
+    if (child.error) throw child.error;
+    assert.equal(child.status, 0, "isolated Panel CLI check failed");
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+} else {
+  const home = process.cwd();
+  assert.equal(home, process.env.HOME);
+  assert.equal(process.env.CODE_SHELL_HOME, join(home, ".code-shell"));
+  assert.deepEqual(await readdir(home), []);
+  const { previewLocalPanelApp, installReviewedLocalPanelApp } = await import(
+    pathToFileURL(join(host, "packages/core/dist/index.js")).href
+  );
+  const project = join(home, "操作员's empty project");
+  const ids = [];
+  for (const { output, manifest } of await discoverProjects()) {
+    const source = { kind: "dir", path: output };
+    const { reviewToken } = await previewLocalPanelApp(source);
+    const installed = await installReviewedLocalPanelApp(
+      source,
+      reviewToken,
+      new Date().toISOString(),
+    );
+    assert.equal(installed.id, manifest.id);
+    ids.push(manifest.id);
+  }
+  await mkdir(join(project, ".code-shell"), { recursive: true });
+  const settings = join(project, ".code-shell/settings.json");
+  await writeFile(settings, JSON.stringify({ panelAppBindings: ids }));
+  function cli(args, input) {
+    const child = spawnSync(process.execPath, [entry, "panel", ...args, "--project", project], {
+      input,
+      encoding: "utf8",
+      timeout: 30000,
+      maxBuffer: 2 * 1024 * 1024,
+    });
+    if (child.error) throw child.error;
+    assert.equal(child.status, 0, child.stderr);
+    return child.stdout
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+  }
+  const [catalog] = cli(["list", "--json"]);
+  assert.deepEqual(catalog.panels.map((item) => item.id).sort(), ids.sort());
+  for (const { id, version, console: available } of catalog.panels) {
+    assert.equal(available, true, id);
+    const receipts = cli(["console", id], ":status\nops\n:quit\n");
+    assert.equal(receipts.length, 2);
+    assert.deepEqual(receipts[0], { ok: true, result: { panel: id, project } });
+    assert.equal(receipts[1].ok, true);
+    console.log("PASS", id, version, "reviewed install, binding, foreground console, ops and exit");
+  }
+  assert.deepEqual(await readdir(project), [".code-shell"]);
+  await writeFile(settings, JSON.stringify({ panelAppBindings: [] }));
+  assert.deepEqual(cli(["list", "--json"])[0].panels, []);
+  console.log("PASS removed bindings disappear from the terminal catalog");
+}
