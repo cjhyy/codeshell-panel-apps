@@ -30,7 +30,11 @@ const packages = [
 
 const workflows = {
   "design-studio": ["run list", "run brief --input-file brief.json"],
-  "job-hunt-hq": ["init", "run get_job_search_context --input-file scope.json"],
+  "job-hunt-hq": [
+    "run get_job_search_context --counts",
+    "init",
+    "run get_job_search_context --input-file scope.json",
+  ],
   "quant-lab": ["presets"],
   "video-download": ["jobs"],
   "video-studio": ["init", "inspect"],
@@ -225,7 +229,11 @@ for (const [source, id, executable, skillId] of packages) {
     for (const reply of replies) assert.equal(reply.ok, true, JSON.stringify(reply.error));
     const last = replies.at(-1).result;
     if (id === "design-studio") assert.deepEqual(last.goals, ["Show the project list"]);
-    if (id === "job-hunt-hq") assert.equal(last.project.hasSnapshot, true);
+    if (id === "job-hunt-hq") {
+      assert.deepEqual(Object.keys(replies[0].result).sort(), ["counts", "initialized"]);
+      assert.equal(replies[0].result.initialized, false);
+      assert.equal(last.project.hasSnapshot, true);
+    }
     if (id === "video-studio") assert.equal(last.revision, replies[0].result.revision);
     if (id === "quant-lab") assert.ok(last.presets.length);
     if (id === "video-download") assert.deepEqual(last.jobs, []);

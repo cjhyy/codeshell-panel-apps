@@ -19,18 +19,35 @@
 
 ## 不开面板也能读写
 
-内置 Skill 可通过本地 Node CLI 读写当前项目，无需先打开面板。当前支持四个操作：
+在常驻控制台里输入 `run get_job_search_context --counts`，可直接查看项目是否已初始化、
+有多少条岗位、简历和经历记录。这个命令不需要请求文件或模型，不显示记录正文，也不写入文件。
+初次打开空目录会返回 `initialized: false` 和零计数。每次执行都会重新读取已保存的数据。
+
+在独立终端可以用同一命令。省略 `--project` 时，`--counts` 只检查当前目录，不向上查找。
+
+```sh
+node "<selected-package>/app/tools/job-hunt.mjs" --help
+node "<selected-package>/app/tools/job-hunt.mjs" run get_job_search_context --counts --project "<current-project>"
+```
+
+内置 Skill 也可通过本地 Node CLI 读写当前项目。当前支持七个操作。
 
 | 操作 | 范围 |
 | --- | --- |
 | `get_job_search_context` | 有边界的项目上下文、知识库记录和历史版本 |
+| `get_job_research_digest` | 只读已有岗位和调研记录，返回摘要 |
+| `save_job_opportunities` | 保存岗位或资料尚不完整的线索 |
+| `save_job_research` | 为已有岗位保存带来源的调研记录 |
 | `save_candidate_context` | 五种互斥增量模式：`source`、`episode`、`qa`、`library_version`、`career_update` |
 | `save_resume_draft` | 按需保存 Base Resume 或 JD 定制版 |
 | `save_resume_qa_answer` | 保存已有简历事实条目的回答 |
 
-完整的旧 `profile` + `repositories` + `work_history` 参数仍然兼容。岗位导入、调研、面试评分、Trace 等其余十二个操作仍走 Panel。保存经历和问答不会触发简历生成。
+完整的旧 `profile` + `repositories` + `work_history` 参数仍然兼容。面试评分、Trace 等操作仍走 Panel。保存经历和问答不会触发简历生成。
 
 直接 Chat / TUI 通过 `project-runtime` Skill 使用项目当前选中的包：确认 `${CODESHELL_SKILL_DIR}/../../..` 下 manifest 与 CLI，再读取 `ops` 中的实际参数。需要 PATH 中的 Node.js ≥20.10；写入前必须在实际 CodeShell Bash 中确认 Host 注入的 `CODESHELL_WORKSPACE_WRITE_PROTOCOL=1`，不得自行设置。该能力由 CodeShell 0.9.36+ 提供，版本号不能代替探针。
+
+用 `ops` 查看输入规则。需要保存资料时才运行 `init`，它会创建缺失的项目文件和模板。
+读取详情时改用 `--input-file`，例如请求文件写入 `{"scope":"summary"}`。摘要可能含选中岗位和简历信息。
 
 ```sh
 node "<selected-package>/app/tools/job-hunt.mjs" ops
@@ -291,9 +308,8 @@ Skill 在实际 CodeShell Bash 中读取 `CODESHELL_WORKSPACE_WRITE_PROTOCOL`，
 面板发起的任务仍通过原 Tool 写入并结束 Trace。已打开的面板会检测外部修改：无未保存
 编辑时自动重新读取，有编辑时提示冲突并停止覆盖。
 
-第一版 CLI 仅支持 `get_job_search_context`、`save_candidate_context`、
-`save_resume_qa_answer`、`save_resume_draft` 四个操作。其余十二个 Tool、可视化预览和
-PDF 导出仍走面板。决策保存在私有经历的 decision/reason/tradeoffs 字段和长期事实问答中；旧简历 `decision` QA 继续保留并链接到问答库。
+CLI 支持的操作见上方列表和 `ops`，可视化预览和 PDF 导出仍走面板。
+决策保存在私有经历的 decision/reason/tradeoffs 字段和长期事实问答中；旧简历 `decision` QA 继续保留并链接到问答库。
 终端用法和后续分期见[能力包方案](../../docs/todo/job-hunt-capability-pack-design.md)。
 
 ## 安装

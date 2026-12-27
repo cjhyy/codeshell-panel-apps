@@ -7,6 +7,6 @@ await runConsole(
   (argv, project) => main(argv[0] === "ops" ? argv : [...argv, "--project", project]),
   {
     extra: ["init", "observe"],
-    example: ["run", "get_job_search_context", "--input-file", "scope.json"],
+    example: ["run", "get_job_search_context", "--counts"],
   },
 );

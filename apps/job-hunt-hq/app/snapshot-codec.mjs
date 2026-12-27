@@ -196,8 +196,17 @@ export function projectSnapshotPayload(source, { now = new Date().toISOString(),
   return compactProjectSnapshotPayload(payload);
 }
 
+function parseSnapshotDocument(content, label = ROOT) {
+  try {
+    return JSON.parse(content);
+  } catch {
+    // SyntaxError.message may include a snippet of private project content.
+    throw Object.assign(new Error(`${label} 不是有效 JSON，请检查文件后重试`), { code: "INVALID_SNAPSHOT" });
+  }
+}
+
 export function hydrate(rootText, shards = new Map()) {
-  const root = typeof rootText === "string" ? JSON.parse(rootText) : rootText;
+  const root = typeof rootText === "string" ? parseSnapshotDocument(rootText) : rootText;
   validateSnapshotShape(root);
   const snapshot = hydrateProjectSnapshotDocuments(root, shards);
   validateSnapshotShape(snapshot);
@@ -228,12 +237,12 @@ export async function readProjectSnapshot(scope, { allowMissingRoot = false } = 
     if (!allowMissingRoot || error.code !== "ENOENT") throw error;
     return { snapshot: emptyProjectSnapshot(), previousSnapshot: null };
   }
-  const root = JSON.parse(previousSnapshot.content);
+  const root = parseSnapshotDocument(previousSnapshot.content);
   const shards = new Map();
   for (const descriptor of projectSnapshotShardDescriptors(root)) {
     scope.check();
     const document = await scope.call("workspace.readText", { path: descriptor.path });
-    shards.set(descriptor.path, JSON.parse(document.content));
+    shards.set(descriptor.path, parseSnapshotDocument(document.content, `项目快照分片 ${descriptor.path}`));
   }
   scope.check();
   return { snapshot: hydrate(root, shards), previousSnapshot };

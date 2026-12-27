@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { access, lstat, mkdir, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { access, lstat, mkdir, readFile, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
@@ -64,12 +64,80 @@ test("CLI lists the shared manifest operations and reading an absent project nev
   assert.deepEqual(result.result.map(item => item.name).sort(), ["get_job_search_context", "save_candidate_context", "save_resume_draft", "save_resume_qa_answer", "save_job_opportunities", "save_job_research", "get_job_research_digest"].sort());
   for (const item of result.result) {
     const declared = manifest.agent.tools.find(tool => tool.name === item.name);
+    assert.ok(item.description, `${item.name} has focused console help`);
     assert.deepEqual(item.inputSchema, (declared || jobHuntOperations[item.name]).inputSchema);
     assert.equal(item.readOnly, declared ? declared.readOnly : !jobHuntOperations[item.name].mutates);
   }
   const missing = await run(project, "get_job_search_context", { scope: "candidate" }, { expectedExit: 1 });
   assert.equal(missing.json.ok, false);
   assert.deepEqual(await fileInventory(project), {});
+});
+
+const countsCommand = ["run", "get_job_search_context", "--counts"];
+
+test("CLI help and ops give a file-free, read-only start confined to the selected directory", async t => {
+  const project = await tempProject(t);
+  const nested = join(project, "empty directory");
+  await mkdir(nested);
+  await writeFile(join(project, snapshotPath), JSON.stringify({
+    schemaVersion: 2, profile: { name: "private-name" },
+    jobs: [{ id: "job-1", title: "private-title" }], selectedJobId: "job-1",
+  }));
+  const before = await fileInventory(project);
+  const { example } = (await cli(["--help"], { cwd: nested })).json.result;
+  assert.deepEqual(example, countsCommand);
+  const { result: tools } = (await cli(["ops"], { cwd: nested })).json;
+  assert.ok(tools.find(tool => tool.name === example[1]).description.includes(example.join(" ")));
+  const empty = (await cli(example, { cwd: nested })).json.result;
+  assert.equal(empty.initialized, false);
+  assert.ok(Object.values(empty.counts).every(value => value === 0));
+  assert.deepEqual(await readdir(nested), []);
+
+  const summary = (await run(project, "get_job_search_context", { scope: "summary" })).json.result;
+  assert.equal(summary.selectedJob.title, "private-title");
+  const receipt = await cli([...example, "--project", project], { cwd: nested });
+  assert.deepEqual(receipt.json.result, { initialized: true, counts: summary.counts });
+  assert.equal(receipt.json.result.counts.jobs, 1);
+  assert.doesNotMatch(receipt.stdout, /private-|job-1|job-hunt-headless-test/);
+  assert.equal(receipt.stderr, "");
+  assert.deepEqual(await fileInventory(project), before);
+});
+
+test("CLI counts cannot combine with input files, write commands or tracking flags", async t => {
+  const project = await tempProject(t);
+  await cli(["init"], { cwd: project });
+  const before = await fileInventory(project);
+  for (const args of [
+    ["run", "save_candidate_context", "--counts"],
+    ["run", "get_job_research_digest", "--counts"],
+    ["init", "--counts"],
+    [...countsCommand, "--counts"],
+    [...countsCommand, "--session", "test"],
+    [...countsCommand, "--trace", "test"],
+  ]) await cli(args, { cwd: project, expectedExit: 2 });
+  await cli(countsCommand, { cwd: project, input: { scope: "candidate" }, expectedExit: 2 });
+  await cli(["run", "save_candidate_context", "--counts"], { cwd: project, input: candidateInput, expectedExit: 2 });
+  assert.deepEqual(await fileInventory(project), before);
+});
+
+test("CLI never echoes broken snapshot text and the next counts request rereads the repaired file", async t => {
+  const project = await tempProject(t);
+  const root = join(project, snapshotPath);
+  const broken = "PRIVATE_marker_is_not_json";
+  await writeFile(root, broken);
+  for (const receipt of [
+    await run(project, "get_job_search_context", { scope: "summary" }, { expectedExit: 1 }),
+    await cli(countsCommand, { cwd: project, expectedExit: 1 }),
+  ]) {
+    assert.doesNotMatch(receipt.stdout + receipt.stderr, /PRIVATE/);
+    assert.equal(receipt.json.error.code, "INVALID_SNAPSHOT");
+    assert.match(receipt.json.error.message, /job-hunt-panel\.json/);
+  }
+  assert.equal(await readFile(root, "utf8"), broken);
+  await writeFile(root, JSON.stringify({ schemaVersion: 2, jobs: [] }));
+  const result = (await cli(countsCommand, { cwd: project })).json.result;
+  assert.equal(result.initialized, true);
+  assert.equal(result.counts.jobs, 0);
 });
 
 test("explicit init creates the project once and context reads leave every persisted byte alone", async t => {
@@ -152,9 +220,16 @@ test("CLI preserves unrelated sharded data and rejects damaged or future roots w
   const shardedRoot = JSON.parse(await readFile(join(project, snapshotPath), "utf8"));
   const shardPath = projectSnapshotShardDescriptors(shardedRoot)[0].path;
   const shardContent = await readFile(join(project, shardPath), "utf8");
-  await writeFile(join(project, shardPath), "{damaged-shard");
+  await writeFile(join(project, shardPath), "PRIVATE_damaged_shard");
   const damaged = await fileInventory(project);
-  await run(project, "save_candidate_context", candidateInput, { expectedExit: 1 });
+  for (const receipt of [
+    await run(project, "save_candidate_context", candidateInput, { expectedExit: 1 }),
+    await cli(countsCommand, { cwd: project, expectedExit: 1 }),
+  ]) {
+    assert.equal(receipt.json.error.code, "INVALID_SNAPSHOT");
+    assert.match(receipt.json.error.message, /分片/);
+    assert.doesNotMatch(receipt.stdout + receipt.stderr, /PRIVATE/);
+  }
   assert.deepEqual(await fileInventory(project), damaged, "unreadable shards cannot become an empty writable state");
   await writeFile(join(project, shardPath), shardContent);
   for (const content of ["{broken-json", ...[

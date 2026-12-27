@@ -110,7 +110,7 @@ node -- "<selected-package>/app/tools/console.mjs" --project .
 | 面板 | 示例 | 数据范围 |
 | --- | --- | --- |
 | Design Studio | `run list` | 只读列出项目中的设计文件，可在桌面按路径打开 |
-| Job Hunt HQ | `run get_job_search_context --input-file scope.json` | 当前求职项目，遵守原有写入和版本检查 |
+| Job Hunt HQ | `run get_job_search_context --counts` | 仅读取初始化状态和记录数量，隐藏个人资料 |
 | Quant Lab | `presets` | 查看本地研究预设，结构化输入走文件 |
 | Video Download | `jobs` | 项目中的下载队列，列出任务不会主动启动下载 |
 | Video Studio | `inspect` | 独立 CLI 工程，需已有工程，另有显式导入导出 |
