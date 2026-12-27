@@ -35,6 +35,49 @@ const experiment = number => `designs/landing-pages/experiment-${String(number).
 const manyFiles = () => new Map(Array.from({ length: 45 }, (_, i) => [experiment(i + 1), source("Experiment " + (i + 1))]));
 const noWrites = f => assert.deepEqual(f.calls.filter(call => call.method === "workspace.writeText"), []);
 
+test("a narrow sidebar can switch a saved CLI design to the browser canvas when Wasm is unavailable", async t => {
+  const path = "designs/首页/Workspace-Sidebar_2026_Homepage_Experiment_Iteration_04-Mobile-Preview.codesign.json";
+  const f = await fixture(t, { blank: true, extraFiles: new Map([[path, source("CLI design")]]) });
+  const { page } = f;
+  const mode = page.locator("#renderer-mode");
+  const checkControls = async width => {
+    const clipped = await page.locator(".canvas-meta :is(select, button, #renderer-state)").evaluateAll(controls => {
+      const bounds = document.querySelector("#stage-wrap").getBoundingClientRect();
+      return controls.filter(el => {
+        const rect = el.getBoundingClientRect();
+        return rect.left < bounds.left || rect.right > bounds.right || rect.bottom > bounds.bottom ||
+          el.scrollHeight > el.clientHeight || el.scrollWidth > el.clientWidth ||
+          document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2) !== el;
+      }).map(el => el.id);
+    });
+    assert.deepEqual(clipped, [], `canvas controls must be readable and clickable at ${width}px`);
+  };
+  await page.setViewportSize({ width: 320, height: 568 });
+  await page.reload();
+  await page.locator('#stage-wrap[data-renderer-status="unavailable"]').waitFor();
+  await page.waitForFunction(() => !document.querySelector(".workspace").inert);
+  assert.equal(await page.locator("#document-path").inputValue(), path);
+  await checkControls(320);
+  assert.match(await page.locator("#renderer-message-text").textContent(), /浏览器 HTML\/CSS/u);
+  assert.equal(await page.locator("#toast").evaluate(el => el.scrollWidth <= el.clientWidth &&
+    el.getBoundingClientRect().bottom <= document.querySelector(".canvas-meta").getBoundingClientRect().top), true);
+  await mode.click();
+  await page.locator(".panel-select-option").filter({ hasText: "浏览器 HTML/CSS" }).click();
+  await page.locator('#stage-wrap[data-browser-active="true"]').waitFor();
+  for (const width of [320, 360, 390, 420]) {
+    await page.setViewportSize({ width, height: 640 });
+    await checkControls(width);
+  }
+  await page.locator("#toggle-grid").click();
+  assert.equal(await page.locator("#toggle-grid").getAttribute("aria-pressed"), "false");
+  await page.reload();
+  await page.locator('#stage-wrap[data-browser-active="true"]').waitFor();
+  assert.equal(await mode.inputValue(), "browser");
+  assert.equal(await page.locator("#prop-document-name").inputValue(), "CLI design");
+  noWrites(f);
+  assert.deepEqual(f.errors, []);
+});
+
 test("startup picker leaves an untouched project clean across hiding and reopening after CLI creation", async t => {
   const f = await fixture(t, { blank: true, visible: false });
   const { page } = f;

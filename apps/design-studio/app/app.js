@@ -552,8 +552,8 @@ function rendererStateChanged(mode, state) {
         ? state.reason.split("BROWSER_INSTANCE_SIZING_UNSUPPORTED:").slice(1).join("BROWSER_INSTANCE_SIZING_UNSUPPORTED:").slice(0,400)
       : instanceEffectFailure
         ? state.reason.split("BROWSER_INSTANCE_EFFECT_UNSUPPORTED:").slice(1).join("BROWSER_INSTANCE_EFFECT_UNSUPPORTED:").slice(0,400)
-      : state.status === "unavailable"
-        ? "当前宿主不支持 GPU 画布，请更新 CodeShell 后重试。"
+      : state.reason === "wasm-unavailable"
+        ? "当前宿主不支持 GPU 画布。可在下方选择「浏览器 HTML/CSS」继续编辑，或更新 CodeShell 后重试。"
         : mode === "browser" ? "浏览器画布暂时不可用，设计数据已保留。请点击重试。" : "GPU 画布暂时不可用，设计数据已保留。请点击重试。";
     elements.retryRenderer.textContent = mode === "browser" ? "重试浏览器画布" : "重试 GPU 画布";
     if (state.active && mode === "browser") { renderSceneOverlays(); updateInlineTextEditorPosition(); }
