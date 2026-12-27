@@ -42,7 +42,9 @@ code-shell panel console starter-panel
 node -- "<selected-package>/app/tools/console.mjs" --project .
 ```
 
-输入 `:status` 确认项目。输入 `ops` 查看当前版本的操作和输入结构。每条命令单独一行。
+输入 `:status` 确认项目。`:commands` 只列出命令名，`ops` 返回完整操作和输入结构。
+在交互式终端可用 Tab 补全命令名，↑ 和 ↓ 查找本次输入。历史记录仅在当前进程内存中保留最多 32 条。
+每条命令单独一行。
 以下示例均在自己的面板终端里运行。指定的文件应先按操作要求准备好。
 
 | 面板 | 示例 | 数据范围 |

@@ -1,6 +1,7 @@
 // Long-lived terminal adapter. Only a package's own CLI is callable, never shell source.
 import { once } from "node:events";
 import { realpath, stat } from "node:fs/promises";
+import { createInterface } from "node:readline";
 
 const lineLimit = 16 * 1024;
 const outputLimit = 16 * 1024 * 1024;
@@ -76,7 +77,32 @@ async function identity(path) {
   return [info.dev, info.ino].join(":");
 }
 
-export async function runConsole(name, invoke) {
+// Keep completions tied to this installation's public schemas instead of duplicating a registry.
+function publicCommands({ result }, extra) {
+  const prefix = Array.isArray(result) ? "run " : "";
+  const operations = Array.isArray(result) ? result : (result.commands ?? result.operations ?? []);
+  const words = operations
+    .map((operation) => (typeof operation === "string" ? operation : operation.name))
+    .filter((name) => typeof name === "string" && /^[a-z][a-z0-9._/-]*$/iu.test(name))
+    .map((name) => prefix + name);
+  return [...new Set(["ops", ...extra, ...words])];
+}
+
+// Only human terminals get line editing and in-memory history. Piped input stays byte bounded.
+async function* terminalLines(terminal) {
+  try {
+    for await (const line of terminal) {
+      if (Buffer.byteLength(line) > lineLimit)
+        yield { error: invalid("命令超过 16 KiB，请改用 --input-file。") };
+      else yield { text: line.trim() };
+    }
+  } finally {
+    terminal.close();
+  }
+}
+
+export async function runConsole(name, invoke, { extra = [], example = ["ops"] } = {}) {
+  let terminal;
   try {
     const args = process.argv.slice(2);
     if (args.length && (args.length !== 2 || args[0] !== "--project" || !args[1]))
@@ -86,17 +112,47 @@ export async function runConsole(name, invoke) {
     const initial = await identity(project);
     const entry = await identity(process.argv[1]);
     const interactive = process.stdin.isTTY && process.stderr.isTTY;
-    const prompt = () => {
-      if (interactive) process.stderr.write(name + "> ");
-    };
+    let commands;
+    const discover = async () =>
+      (commands ??= publicCommands(await invoke(["ops"], project), extra));
     const help = {
-      usage: "ops 查看操作，:status 查看当前项目，:quit 退出。含空格的参数请用 JSON 数组。",
-      example: ["ops"],
+      usage:
+        ":commands 列出命令，ops 查看参数，:status 查看项目，:quit 退出。含空格的参数请用 JSON 数组。",
+      example,
       maxLineBytes: lineLimit,
     };
-    if (interactive) process.stderr.write(help.usage + "\n");
-    prompt();
-    for await (const { text, error } of lines(process.stdin)) {
+    if (interactive) {
+      const choices = [...(await discover()), ":commands", ":status", ":help", ":quit"];
+      process.stderr.write(
+        name +
+          " · " +
+          JSON.stringify(project) +
+          "\n" +
+          help.usage +
+          "\n" +
+          "示例  " +
+          example.join(" ") +
+          "    Tab 补全，↑ ↓ 浏览本次输入。\n",
+      );
+      terminal = createInterface({
+        input: process.stdin,
+        output: process.stderr,
+        terminal: true,
+        prompt: name + "> ",
+        historySize: 32,
+        removeHistoryDuplicates: true,
+        completer: (line) => [choices.filter((choice) => choice.startsWith(line)), line],
+      });
+      // Raw-mode terminals deliver Ctrl+C to readline. Forward it to the same
+      // cancellation handlers as a signal from a non-interactive parent.
+      terminal.on("SIGINT", () => {
+        if (process.listenerCount("SIGINT")) process.emit("SIGINT", "SIGINT");
+        else terminal.close();
+      });
+      terminal.prompt();
+    }
+    const input = terminal ? terminalLines(terminal) : lines(process.stdin);
+    for await (const { text, error } of input) {
       if (text === ":quit" || text === ":exit") break;
       if (initial !== (await identity(project)) || entry !== (await identity(process.argv[1])))
         throw invalid("项目或安装包已更换，请重新打开控制台。");
@@ -113,6 +169,8 @@ export async function runConsole(name, invoke) {
         if (error) throw error;
         if (text === ":status") await write({ ok: true, result: { panel: name, project } });
         else if (text === ":help") await write({ ok: true, result: help });
+        else if (text === ":commands")
+          await write({ ok: true, result: { commands: await discover() } });
         else if (text) await write(await invoke(argumentsFor(text), project));
       } catch (error) {
         await write(failure(error));
@@ -121,10 +179,12 @@ export async function runConsole(name, invoke) {
         process.off("SIGTERM", stop);
       }
       if (stopped) break;
-      prompt();
+      if (terminal && !terminal.closed) terminal.prompt();
     }
   } catch (error) {
     process.exitCode = 1;
     await write(failure(error));
+  } finally {
+    terminal?.close();
   }
 }

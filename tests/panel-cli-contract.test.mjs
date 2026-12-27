@@ -29,7 +29,7 @@ const packages = [
 ];
 
 const workflows = {
-  "design-studio": ["run brief --input-file req.json"],
+  "design-studio": ["run brief --input-file brief.json"],
   "job-hunt-hq": ["init", "run get_job_search_context --input-file scope.json"],
   "quant-lab": ["presets"],
   "video-download": ["jobs"],
@@ -110,6 +110,8 @@ for (const [source, id, executable, skillId] of packages) {
         "ops --project ..",
         "x".repeat(16385),
         '["ops"]',
+        ":commands",
+        ":help",
         ":quit",
         "ops",
       ].join("\n"),
@@ -120,7 +122,7 @@ for (const [source, id, executable, skillId] of packages) {
       .trim()
       .split("\n")
       .map((line) => JSON.parse(line));
-    assert.equal(receipts.length, 7);
+    assert.equal(receipts.length, 9);
     assert.deepEqual(receipts[0], {
       ok: true,
       result: { panel: id, project: await realpath(project) },
@@ -133,11 +135,16 @@ for (const [source, id, executable, skillId] of packages) {
       "errors leave the same console ready for another command",
     );
     assert.deepEqual(await readdir(project), [], "ops must not initialize project state");
+    const { commands } = receipts[7].result;
+    const example = receipts[8].result.example;
+    assert.ok(commands.every((name) => !name.startsWith("_")));
+    assert.ok(commands.includes(example[0] === "run" ? example.slice(0, 2).join(" ") : example[0]));
+    assert.ok(workflows[id].includes(example.join(" ")));
 
     // Actual package operations run only in this disposable project. No credentials or network.
     if (id === "design-studio") {
       await writeFile(join(project, "brief.md"), "# Test\n## Goals\n- Show the project list\n");
-      await writeFile(join(project, "req.json"), '{"path":"brief.md"}');
+      await writeFile(join(project, "brief.json"), '{"path":"brief.md"}');
     }
     if (id === "job-hunt-hq")
       await writeFile(join(project, "scope.json"), '{"scope":"career_sources"}');
