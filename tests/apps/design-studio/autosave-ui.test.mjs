@@ -268,6 +268,61 @@ for (const change of ["selection", "property edit"]) {
   });
 }
 
+for (const change of ["reorder", "removal", "focus change"]) {
+  test(`file drawer keeps keys off the canvas during an autosave refresh and ${change}`, { timeout: 9000 }, async t => {
+    const target = "designs/B/首页.codesign.json", other = "designs/A/首页.codesign.json";
+    const f = await residentLayers(t, { clock: true, extraFiles: [[target, source("B")]] });
+    const { page } = f;
+    await page.locator('.layer-row[data-id="title"]').click();
+    const saving = f.pauseWrite();
+    await page.locator("#prop-text").fill("本地修改");
+    await page.keyboard.press("Tab");
+    await page.clock.runFor(1000);
+    await saving.entered;
+    await page.setViewportSize({ width: 320, height: 568 });
+    await page.locator("#toggle-inspector").click();
+    await page.locator("#repo-files-tab-button").click();
+    const search = page.locator("#repo-file-search");
+    const paths = page.locator("#repo-files-list .file-copy span");
+    await paths.first().waitFor();
+    await search.fill("首页");
+    await search.press("ArrowDown");
+    const focused = () => page.evaluate(() => document.activeElement.querySelector(".file-copy span")?.textContent);
+    assert.equal(await focused(), target);
+    await page.evaluate(() => window.showPanel(false));
+    f.files.set("/project/A:" + other, source("A"));
+    if (change === "removal") f.files.delete("/project/A:" + target);
+    const listing = f.pauseCall("workspace.list", ({ path }) => path === "designs");
+    saving.release();
+    await listing.entered;
+    if (change === "focus change") {
+      await page.evaluate(() => window.showPanel(true));
+      await search.focus();
+    }
+    listing.release();
+    await paths.filter({ hasText: other }).waitFor();
+    if (change !== "focus change") await page.evaluate(() => window.showPanel(true));
+    if (change === "focus change") {
+      assert.equal(await search.evaluate(el => document.activeElement === el), true);
+    } else {
+      await page.keyboard.press("Backspace");
+      await page.keyboard.press("Delete");
+      await page.clock.runFor(1200);
+      assert.equal(await page.locator(".layer-row").count(), 2);
+      if (change === "reorder") assert.equal(await focused(), target);
+      else assert.equal(await page.evaluate(() => document.activeElement.id), "refresh-repo-files");
+      await page.keyboard.press("Enter");
+      if (change === "reorder")
+        await page.waitForFunction(path => document.querySelector("#document-path").value === path, target);
+      else assert.equal(await page.locator("#document-path").inputValue(), initialPath);
+      assert.equal(await page.locator("#inline-text-editor").isVisible(), false);
+    }
+    assert.equal(f.calls.filter(call => call.method === "workspace.writeText").length, 1);
+    assert.equal(f.calls.some(call => call.method === "workspace.readText" && call.path === other), false);
+    assert.deepEqual(f.errors, []);
+  });
+}
+
 test("resident panel discards a button's Space release across a hide, then accepts a new press", async t => {
   const { page, errors } = await residentLayers(t);
   await page.locator('.layer-row[data-id="back"]').click();

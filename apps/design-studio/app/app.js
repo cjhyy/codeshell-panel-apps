@@ -4891,6 +4891,7 @@ function renderDesignFileRows(container, files, { closeDialog = false, query = "
     button.tabIndex = file === files[0] ? 0 : -1;
     button.className = "file-row";
     button.dataset.active = String(active);
+    button.dataset.path = file.path;
     button.role = "option";
     button.ariaSelected = String(active);
     if (active) button.setAttribute("aria-current", "page");
@@ -4986,6 +4987,11 @@ async function refreshRepoFilesPanel({ force = false } = {}) {
   const request = { epoch: operationWorkspaceEpoch, files: null };
   repoFileInventory = request;
   elements.repoFilesSummary.textContent = "正在读取 Repo…";
+  // An autosave can refresh this drawer even while the Host is hidden.
+  // Dropping focus to the body would send Backspace/Delete to the canvas.
+  const focusedPath = elements.repoFilesList.contains(document.activeElement)
+    ? document.activeElement.dataset.path : null;
+  if (focusedPath) elements.refreshRepoFiles.focus({ preventScroll: true });
   elements.repoFilesList.replaceChildren();
   try {
     const inventory = await loadDesignFileInventory({ force });
@@ -4993,6 +4999,11 @@ async function refreshRepoFilesPanel({ force = false } = {}) {
     request.files = inventory.discovery.files;
     request.summary = inventory.summary;
     renderFileInventory(false);
+    if (focusedPath && document.activeElement === elements.refreshRepoFiles) {
+      const row = [...elements.repoFilesList.children].find(item => item.dataset.path === focusedPath);
+      if (row) row.focus();
+      else elements.repoFilesSummary.textContent = "原路径已不在列表中，请重新选择。" + elements.repoFilesSummary.textContent;
+    }
   } catch (error) {
     if (request !== repoFileInventory) return;
     elements.repoFilesSummary.textContent = "无法读取 Repo 设计文件";
