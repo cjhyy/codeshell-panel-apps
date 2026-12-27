@@ -428,6 +428,7 @@
                   <span aria-hidden="true">⌕</span>
                   <input
                     id="job-search-query"
+                    aria-label="搜索公司、岗位、地点或 JD，多个关键词用空格分隔"
                     type="search"
                     maxlength="120"
                     placeholder="搜索公司、岗位或地点"
@@ -438,13 +439,19 @@
                   <span class="sr-only">投递阶段</span>
                   <select id="job-status-filter" aria-label="按投递阶段筛选">
                     <option value="all">全部阶段</option>
+                    <option value="active">关注中</option>
                     <option value="inbox">待筛选</option>
                     <option value="saved">感兴趣</option>
                     <option value="tailoring">准备中</option>
                     <option value="applied">已投递</option>
                     <option value="interview">沟通 / 面试</option>
+                    <option value="screening">招聘沟通</option>
+                    <option value="interviewing">面试中</option>
                     <option value="offer">Offer</option>
                     <option value="closed">已结束</option>
+                    <option value="rejected">未通过</option>
+                    <option value="withdrawn">已撤回</option>
+                    <option value="archived">已归档</option>
                   </select>
                 </label>
                 <label class="sr-only" for="job-sort">岗位排序</label>
@@ -470,6 +477,9 @@
                 <select id="job-source-filter" class="source-filter" aria-label="按招聘渠道筛选">
                   <option value="all">全部渠道</option>
                 </select>
+                <button id="job-reset-filters" class="filter-pill" type="button" hidden>
+                  清除筛选
+                </button>
               </div>
               <div id="job-list" class="job-list"></div>
               <button id="empty-add-job" class="empty-list-button" type="button" hidden>

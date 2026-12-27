@@ -1017,6 +1017,7 @@ const elements = {
   jobLeadCount: document.querySelector("#job-lead-count"),
   jobLeadList: document.querySelector("#job-lead-list"),
   jobSearchQuery: document.querySelector("#job-search-query"),
+  jobResetFilters: document.querySelector("#job-reset-filters"),
   jobStatusFilter: document.querySelector("#job-status-filter"),
   jobSort: document.querySelector("#job-sort"),
   jobSourceFilter: document.querySelector("#job-source-filter"),
@@ -2178,6 +2179,8 @@ function updateContext(next) {
   // or permission must clear the previous value instead of inheriting it.
   context = { ...nextContext };
   if (bindingChanged) {
+    jobSearchQuery = elements.jobSearchQuery.value = "";
+    jobSort = elements.jobSort.value = "added";
     channelCookieAccounts.clear();
     channelCookieAccountLoads.clear();
   }
@@ -4493,9 +4496,11 @@ function renderCounts() {
   });
   document.querySelectorAll("[data-job-status-shortcut]").forEach((button) => {
     button.classList.toggle("active", button.dataset.jobStatusShortcut === state.statusFilter);
+    button.setAttribute("aria-pressed", String(button.dataset.jobStatusShortcut === state.statusFilter));
   });
   document.querySelectorAll("[data-job-filter]").forEach((button) => {
     button.classList.toggle("active", button.dataset.jobFilter === state.jobFilter);
+    button.setAttribute("aria-pressed", String(button.dataset.jobFilter === state.jobFilter));
   });
 }
 
@@ -4551,7 +4556,7 @@ function renderSourceFilter() {
 }
 
 function jobsForCurrentFilter() {
-  const query = jobSearchQuery.trim().toLocaleLowerCase();
+  const terms = jobSearchQuery.toLocaleLowerCase().split(/\s+/u).filter(Boolean);
   const jobs = state.jobs.filter((job) => {
     if (!applicationStatusMatchesFilter(job.status, state.statusFilter)) return false;
     if (state.jobFilter === "90" && calculateMatch(job) < 90) return false;
@@ -4561,11 +4566,11 @@ function jobsForCurrentFilter() {
     ) {
       return false;
     }
-    if (!query) return true;
-    return [job.company, job.title, job.location, job.salary, job.source, job.description]
+    if (!terms.length) return true;
+    const text = [job.company, job.title, job.location, job.salary, job.source, job.description]
       .join(" ")
-      .toLocaleLowerCase()
-      .includes(query);
+      .toLocaleLowerCase();
+    return terms.every((term) => text.includes(term));
   });
   const time = (job, fields) => {
     for (const field of fields) {
@@ -4692,7 +4697,7 @@ function renderJobs() {
     offer: ["Offer", `${jobs.length} 个待决策机会`],
     closed: ["已结束", `${jobs.length} 个岗位已归档`],
     all: ["全部岗位", `${jobs.length} 个符合当前筛选条件`],
-  }[state.statusFilter] || ["岗位收件箱", `${jobs.length} 个岗位`];
+  }[state.statusFilter] || [APPLICATION_STAGE_LABELS[state.statusFilter] || "岗位收件箱", `${jobs.length} 个岗位`];
   elements.opportunitiesTitle.textContent = panelCopy[0];
   elements.opportunitiesSummary.textContent = state.jobLeads.length
     ? `${panelCopy[1]} · ${state.jobLeads.length} 条线索待补全`
@@ -4763,8 +4768,16 @@ function renderJobs() {
     shell.append(card);
     elements.jobList.append(shell);
   }
+  elements.jobResetFilters.hidden = !jobSearchQuery.trim() && state.jobSourceFilter === "all" &&
+    state.jobFilter === "all" && state.statusFilter === "all";
+  if (!jobs.length && state.jobs.length) {
+    const empty = makeTextElement("p", "job-filter-empty",
+      `没有符合条件的岗位。清除筛选可查看全部 ${state.jobs.length} 个岗位。`);
+    empty.setAttribute("role", "status");
+    elements.jobList.append(empty);
+  }
   elements.jobList.scrollTop = previousScrollTop;
-  elements.emptyAddJob.hidden = jobs.length > 0;
+  elements.emptyAddJob.hidden = state.jobs.length > 0;
   elements.emptyAddJob.textContent =
     state.statusFilter === "inbox"
       ? "待筛选已清空，去找更多岗位"
@@ -15338,6 +15351,20 @@ function bindEvents() {
     alignSelectedJobToCurrentFilter();
     persist();
     renderAll();
+  });
+
+  elements.jobResetFilters.addEventListener("click", () => {
+    const filtersChanged = state.statusFilter !== "all" || state.jobFilter !== "all" || state.jobSourceFilter !== "all";
+    state.statusFilter = state.jobFilter = state.jobSourceFilter = "all";
+    jobSearchQuery = elements.jobSearchQuery.value = "";
+    elements.jobList.scrollTop = 0;
+    alignSelectedJobToCurrentFilter();
+    if (filtersChanged) persist();
+    renderCounts();
+    renderJobs();
+    renderResume();
+    renderInsights();
+    elements.jobSearchQuery.focus();
   });
 
   elements.jobSearchQuery.addEventListener("input", () => {

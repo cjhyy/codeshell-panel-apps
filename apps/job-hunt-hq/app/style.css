@@ -2027,6 +2027,7 @@ summary:focus-visible {
 
 .job-search-field {
   display: grid;
+  grid-column: 1 / -1;
   min-width: 0;
   grid-template-columns: auto minmax(0, 1fr);
   align-items: center;
@@ -2052,7 +2053,7 @@ summary:focus-visible {
   color: var(--text);
   background: transparent;
   font: inherit;
-  font-size: 8.5px;
+  font-size: 12px;
   outline: 0;
 }
 
@@ -2069,7 +2070,24 @@ summary:focus-visible {
   color: var(--muted);
   background: #f6f8fb;
   font: inherit;
-  font-size: 8px;
+  font-size: 11px;
+}
+
+.job-stage-field select {
+  width: 100%;
+}
+
+#job-reset-filters {
+  color: var(--accent);
+  font-size: 11px;
+}
+
+.job-filter-empty {
+  margin: 16px 6px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.6;
+  text-align: center;
 }
 
 .filter-row {

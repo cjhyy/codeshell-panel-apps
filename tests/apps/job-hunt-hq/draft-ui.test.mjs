@@ -1638,3 +1638,50 @@ test('candidate profile rollback after a project switch cannot overwrite the new
   await page.locator('#edit-candidate-profile').click();
   assert.equal(await page.locator('#profile-name').isEditable(), true);
 });
+
+test("job pool combines search terms, distinguishes filtered results and keeps projects separate", async t => {
+  const description = "岗位职责：负责示例功能，改善日常使用体验。任职要求：熟悉协作与测试。".repeat(8);
+  const project = (company) => ({
+    schemaVersion: 2, updatedAt: "2026-01-01T00:00:00Z", careerLibraryMigrationVersion: 1,
+    jobs: [
+      { id: "first", company, title: "Web engineer", location: "上海", status: "saved", sourceId: "boss", source: "BOSS直聘", description: description + "React" },
+      { id: "second", company: "Other", title: "Designer", location: "南京", status: "inbox", source: "手动添加", description: description + "UX" },
+    ],
+    versions: [], profile: { name: "Example" },
+  });
+  const page = await fixture(t, { scoped: true, projectSnapshots: { a: project("Acme"), b: project("Beta") } });
+  await ready(page);
+  await page.locator('.side-nav [data-view-target="dashboard"]').click();
+  const search = page.locator("#job-search-query");
+  const jobs = page.locator("#job-list .job-card");
+  const reset = page.locator("#job-reset-filters");
+  assert.equal(await jobs.count(), 2);
+  await page.locator("#job-sort").selectOption("company");
+  await search.fill("  上海  ACME react ");
+  assert.equal(await jobs.count(), 1);
+  assert.match(await jobs.first().innerText(), /Acme/iu);
+  await page.locator('[data-job-status-shortcut="active"]').click();
+  assert.equal(await page.locator("#job-status-filter").inputValue(), "active");
+  await page.locator("#job-source-filter").selectOption("boss");
+  await page.locator('[data-job-filter="90"]').click();
+  await search.fill("unknown");
+  assert.equal(await jobs.count(), 0);
+  assert.equal(await page.locator("#empty-add-job").isVisible(), false);
+  assert.match(await page.locator("#job-list").innerText(), /没有符合条件的岗位/u);
+  await reset.click();
+  assert.equal(await jobs.count(), 2);
+  assert.equal(await search.inputValue(), "");
+  assert.equal(await page.locator("#job-source-filter").inputValue(), "all");
+  assert.equal(await page.locator("#job-status-filter").inputValue(), "all");
+  assert.equal(await page.locator('[data-job-filter="90"]').getAttribute("aria-pressed"), "false");
+  assert.equal(await page.locator("#job-sort").inputValue(), "company");
+  assert.equal(await reset.isVisible(), false);
+  assert.equal(await search.evaluate(input => input === document.activeElement), true);
+  await search.fill("Acme");
+  await page.evaluate(() => window.__fixture.switch("b"));
+  await ready(page);
+  assert.equal(await search.inputValue(), "");
+  assert.equal(await jobs.count(), 2);
+  assert.match((await jobs.allInnerTexts()).join(" "), /Beta/iu);
+  assert.equal(await page.evaluate(() => window.__fixture.calls.filter(call => call.method === "workspace.writeText").length), 0);
+});
