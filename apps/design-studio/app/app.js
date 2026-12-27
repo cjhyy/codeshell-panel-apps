@@ -926,8 +926,22 @@ async function loadReferencedDesignResources() {
   fontResourcesReady = true;
 }
 
-async function ensureDesignPageLoaded(pageId) {
+function capturePageLoadScope() {
   const assertScope = captureDocumentScope();
+  const sequence = designStateSequence, revision = liveRenderRevision;
+  const textEdit = inlineTextEdit, candidate = composition;
+  return () => {
+    assertScope();
+    // The cache snapshot predates any edits made while fetching page parts.
+    // A focused field may not have committed its undo record yet.
+    if (sequence !== designStateSequence || revision !== liveRenderRevision ||
+        textEdit !== inlineTextEdit || candidate !== composition)
+      throw new Error("读取页面期间编辑内容已变化，已取消本次操作。请重试。");
+  };
+}
+
+async function ensureDesignPageLoaded(pageId) {
+  const assertScope = capturePageLoadScope();
   let target = design.pages.find((page) => page.id === pageId);
   if (!target) throw new Error(`页面不存在：${pageId}`);
   if (!currentPageCache || isDesignPageLoaded(target)) return target;
@@ -1030,12 +1044,12 @@ async function compactIndexedPageRuntime() {
 
 async function activateDesignPage(pageId) {
   finishInlineTextEdit();
-  const assertScope = captureDocumentScope();
   let target = design.pages.find((page) => page.id === pageId);
   if (!target) throw new Error(`页面不存在：${pageId}`);
   if (pageId === design.activePageId) return false;
   resetPolishTargets();
   cancelInteraction();
+  const assertScope = isDesignPageLoaded(target) ? captureDocumentScope() : capturePageLoadScope();
   await ensureDesignPageLoaded(pageId);
   assertScope();
   await loadReferencedDesignResources();

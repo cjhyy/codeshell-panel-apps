@@ -265,6 +265,39 @@ test("indexed layer properties autosave while focused and survive a hidden panel
   assert.deepEqual(f.errors, []);
 });
 
+test("a delayed indexed page switch preserves a newer focused rename and its undo record", { timeout: 10000 }, async t => {
+  const f = await indexedTitles(t);
+  const { page } = f;
+  const name = page.locator("#prop-name"), active = page.locator("#active-page");
+  await page.locator('.layer-row[data-id="a"]').click();
+  const pending = f.pauseCall("workspace.readText", ({ path }) => path === f.secondPagePart);
+  await page.locator(".sidebar-page").nth(1).click();
+  await pending.entered;
+  await name.fill("新标题");
+  pending.release();
+  await page.waitForFunction(() => document.querySelector("#active-page").value === "page-2" ||
+    document.querySelector("#toast").textContent.includes("读取页面期间"));
+  assert.equal(await active.inputValue(), "page-1");
+  assert.equal(await name.evaluate(field => document.activeElement === field), true);
+  assert.equal(await name.inputValue(), "新标题");
+  await page.locator("#stage").focus();
+  await page.keyboard.press("Control+z");
+  assert.equal(await name.inputValue(), "标题");
+  await page.keyboard.press("Control+Shift+z");
+  assert.equal(await name.inputValue(), "新标题");
+  await page.locator(".sidebar-page").nth(1).click();
+  await page.waitForFunction(() => document.querySelector("#active-page").value === "page-2");
+  await page.clock.runFor(1200);
+  await page.waitForFunction(() => document.querySelector("#save-state").textContent === "已保存");
+  await page.reload();
+  await page.waitForFunction(() => !document.querySelector(".workspace").inert);
+  assert.equal(await active.inputValue(), "page-2");
+  await page.locator(".sidebar-page").first().click();
+  await page.locator('.layer-row[data-id="a"]').click();
+  assert.equal(await name.inputValue(), "新标题");
+  assert.deepEqual(f.errors, []);
+});
+
 for (const change of ["selection", "property edit"]) {
   test(`resident panel cancels a delayed indexed layer deletion after a new ${change}`, { timeout: 9000 }, async t => {
     const f = await indexedTitles(t);
