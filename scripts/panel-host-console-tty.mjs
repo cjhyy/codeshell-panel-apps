@@ -12,11 +12,11 @@ export async function verifyPanelPicker({ host, entry, project, ids, status }) {
   assert.ok(ids.includes("starter-panel"));
   assert.equal(status().state, "off");
 
-  async function session(args, locale, interact, expectedExitCode = 0) {
+  async function session(args, locale, interact, expectedExitCode = 0, cwd = project) {
     const pty = spawn(process.execPath, [entry, ...args], {
       cols: 140,
       rows: 32,
-      cwd: project,
+      cwd,
       env: { ...process.env, TERM: "xterm-256color", LC_ALL: locale, LANG: locale },
     });
     let buffer = "";
@@ -163,6 +163,16 @@ export async function verifyPanelPicker({ host, entry, project, ids, status }) {
     });
   }
   console.log("PASS localized project listings, single verified marker and unchanged JSON");
+  // Inspect the same installation from its parent. A copied command must
+  // neither start in this parent nor clear its unrelated preference.
+  const literal = project.replaceAll("'", process.platform === "win32" ? "''" : "'\\''");
+  const suffix = " --project '" + literal + "'";
+  await session(["panel", "list", "--project", project], zh, async (_send, expect) => {
+    const list = await expect("code-shell panel startup --off" + suffix);
+    for (const id of ids) assert.ok(list.includes("code-shell panel console " + id + suffix));
+  }, 0, process.env.HOME);
+  assert.deepEqual(status(), saved);
+  console.log("PASS cross-directory terminal commands retain the reviewed project");
   const order = [saved.appId, ...ids.filter((id) => id !== saved.appId)];
   await session([], "en_US.UTF-8", async (send, expect) => {
     await expect("Panel startup active.");

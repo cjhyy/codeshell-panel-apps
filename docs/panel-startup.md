@@ -119,6 +119,9 @@
 交互模式下，`code-shell panel list` 会显示工作目录、名称、安装版本和可执行命令。
 已通过核验的固定启动页旁会出现「[启动页]」标记。若没看到预期标记，运行 `code-shell panel startup` 核对状态。
 使用管道时需要指定 ID。所有命令都可加 `--project "<目录>"`。
+从其他目录查看时，列表里的启动命令和关闭自启动的提示会带上项目绝对路径。
+复制时请保留整段 `--project` 参数。Windows 下请使用 PowerShell。
+路径含换行等无法安全复制的字符时，请进入目标目录后操作。
 
 ```sh
 code-shell panel list
