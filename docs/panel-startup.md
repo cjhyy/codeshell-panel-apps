@@ -46,6 +46,8 @@
 核对菜单里的项目目录和安装版本，选择面板。新标签中输入 `:status` 可确认工作目录，
 输入 `:commands` 查看操作。菜单上方「切换到已有标签」可按名称和标签序号找回其他终端，
 保留正在输入的命令。下方带 ID 和版本的选项会打开独立标签，可以同时运行多个面板。
+也可以按 **⌘K** 或 **Ctrl+K**，输入 `CLI`、面板 ID 或自定义标签名，直接切回当前对话中的控制台。
+例如，输入 `CLI quant-lab` 后按编号选择对应的标签。已退出的控制台需要点「重新打开」才会启动。
 
 每个标签用本机用户权限运行已经过确认的安装包。它的工作目录固定为菜单显示的项目目录，
 与普通终端中执行的 `cd` 或会话使用的 Git 工作树互相独立。打开控制台不会向已有终端发送命令，
@@ -123,7 +125,7 @@ node -- "<selected-package>/app/tools/console.mjs" --project .
 
 在启动前，可在安装包的 `app/tools` 目录运行 `node console.mjs --help` 查看用法和该面板的示例，命令会直接返回。
 进入后输入 `:status` 确认项目，`:help` 或 `--help` 查看当前控制台用法。`:commands` 只列出命令名，`ops` 返回完整操作和输入结构。
-用 `:commands 关键词` 在命令名、别名和已有说明里筛选。例如在投资工作台输入 `:commands hold`，
+用 `:commands 关键词` 在命令名、别名、参数说明和示例里筛选。例如在投资工作台输入 `:commands hold`，
 再输入 `:help holdings` 查看对应的 `portfolio` 参数。查找不会读取持仓或执行命令。
 输入 `:help` 加空格和完整命令名，可单独查看面板提供的说明、参数或示例。比如在设计工作台输入
 `:help run brief`，在 Starter 输入 `:help counter`。查帮助不会执行该操作。部分命令只提供名称，更多用法见面板文档。
@@ -141,11 +143,29 @@ node -- "<selected-package>/app/tools/console.mjs" --project .
 | Video Studio | `overview` | 检查独立 CLI 工程是否存在，已有工程显示素材数和时间线摘要 |
 | Starter | `context` | 当前项目路径，计数示例不会持久化 |
 
+### 缩小查询范围
+
+已有较多文件或任务时，可从短列表开始，再按需查看完整数据。输入 `:commands --summary`
+查找当前面板提供摘要的命令。
+
+| 面板 | 常驻终端中的命令 | 结果 |
+| --- | --- | --- |
+| Design Studio | `run list --filter "首页"` | 从已发现的文件中筛选路径，标记 `truncated` 时请留意扫描上限 |
+| Design Studio | `run inspect --path "designs/首页.codesign.json"` | 直接查看设计版本和页面信息 |
+| Job Hunt HQ | `run get_job_search_context --summary --search "前端"` | 仅匹配岗位和简历索引，每类最多 5 项。摘要含公司名和标题，只看数量请用 `--counts` |
+| Quant Lab | `notes --summary` | 按更新时间列出 5 条笔记的 ID 和标题，翻页可加 `--page 2` |
+| Video Download | `jobs --summary --status failed` | 查看失败任务的 ID、轮次和状态，省略完整链接和请求键 |
+| Video Download | `jobs --summary --id-suffix "#789abc"` | 按界面中的末六位查找任务，重名或后缀相同需核对完整 ID |
+| Video Studio | `overview`、`:help inspect` | 从 `activeSequencePath` 获取当前序列路径，照示例按路径读取一项。翻页时沿用同一版 `expectedRevision` |
+
+### 输入参数
+
 参数含空格时，用一对单引号或双引号包住整个参数，例如
 `run brief --input-file "request files/brief.json"`。反斜杠按原样保留，变量、管道和命令替换不会展开。
 路径里也有引号时，可将整行写成 JSON 数组，例如
 `["run","brief","--input-file","request files/brief.json"]`。每行至多 16 KiB，
 最多 64 个参数。CLI 按顺序处理，标准输出每条请求一行 JSON，提示和进度走标准错误。
+JSON 参数数组的每个值都要用双引号。语法或编码错误会跳过该行，后续命令仍可继续。
 单条操作失败后可继续输入。收到错误或丢失回执时先读取现状，谨慎核对后再决定是否重试写入。
 
 启动时固定项目，不允许在后续命令传入 `--project`。这项检查不能代替操作系统沙箱。

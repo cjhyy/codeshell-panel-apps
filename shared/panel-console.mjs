@@ -8,8 +8,17 @@ const lineLimit = 16 * 1024;
 const outputLimit = 16 * 1024 * 1024;
 const invalid = (message) => Object.assign(new Error(message), { code: "INVALID_ARGUMENT" });
 
+// JSON already escapes C0. Escape C1, line and direction controls too so
+// paths and task titles stay inert in a terminal and round-trip with JSON.parse.
+function displayJson(value) {
+  return JSON.stringify(value).replace(
+    /[\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/gu,
+    (character) => "\\u" + character.charCodeAt(0).toString(16).padStart(4, "0"),
+  );
+}
+
 async function write(receipt) {
-  const text = JSON.stringify(receipt);
+  const text = displayJson(receipt);
   if (Buffer.byteLength(text) > outputLimit)
     throw Object.assign(new Error("结果过大，请先核对实际执行状态并缩小查询范围。"), {
       code: "OUTPUT_TOO_LARGE",
@@ -35,10 +44,10 @@ async function* lines(stream) {
     size = 0;
   const finish = () => {
     try {
-      if (size > lineLimit) throw invalid("命令超过 16 KiB，请改用 --input-file。");
+      if (size > lineLimit) return { error: invalid("命令超过 16 KiB，请改用 --input-file。") };
       return { text: decoder.decode(Buffer.concat(parts)).trim() };
-    } catch (error) {
-      return { error };
+    } catch {
+      return { error: invalid("命令需要 UTF-8 编码，请检查输入后重试。") };
     } finally {
       parts = [];
       size = 0;
@@ -86,16 +95,22 @@ function words(text) {
 }
 
 function argumentsFor(text) {
-  const tokens = text.startsWith("[") ? JSON.parse(text) : words(text);
-  if (
-    !Array.isArray(tokens) ||
-    !tokens.length ||
-    tokens.length > 64 ||
-    tokens.some((word) => typeof word !== "string" || !word || /[\u0000-\u001f]/u.test(word)) ||
-    tokens[0].startsWith("_") ||
-    tokens.some((word) => /^--project(?:=|$)/u.test(word))
-  )
-    throw invalid("请使用公开命令。项目在控制台启动时固定，切换项目请重新启动。");
+  let tokens;
+  if (text.startsWith("[")) {
+    try {
+      tokens = JSON.parse(text);
+    } catch {
+      // A parser diagnostic may include a fragment of a private argument.
+      throw invalid('JSON 数组格式有误。请用双引号包住每个参数，例如 ["ops"]。');
+    }
+  } else tokens = words(text);
+  if (!Array.isArray(tokens) || !tokens.length || tokens.length > 64)
+    throw invalid("每行需要 1 到 64 个参数，包含命令名。");
+  if (tokens.some((word) => typeof word !== "string" || !word || /[\u0000-\u001f]/u.test(word)))
+    throw invalid("每个参数都需要是不含控制字符的非空字符串。");
+  if (tokens[0].startsWith("_")) throw invalid("请从 :commands 选择公开命令。");
+  if (tokens.some((word) => /^--project(?:=|$)/u.test(word)))
+    throw invalid("项目在控制台启动时固定，切换项目请重新启动。");
   return tokens;
 }
 
@@ -192,7 +207,7 @@ export async function runConsole(name, invoke, { extra = [], example = ["ops"] }
       process.stderr.write(
         name +
           " · " +
-          JSON.stringify(project) +
+          displayJson(project) +
           "\n" +
           help.usage +
           "\n" +
@@ -255,12 +270,16 @@ export async function runConsole(name, invoke, { extra = [], example = ["ops"] }
         } else if (/^:commands(?:\s|$)/u.test(text)) {
           const query = text.slice(":commands".length).trim().toLowerCase();
           const matches = [];
-          for (const { command, description, aliasOf } of (await discover()).values()) {
+          for (const { command, description, aliasOf, inputSchema, inputExample } of (
+            await discover()
+          ).values()) {
             if (
               !query ||
-              [command, description, aliasOf].some(
+              [command, description, aliasOf, inputSchema?.description].some(
                 (part) => typeof part === "string" && part.toLowerCase().includes(query),
-              )
+              ) ||
+              (inputExample !== undefined &&
+                JSON.stringify(inputExample).toLowerCase().includes(query))
             )
               matches.push(command);
           }

@@ -162,6 +162,9 @@ for (const [source, id, executable, skillId] of packages) {
       result: { panel: id, project: await realpath(project) },
     });
     assert.deepEqual(receipts[1], result);
+    assert.equal(receipts[2].error.code, "INVALID_ARGUMENT");
+    assert.match(receipts[2].error.message, /JSON/);
+    assert.doesNotMatch(receipts[2].error.message, /\[invalid/);
     for (const failure of receipts.slice(2, 6)) assert.equal(failure.ok, false);
     assert.deepEqual(
       receipts[6],
@@ -187,7 +190,8 @@ for (const [source, id, executable, skillId] of packages) {
     const operation = descriptions.find((item) => item.name === name);
     if (id === "video-download") {
       assert.deepEqual(details.inputExample, catalog.inputs.download);
-      assert.equal(details.readOnly, undefined);
+      assert.ok(catalog.readOnlyCommands.includes("jobs"));
+      assert.equal(details.readOnly, false, "a download is not a read-only task lookup");
     } else {
       assert.ok(details.inputSchema);
       assert.deepEqual(details.inputSchema, operation?.inputSchema ?? catalog.inputSchemas[name]);
@@ -261,6 +265,30 @@ for (const [source, id, executable, skillId] of packages) {
   });
 }
 
+test("command search finds compact reads by option in published examples and schema descriptions", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "console-command-search-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  for (const [id, query, expected] of [
+    ["design-studio", "--filter", ["run list"]],
+    ["job-hunt-hq", "--summary", ["run get_job_search_context"]],
+    ["quant-lab", "--summary", ["notes"]],
+    ["video-download", "--summary", ["jobs", "status"]],
+  ]) {
+    const entry = fileURLToPath(new URL(`../apps/${id}/app/tools/console.mjs`, import.meta.url));
+    const run = execute(process.execPath, [entry], {
+      cwd: root,
+      env: { HOME: root, PATH: "" },
+      timeout: 10000,
+    });
+    run.child.stdin.end(":commands " + query + "\n:quit\n");
+    const { stdout, stderr } = await run;
+    assert.equal(stderr, "");
+    const { commands } = JSON.parse(stdout).result;
+    for (const name of expected) assert.ok(commands.includes(name), id + " " + name);
+    assert.deepEqual(await readdir(root), [], id + " command search wrote to the project");
+  }
+});
+
 test("a renamed Starter console reports the installed manifest id and refuses terminal controls", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "console-template-"));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -321,6 +349,74 @@ test("the resident console preserves quoted paths, CRLF and final commands witho
   );
   for (const item of receipts.slice(4, 7)) assert.equal(item.error.code, "INVALID_ARGUMENT");
   assert.equal(receipts[7].result.root, root);
+});
+
+test("console receipts and project labels escape terminal and direction controls without changing data", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "console-label-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const label = "测试\u009b\u009d\u009c\u2028\u2029\u202e\u2069";
+  const project = join(root, label);
+  await mkdir(project);
+  const entry = join(root, "entry.mjs");
+  const adapter = new URL("../shared/panel-console.mjs", import.meta.url).href;
+  await writeFile(
+    entry,
+    `
+    import { runConsole } from ${JSON.stringify(adapter)};
+    for (const stream of [process.stdin, process.stdout, process.stderr])
+      Object.defineProperty(stream, "isTTY", { value: true });
+    process.stdin.setRawMode = () => {};
+    await runConsole("fixture", async () => ({ result: { commands: [] } }));
+  `,
+  );
+  const session = execute(process.execPath, [entry], {
+    cwd: project,
+    env: { HOME: root, PATH: "" },
+    timeout: 5000,
+  });
+  session.child.stdin.end(":status\n:quit\n");
+  const { stdout, stderr } = await session;
+  assert.equal(JSON.parse(stdout).result.project, project);
+  for (const text of [stdout, stderr]) {
+    assert.match(text, /测试/);
+    assert.doesNotMatch(text, /[\u007f-\u009f\u2028-\u202e\u2066-\u2069]/u);
+  }
+});
+
+test("bad argument arrays and encoding never echo snippets or dispatch a partial command", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "console-invalid-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const entry = join(root, "echo.mjs");
+  const adapter = new URL("../shared/panel-console.mjs", import.meta.url).href;
+  await writeFile(
+    entry,
+    `
+    import { runConsole } from ${JSON.stringify(adapter)};
+    await runConsole("echo", async (argv) => ({ ok: true, result: argv }));
+  `,
+  );
+  const session = execute(process.execPath, [entry], {
+    cwd: root,
+    env: { HOME: root, PATH: "" },
+    timeout: 5000,
+  });
+  session.child.stdin.end(
+    Buffer.concat([
+      Buffer.from('[PRIVATE_MARKER]\n["ok", "PRIVATE_MARKER",]\n["ok", {"PRIVATE_MARKER":1}]\n'),
+      Buffer.from([0xff, 0xfe, 0x0a]),
+      Buffer.from('["echo","重试成功"]\n:quit\n'),
+    ]),
+  );
+  const { stdout, stderr } = await session;
+  assert.equal(stderr, "");
+  assert.doesNotMatch(stdout, /PRIVATE_MARKER/);
+  const rows = stdout.trim().split("\n").map(JSON.parse);
+  assert.equal(rows.length, 5);
+  for (const row of rows.slice(0, 4)) assert.equal(row.error.code, "INVALID_ARGUMENT");
+  assert.match(rows[0].error.message, /JSON.*双引号/);
+  assert.match(rows[2].error.message, /字符串/);
+  assert.match(rows[3].error.message, /UTF-8/);
+  assert.deepEqual(rows[4], { ok: true, result: ["echo", "重试成功"] });
 });
 
 test("quoted arguments are literal, cannot change the project, and never expand shell syntax", async (t) => {
