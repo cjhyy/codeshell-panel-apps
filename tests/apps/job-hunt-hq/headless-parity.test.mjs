@@ -281,6 +281,120 @@ for (const sharded of [false, true]) test(`career library Tools and CLI preserve
   assert.equal(saved.careerLibraryVersions.length, 2);
 });
 
+async function careerSession(t) {
+  const project = await tempProject(t);
+  await cli(["init", "--project", project]);
+  const source = id => ({ id: "career-source-" + id, title: "Source " + id, provider: "manual", excerpt: "Original " + id });
+  const publish = (id, fields = {}) => run(project, "save_candidate_context", { source: { ...source(id), ...fields } });
+  await publish("a");
+  await publish("b");
+  const { page } = await panel(t, project);
+  await page.setViewportSize({ width: 320, height: 720 });
+  await page.locator('[data-career-record="career-source-a"]').click();
+  const title = page.locator('[data-career-field="title"]');
+  const excerpt = page.locator('[data-career-field="excerpt"]');
+  const save = page.locator('[data-career-action="save"]');
+  const refresh = () => page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  const reload = async () => {
+    await refresh();
+    const banner = page.locator("#project-sync-conflict");
+    await banner.waitFor({ timeout: 2500 });
+    page.once("dialog", dialog => dialog.accept());
+    await page.locator("#reload-project-conflict").click();
+    await banner.waitFor({ state: "hidden", timeout: 2500 });
+  };
+  const read = async id => (await readSnapshot(project)).sourceMaterials.find(record => record.id === "career-source-" + id);
+  return { project, page, publish, title, excerpt, save, refresh, reload, read };
+}
+
+test("a CLI edit to a different source preserves desktop typing, selection and both saves", async t => {
+  const { project, page, publish, title, save, refresh, read } = await careerSession(t);
+  await title.fill("Keyboard draft");
+  await title.evaluate(input => input.setSelectionRange(2, 6));
+  await publish("b", { title: "New source B", excerpt: "Saved from CLI" });
+  const afterCli = await fileInventory(project);
+  await refresh();
+  await page.locator('[data-career-record="career-source-b"]').filter({ hasText: "New source B" }).waitFor({ timeout: 2500 });
+  assert.equal(await page.locator("#project-sync-conflict").isVisible(), false);
+  assert.deepEqual(await title.evaluate(input => [document.activeElement === input, input.selectionStart, input.selectionEnd]), [true, 2, 6]);
+  assert.deepEqual(await fileInventory(project), afterCli);
+  await page.keyboard.insertText("AB");
+  await save.press("Enter");
+  await page.locator("#career-message").filter({ hasText: "已保存到项目" }).waitFor({ timeout: 2500 });
+  assert.equal((await read("a")).title, "KeABrd draft");
+  assert.equal((await read("b")).excerpt, "Saved from CLI");
+});
+
+test("a confirmed reload keeps both a desktop title edit and the new CLI source text", async t => {
+  const { page, publish, title, excerpt, save, reload, read } = await careerSession(t);
+  await title.fill("Only the title changed here");
+  await publish("a", { excerpt: "External text to preserve" });
+  await reload();
+  assert.equal(await title.inputValue(), "Only the title changed here");
+  assert.equal(await excerpt.inputValue(), "External text to preserve");
+  await save.press("Enter");
+  await page.locator("#career-message").filter({ hasText: "已保存到项目" }).waitFor({ timeout: 2500 });
+  const record = await read("a");
+  assert.equal(record.title, "Only the title changed here");
+  assert.equal(record.excerpt, "External text to preserve");
+});
+
+test("same-field CLI conflicts survive reload until the user reviews the project value", async t => {
+  const { project, page, publish, title, excerpt, save, reload, read } = await careerSession(t);
+  await title.fill("Keep my title");
+  await excerpt.fill("Local excerpt");
+  await publish("a", { excerpt: "Conflicting CLI text" });
+  const afterCli = await fileInventory(project);
+  await reload();
+  assert.equal(await page.locator("#career-conflict:focus").count(), 1);
+  await save.press("Enter");
+  const review = page.locator("#career-conflict");
+  await review.waitFor({ timeout: 2000 });
+  assert.match(await review.textContent(), /Conflicting CLI text/);
+  assert.equal(await excerpt.inputValue(), "Local excerpt");
+  assert.deepEqual(await fileInventory(project), afterCli);
+  await page.reload();
+  await review.waitFor({ timeout: 2500 });
+  await review.locator('[data-career-action="use-project"]').press("Enter");
+  assert.equal(await title.inputValue(), "Keep my title");
+  assert.equal(await excerpt.inputValue(), "Conflicting CLI text");
+  assert.deepEqual(await fileInventory(project), afterCli);
+  await save.press("Enter");
+  await page.locator("#career-message").filter({ hasText: "已保存到项目" }).waitFor({ timeout: 2500 });
+  assert.equal((await read("a")).title, "Keep my title");
+  assert.equal((await read("a")).excerpt, "Conflicting CLI text");
+});
+
+test("same-field CLI conflict review keeps local input without writing until keyboard save", async t => {
+  const { project, page, publish, title, excerpt, save, reload, read } = await careerSession(t);
+  await excerpt.fill("My chosen text");
+  await publish("a", { title: "New external title", excerpt: "A different excerpt" });
+  const afterCli = await fileInventory(project);
+  await reload();
+  await page.locator('[data-career-action="use-local"]').press("Enter");
+  assert.equal(await title.inputValue(), "New external title");
+  assert.equal(await excerpt.inputValue(), "My chosen text");
+  assert.deepEqual(await fileInventory(project), afterCli);
+  await save.press("Enter");
+  await page.locator("#career-message").filter({ hasText: "已保存到项目" }).waitFor({ timeout: 2500 });
+  const saved = await read("a");
+  assert.equal(saved.title, "New external title");
+  assert.equal(saved.excerpt, "My chosen text");
+  assert.ok(saved.history.some(entry => entry.content.excerpt === "A different excerpt"));
+});
+
+test("a CLI refresh keeps the keyboard on the same source card when the list is reordered", async t => {
+  const { page, publish, refresh } = await careerSession(t);
+  const card = page.locator('[data-career-record="career-source-a"]');
+  await card.focus();
+  await publish("b", { title: "Another title", excerpt: "Another statement" });
+  await refresh();
+  await page.locator('[data-career-record="career-source-b"]').filter({ hasText: "Another title" }).waitFor({ timeout: 2500 });
+  assert.equal(await card.evaluate(button => button === document.activeElement), true);
+  await page.keyboard.press("Enter");
+  assert.equal(await page.locator('[data-career-field="title"]:focus').inputValue({ timeout: 2000 }), "Source a");
+});
+
 test("external CLI career facts reload a clean Panel but never overwrite an unsaved career editor", async t => {
   const project = await tempProject(t);
   await cli(["init", "--project", project]);

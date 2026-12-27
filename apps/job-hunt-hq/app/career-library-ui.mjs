@@ -1,4 +1,5 @@
 import { searchCareerLibrary } from "./career-library-model.mjs";
+import { careerDraftBase, reconcileCareerDraft } from "./career-draft-model.mjs";
 import { mountCareerLibraryVersions } from "./career-library-version-ui.mjs";
 
 const COLLECTIONS = { sources: "sourceMaterials", episodes: "careerEpisodes", qa: "careerQa" };
@@ -15,6 +16,7 @@ const titleOf = (kind, record) => record.title || record.question || record.url 
 
 export function mountCareerLibrary({ root, getState, getScopeKey, setDraft, mutate, reviewPending, requestAgent, openSource, versionActions }) {
   let scopeKey, kind = "sources", search = "", status = "active", cursor = 0, selectedId = "", editor = null, dirty = false, busy = false, draftStamp = "";
+  let base = null, lastRecord = null, conflict = null;
   root.innerHTML = `<header class="career-heading"><h1>经历与问答库</h1><button class="button button-primary" id="career-add" type="button">＋ 添加材料</button></header><div id="career-session-workspace"></div>
     <div class="career-stats" id="career-stats"></div>
     <div class="career-toolbar"><div class="career-tabs" aria-label="经历库分类">${Object.entries(TITLES).map(([key, title]) => `<button type="button" data-career-kind="${key}" aria-pressed="false">${title}</button>`).join("")}</div><input id="career-search" type="search" maxlength="200" aria-label="搜索材料、经历与问答" placeholder="搜索项目、决策、关键词…" /><select id="career-filter" aria-label="核验状态">${options({ active: "未归档", draft: "待确认", confirmed: "已确认", needs_review: "来源已更新", archived: "已归档", all: "全部" }, status)}</select></div>
@@ -25,12 +27,17 @@ export function mountCareerLibrary({ root, getState, getScopeKey, setDraft, muta
   function records() { return getState()[COLLECTIONS[kind]] || []; }
   function keepDraft() {
     if (!editor) return;
+    if (!dirty || !selectedId) {
+      lastRecord = records().find(record => record.id === selectedId);
+      base = careerDraftBase(kind, lastRecord);
+      conflict = null;
+    }
     draftStamp = new Date().toISOString();
-    setDraft({ kind, id: selectedId, record: structuredClone(editor), dirty, updatedAt: draftStamp });
+    setDraft({ kind, id: selectedId, record: structuredClone(editor), base, dirty, updatedAt: draftStamp });
     renderToolbar();
   }
   function focusEditor() {
-    const first = el("editor").querySelector('[data-career-field="title"], [data-career-field="question"]');
+    const first = el("conflict") || el("editor").querySelector('[data-career-field="title"], [data-career-field="question"]');
     if (!first) return;
     first.focus({ preventScroll: true });
     first.scrollIntoView({ block: "center" });
@@ -46,10 +53,15 @@ export function mountCareerLibrary({ root, getState, getScopeKey, setDraft, muta
     el("add").textContent = dirty ? "继续编辑" : `＋ ${kind === "sources" ? "添加材料" : kind === "episodes" ? "记录经历" : "添加问答"}`;
   }
   function renderList() {
+    const focused = document.activeElement?.dataset.careerRecord;
     const result = searchCareerLibrary(getState(), { kind, search, status, cursor, limit: 12 });
     el("list").innerHTML = result.items.length ? result.items.map(record => `<button type="button" class="career-card" data-career-record="${escape(record.id)}" aria-current="${record.id === selectedId}"><span class="career-status" data-status="${escape(record.status)}">${STATUS[record.status] || "待确认"}${record.pendingRevision ? " · 有待审修订" : ""}</span><strong>${escape(titleOf(kind, record))}</strong><p>${escape(String(record.reason || record.answer || record.excerpt || record.background || "还可以继续补充。").slice(0, 110))}</p><small>${escape(record.project || record.provider || CATEGORIES[record.category] || "经历问答")} · v${record.version || 1}</small></button>`).join("")
       : `<div class="career-empty"><h2>${search ? "没有找到匹配内容" : `还没有${TITLES[kind]}`}</h2><p>${kind === "sources" ? "在当前聊天贴 Slack / GitHub 链接，让 Agent 读取并整理；材料会写回这里。也可以手动补充。" : kind === "episodes" ? "和 Agent 聊清楚你做了什么、为什么这样选，经历会从聊天沉淀到这里。" : "在聊天中回答当时的选择、原因和复盘。事实原话与表达草稿会分别保存。"}</p></div>`;
     el("pagination").innerHTML = `<button type="button" class="button button-quiet" data-career-page="prev" ${cursor === 0 ? "disabled" : ""}>上一页</button><span>${result.total} 条 · 第 ${Math.floor(cursor / 12) + 1} 页</span><button type="button" class="button button-quiet" data-career-page="next" ${result.nextCursor == null ? "disabled" : ""}>下一页</button>`;
+    if (focused) {
+      const card = [...el("list").querySelectorAll("[data-career-record]")].find(item => item.dataset.careerRecord === focused);
+      (card || el("search")).focus({ preventScroll: true });
+    }
   }
   function sourcePicker() {
     const materials = getState().sourceMaterials || [], picked = new Set(editor.sourceIds || []);
@@ -73,16 +85,55 @@ export function mountCareerLibrary({ root, getState, getScopeKey, setDraft, muta
       <form class="career-form" id="career-form">${fields}<div class="career-actions"><button type="submit" class="button button-quiet" data-career-action="save">保存待确认</button><button type="button" class="button button-primary" data-career-action="confirm">保存并确认事实</button><button type="button" class="button button-quiet" data-career-action="cancel">放弃当前草稿</button>${selectedId ? '<button type="button" class="button button-quiet" data-career-action="archive">归档</button>' : ""}</div></form>
       ${selectedId ? `<div class="career-actions">${kind === "sources" ? '<button type="button" class="button button-quiet" data-career-action="read">让 Agent 读取并整理</button><button type="button" class="button button-quiet" data-career-action="episode">从材料记录经历</button>' : kind === "episodes" ? '<button type="button" class="button button-quiet" data-career-action="question">添加经历问答</button><button type="button" class="button button-quiet" data-career-action="story">整理面试故事</button><button type="button" class="button button-quiet" data-career-action="resume">生成简历要点</button>' : '<button type="button" class="button button-quiet" data-career-action="polish">整理表达草稿</button>'}${kind === "sources" && record?.url ? '<button type="button" class="button button-quiet" data-career-action="open">打开原始来源</button>' : ""}</div>` : ""}
       <details class="career-history"><summary>修订记录（${history.length}） · ${record?.status ? STATUS[record.status] || record.status : "未保存"}</summary>${history.length ? history.slice().reverse().map(revision => `<details><summary>${escape(revision.at || revision.updatedAt || revision.createdAt || "历史修订")} · v${revision.version || ""}</summary><pre>${escape(JSON.stringify(revision, null, 2))}</pre></details>`).join("") : '<p>首次保存后，内容变更会保留修订。</p>'}</details>`;
+    if (conflict) {
+      const review = document.createElement("div");
+      review.className = "career-notice";
+      review.id = "career-conflict";
+      review.tabIndex = -1;
+      review.setAttribute("role", "alert");
+      if (conflict.blocked) {
+        review.textContent = "原记录已移动、审核状态有变化或无法核对旧草稿。当前输入不会覆盖项目记录。可下载草稿备份，再退出编辑并打开最新记录。";
+      } else {
+        review.innerHTML = `<strong>草稿和项目内容不同</strong><p>下面是项目里的最新值。选择只影响这些字段，核对后再保存。</p>
+          <div class="career-actions">
+            <button type="button" class="button button-quiet" data-career-action="use-project">采用项目里的值</button>
+            <button type="button" class="button button-quiet" data-career-action="use-local">保留我的输入</button>
+          </div>`;
+        const choices = review.querySelector(".career-actions");
+        for (const field of conflict.conflicts) {
+          const input = el("form").querySelector(`[data-career-field="${field}"]`);
+          const title = input?.closest("label")?.firstChild?.textContent || (field === "sourceIds" ? "关联材料" : field);
+          const value = document.createElement("pre");
+          value.textContent = title + "\n" + (Array.isArray(record[field]) ? record[field].join("\n") : record[field] || "（空）");
+          choices.before(value);
+        }
+      }
+      el("form").before(review);
+    }
     updateBusy();
   }
   function updateBusy() { el("editor").querySelectorAll("button, input, textarea, select").forEach(control => { control.disabled = busy; }); }
   async function action(name) {
     if (busy || !editor) return;
+    if (conflict && name !== "cancel") {
+      if (!conflict.blocked && ["use-project", "use-local"].includes(name)) {
+        if (name === "use-project") {
+          for (const field of conflict.conflicts) editor[field] = lastRecord[field];
+          if (conflict.conflicts.includes("excerpt")) editor.contentHash = lastRecord.contentHash;
+        }
+        base = conflict.base;
+        conflict = null;
+        keepDraft(); renderEditor();
+        message("已更新编辑草稿，尚未写入项目。请核对后保存。");
+      }
+      focusEditor();
+      return;
+    }
     const expectedScope = getScopeKey();
     busy = true; updateBusy();
     try {
       if (name === "cancel") {
-        editor = null; selectedId = ""; dirty = false; setDraft(null);
+        editor = null; selectedId = ""; dirty = false; conflict = null; setDraft(null);
         renderToolbar(); renderList(); renderEditor();
         message("已退出编辑，已保存的记录仍保留。");
         el("add").focus({ preventScroll: true });
@@ -151,17 +202,38 @@ export function mountCareerLibrary({ root, getState, getScopeKey, setDraft, muta
   });
   function render() {
     const nextScope = getScopeKey(), state = getState();
-    if (nextScope !== scopeKey) { scopeKey = nextScope; kind = "sources"; selectedId = ""; editor = null; dirty = false; busy = false; draftStamp = ""; search = ""; cursor = 0; el("search").value = ""; message(""); }
-    const draft = state.careerDraft;
-    if (draft?.record && draft.updatedAt !== draftStamp && COLLECTIONS[draft.kind]) {
-      kind = draft.kind; selectedId = draft.id || ""; dirty = draft.dirty;
-      const saved = records().find(record => record.id === selectedId);
-      editor = structuredClone(!dirty && saved ? saved : draft.record);
-      draftStamp = draft.updatedAt; renderEditor();
+    if (nextScope !== scopeKey) {
+      scopeKey = nextScope; kind = "sources"; selectedId = ""; editor = null; dirty = false; busy = false;
+      base = null; lastRecord = null; conflict = null;
+      draftStamp = ""; search = ""; cursor = 0; el("search").value = ""; message("");
     }
-    else if (editor && !dirty && !busy && selectedId) {
-      const record = records().find(item => item.id === selectedId);
-      if (record && JSON.stringify(record) !== JSON.stringify(editor)) { editor = structuredClone(record); renderEditor(); }
+    const draft = state.careerDraft;
+    const loaded = draft?.record && draft.updatedAt !== draftStamp && COLLECTIONS[draft.kind];
+    if (loaded) {
+      kind = draft.kind; selectedId = draft.id || ""; dirty = draft.dirty;
+      editor = structuredClone(draft.record);
+      draftStamp = draft.updatedAt;
+      conflict = null; base = draft.base;
+    } else if (!draft && editor && !busy) {
+      // A project restore retires the previous draft even if the scope is unchanged.
+      editor = null; selectedId = ""; dirty = false; conflict = null;
+    }
+    const record = selectedId && records().find(item => item.id === selectedId);
+    if (editor && !busy && (loaded || (selectedId && record !== lastRecord && JSON.stringify(record) !== JSON.stringify(lastRecord)))) {
+      lastRecord = record;
+      if (!dirty && selectedId) {
+        editor = record ? structuredClone(record) : null;
+        base = careerDraftBase(kind, record);
+      } else if (dirty && selectedId) {
+        const result = reconcileCareerDraft(draft, record);
+        conflict = result.blocked || result.conflicts.length ? result : null;
+        if (!result.blocked) {
+          editor = result.record;
+          base = conflict ? draft.base : result.base;
+          if (!conflict && !loaded) message("已载入项目里的其他改动，当前输入保留在草稿中。");
+        }
+      }
+      renderEditor();
     }
     const pending = Object.values(COLLECTIONS).flatMap(field => state[field] || []).filter(record => record.status === "draft" || record.status === "needs_review" || record.pendingRevision).length;
     el("stats").innerHTML = `<span><b>${(state.sourceMaterials || []).length}</b>材料</span><span><b>${(state.careerEpisodes || []).length}</b>经历</span><span><b>${(state.careerQa || []).length}</b>问答</span><span><b>${pending}</b>待确认</span>`;
@@ -169,7 +241,7 @@ export function mountCareerLibrary({ root, getState, getScopeKey, setDraft, muta
   }
   const versionsUI = mountCareerLibraryVersions({ root: root.querySelector("#career-session-workspace"), getState, getScopeKey, hasUnsavedChanges: () => dirty || busy, ...versionActions });
   render();
-  return { render, hasUnsavedChanges: () => dirty || busy || versionsUI.hasUnsavedChanges(), openVersion(id) {
+  return { render, focusEditor, hasUnsavedChanges: () => dirty || busy || versionsUI.hasUnsavedChanges(), openVersion(id) {
     if (dirty || busy) { message("请先保存或退出当前编辑，再回看知识库版本。", true); return false; }
     return versionsUI.open(id);
   }, open(nextKind, id) {

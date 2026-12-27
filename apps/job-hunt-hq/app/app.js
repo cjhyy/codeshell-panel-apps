@@ -4080,6 +4080,10 @@ async function syncProjectContext({
       }
       projectContext.snapshotRestoreNotice = selectedDrafts.retired.length > 0;
       const migrated = mergeState({ ...parsed, ...localState });
+      if (beforeAdopt && !canCarryCareerDraft(migrated)) {
+        markProjectSnapshotConflict(snapshot, "正在编辑的经历库记录已在外部更新。重新读取后可核对改动，当前输入仍保留");
+        return false;
+      }
       if (!retry && !carryApplicationEdits(migrated)) {
         markProjectSnapshotConflict(snapshot, "待保存的投递进度与外部岗位变更冲突。已保留本页输入，未覆盖项目内容");
         return false;
@@ -4195,7 +4199,19 @@ async function syncProjectContext({
 }
 
 function hasUnsavedProjectEditors() {
-  return Boolean(state.careerDraft?.dirty || (resumeMode === "edit" && resumeManualEditRevisionStarted) || candidateProfileHasUnsavedChanges());
+  const draft = state.careerDraft;
+  return Boolean((draft?.dirty && (!draft.id || !draft.base)) ||
+    (resumeMode === "edit" && resumeManualEditRevisionStarted) || candidateProfileHasUnsavedChanges());
+}
+
+function canCarryCareerDraft(next) {
+  const draft = state.careerDraft;
+  if (!draft?.dirty) return true;
+  if (!draft.id || !draft.base || snapshotRestoreId(state) !== snapshotRestoreId(next)) return false;
+  const field = CAREER_COLLECTIONS[draft.kind];
+  const previous = state[field].find(record => record.id === draft.id);
+  const incoming = next[field].find(record => record.id === draft.id);
+  return Boolean(previous && incoming && JSON.stringify(previous) === JSON.stringify(incoming));
 }
 
 function refreshOpenProject({ quiet, readActive }) {
@@ -15930,7 +15946,9 @@ function bindEvents() {
       return syncProjectContext({ quiet: false, localStateSource: compactPanelLocalState(state) });
     };
     try {
-      await reload({ ...state });
+      if (await reload({ ...state }) && scope.active() && state.activeView === "career" && state.careerDraft?.dirty) {
+        careerLibraryUI.focusEditor();
+      }
     } finally {
       if (scope.active()) {
         projectContext.snapshotReloading = false;
