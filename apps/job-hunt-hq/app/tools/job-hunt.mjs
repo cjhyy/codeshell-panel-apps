@@ -33,7 +33,22 @@ const usage = `job-hunt.mjs ops | ${countsCommand} [--project dir] | ${summaryCo
 // Panel write operations reuse the manifest contract; CLI-only read operations declare their schema in the registry.
 export function validateToolInput(value, schema, path = "arguments") {
   try { return validatePanelToolInput(schema, value, path); }
-  catch (error) { throw invalid(error.message); }
+  catch (error) {
+    // Keep the schema path, but a misspelled key may itself contain personal data.
+    throw invalid(error.message.replace(/: unknown field [\s\S]*$/u, ": unknown field"));
+  }
+}
+
+async function readRequest(cwd, options, command) {
+  let raw;
+  try {
+    raw = await readFile(resolve(cwd, options["input-file"]), "utf8");
+  } catch (error) {
+    throw Object.assign(new Error("无法读取 --input-file，请检查文件路径和权限"), { code: error.code });
+  }
+  if (command === "observe" && Buffer.byteLength(raw) > 65536) throw invalid("观察输入超过64KiB");
+  try { return JSON.parse(raw); }
+  catch { throw invalid("input-file 不是有效 JSON"); }
 }
 
 function parse(argv) {
@@ -57,15 +72,11 @@ function parse(argv) {
       options[name] = true;
       continue;
     }
+    if (!flag?.startsWith("--") || !allowed.includes(name))
+      throw invalid(`第 ${argv.length - remaining.length} 个参数无效，请用 --help 查看用法`);
     const value = remaining.shift();
-    if (
-      !flag?.startsWith("--") ||
-      !allowed.includes(name) ||
-      Object.hasOwn(options, name) ||
-      !value ||
-      value.startsWith("--")
-    )
-      throw invalid(`无效参数：${flag || ""}`);
+    if (Object.hasOwn(options, name) || !value || value.startsWith("--"))
+      throw invalid(`无效参数：--${name}`);
     options[name] = value;
   }
   if ((options.search || options.cursor) && !options.summary)
@@ -180,10 +191,7 @@ export async function main(argv, { cwd = process.cwd() } = {}) {
       })),
     };
   if (command === "observe") {
-    let input;
-    const raw = await readFile(resolve(cwd, options["input-file"]), "utf8");
-    if (Buffer.byteLength(raw) > 65536) throw invalid("观察输入超过64KiB");
-    try { input = JSON.parse(raw); } catch { throw invalid("input-file 不是有效 JSON"); }
+    const input = await readRequest(cwd, options, command);
     validateToolInput(input, observationSchema);
     const root = options.project ? resolve(cwd, options.project) : cwd;
     const entry = fileURLToPath(import.meta.url);
@@ -204,7 +212,7 @@ export async function main(argv, { cwd = process.cwd() } = {}) {
   let tool, op, args;
   if (command === "run") {
     tool = tools.find((item) => item.name === operation);
-    if (!tool) throw invalid(`此版本不支持操作：${operation}`);
+    if (!tool) throw invalid("此版本不支持该操作，请用 ops 查看可用操作");
     op = jobHuntOperations[operation];
     if (options.counts || options.summary) {
       // Never discover an ancestor's project or pass CLI flags to the operation.
@@ -214,12 +222,7 @@ export async function main(argv, { cwd = process.cwd() } = {}) {
       const { result } = await op.run(snapshot, { scope: "summary" });
       return { ok: true, result: { initialized: Boolean(previousSnapshot), counts: result.counts } };
     }
-    try {
-      args = JSON.parse(await readFile(resolve(cwd, options["input-file"]), "utf8"));
-    } catch (error) {
-      if (error instanceof SyntaxError) throw invalid("input-file 不是有效 JSON");
-      throw error;
-    }
+    args = await readRequest(cwd, options, command);
     validateToolInput(args, tool.inputSchema);
     if (args.trace_id && options.trace && args.trace_id !== options.trace)
       throw invalid("--trace 与 trace_id 不一致");

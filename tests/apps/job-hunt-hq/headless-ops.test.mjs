@@ -7,6 +7,8 @@ import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { createNodeWorkspaceScope } from "../../../apps/job-hunt-hq/app/tools/node-workspace-scope.mjs";
+import { main as invokeCli } from "../../../apps/job-hunt-hq/app/tools/job-hunt.mjs";
+import { writeCareerLibraryVersion } from "../../../apps/job-hunt-hq/app/career-library-version-store.mjs";
 import { hydrateProjectSnapshotDocuments, prepareProjectSnapshotDocuments, projectSnapshotShardDescriptors } from "../../../apps/job-hunt-hq/app/snapshot-sharding-model.mjs";
 import { writeProjectSnapshotDocuments } from "../../../apps/job-hunt-hq/app/snapshot-storage.mjs";
 import { applyOp, emptyProjectSnapshot } from "../../../apps/job-hunt-hq/app/snapshot-codec.mjs";
@@ -203,6 +205,103 @@ test("CLI never echoes broken snapshot text and the next counts request rereads 
   const result = (await cli(countsCommand, { cwd: project })).json.result;
   assert.equal(result.initialized, true);
   assert.equal(result.counts.jobs, 0);
+});
+
+test("reused CLI reports only schema locations for bad requests, flags and stale record IDs", async t => {
+  const project = await tempProject(t);
+  const marker = "PRIVATE_MARKER";
+  const file = join(project, "request.json");
+  const request = ["--input-file", file];
+  const read = ["run", "get_job_search_context", ...request];
+  const invoke = command => invokeCli([...command, "--project", project], { cwd: project });
+  await writeFile(join(project, snapshotPath), JSON.stringify({ schemaVersion: 2, jobs: [{ id: "one" }] }));
+  for (const [command, input, hint] of [
+    [read, marker, /input-file.*JSON/],
+    [read, { [marker]: true }, /arguments: unknown field/],
+    [["observe", ...request], { action: "status", runId: "fixture", [marker]: true }, /arguments: unknown field/],
+    [["run", "save_candidate_context", ...request], { ...candidateInput, profile: { name: "Test", ["bad\n" + marker]: "" } }, /arguments\.profile: unknown field/],
+    [["run", marker, ...request], {}, /ops/],
+    [[...summaryCommand, "--" + marker, "x"], {}, /参数/],
+    [[...summaryCommand, "--cursor", marker], {}, /--cursor/],
+    [read, { scope: "job", job_id: marker }, /未找到岗位/],
+    [read, { scope: "resume", resume_id: marker }, /未找到简历/],
+    [read, { scope: "career_versions", version_id: "career-version-" + marker }, /version_id/],
+    [read, { scope: "career_qa", qa_id: marker }, /职业资料/],
+  ]) {
+    await writeFile(file, typeof input === "string" ? input : JSON.stringify(input));
+    const before = await fileInventory(project);
+    await assert.rejects(invoke(command), error => {
+      assert.equal(error.code, "INVALID_ARGUMENT");
+      assert.match(error.message, hint);
+      assert.doesNotMatch(error.message, /PRIVATE_MARKER/);
+      return true;
+    });
+    assert.deepEqual(await fileInventory(project), before);
+  }
+  await writeFile(file, JSON.stringify({ scope: "job", job_id: "one" }));
+  assert.equal((await invoke(read)).result.job.id, "one");
+});
+
+test("historical reads keep malformed text and absolute paths out of errors and recover in the same process", async t => {
+  const project = join(await tempProject(t), "PRIVATE_MARKER");
+  await mkdir(project);
+  const scope = await createNodeWorkspaceScope(project);
+  const version = await writeCareerLibraryVersion({ id: "career-version-PRIVATE_MARKER" }, {
+    sourceMaterials: Array.from({ length: 30 }, (_, id) => ({ id: String(id), excerpt: "资料".repeat(6000) })),
+    careerQa: [{ id: "question", question: "why?", answer: "fixture", status: "confirmed" }],
+  }, { scope });
+  await writeFile(join(project, snapshotPath), JSON.stringify({ schemaVersion: 2, careerLibraryVersions: [version] }));
+  await writeFile(join(project, "req.json"), JSON.stringify({ scope: "career_qa", version_id: version.id }));
+  const read = () => invokeCli(["run", "get_job_search_context", "--input-file", "req.json", "--project", project], { cwd: project });
+  const manifest = JSON.parse(await readFile(join(project, version.path), "utf8"));
+  for (const path of [version.path, manifest.root.artifactStorage.shards[0].path]) {
+    const target = join(project, path);
+    const original = await readFile(target);
+    await rm(target);
+    for (const code of ["ENOENT", "INVALID_ARGUMENT"]) {
+      if (code === "INVALID_ARGUMENT") await writeFile(target, "PRIVATE_MARKER");
+      await assert.rejects(read(), error => {
+        assert.equal(error.code, code);
+        assert.match(error.message, /知识库版本/);
+        assert.doesNotMatch(error.message, /PRIVATE_MARKER/);
+        return true;
+      });
+    }
+    await writeFile(target, original);
+    assert.equal((await read()).result.historical, true);
+  }
+});
+
+test("CLI rejects broken shard indexes and names only trusted relative files on read errors", async t => {
+  const marker = "PRIVATE_MARKER";
+  const project = join(await tempProject(t), marker);
+  await mkdir(project);
+  const root = join(project, snapshotPath);
+  const check = async (command, code, hint) => {
+    const before = await fileInventory(project);
+    const receipt = await cli([...command, "--project", project], { cwd: project, expectedExit: 1 });
+    assert.doesNotMatch(receipt.stdout + receipt.stderr, /PRIVATE_MARKER/);
+    assert.equal(receipt.json.error.code, code);
+    assert.match(receipt.json.error.message, hint);
+    assert.deepEqual(await fileInventory(project), before);
+  };
+  await check(["run", "get_job_search_context", "--input-file", marker], "ENOENT", /--input-file/);
+  await check(["observe", "--input-file", marker], "ENOENT", /--input-file/);
+  await writeFile(join(project, "request.json"), "{}");
+  await check(["run", "get_job_search_context", "--input-file", "request.json"], "ENOENT", /job-hunt-panel\.json/);
+  await writeFile(root, JSON.stringify({ schemaVersion: 2, profile: { [marker]: null } }));
+  await check(countsCommand, "INVALID_SNAPSHOT", /profile/);
+  for (const artifactStorage of [false, 0, "", null]) {
+    await writeFile(root, JSON.stringify({ schemaVersion: 2, jobs: [], artifactStorage }));
+    await check(summaryCommand, "OPERATION_FAILED", /分片索引无效/);
+  }
+  const shard = { field: "jobs", kind: "array", part: 1, total: 1, count: 1, path: marker };
+  const snapshot = { schemaVersion: 2, artifactStorage: { schemaVersion: 1, generation: "a", shards: [shard] } };
+  await writeFile(root, JSON.stringify(snapshot));
+  await check(countsCommand, "OPERATION_FAILED", /artifactStorage\.shards\[0\]/);
+  shard.path = "career-data/panel-shards/a/jobs-001.json";
+  await writeFile(root, JSON.stringify(snapshot));
+  await check(countsCommand, "ENOENT", /jobs-001\.json/);
 });
 
 test("explicit init creates the project once and context reads leave every persisted byte alone", async t => {

@@ -69,7 +69,8 @@ function validateSnapshotShape(snapshot) {
     } else if (!Array.isArray(value) || value.some((item) => !plainObject(item))) invalid(field);
   }
   for (const [key, value] of Object.entries(snapshot.profile || {})) {
-    if (typeof value !== "string") invalid(`profile.${key}`);
+    if (typeof value !== "string")
+      invalid(Object.hasOwn(emptyProjectSnapshot().profile, key) ? `profile.${key}` : "profile");
   }
   for (const [index, record] of [snapshot.resume, ...(snapshot.versions || [])].entries()) {
     if (!record) continue;
@@ -229,10 +230,20 @@ export function hydrate(rootText, shards = new Map()) {
   return Number(hydrated.careerLibraryMigrationVersion) >= 1 || hasCareerRecords ? hydrated : migrateCareerLibrary(hydrated);
 }
 
+async function readSnapshotFile(scope, path) {
+  try {
+    return await scope.call("workspace.readText", { path });
+  } catch (error) {
+    // Only ROOT and validated shard paths reach this point. Node's raw error includes the absolute project path.
+    if (!error.path) throw error;
+    throw Object.assign(new Error(`无法读取 ${path}，请检查文件和权限`), { code: error.code });
+  }
+}
+
 export async function readProjectSnapshot(scope, { allowMissingRoot = false } = {}) {
   scope.check();
   let previousSnapshot;
-  try { previousSnapshot = await scope.call("workspace.readText", { path: ROOT }); }
+  try { previousSnapshot = await readSnapshotFile(scope, ROOT); }
   catch (error) {
     if (!allowMissingRoot || error.code !== "ENOENT") throw error;
     return { snapshot: emptyProjectSnapshot(), previousSnapshot: null };
@@ -241,7 +252,7 @@ export async function readProjectSnapshot(scope, { allowMissingRoot = false } = 
   const shards = new Map();
   for (const descriptor of projectSnapshotShardDescriptors(root)) {
     scope.check();
-    const document = await scope.call("workspace.readText", { path: descriptor.path });
+    const document = await readSnapshotFile(scope, descriptor.path);
     shards.set(descriptor.path, parseSnapshotDocument(document.content, `项目快照分片 ${descriptor.path}`));
   }
   scope.check();
