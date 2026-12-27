@@ -5067,25 +5067,39 @@ summary:focus-visible {
 
 .jd-file-chip {
   display: inline-flex;
-  min-height: 26px;
+  max-width: 100%;
   align-items: center;
   gap: 6px;
+  overflow-wrap: anywhere;
   border: 1px solid var(--line);
-  border-radius: 999px;
+  border-radius: 9px;
   padding: 3px 4px 3px 9px;
   color: var(--muted);
   background: #ffffff;
-  font-size: 7.5px;
+  font-size: 10px;
 }
 
 .jd-file-chip button {
   display: grid;
-  width: 18px;
-  height: 18px;
+  flex: none;
+  width: 28px;
+  height: 28px;
   place-items: center;
   border-radius: 50%;
-  color: var(--faint);
+  color: var(--muted);
   background: #eef2f7;
+  font-size: 14px;
+}
+
+#jd-intake-error {
+  color: #ac2334;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+#submit-jd-intake {
+  scroll-margin-bottom: 14px;
 }
 
 .materials-grid {

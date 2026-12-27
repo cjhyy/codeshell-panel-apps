@@ -2515,6 +2515,7 @@
             粘贴文字（可选）
             <textarea
               id="jd-intake-text"
+              aria-describedby="jd-intake-error"
               name="rawText"
               rows="7"
               placeholder="粘贴微信消息、猎头转发内容或完整 JD；截图可以直接 Command/Ctrl + V…"
@@ -2538,12 +2539,13 @@
             <span aria-hidden="true">＋</span>
             <strong>选择文件或把文件拖到这里</strong>
             <small>最多 6 个文件、合计 5 MB；支持直接粘贴剪贴板截图</small>
-            <button id="choose-jd-files" class="button button-quiet compact" type="button">
+            <button id="choose-jd-files" class="button button-quiet compact" type="button" aria-describedby="jd-intake-error">
               选择文件 / 截图
             </button>
           </div>
-          <div id="jd-file-selection" class="jd-file-selection span-2"></div>
+          <div id="jd-file-selection" class="jd-file-selection span-2" aria-live="polite"></div>
         </div>
+        <p id="jd-intake-error" class="form-error" role="alert" hidden></p>
         <footer>
           <span>来源会落到 career-data/jd/inbox；识别结果显示在“数据源 → JD 收件箱”。</span>
           <div>

@@ -890,6 +890,111 @@ test('cloud interview cancellation keeps the recording and only explicit confirm
 });
 
 
+test("narrow JD intake keeps errors, long filenames and retry controls inside the dialog", async t => {
+  const page = await fixture(t, { scoped: true, missingSnapshots: ["a"] });
+  await page.setViewportSize({ width: 320, height: 640 });
+  await ready(page);
+  await page.locator('.side-nav [data-view-target="dashboard"]').click();
+  await page.locator("#compact-add-job").click();
+  const submit = page.locator("#submit-jd-intake");
+  const text = page.locator("#jd-intake-text");
+  const files = page.locator("#jd-file-input");
+  const expectVisibleError = async (pattern) => {
+    const alert = page.locator('#job-form [role="alert"]');
+    await alert.waitFor({ timeout: 1200 });
+    assert.match(await alert.innerText(), pattern);
+    assert.ok(await alert.evaluate(node => {
+      const rect = node.getBoundingClientRect();
+      const form = node.closest("form").getBoundingClientRect();
+      return rect.top >= form.top && rect.bottom <= form.bottom &&
+        document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2) === node;
+    }), "the error must be visible above the modal backdrop, inside the scrolled form");
+    assert.ok(await submit.evaluate(button =>
+      button.getBoundingClientRect().bottom <= button.form.getBoundingClientRect().bottom));
+  };
+  await submit.press("Enter");
+  await expectVisibleError(/请粘贴 JD 文字/);
+  assert.ok(await text.evaluate(input => document.activeElement === input));
+  await text.fill("示例岗位信息");
+  assert.equal(await page.locator('#job-form [role="alert"]').isVisible(), false);
+  const upload = name => ({ name, mimeType: "text/plain", buffer: Buffer.from("fixture") });
+  await files.setInputFiles(Array.from({ length: 7 }, (_, i) => upload("jd-" + i + ".txt")));
+  await expectVisibleError(/最多添加 6 个文件/);
+  await files.setInputFiles(upload("example-".repeat(14) + ".txt"));
+  assert.equal(await page.locator('#job-form [role="alert"]').isVisible(), false);
+  for (const width of [320, 360, 420]) {
+    await page.setViewportSize({ width, height: 640 });
+    assert.ok(await page.locator("#job-form").evaluate(form => {
+      const remove = form.querySelector("[data-remove-jd-file-index]").getBoundingClientRect();
+      return form.scrollWidth <= form.clientWidth && remove.right <= form.getBoundingClientRect().right;
+    }), "the file remove button must fit at " + width);
+  }
+  await page.evaluate(() => { window.__fixture.failWrites = true; });
+  await submit.click();
+  await expectVisibleError(/保存未完成.*输入已保留/);
+  assert.equal(await text.inputValue(), "示例岗位信息");
+  assert.equal(await page.locator(".jd-file-chip").count(), 1);
+  assert.ok(await submit.isEnabled());
+  await page.keyboard.press("Escape");
+  assert.equal(await page.locator("#toast.error").isVisible(), false);
+  await page.locator("#compact-add-job").click();
+  assert.equal(await page.locator('#job-form [role="alert"]').isVisible(), false);
+  assert.equal(await page.evaluate(() => window.__fixture.calls.some(c => c.method === "agent.submitPrompt")), false);
+});
+
+test("a project switch closes JD intake and prevents a pending file read from writing in the new project", async t => {
+  const page = await fixture(t, { scoped: true });
+  await page.setViewportSize({ width: 320, height: 640 });
+  await ready(page);
+  await page.locator('.side-nav [data-view-target="dashboard"]').click();
+  await page.locator("#compact-add-job").click();
+  await page.locator("#jd-file-input").setInputFiles({ name: "first-project.txt", mimeType: "text/plain", buffer: Buffer.from("fixture") });
+  await page.evaluate(() => {
+    const read = FileReader.prototype.readAsDataURL;
+    FileReader.prototype.readAsDataURL = function (blob) {
+      window.__fixture.finishRead = () => new Promise(resolve => {
+        this.addEventListener("loadend", resolve);
+        read.call(this, blob);
+      });
+    };
+    window.__fixture.failWrites = true;
+  });
+  await page.locator("#submit-jd-intake").click();
+  await page.waitForFunction(() => !!window.__fixture.finishRead, null, { timeout: 1500 });
+  await page.evaluate(() => window.__fixture.switch("b"));
+  await ready(page);
+  await page.evaluate(() => window.__fixture.finishRead());
+  assert.deepEqual(await page.evaluate(() => window.__fixture.calls
+    .filter(c => c.method === "workspace.writeText" || c.method === "agent.submitPrompt").map(c => c.id)), []);
+  assert.equal(await page.locator("#job-dialog").isVisible(), false);
+  assert.equal(await page.locator(".jd-file-chip").count(), 0);
+  await page.locator('.side-nav [data-view-target="dashboard"]').click();
+  await page.locator("#compact-add-job").click();
+  assert.ok(await page.locator("#submit-jd-intake").isEnabled());
+  assert.equal(await page.locator('#job-form [role="alert"]').isVisible(), false);
+});
+
+test("a late JD save acknowledgement leaves no error in the next project", async t => {
+  const page = await fixture(t, { scoped: true });
+  await ready(page);
+  await page.locator('.side-nav [data-view-target="dashboard"]').click();
+  await page.locator("#compact-add-job").click();
+  await page.locator("#jd-file-input").setInputFiles({ name: "example.txt", mimeType: "text/plain", buffer: Buffer.from("fixture") });
+  await page.evaluate(() => { window.__fixture.holdRootAck = true; });
+  await page.locator("#submit-jd-intake").click();
+  await page.waitForFunction(() => !!window.__fixture.releaseRootAck, null, { timeout: 2500 });
+  await page.evaluate(() => window.__fixture.switch("b"));
+  await ready(page);
+  await page.evaluate(async () => {
+    window.__fixture.releaseRootAck();
+    await new Promise(resolve => setTimeout(resolve, 0));
+  });
+  assert.equal(await page.locator("#toast.error").isVisible(), false);
+  assert.equal(await page.evaluate(() => window.__fixture.projects.a.files["job-hunt-panel.json"].jdIntakeItems[0].originalName), "example.txt");
+  assert.equal(await page.evaluate(() => window.__fixture.calls.some(c =>
+    c.method === "agent.submitPrompt" || (c.id === "b" && c.method === "workspace.writeText"))), false);
+});
+
 test('Web channels use method discovery and provide a usable JD import route', async t => {
   const page = await fixture(t, { hostContext: { apiVersion: 99, capabilities: { bridge: { structuredErrors: true } } }, extraMethods: ['external.open'] }); await ready(page);
   await page.locator('.side-nav [data-view-target="dashboard"]').click();

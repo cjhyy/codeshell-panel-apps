@@ -1162,6 +1162,7 @@ const elements = {
   jdIntakeSource: document.querySelector("#jd-intake-source"),
   jdIntakeUrl: document.querySelector("#jd-intake-url"),
   jdIntakeText: document.querySelector("#jd-intake-text"),
+  jdIntakeError: document.querySelector("#jd-intake-error"),
   jdFileDropzone: document.querySelector("#jd-file-dropzone"),
   jdFileInput: document.querySelector("#jd-file-input"),
   chooseJdFiles: document.querySelector("#choose-jd-files"),
@@ -12967,7 +12968,18 @@ function jdFileSourceKind(file) {
   return "file";
 }
 
+function setJdIntakeError(message = "", control) {
+  const alert = elements.jdIntakeError;
+  alert.textContent = message;
+  alert.hidden = !message;
+  if (!message) return;
+  control?.focus();
+  elements.submitJdIntake.scrollIntoView({ block: "nearest" });
+  alert.scrollIntoView({ block: "nearest" });
+}
+
 function renderPendingJdFiles() {
+  setJdIntakeError();
   elements.jdFileSelection.replaceChildren();
   for (const [index, file] of pendingJdFiles.entries()) {
     const item = document.createElement("span");
@@ -13001,26 +13013,30 @@ function addPendingJdFiles(files) {
     if (!duplicate) combined.push(file);
   }
   if (combined.length > JD_UPLOAD_MAX_FILES) {
-    return notify(`一次最多添加 ${JD_UPLOAD_MAX_FILES} 个文件`, "error");
+    return setJdIntakeError(`一次最多添加 ${JD_UPLOAD_MAX_FILES} 个文件`, elements.chooseJdFiles);
   }
   const totalBytes = combined.reduce((sum, file) => sum + file.size, 0);
   if (totalBytes > JD_UPLOAD_MAX_TOTAL_BYTES) {
-    return notify("本次文件合计不能超过 5 MB", "error");
+    return setJdIntakeError("本次文件合计不能超过 5 MB", elements.chooseJdFiles);
   }
   pendingJdFiles = combined;
   renderPendingJdFiles();
 }
 
+function resetJdIntakeForm() {
+  pendingJdFiles = [];
+  elements.submitJdIntake.form.reset();
+  renderPendingJdFiles();
+}
+
 function openJdIntakeDialog() {
   if (!context.cwd) return notify("请先绑定并初始化求职数据项目", "error");
-  pendingJdFiles = [];
-  document.querySelector("#job-form")?.reset();
-  renderPendingJdFiles();
+  resetJdIntakeForm();
   openDialog("job-dialog");
 }
 
-async function writeNewWorkspaceText(path, content) {
-  return hostCall("workspace.writeText", {
+async function writeNewWorkspaceText(path, content, scope = currentProject()) {
+  return scope.call("workspace.writeText", {
     path,
     content,
     expectedModifiedAt: null,
@@ -13111,7 +13127,7 @@ async function fileSha256(file) {
   return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
-async function stageJdFile(file, sourceLabel) {
+async function stageJdFile(file, sourceLabel, scope) {
   const intakeId = uid("jd-intake");
   const safeName = safeJdFileName(file.name, `${intakeId}.bin`);
   const attachmentRoot = `${JD_INBOX_PATH}/_attachments/${intakeId}`;
@@ -13119,7 +13135,7 @@ async function stageJdFile(file, sourceLabel) {
   for (let offset = 0, index = 0; offset < file.size; offset += JD_UPLOAD_CHUNK_BYTES, index += 1) {
     const partPath = `${attachmentRoot}/part-${String(index + 1).padStart(3, "0")}.txt`;
     const content = await blobBase64(file.slice(offset, offset + JD_UPLOAD_CHUNK_BYTES));
-    await writeNewWorkspaceText(partPath, content);
+    await writeNewWorkspaceText(partPath, content, scope);
     parts.push(partPath);
   }
   const manifestPath = `${attachmentRoot}/manifest.json`;
@@ -13143,6 +13159,7 @@ async function stageJdFile(file, sourceLabel) {
       null,
       2,
     )}\n`,
+    scope,
   );
   return {
     id: intakeId,
@@ -13191,6 +13208,7 @@ async function stagePastedJd(rawText, sourceLabel, url) {
 }
 
 async function processJdIntakeItems(intakeIds) {
+  const scope = currentProject();
   const ids = [...new Set(intakeIds)].filter(Boolean);
   const items = state.jdIntakeItems.filter((item) => ids.includes(item.id));
   if (!items.length) return notify("没有可识别的 JD 来源", "error");
@@ -13203,6 +13221,7 @@ async function processJdIntakeItems(intakeIds) {
   persist();
   renderJdInbox();
   const intakeStateSaved = await writeProjectSnapshot();
+  if (!scope.active()) return;
   if (!intakeStateSaved) {
     activeJdIntakeIds = [];
     state.jdIntakeItems = state.jdIntakeItems.map((item) =>
@@ -13240,6 +13259,7 @@ async function processJdIntakeItems(intakeIds) {
       payload: { intakeIds: ids },
     },
   });
+  if (!scope.active()) return;
   if (!sent || !window.codeshellPanel?.call) {
     activeJdIntakeIds = [];
     state.jdIntakeItems = state.jdIntakeItems.map((item) =>
@@ -13257,6 +13277,7 @@ async function processJdIntakeItems(intakeIds) {
     persist();
     renderJdInbox();
     const cleanupSaved = await writeProjectSnapshot();
+    if (!scope.active()) return;
     renderMaterials();
     if (!cleanupSaved) {
       notify("识别任务未发送，且收件箱回退状态尚未写入项目；当前内容仍保留，请重试保存", "error");
@@ -13266,25 +13287,28 @@ async function processJdIntakeItems(intakeIds) {
 
 async function submitJdIntakeForm(form) {
   if (jdIntakeSubmissionPending) return;
-  if (!context.cwd) return notify("请先绑定并初始化求职数据项目", "error");
-  if (context.busy) return notify("当前 Session 正在执行，请稍后再添加 JD", "error");
+  if (!context.cwd) return setJdIntakeError("请先绑定并初始化求职数据项目");
+  if (context.busy) return setJdIntakeError("当前 Session 正在执行，请稍后再添加 JD");
   const data = new FormData(form);
   const rawText = cleanText(data.get("rawText"), 50000);
   const sourceLabel = cleanText(data.get("source"), 120) || "手动导入";
   const url = cleanText(data.get("url"), 1000);
   if (!rawText && !pendingJdFiles.length) {
-    return notify("请粘贴 JD 文字，或选择文件 / 截图", "error");
+    return setJdIntakeError("请粘贴 JD 文字，或选择文件 / 截图", elements.jdIntakeText);
   }
+  const scope = currentProject();
+  const files = pendingJdFiles.slice();
+  setJdIntakeError();
   jdIntakeSubmissionPending = true;
   elements.submitJdIntake.disabled = true;
   elements.submitJdIntake.textContent = "正在保存来源";
   const staged = [];
   try {
     if (rawText) staged.push(await stagePastedJd(rawText, sourceLabel, url));
-    for (const file of pendingJdFiles) staged.push(await stageJdFile(file, sourceLabel));
+    for (const file of files) staged.push(await stageJdFile(file, sourceLabel, scope));
+    scope.check();
     state.jdIntakeItems = upsertJdIntakeItems(state.jdIntakeItems, staged);
-    pendingJdFiles = [];
-    form.reset();
+    resetJdIntakeForm();
     closeDialog("job-dialog");
     state.activeView = "job-inbox";
     persist();
@@ -13294,12 +13318,17 @@ async function submitJdIntakeForm(form) {
     );
     await processJdIntakeItems(staged.map((item) => item.id));
   } catch (error) {
-    notify(error instanceof Error ? error.message : "JD 来源保存失败", "error");
+    if (!scope.active()) return;
+    const message = error instanceof Error ? error.message : "JD 来源保存失败";
+    if (form.closest("dialog").open) setJdIntakeError(`保存未完成，输入已保留，可重试。 ${message}`);
+    else notify(message, "error");
   } finally {
-    jdIntakeSubmissionPending = false;
-    elements.submitJdIntake.disabled = Boolean(context.busy);
-    elements.submitJdIntake.textContent = "保存来源并识别";
-    renderJdInbox();
+    if (scope.active()) {
+      jdIntakeSubmissionPending = false;
+      elements.submitJdIntake.disabled = Boolean(context.busy);
+      elements.submitJdIntake.textContent = "保存来源并识别";
+      renderJdInbox();
+    }
   }
 }
 
@@ -16455,6 +16484,9 @@ function bindEvents() {
     });
   });
 
+  elements.jdIntakeText.addEventListener("input", () => {
+    if (elements.jdIntakeText.value.trim()) setJdIntakeError();
+  });
   elements.chooseJdFiles.addEventListener("click", () => elements.jdFileInput.click());
   elements.jdFileInput.addEventListener("change", () => {
     addPendingJdFiles(elements.jdFileInput.files);
@@ -16480,7 +16512,6 @@ function bindEvents() {
     if (files?.length) {
       event.preventDefault();
       addPendingJdFiles(files);
-      notify("已接收剪贴板截图");
     }
   });
   elements.jdFileSelection.addEventListener("click", (event) => {
@@ -16989,6 +17020,10 @@ async function activateProject(next, { restoreBrowserDrafts = true, keepSnapshot
   projectEpoch++;
   applicationProgressSavePending = false;
   pendingDeleteJobId = "";
+  jdIntakeSubmissionPending = false;
+  elements.submitJdIntake.textContent = "保存来源并识别";
+  closeDialog("job-dialog");
+  resetJdIntakeForm();
   closeDialog("delete-job-dialog");
   closeDialog("reset-dialog");
   careerMutationPending = false;
