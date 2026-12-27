@@ -44,6 +44,18 @@ test("default desktop arguments keep the existing gate and never enable fidelity
   assert.equal(parsePanelDesktopArguments(["/host"]).designStudioFidelity, null);
 });
 
+test("the six-package startup check is explicit and cannot be combined with partial fixtures", () => {
+  const args = ["/host", "report.json", "--startup"];
+  assert.deepEqual(parsePanelDesktopArguments(args), {
+    hostArgument: "/host", reportArgument: "report.json", selectedApp: undefined,
+    designStudioFidelity: null, checkLauncherStartup: true,
+  });
+  assert.equal(parsePanelDesktopArguments(["/host"], { CHECK_LAUNCHER_STARTUP: "1" }).checkLauncherStartup, undefined);
+  assert.throws(() => parsePanelDesktopArguments([...args, "--startup"]), /twice/);
+  assert.throws(() => parsePanelDesktopArguments([...args, "--app", "starter-panel"]), /all six/);
+  assert.throws(() => parsePanelDesktopArguments(["/host", DESIGN_STUDIO_FIDELITY_FLAG, "--startup"]), /all six/);
+});
+
 test("environment variables cannot opt in or stand for user approval", () => {
   const environment = { DESIGN_STUDIO_FIDELITY: "1", CODESHELL_DESIGN_STUDIO_FIDELITY: "approved",
     DESIGN_STUDIO_FIDELITY_APPROVED: "true", USER_APPROVED_HOST_WINDOW: "yes" };

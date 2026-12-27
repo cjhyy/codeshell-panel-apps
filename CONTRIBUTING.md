@@ -392,6 +392,16 @@ still required. This mode does not exercise production credential storage. When 
 exposes terminal preferences, the standard six-app gate additionally checks
 project isolation, same-version package changes, exact restore and reset.
 
+Append `--startup` to the full gate to verify all six restored packages in one
+project on a Host with launcher startup controls. This uses the same isolated
+Electron instance. It enables all six switches in Extensions, stars Starter,
+seeds a synthetic conversation through the Host fixture, and reloads the
+renderer. The report records each guest's visibility and whether its manifest
+allows session context. It verifies command palette selection, no duplicate
+guests or conversations, an unchanged terminal default, and the same process
+cleanup checks as the normal gate. Use a new report filename for each run.
+The option cannot be combined with `--app` or `--design-studio-fidelity`.
+
 ## Read-only release ZIP verification
 
 Run `node scripts/verify-release-zip.mjs --tag <panel-id-vX.Y.Z> --zip <local.zip>

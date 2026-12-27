@@ -11,6 +11,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { PNG } from "pngjs";
 import { cleanupPanelDesktopFixture, closeOwnedPanelElectron } from "./panel-desktop-cleanup.mjs";
+import { verifyLauncherStartup } from "./panel-desktop-startup.mjs";
 import { preparePanelDesktopNativeFixture, waitForPanelDesktopIdle } from "./panel-desktop-native-fixture.mjs";
 import { prepareManagedNodeNetworkFixture } from "./panel-desktop-managed-node-fixture.mjs";
 import { installPanelDesktopBoundaries, prepareNativeEntryParentObservation, verifyNativeEntryExit } from "./panel-desktop-native-parent.mjs";
@@ -23,7 +24,8 @@ const repository = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const mockKeychain = process.env.CODESHELL_E2E_MOCK_KEYCHAIN === "1";
 // --design-studio-fidelity is a technical opt-in only. It is not user approval to
 // open a Host window, and no environment variable can enable it.
-const { hostArgument, reportArgument, selectedApp, designStudioFidelity } = parsePanelDesktopArguments(process.argv.slice(2));
+const { hostArgument, reportArgument, selectedApp, designStudioFidelity, checkLauncherStartup } =
+  parsePanelDesktopArguments(process.argv.slice(2));
 const packageCases = ["apps/design-studio", "apps/job-hunt-hq", "apps/quant-lab", "apps/video-download", "panels/video-studio", "templates/starter"];
 const cases = [];
 for (const packagePath of packageCases) {
@@ -746,6 +748,14 @@ app.on("session-created", session => {
     console.log(`PASS ${id}: real Electron install/load/IPC, project isolation, rejected update, digest update and restore`);
     await fixture.assertWorker(app, { requireWorker: false });
   }
+  let launcherStartup;
+  if (checkLauncherStartup) {
+    stage = "six installed panels: startup and command palette";
+    launcherStartup = await verifyLauncherStartup({
+      win, cwd: projects[0], cases, ipc,
+      harness: await hostModule("packages/desktop/scripts/electron-harness.mjs"),
+    });
+  }
   assert.deepEqual(rendererErrors, []);
   const guardReceipts = (await readFile(guardLog, "utf8")).trim().split("\n").map(JSON.parse);
   assert.ok(guardReceipts.some(value => value.pid === process.pid && value.negativeProbes === 7));
@@ -818,6 +828,7 @@ app.on("session-created", session => {
     nativeBoundary: nativeFixture.boundary, nativeNetworkSelfTest: nativeFixture.selfTest, nativeReceipts,
     nativeParentBoundary: nativeParentFixture.spec, nativeExitEvidence,
     managedNodeBoundary: managedFixture.spec, managedReceipts, managedExecutionEvidence, results,
+    ...(launcherStartup ? { launcherStartup } : {}),
     limitations: ["controlled synthetic Desktop acceptance only", "no physical phone or deployed Cloud", "no real provider/account/native media work", "owned curl/wget/yt-dlp/ffmpeg fixtures; NativeEntry Node and descendants use verified macOS deny(network*) wrapper; Quant uses visible:false to suppress live collectors", "Main JS guard and Chromium request denial are separate; both process.find NativeEntry and actual managed Node spawns receive kernel network denial", "package update candidate differs only by a private HTML comment; full historical domain migrations are a separate gate"] };
 } catch (error) {
   failure = { error };
