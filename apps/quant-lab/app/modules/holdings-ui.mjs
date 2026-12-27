@@ -598,6 +598,7 @@ export function createHoldingsController({
   hostCall,
   getContext = () => ({}),
   additionalQuoteSymbols = () => [],
+  watchlistReady = () => true,
   onHostEvent,
   elements,
   currentEpoch,
@@ -657,6 +658,7 @@ export function createHoldingsController({
   const quoteController = createHoldingQuoteController({
     hostCall, getContext, onHostEvent,
     request: createHoldingQuoteRequest({ hostCall, onHostEvent }),
+    subscriptionsReady: () => baseEpoch === currentEpoch() && watchlistReady(),
     symbols: () => [...new Map([...heldSymbols(), ...additionalQuoteSymbols()].map(quoteSubscription).filter(Boolean).map(item => [`${item.market}:${item.symbol}`, item])).values()].slice(0, 200),
     now,
     onUpdate(quotes, state) {
@@ -1340,7 +1342,7 @@ export function createHoldingsController({
     if (elements.quoteStatus) {
       const times = [...liveQuotes.values()].map((quote) => Date.parse(quote.asOf));
       elements.quoteStatus.textContent = [
-        quoteState.phase === "running" && !quoteState.failed ? "交易时段约每 15 秒，休市约每 5 分钟" : "",
+        quoteState.phase === "running" && quoteState.subscriptionCount > 0 && !quoteState.failed ? "交易时段约每 15 秒，休市约每 5 分钟" : "",
         times.length ? `报价时间 ${new Date(Math.min(...times)).toLocaleString("zh-CN", { hour12: false })}` : "当前使用本地历史价格",
       ].filter(Boolean).join(" · ");
     }
@@ -1850,6 +1852,7 @@ export function createHoldingsController({
     loadBase,
     ensureDetails,
     refreshQuotes: () => quoteController.refresh(),
+    syncQuoteSubscriptions: () => quoteController.syncSubscriptions?.(),
     reset,
     openDataDetails,
     setActive(value) {

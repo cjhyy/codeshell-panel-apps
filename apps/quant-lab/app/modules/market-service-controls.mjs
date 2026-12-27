@@ -47,6 +47,7 @@ export function bindMarketServiceControls({ controller, getContext, root = docum
   let busy = false;
   let epoch = 0;
   let error = "";
+  let inspectionFailed = false;
 
   function render() {
     if (!mode || !action || !refresh || !status || !hint) return;
@@ -77,19 +78,28 @@ export function bindMarketServiceControls({ controller, getContext, root = docum
     else if (!supported) detail = "当前 CodeShell 不支持后台服务，关闭面板后无法继续更新。";
     else if (paused) detail = "暂停期间保留上次行情和启动方式。继续行情或切换启动方式可解除暂停。";
     else if (failed) detail = "服务已停止重试。检查后台服务权限和运行环境后，可手动重试启动。";
+    else if (known && view.desired !== "off" && !restricted) {
+      if (view.subscriptionsPending) detail += "持仓或关注记录尚未确认，保留上次订阅。";
+      else if (view.subscriptionCount === 0) detail += "暂无订阅，可到「关注」添加标的。";
+      else if (view.subscriptionCount > 0) detail += `当前订阅 ${view.subscriptionCount} 个标的。`;
+    }
     setText(hint, error || (view.failed && controlError(view)) || detail);
   }
 
-  async function operate(fn) {
+  async function operate(fn, inspecting = false) {
     if (busy) return;
     const captured = epoch;
     error = "";
+    inspectionFailed = false;
     busy = true;
     render();
     try {
       await fn();
     } catch (cause) {
-      if (captured === epoch) error = controlError(cause);
+      if (captured === epoch) {
+        error = controlError(cause);
+        inspectionFailed = inspecting;
+      }
     } finally {
       if (captured === epoch) {
         busy = false;
@@ -107,7 +117,7 @@ export function bindMarketServiceControls({ controller, getContext, root = docum
   action?.addEventListener("click", () => {
     if (!action.disabled) void operate(() => controller.pause(!["paused", "failed"].includes(view.phase)));
   });
-  refresh?.addEventListener("click", () => void operate(() => controller.inspect()));
+  refresh?.addEventListener("click", () => void operate(() => controller.inspect(), true));
   render();
   return {
     update(state) {
@@ -115,6 +125,11 @@ export function bindMarketServiceControls({ controller, getContext, root = docum
         epoch++;
         busy = false;
         error = "";
+        inspectionFailed = false;
+      }
+      if (inspectionFailed && !state.failed && Object.hasOwn(modes, state.desired)) {
+        error = "";
+        inspectionFailed = false;
       }
       view = state;
       render();
@@ -124,6 +139,7 @@ export function bindMarketServiceControls({ controller, getContext, root = docum
       busy = false;
       error = "";
       view = {};
+      inspectionFailed = false;
       render();
     },
   };

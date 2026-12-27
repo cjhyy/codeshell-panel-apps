@@ -131,10 +131,11 @@ export function createQuoteCasStore({ hostCall, instanceId = id(), now = Date.no
   };
 }
 
-export function createSharedMarketController({ hostCall, getContext, onHostEvent, request, symbols, onUpdate,
+export function createSharedMarketController({ hostCall, getContext, onHostEvent, request, symbols, subscriptionsReady = () => true, onUpdate,
   now = () => new Date(), schedule = setTimeout, unschedule = clearTimeout }) {
   let active = false, connected = false, activity = 0, timer = null, flight = null, token = 0, attachId = null, seq = -1;
   let serviceState = null, configSignature = null, fingerprint = null;
+  let confirmedSubscriptions = null, syncQueued = false;
   let requests = new AbortController(), unsubscribe = null, disposed = false;
   let access = null, usedService = false, startupAttempted = false, conflictingConfig = null;
   function currentAccess() {
@@ -153,17 +154,34 @@ export function createSharedMarketController({ hostCall, getContext, onHostEvent
     return mode === "untrusted" || mode === "unavailable";
   }
   const check = generation => { if (generation !== token) throw new Error("行情连接已切换，旧回执未应用"); };
-  async function call(generation, method, params) {
+  async function call(generation, method, params, onDiscard) {
     check(generation);
     if (blocked()) throw new Error("行情服务暂不可用，请检查工作区信任和服务授权");
-    const value = await hostCall(method, params, { signal: requests.signal });
+    const value = await hostCall(method, params, { signal: requests.signal, onDiscard });
+    if (generation !== token) onDiscard?.(value);
     check(generation);
     return value;
   }
   const makeCas = generation => createQuoteCasStore({ hostCall: (method, params) => call(generation, method, params), now: () => now().getTime() });
   let cas = makeCas(token);
   const service = () => currentAccess() === "service";
-  const clear = () => { if (timer != null) unschedule(timer); timer = null; };
+  function clear() {
+    const previous = timer;
+    timer = null;
+    if (previous) unschedule(previous.handle);
+  }
+  function schedulePoll(delay) {
+    clear();
+    // A callback already queued before pagehide must not poll the restored
+    // page (or another project), even if its native timer ID was recycled.
+    const pending = {};
+    timer = pending;
+    pending.handle = schedule(() => {
+      if (timer !== pending) return;
+      timer = null;
+      void refresh();
+    }, delay);
+  }
   let fallbackPhase = null;
   function status() {
     if (blocked()) return { blocked: currentAccess() };
@@ -171,6 +189,9 @@ export function createSharedMarketController({ hostCall, getContext, onHostEvent
       background: serviceState?.desired === "always",
       desired: serviceState?.desired,
       phase: serviceState?.phase,
+      subscriptionsPending: !subscriptionsReady(),
+      subscriptionCount: confirmedSubscriptions?.revision === serviceState?.configRevision
+        ? confirmedSubscriptions?.count : undefined,
     };
     return {
       fallbackControl: fallbackPhase !== null && currentAccess() === "legacy",
@@ -183,7 +204,8 @@ export function createSharedMarketController({ hostCall, getContext, onHostEvent
   function acceptState(next) {
     if (!next || next.desiredRevision < serviceState?.desiredRevision ||
       next.generation < serviceState?.generation) return false;
-    const changed = next.phase !== serviceState?.phase || next.desired !== serviceState?.desired;
+    const changed = next.phase !== serviceState?.phase || next.desired !== serviceState?.desired ||
+      next.configRevision !== serviceState?.configRevision;
     serviceState = next;
     return changed;
   }
@@ -256,11 +278,15 @@ export function createSharedMarketController({ hostCall, getContext, onHostEvent
     if (signature === conflictingConfig) throw new Error("SERVICE_CONFIG_CONFLICT");
     const requestKey = `config:${id()}`;
     const expectedConfigRevision = serviceState.configRevision;
-    try { await call(generation, "services.configure", { name: NAME, config, expectedConfigRevision, requestKey }); }
-    catch (error) {
+    let revision;
+    try {
+      const receipt = await call(generation, "services.configure", { name: NAME, config, expectedConfigRevision, requestKey });
+      revision = receipt.configRevision;
+    } catch (error) {
       const state = await readState(generation);
       check(generation);
-      if (!state.controls?.some(control => control.requestKey === requestKey)) {
+      const receipt = state.controls?.find(control => control.requestKey === requestKey);
+      if (!receipt) {
         // A newer writer won. Retrying its revision with our stale subscription
         // list would overwrite the other window's changes on every refresh.
         if (state.configRevision !== expectedConfigRevision) {
@@ -270,21 +296,39 @@ export function createSharedMarketController({ hostCall, getContext, onHostEvent
         }
         throw error;
       }
+      revision = Number(receipt.result);
     }
     await readState(generation);
     check(generation);
     configSignature = signature;
+    confirmedSubscriptions = Number.isSafeInteger(revision) ? { revision, count: subscriptions.length } : null;
     conflictingConfig = null;
+  }
+  function detach(handle) {
+    if (service() && handle) void hostCall("services.detach", { attachId: handle }).catch(() => {});
   }
   async function connect(generation) {
     await readState(generation);
     await readService(generation); // hydrate committed data before attach can start work
     if (!attachId) {
       const previous = serviceState;
-      const attachment = await call(generation, "services.attach", { name: NAME });
+      // pagehide may precede the Host reply. A restored guest can reuse the
+      // same ID, so the old request may only clean up its own closed lifetime.
+      const releaseIfClosed = result => {
+        if (disposed && token === generation + 1) detach(result?.attachId);
+      };
+      const attachment = await call(generation, "services.attach", { name: NAME }, releaseIfClosed);
+      releaseIfClosed(attachment);
       check(generation);
       attachId = attachment.attachId;
       if (attachment.state) acceptReply(previous, attachment.state);
+    }
+    // Holdings and Watch are restored independently. While either source is
+    // incomplete the durable Host subscription list remains authoritative.
+    syncQueued = false;
+    if (!subscriptionsReady()) {
+      publishStatus();
+      return;
     }
     await configure(generation);
     check(generation);
@@ -306,7 +350,8 @@ export function createSharedMarketController({ hostCall, getContext, onHostEvent
           usedService = true;
           listen(generation);
           await connect(generation);
-          if (poke && serviceState?.phase === "running") await call(generation,"services.control", { name: NAME, action: "poke", requestKey: `poke:${id()}` });
+          if (poke && serviceState?.phase === "running" && subscriptionsReady() && status().subscriptionCount > 0)
+            await call(generation,"services.control", { name: NAME, action: "poke", requestKey: `poke:${id()}` });
         } else {
           const methods = getContext().availableMethods;
           if (!Array.isArray(methods) || !methods.includes("storage.getSnapshot"))
@@ -335,7 +380,13 @@ export function createSharedMarketController({ hostCall, getContext, onHostEvent
       } catch (error) {
         if (generation === token) publishStatus({ failed: true, message: error.message });
       } finally {
-        if (generation === token) { flight = null; if (connected) timer = schedule(() => void refresh(), service() ? 60_000 : active ? 15_000 : 60_000); }
+        if (generation === token) {
+          flight = null;
+          if (connected && syncQueued) {
+            syncQueued = false;
+            void refresh();
+          } else if (connected) schedulePoll(service() ? 60_000 : active ? 15_000 : 60_000);
+        }
       }
     })();
     return flight;
@@ -364,6 +415,8 @@ export function createSharedMarketController({ hostCall, getContext, onHostEvent
       conflictingConfig = null;
     }
     attachId = null; seq = -1; configSignature = null; fingerprint = null; serviceState = null; fallbackPhase = null;
+    confirmedSubscriptions = null;
+    syncQueued = false;
     // Reset may follow a project switch: never release via the new project's
     // bridge. The old bounded lease expires; any late CAS publish is rejected.
     cas = makeCas(token);
@@ -374,6 +427,12 @@ export function createSharedMarketController({ hostCall, getContext, onHostEvent
       await inspect(token);
     },
     refresh: () => { if (active) connected = true; return refresh({ poke: true }); },
+    syncSubscriptions() {
+      if (!connected || disposed || !service()) return;
+      if (!subscriptionsReady()) return publishStatus();
+      if (flight) syncQueued = true;
+      else void refresh();
+    },
     setActive(value) {
       if (disposed) return;
       const nextAccess = currentAccess();
@@ -395,7 +454,7 @@ export function createSharedMarketController({ hostCall, getContext, onHostEvent
         void Promise.resolve(flight).then(async () => {
           if (generation !== token) return;
           if (!service()) await prior.release();
-          if (generation === token && connected && !active) { clear(); timer = schedule(() => void refresh(), 60_000); }
+          if (generation === token && connected && !active) schedulePoll(60_000);
         }).catch(() => {});
       } else if (!flight) void refresh();
     },
@@ -439,7 +498,7 @@ export function createSharedMarketController({ hostCall, getContext, onHostEvent
       if (service() || blocked()) {
         token++;
         requests.abort();
-        if (service() && attachId) void hostCall("services.detach", { attachId }).catch(() => {});
+        detach(attachId);
       } else {
         // Let an already-issued acquire receipt settle before releasing its
         // exact revision. activity prevents that pending round from fetching or

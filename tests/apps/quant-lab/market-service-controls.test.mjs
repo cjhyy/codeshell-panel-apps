@@ -12,10 +12,10 @@ const services = ["get", "read", "configure", "control", "attach", "detach", "se
   .map(method => "services." + method);
 const context = { availableMethods: services, capabilities: { services: { version: 1 } } };
 
-async function marketPage(t) {
+async function marketPage(t, { watchMode, width = 360 } = {}) {
   const browser = await chromium.launch();
   t.after(() => browser.close());
-  const page = await browser.newPage({ viewport: { width: 360, height: 820 }, hasTouch: true });
+  const page = await browser.newPage({ viewport: { width, height: 820 }, hasTouch: true });
   page.setDefaultTimeout(5000);
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
@@ -28,7 +28,7 @@ async function marketPage(t) {
     if (!contentType) return route.abort();
     await route.fulfill({ body: await readFile(join(root, file)), contentType });
   });
-  await page.addInitScript(context => {
+  await page.addInitScript(({ context, watchMode }) => {
     window.__quantLabTestHostCallLimits = { maxCalls: 10000, backgroundCalls: 10000, windowMs: 10 };
     const listeners = {};
     const projects = {
@@ -58,6 +58,7 @@ async function marketPage(t) {
       listeners["services.changed"]?.({ name: "market-feed", state: structuredClone(state) });
     };
     window.calls = [];
+    window.watchMode = watchMode;
     window.codeshellPanel = {
       async getContext() { return current(); },
       on(name, fn) { listeners[name] = fn; return () => delete listeners[name]; },
@@ -65,10 +66,23 @@ async function marketPage(t) {
       async call(method, params) {
         window.calls.push({ method, params, project, trusted });
         if (!trusted && method.startsWith("services.")) throw Error("PERMISSION_DENIED");
+        if (method === "storage.get" && params.key.startsWith("watchlist.") && window.watchMode) {
+          if (window.watchMode === "delay") await new Promise(resolve => { window.releaseWatch = resolve; });
+          if (window.watchMode === "fail") throw Error("OFFLINE");
+          return { items: [{ id: "test", symbol: "DEMO", rule: { type: "price-above", price: 100 } }], watchlistMigrationVersion: 1 };
+        }
         if (method === "storage.get") return params.key.startsWith("activeTab.") ? "holdings" : null;
         if (method === "storage.getSnapshot") return { exists: false, value: null, revision: null };
         if (method === "workspace.list") return { entries: [] };
-        if (method === "services.attach") return { attachId: project, state: structuredClone(state) };
+        if (method === "services.get" && window.offline) throw Error("SERVICE_UNAVAILABLE");
+        if (method === "services.attach") {
+          const attachment = { attachId: project, state: structuredClone(state) };
+          if (window.holdAttach) {
+            window.holdAttach = false;
+            await new Promise(resolve => { window.finishAttach = resolve; });
+          }
+          return attachment;
+        }
         if (method === "services.detach") return {};
         if (method === "services.read") return { unchanged: true };
         if (method === "services.configure") return { configRevision: ++state.configRevision };
@@ -89,7 +103,7 @@ async function marketPage(t) {
         return structuredClone(state);
       },
     };
-  }, context);
+  }, { context, watchMode });
   await page.goto("https://quant-service.test/index.html");
   await page.locator("#portfolio-empty").waitFor();
   await page.waitForFunction(() => document.querySelector("#portfolio-background-updates").value === "off");
@@ -124,6 +138,47 @@ test("holdings without a ledger can inspect, choose and recover service modes wi
   assert.equal(calls.some(c => c.method === "process.spawn"), false);
   await page.locator("#portfolio-service-refresh").click();
   assert.deepEqual(await page.evaluate(n => window.calls.slice(n).map(c => c.method), calls.length), ["services.get"]);
+  assert.deepEqual(errors, []);
+});
+
+test("a slow watchlist cannot clear last session's subscriptions when reopening Holdings", async t => {
+  const { page, errors } = await marketPage(t, { watchMode: "delay" });
+  await page.waitForFunction(() => Boolean(window.releaseWatch));
+  const configs = () => page.evaluate(() => window.calls.filter(c => c.method === "services.configure").map(c => c.params.config.subscriptions));
+  assert.deepEqual(await configs(), []);
+  await page.evaluate(() => window.releaseWatch());
+  await page.waitForFunction(() => window.calls.some(c => c.method === "services.configure"));
+  assert.deepEqual(await configs(), [[{ market: "us", symbol: "DEMO" }]]);
+  assert.deepEqual(errors, []);
+});
+
+test("failed watchlist reads preserve subscriptions until a confirmed reload", async t => {
+  const { page, errors } = await marketPage(t, { watchMode: "fail" });
+  await page.locator("#portfolio-background-updates").selectOption("always");
+  await page.waitForFunction(() => !document.querySelector("#watch-storage-recovery").hidden);
+  assert.equal(await page.evaluate(() => window.calls.some(c => c.method === "services.configure")), false);
+  assert.match(await page.locator("#portfolio-service-hint").innerText(), /保留.*订阅/);
+  await page.evaluate(() => { window.watchMode = "ready"; });
+  await page.locator('[data-module-tab="watch"]').click();
+  await page.locator("#watch-storage-reload").click();
+  await page.waitForFunction(() => window.calls.some(c => c.method === "services.configure"));
+  assert.deepEqual(await page.evaluate(() => window.calls.filter(c => c.method === "services.configure")
+    .map(c => c.params.config.subscriptions)), [[{ market: "us", symbol: "DEMO" }]]);
+  assert.deepEqual(errors, []);
+});
+
+test("an empty service and a recovered status read show accurate hints at 320px", async t => {
+  const { page, errors } = await marketPage(t, { width: 320 });
+  await page.locator("#portfolio-background-updates").selectOption("always");
+  const hint = page.locator("#portfolio-service-hint");
+  await page.evaluate(() => { window.offline = true; });
+  await page.locator("#portfolio-service-refresh").click();
+  assert.match(await hint.innerText(), /暂时无法连接/);
+  await page.evaluate(() => { window.offline = false; window.changePhase("running"); });
+  assert.equal(await page.locator("#portfolio-service-state").textContent(), "运行中");
+  assert.match(await hint.innerText(), /暂无订阅/);
+  assert.doesNotMatch(await hint.innerText(), /暂时无法连接/);
+  assert.ok(await page.locator(".portfolio-service").evaluate(el => el.scrollWidth <= el.clientWidth));
   assert.deepEqual(errors, []);
 });
 
@@ -191,6 +246,37 @@ test("a cached page detaches once and reads the current service when restored", 
   assert.equal(calls.filter(c => c.method === "services.attach").length, 2);
   assert.equal(calls.filter(c => c.method === "services.detach").length, 1);
   assert.equal(calls.filter(c => c.method === "services.setDesired").length, 1);
+  assert.deepEqual(errors, []);
+});
+
+test("pagehide releases a delayed attachment but never detaches a restored page using the same guest", async t => {
+  const { page, errors } = await marketPage(t);
+  for (const restore of [false, true]) {
+    await page.evaluate(() => {
+      window.holdAttach = true;
+      window.finishAttach = null;
+      window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+      window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+    });
+    await page.waitForFunction(() => !!window.finishAttach);
+    const start = await page.evaluate(() => window.calls.length);
+    await page.evaluate(restore => {
+      window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+      if (restore) window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+    }, restore);
+    if (restore) await page.waitForFunction(() => document.querySelector("#portfolio-background-updates").value === "off");
+    const after = await page.evaluate(async n => {
+      window.finishAttach();
+      await new Promise(resolve => setTimeout(resolve, 0));
+      return window.calls.slice(n);
+    }, start);
+    assert.deepEqual(after.filter(c => c.method === "services.detach").map(c => c.params.attachId), restore ? [] : ["A"]);
+    if (!restore) {
+      assert.equal(after.some(c => c.method !== "services.detach"), false);
+      await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true })));
+      await page.waitForFunction(() => document.querySelector("#portfolio-background-updates").value === "off");
+    }
+  }
   assert.deepEqual(errors, []);
 });
 
@@ -296,12 +382,12 @@ test("legacy page-only mode reflects persisted stop without launching or enablin
   controller.dispose();
 });
 
-function serviceHarness({ initial, respond, getContext = () => context }) {
+function serviceHarness({ initial, respond, getContext = () => context, symbols = () => [] }) {
   let listener, timer;
   const calls = [], updates = [];
   const state = { desired: "always", desiredRevision: 1, phase: "running", configRevision: 1, generation: 1, ...initial };
   const controller = createSharedMarketController({
-    getContext, request: { cancel() {} }, symbols: () => [],
+    getContext, request: { cancel() {} }, symbols,
     onUpdate: (_, status) => updates.push(status),
     schedule: fn => { timer = fn; return 1; },
     unschedule: () => { timer = null; },
@@ -327,6 +413,42 @@ function serviceHarness({ initial, respond, getContext = () => context }) {
     },
   };
 }
+
+test("watch edits during subscription sync coalesce and a newer window invalidates the displayed count", async () => {
+  let release, start;
+  const entered = new Promise(resolve => { start = resolve; });
+  const pending = new Promise(resolve => { release = resolve; });
+  let items = [{ market: "us", symbol: "FIRST" }];
+  const configs = [];
+  const f = serviceHarness({
+    symbols: () => items,
+    respond(method, params, state) {
+      if (method !== "services.configure") return;
+      configs.push(params.config.subscriptions);
+      const configRevision = ++state.configRevision;
+      if (configs.length === 1) {
+        start();
+        return pending.then(() => ({ configRevision }));
+      }
+      return { configRevision };
+    },
+  });
+  f.controller.setActive(true);
+  await entered;
+  items = [{ market: "us", symbol: "LATER" }];
+  f.controller.syncSubscriptions();
+  items = [];
+  f.controller.syncSubscriptions();
+  release();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(configs, [[{ market: "us", symbol: "FIRST" }], []]);
+  assert.equal(f.updates.at(-1).subscriptionCount, 0);
+  f.state.configRevision++;
+  f.notify();
+  assert.equal(f.updates.at(-1).subscriptionCount, undefined);
+  assert.equal(f.calls.some(c => c.method === "services.control"), false);
+  f.controller.dispose();
+});
 
 test("a pause receipt cannot replace a newer same-generation resume from a second window", async () => {
   let release;
@@ -434,6 +556,86 @@ test("revoking trust aborts scheduled controls even when the Host scheduler scop
   await pending;
   assert.deepEqual(calls, ["services.get"]);
   controller.dispose();
+});
+
+test("a day of failed polls recovers to a paused service and keeps one listener and timer", async () => {
+  let offline = false;
+  const timers = new Set(), listeners = new Set(), calls = [], updates = [];
+  const state = { desired: "always", desiredRevision: 2, configRevision: 4, generation: 1, phase: "running" };
+  const client = createSharedMarketController({
+    getContext: () => context, symbols: () => [], request: { cancel() {} },
+    schedule(fn, delay) {
+      assert.equal(delay, 60_000);
+      timers.add(fn);
+      return fn;
+    },
+    unschedule: fn => timers.delete(fn),
+    onHostEvent: (_, fn) => { listeners.add(fn); return () => listeners.delete(fn); },
+    onUpdate: (_, status) => updates.push(status),
+    async hostCall(method, params) {
+      calls.push(method);
+      if (offline) throw Error("SERVICE_UNAVAILABLE");
+      if (method === "services.attach") return { attachId: "same", state: structuredClone(state) };
+      if (method === "services.get") return structuredClone(state);
+      if (method === "services.configure") return { configRevision: state.configRevision };
+      if (method === "services.read") return { unchanged: true };
+      if (method === "services.detach") return {};
+      if (method === "services.control" && params.action === "resume") {
+        state.phase = "running";
+        return structuredClone(state);
+      }
+      throw Error("Unexpected " + method);
+    },
+  });
+  const poll = async () => {
+    assert.equal(listeners.size, 1);
+    assert.equal(timers.size, 1);
+    const [fn] = timers;
+    timers.delete(fn);
+    fn();
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  client.setActive(true);
+  await client.refresh();
+  offline = true;
+  const start = calls.length;
+  for (let i = 0; i < 24 * 60; i++) await poll();
+  assert.equal(calls.length - start, 1440);
+  assert.ok(calls.slice(start).every(method => method === "services.get"));
+  assert.equal(updates.at(-1).phase, undefined);
+  offline = false;
+  state.phase = "paused";
+  await poll();
+  assert.equal(updates.at(-1).phase, "paused");
+  await client.pause(false);
+  assert.equal(updates.at(-1).phase, "running");
+  assert.equal(calls.filter(m => m === "services.control").length, 1);
+  assert.equal(calls.filter(m => m === "services.attach").length, 1);
+  const [lateTimer] = timers;
+  const [lateEvent] = listeners;
+  client.dispose();
+  client.dispose();
+  assert.equal(listeners.size, 0);
+  assert.equal(timers.size, 0);
+  assert.equal(calls.filter(m => m === "services.detach").length, 1);
+  const end = calls.length;
+  lateTimer();
+  lateEvent({ name: "market-feed", state });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls.length, end);
+  client.restoreFromCache();
+  client.setActive(true);
+  await client.refresh();
+  const restored = calls.length;
+  lateTimer();
+  lateEvent({ name: "market-feed", state });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls.length, restored, "the restored guest must not poll from an obsolete timer");
+  assert.equal(timers.size, 1);
+  assert.equal(listeners.size, 1);
+  client.dispose();
+  assert.equal(timers.size, 0);
+  assert.equal(listeners.size, 0);
 });
 
 test("multiple windows converge and closing the last one never restarts a paused or stopped service", async () => {

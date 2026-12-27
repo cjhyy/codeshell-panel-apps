@@ -2631,6 +2631,8 @@ holdingsController = createHoldingsController({
   hostCall,
   getContext: () => context,
   additionalQuoteSymbols: () => watchlist.map(item => ({ symbol: item.symbol, market: /^(?:SH|SZ)\d{6}$/u.test(item.symbol) ? "cn" : "us" })),
+  watchlistReady: () => watchStorageReady && !watchLoading && !watchSaving && !watchStorageError &&
+    !watchMigrationBlocked && !watchMigrationConflicts.length,
   onHostEvent: typeof window.codeshellPanel?.on === "function"
     ? (event, listener) => window.codeshellPanel.on(event, listener) : null,
   currentEpoch: () => workspaceEpoch,
@@ -4065,9 +4067,7 @@ async function ensureActiveModule() {
         await holdingsController.loadBase(epoch);
         // Subscription metadata is one lightweight project record; read it only
         // after base holdings are usable, without starting Watch/Selection.
-        setTimeout(() => { if (epoch === workspaceEpoch) void shared("watchlist", loadWatchlist).then(() => {
-          if (epoch === workspaceEpoch && activeModule === "holdings") return holdingsController.refreshQuotes();
-        }); }, 0);
+        setTimeout(() => { if (epoch === workspaceEpoch) void shared("watchlist", loadWatchlist); }, 0);
         break;
       case "today":
         await Promise.all([base(), shared("watchlist", loadWatchlist), dataSourcesController.load(), marketInsightsController.load(), historyDataController.refreshHistorySummaryFromLocal()]);
@@ -4772,7 +4772,11 @@ async function loadWatchlist() {
     if (!current()) return;
     watchStorageError = `关注记录读取失败：${error.message}。原记录未覆盖，当前页面内容已保留。`;
   } finally {
-    if (current()) { watchLoading = false; renderWatchStorageState(); }
+    if (current()) {
+      watchLoading = false;
+      renderWatchStorageState();
+      holdingsController?.syncQuoteSubscriptions();
+    }
   }
 }
 async function verifySavedWatchlist() {
@@ -5017,6 +5021,7 @@ async function saveWatchlist() {
       watchSaving = false;
       renderWatchMigrationState();
       renderWatchStorageState();
+      holdingsController?.syncQuoteSubscriptions();
     }
   }
 }
