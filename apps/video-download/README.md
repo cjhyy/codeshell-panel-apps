@@ -44,6 +44,13 @@ still affect the whole project. Chat queries use the unfiltered records.
 In History, **Check files** and **Clear results** apply only to matching records
 at click time. **Clear filters** restores the full list.
 
+While visible, the panel checks pending and active tasks every five seconds.
+After three matching, complete reads with no outstanding work, automatic
+discovery slows to ten seconds, then twenty seconds. A new external job can
+take up to twenty seconds to appear in an idle panel under normal conditions.
+A click, keystroke, Chat context request or manual refresh wakes the observer.
+Partial lists, warnings and failed reads keep the regular cadence.
+
 When the Host hides the panel, periodic shared worker queries stop. Chat can
 still request a current snapshot on demand. Showing the panel refreshes the
 list without starting downloads. Refused execution stays paused until a manual
@@ -101,7 +108,7 @@ replayed. If an input write has an unknown result, the panel requests cancellati
 without sending EOF. The task and environment helpers discard input and exit if
 EOF does not arrive within 15 seconds. This deadline ends before execution starts.
 Failed commands await a bounded stop request, and the Host retains execution
-custody until the actual process has exited. Scheduled task reads wait for the
+custody until the actual process has exited. Scheduled idle reads wait for the
 environment helper to finish. Manual refresh remains available. Hiding the panel
 pauses scheduled reads of both the shared service and Host task queue. Reopening
 refreshes them without resuming queued work.

@@ -140,6 +140,121 @@ test("an empty project keeps discovering tasks submitted by Chat without panel-c
   assert(app.runs.every(({ input }) => input.action === "list"));
 });
 
+function observationClock(t) {
+  let tick;
+  t.mock.method(globalThis, "setInterval", (callback, interval) => {
+    assert.equal(interval, 5000);
+    tick = callback;
+    return {};
+  });
+  return async (ticks = 1) => {
+    for (let i = 0; i < ticks; i++) {
+      tick();
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+  };
+}
+
+test("confirmed idle snapshots back off in steps and a newly discovered CLI job restores every tick", async (t) => {
+  const tick = observationClock(t);
+  let snapshot = { jobs: [], queue: queue() };
+  const app = fixture({ run: () => response(snapshot) });
+  t.after(() => app.service.destroy());
+  await app.service.startObserving();
+  const observed = [];
+  for (let i = 1; i <= 24; i++) {
+    const before = app.runs.length;
+    await tick();
+    if (app.runs.length > before) observed.push(i * 5);
+  }
+  assert.deepEqual(observed, [5, 10, 20, 40, 60, 80, 100, 120]);
+  snapshot = { jobs: [job()], queue: queue({ active: 1 }) };
+  await tick(4);
+  assert.deepEqual(app.service.records, [job()]);
+  const before = app.runs.length;
+  await tick(12);
+  assert.equal(app.runs.length - before, 12);
+  assert(app.runs.every(({ input }) => input.action === "list"));
+});
+
+test("only complete, idle and unchanged history can reduce automatic list reads", async (t) => {
+  const tick = observationClock(t);
+  const done = job({ status: "completed", updatedAt: 240 });
+  let snapshot = { jobs: [done], queue: queue() };
+  const app = fixture({ run: () => response(snapshot) });
+  t.after(() => app.service.destroy());
+  await app.service.startObserving();
+  await tick(4);
+  assert.equal(app.runs.length, 4);
+  snapshot = { jobs: [done], queue: queue({ revision: 2 }) };
+  await tick(5);
+  assert.equal(app.runs.length, 6, "new queue revisions restore the 5 s cadence");
+  for (const change of [
+    { jobs: [], truncated: true },
+    { jobs: [], warnings: [{ code: "RECORD_UNREADABLE" }] },
+    { jobs: [], queue: queue({ active: 1 }) },
+    { jobs: [], queue: queue({ warnings: [{ code: "INVALID_SLOT" }] }) },
+    ...["pending", "queued", "running", "cancelling", "paused", "restored"].map(
+      (status) => ({ jobs: [job({ status })] }),
+    ),
+  ]) {
+    snapshot = { queue: queue(), ...change };
+    const before = app.runs.length;
+    await tick(6);
+    assert.equal(app.runs.length - before, 6, JSON.stringify(change));
+  }
+});
+
+test("explicit reads, visibility, and user activity wake idle polling without repeating work", async (t) => {
+  const tick = observationClock(t);
+  const app = fixture();
+  t.after(() => app.service.destroy());
+  await app.service.startObserving();
+  for (const wake of [
+    () => app.service.refresh(),
+    () => { app.service.setVisible(false); app.service.setVisible(true); },
+    () => { app.service.wake(); app.service.wake(); },
+  ]) {
+    await tick(4);
+    const count = app.runs.length;
+    await wake();
+    await new Promise((resolve) => setImmediate(resolve));
+    await tick(1);
+    assert.equal(app.runs.length - count, 2);
+  }
+  app.service.pauseObserving();
+  const count = app.runs.length;
+  app.service.wake();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(app.runs.length, count);
+  assert(app.runs.every(({ input }) => input.action === "list"));
+});
+
+test("a failed discovery or a user command ends idle backoff immediately", async (t) => {
+  const tick = observationClock(t);
+  let unavailable = false;
+  const app = fixture({
+    run: ({ input }) => {
+      if (unavailable) throw new Error("offline");
+      return response(input.action === "list" ? { jobs: [], queue: queue() } : job());
+    },
+  });
+  t.after(() => app.service.destroy());
+  await app.service.startObserving();
+  await tick(4);
+  unavailable = true;
+  await tick(4);
+  assert.equal(app.service.stale, true);
+  unavailable = false;
+  await tick();
+  assert.equal(app.service.stale, false);
+  await tick(4);
+  const count = app.runs.length;
+  await app.service.start(id, 1);
+  await tick();
+  assert.deepEqual(app.runs.slice(count).map(({ input }) => input.action), ["start", "list"]);
+});
+
 test("a disconnected list drops waiting commands and the next read reacquires service handles", async (t) => {
   const lost = deferred();
   let generation = 1;

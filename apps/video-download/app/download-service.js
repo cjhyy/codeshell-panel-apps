@@ -1,3 +1,5 @@
+import { FINISHED_DOWNLOAD_STATUSES } from "./download-records.js";
+
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const statuses = new Set([
   "pending",
@@ -60,6 +62,38 @@ export function createDownloadService({
     observingInterval = null,
     visible = true,
     observingTimer;
+  let idleSnapshot = null,
+    idleReads = 0,
+    skipTicks = 0;
+
+  function resetIdle() {
+    idleSnapshot = null;
+    idleReads = 0;
+    skipTicks = 0;
+  }
+
+  function observeIdle(result) {
+    if (
+      queue.active ||
+      queue.stalled ||
+      queue.warnings?.length ||
+      result.truncated ||
+      result.warnings?.length ||
+      records.some((job) => !FINISHED_DOWNLOAD_STATUSES.has(job.status))
+    )
+      return resetIdle();
+    const snapshot = JSON.stringify([
+      queue.revision,
+      queue.paused,
+      queue.maxConcurrent,
+      records.map(({ id, status, attempt, updatedAt }) => [id, status, attempt, updatedAt]),
+    ]);
+    idleReads = idleSnapshot === snapshot ? Math.min(idleReads + 1, 4) : 1;
+    idleSnapshot = snapshot;
+    // Keep the regular clock. Three matching reads allow one skipped tick,
+    // then at most three (20 seconds between automatic discoveries).
+    skipTicks = idleReads < 3 ? 0 : idleReads === 3 ? 1 : 3;
+  }
 
   async function current() {
     if (closed) throw error("SERVICE_CLOSED", "下载面板已关闭。");
@@ -197,6 +231,7 @@ export function createDownloadService({
   function failedRead(failure) {
     // Invalidate before the serialized command behind this read can start.
     stale = true;
+    resetIdle();
     throw failure;
   }
 
@@ -205,6 +240,7 @@ export function createDownloadService({
     stale = false;
     records = result.jobs.slice();
     queue = result.queue;
+    observeIdle(result);
     publish(result);
     return result;
   }
@@ -224,11 +260,14 @@ export function createDownloadService({
     observingTimer = undefined;
     if (!observingInterval || !visible || closed || invalidated) return;
     observingTimer = setInterval(() => {
-      // The environment probe shares this runner. Do not start another
-      // automatic helper while it is waiting for a grant, EOF or a result.
-      // Explicit refresh and restoring a visible panel remain available.
-      if (processes.busy) return;
-      void refresh().catch(() => {});
+      if (skipTicks > 0) {
+        skipTicks--;
+        return;
+      }
+      // Yield idle checks to the environment probe on this runner. Known
+      // work and incomplete snapshots must still be checked every tick.
+      if (processes.busy && (!queue || idleReads)) return;
+      void refresh({ automatic: true }).catch(() => {});
     }, observingInterval);
     observingTimer.unref?.();
   }
@@ -238,7 +277,8 @@ export function createDownloadService({
     updateTimer();
   }
 
-  function refresh() {
+  function refresh({ automatic = false } = {}) {
+    if (!automatic) resetIdle();
     if (refreshPromise) return refreshPromise;
     const pending = serialize(readList).catch((failure) => {
       throw report(failure);
@@ -261,6 +301,7 @@ export function createDownloadService({
   }
 
   function mutate(input, { queueResult = false } = {}) {
+    resetIdle();
     // A click made against stale data must not wait for a refresh and then
     // mutate the newer attempt. Also check after earlier reads have settled.
     const staleError = () => error("SERVICE_STALE", "任务同步已中断，请先刷新核对最新状态。");
@@ -329,6 +370,12 @@ export function createDownloadService({
     },
     refresh,
     pauseObserving,
+    wake() {
+      if (closed || invalidated || !observingInterval || !visible) return;
+      const sleeping = idleReads >= 3;
+      resetIdle();
+      if (sleeping && (!processes.busy || refreshPromise)) return refresh().catch(() => {});
+    },
     setVisible(next) {
       if (closed || invalidated || visible === next) return;
       visible = next;
@@ -349,6 +396,7 @@ export function createDownloadService({
       return mutate({ action: "pump" }, { queueResult: true });
     },
     getQueue() {
+      resetIdle();
       return serialize(async () => {
         const result = await readQueue().catch(failedRead);
         publish(result);

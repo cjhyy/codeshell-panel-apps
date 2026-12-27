@@ -6911,16 +6911,18 @@ function registerAgentTools() {
     ) {
       throw new Error("get_video_download_context 只接受可选的 queueId 字符串");
     }
-    // A hidden panel has no timer. A Chat read must still observe current worker
-    // progress, without replaying work or bypassing an execution refusal.
+    // A Chat read wakes idle observation or refreshes a hidden panel. Neither
+    // path may replay work or bypass an execution refusal.
     if (
-      context.visible === false &&
       libraryReady &&
       !initializationPending &&
       context.availableMethods?.includes("process.resolveEntry") &&
       !serviceConfirmationError
-    )
-      await downloadService.refresh().catch(() => {}); // reported in sharedObservation.error
+    ) {
+      if (context.visible === false)
+        await downloadService.refresh().catch(() => {}); // reported in sharedObservation.error
+      else await downloadService.wake();
+    }
     return videoContextForAgent(args);
   });
   panel.registerTool("refresh_video_download_dependencies", async (args = {}) => {
@@ -7676,6 +7678,13 @@ const videoSearch = mountVideoSearch({
 });
 
 if (panel) {
+  const wakeTaskPolling = (event) => {
+    if (event.isTrusted) void downloadService.wake();
+  };
+  // Let the chosen action run before refreshing. A pointer-down refresh
+  // could replace a history button before its corresponding click.
+  document.addEventListener("click", wakeTaskPolling);
+  document.addEventListener("keyup", wakeTaskPolling);
   panel.on("context.changed", (payload) => updateSessionContext(payload));
   panel.on("tasks.changed", (payload) => durableDownloads?.observe(payload));
   panel.on("agent.task.changed", (payload) => {

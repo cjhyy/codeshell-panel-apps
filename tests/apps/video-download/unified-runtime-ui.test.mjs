@@ -1905,6 +1905,54 @@ test("history bulk check and archive operate on matches only, with a keyboard-ac
   assert.match(await page.locator(".history-item").innerText(), /Terminal/);
 });
 
+test("idle panel observations slow down and a keyboard interaction immediately discovers a CLI job", async (t) => {
+  const page = await openPanel(t, {
+    startupFault: { method: "tasks.queue.get" },
+    waitForReady: false,
+  });
+  await page.waitForFunction(() => window.__startupWaiting > 0);
+  await page.evaluate(() => {
+    const setInterval = window.setInterval;
+    window.setInterval = (callback, delay, ...args) => {
+      if (delay !== 5000) return setInterval(callback, delay, ...args);
+      window.__tickList = async (ticks) => {
+        const before = window.__calls.length;
+        for (let i = 0; i < ticks; i++) {
+          callback(...args);
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        }
+        const calls = window.__calls.slice(before);
+        return {
+          spawns: calls.filter(({ method }) => method === "process.spawn").length,
+          writes: calls.filter(({ method }) => method === "process.write").length,
+          ends: calls.filter(({ method }) => method === "process.end").length,
+        };
+      };
+      return setInterval(callback, 60000, ...args);
+    };
+    window.__releaseStartup();
+  });
+  await ready(page);
+  await page.waitForFunction(() => window.__environmentCalls.some((input) => input.includeLatest));
+  assert.deepEqual(await page.evaluate(() => window.__tickList(12)), { spawns: 5, writes: 5, ends: 5 });
+  assert.deepEqual(await page.evaluate(() => window.__tickList(12)), { spawns: 3, writes: 3, ends: 3 });
+  assert.equal((await sharedCalls(page, "list")).length, 9);
+  await page.evaluate(() => window.__addChatJob({ source: "cli" }));
+  await page.locator("#tab-download").press("End");
+  await page.keyboard.press("ArrowLeft");
+  await page.locator(".task-overview-item").waitFor();
+  assert.equal((await sharedCalls(page, "list")).length, 10);
+  assert.deepEqual(await page.evaluate(() => window.__tickList(12)), { spawns: 12, writes: 12, ends: 12 });
+  const snapshot = await page.evaluate(async () => {
+    window.__addChatJob({ source: "cli", status: "cancelled", finishedAt: 300 });
+    await window.__tickList(4);
+    window.__addChatJob({ source: "cli", attempt: 2 });
+    return window.__tools.get_video_download_context();
+  });
+  assert.equal(snapshot.queue.find((item) => item.id === `cli:${chatId}`).status, "running");
+  assert.deepEqual(await page.evaluate(() => window.__serviceCalls.filter((call) => call.action !== "list")), []);
+});
+
 test("a hidden panel suspends Host queue polling and reads it once when shown again", async (t) => {
   const page = await openPanel(t, {
     startupFault: { method: "tasks.queue.get" },
