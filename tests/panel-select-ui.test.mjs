@@ -97,10 +97,118 @@ test("keyboard and changed options use the same menu", async (t) => {
   });
   await page.locator("#dynamic").click();
   await page.evaluate(() => {
-    document.querySelector("#dynamic").insertAdjacentHTML("beforeend", '<option value="two">Two</option>');
+    document
+      .querySelector("#dynamic")
+      .insertAdjacentHTML("beforeend", '<option value="two">Two</option>');
   });
   await page.locator('[data-panel-select-index="1"]').click();
   assert.equal(await page.locator("#dynamic").inputValue(), "two");
+});
+
+test("a menu closes cleanly when its panel disables the select or hides its content", async (t) => {
+  const page = await fixture(t);
+  for (const attribute of ["disabled", "hidden"]) {
+    await page.locator("#first").click();
+    await page.evaluate((key) => {
+      const select = document.querySelector("#first");
+      select[key] = true;
+      select.options[2].label = "新选项";
+    }, attribute);
+    assert.equal(await page.locator(".panel-select-menu").count(), 0);
+    for (const name of ["aria-expanded", "aria-controls", "aria-activedescendant"])
+      assert.equal(await page.locator("#first").getAttribute(name), null);
+    await page.evaluate((key) => (document.querySelector("#first")[key] = false), attribute);
+  }
+  assert.deepEqual(await page.evaluate(() => changes), []);
+});
+
+test("a menu follows its highlighted option across a reorder, never its old index", async (t) => {
+  const page = await fixture(t);
+  await page.locator("#first").click();
+  await page.keyboard.press("End");
+  await page.evaluate(() => {
+    const select = document.querySelector("#first");
+    select.insertBefore(new Option("新选项", "d"), select.options[2]);
+  });
+  assert.equal(await page.locator(".panel-select-option.is-active").textContent(), "高质量");
+  await page.keyboard.press("Enter");
+  assert.equal(await page.locator("#first").inputValue(), "c");
+  assert.deepEqual(await page.evaluate(() => changes), ["input", "change"]);
+});
+
+test("a menu never applies a replacement, disabled option or stale pointer target", async (t) => {
+  const page = await fixture(t);
+  for (const action of ["replace", "value", "disable", "pointer", "detach"]) {
+    const result = await page.evaluate((action) => {
+      const select = document.querySelector("#first");
+      select.innerHTML = '<option value="a">A</option><option value="b">B</option>';
+      select.focus();
+      select.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "End", bubbles: true, cancelable: true }),
+      );
+      const row = document.querySelector(".panel-select-option.is-active");
+      if (action === "disable") select.options[1].disabled = true;
+      else if (action === "detach") select.remove();
+      else if (action === "value") select.options[1].value = "new";
+      else select.options[1].replaceWith(new Option("B", "new"));
+      if (action === "pointer" || action === "detach")
+        row.dispatchEvent(
+          new PointerEvent("pointerdown", { button: 0, bubbles: true, cancelable: true }),
+        );
+      return select.value;
+    }, action);
+    assert.equal(result, "a", action);
+    assert.equal(await page.locator(".panel-select-menu").count(), 0, action);
+    assert.deepEqual(await page.evaluate(() => changes), []);
+  }
+});
+
+test("a menu ignores composition confirmation and expires when its document loses focus", async (t) => {
+  const page = await fixture(t);
+  await page.locator("#first").click();
+  await page.keyboard.press("End");
+  for (const mode of [{ isComposing: true }, { keyCode: 229 }]) {
+    await page.locator("#first").dispatchEvent("keydown", { key: "Enter", ...mode });
+    assert.equal(await page.locator("#first").inputValue(), "a");
+    assert.equal(await page.locator(".panel-select-menu").count(), 1);
+  }
+  await page.evaluate(() => window.dispatchEvent(new Event("blur")));
+  assert.equal(await page.locator(".panel-select-menu").count(), 0);
+  assert.deepEqual(await page.evaluate(() => changes), []);
+});
+
+test("a menu disappears with a hidden or unmounted panel even without option mutations", async (t) => {
+  const page = await fixture(t);
+  for (const action of ["hide", "remove"]) {
+    await page.locator("#first").click();
+    await page.evaluate((action) => {
+      const select = document.querySelector("#first");
+      if (action === "remove") select.remove();
+      else select.style.display = "none";
+    }, action);
+    await page.locator(".panel-select-menu").waitFor({ state: "detached", timeout: 2000 });
+    if (action === "hide")
+      await page.locator("#first").evaluate((node) => (node.style.display = ""));
+  }
+  assert.deepEqual(await page.evaluate(() => changes), []);
+});
+
+test("a menu skips a disabled group and never commits after its fieldset is disabled", async (t) => {
+  const page = await fixture(t);
+  await page.evaluate(() => {
+    const select = document.querySelector("#first");
+    const group = document.createElement("fieldset");
+    select.before(group);
+    group.append(select);
+    select.innerHTML =
+      '<optgroup label="归档" disabled><option selected value="a">A</option></optgroup><option value="b">B</option>';
+  });
+  await page.locator("#first").click();
+  assert.equal(await page.locator(".is-active").textContent(), "B");
+  await page.evaluate(() => (document.querySelector("fieldset").disabled = true));
+  await page.locator('[data-panel-select-index="1"]').dispatchEvent("pointerdown", { button: 0 });
+  assert.equal(await page.locator("#first").inputValue(), "a");
+  assert.deepEqual(await page.evaluate(() => changes), []);
 });
 
 test("label activation and a second click toggle without opening a native popup", async (t) => {

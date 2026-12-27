@@ -31,7 +31,7 @@
     "app/main.css": "cbad0ccc7e4b88a16b50c6a195d6aef19d592be9793ae90d54f83db1ebd3743d",
     "app/main.mjs": "82653d28cd6025b0b680d36aa188eded3fb90cd36b59231e8f02ffa312681bf3",
     "app/panel-select.css": "33fdaafa5b361003b553c86e1b18b41a36e9ec3d9dd80e2e7fab6020bcf7bae2",
-    "app/panel-select.js": "761d4ba289275ae7deeefee2804c0c995dbb01e2d1e302e1ad4ac2d34bdb29d6",
+    "app/panel-select.js": "347c2a37d938a22b566fbef4bac005872ffb2d162b7dc65d44d9ce8fbc54907b",
     "app/rough-cut.css": "b70a117467b919bf5c27cc93db53c569a8b58d6bd8f1646c19f67e846c29c6af",
     "app/runtimes/audio-ducking.mjs": "a9bbfca50487428db975173806fb3855c9f2e943a5fdfe9db04f484297e9c8ea",
     "app/runtimes/editor-renderer.mjs": "40ee89e81b5867a42562702d39b2c45cd79bd91efc37854b2e3c3ee165753e85",

@@ -16,8 +16,9 @@
 
   function close() {
     if (!opened) return;
-    const { select, menu, observer } = opened;
+    const { select, menu, observer, size } = opened;
     observer.disconnect();
+    size.disconnect();
     menu.remove();
     select.removeAttribute("aria-expanded");
     select.removeAttribute("aria-controls");
@@ -29,7 +30,7 @@
     if (!opened) return;
     const { select, menu } = opened;
     const rect = select.getBoundingClientRect();
-    if (!rect.width || !rect.height || !select.isConnected || select.disabled) {
+    if (!rect.width || !rect.height || !select.isConnected || !eligible(select) || select.matches(":disabled")) {
       close();
       return;
     }
@@ -56,6 +57,7 @@
     const row = rows.find((item) => Number(item.dataset.panelSelectIndex) === index);
     if (!row || row.getAttribute("aria-disabled") === "true") return;
     opened.activeIndex = index;
+    opened.active = opened.targets[index];
     for (const item of rows) item.classList.toggle("is-active", item === row);
     select.setAttribute("aria-activedescendant", row.id);
     if (scroll) {
@@ -67,11 +69,21 @@
     }
   }
 
+  function currentOption(target, option) {
+    return target && target.option === option && target.value === option.value &&
+      !option.matches(":disabled");
+  }
+
   function render() {
     if (!opened) return;
-    const { select, menu } = opened;
-    menu.replaceChildren();
+    const { select, menu, active } = opened;
     const options = [...select.options];
+    // A refresh can move an option. Never transfer the pending Enter key to
+    // another value or to a replacement at the previous numeric position.
+    const preferred = active ? options.indexOf(active.option) : select.selectedIndex;
+    if (active && !currentOption(active, options[preferred])) return close();
+    opened.targets = options.map((option) => ({ option, value: option.value }));
+    menu.replaceChildren();
     let previousGroup = null;
     options.forEach((option, index) => {
       const group = option.parentElement instanceof HTMLOptGroupElement ? option.parentElement : null;
@@ -88,7 +100,7 @@
       row.setAttribute("role", "option");
       row.dataset.panelSelectIndex = String(index);
       row.setAttribute("aria-selected", String(index === select.selectedIndex));
-      const disabled = option.disabled || Boolean(group?.disabled);
+      const disabled = option.matches(":disabled");
       if (disabled) row.setAttribute("aria-disabled", "true");
       const label = document.createElement("span");
       label.className = "panel-select-label";
@@ -107,32 +119,35 @@
       menu.append(empty);
     }
     position();
-    const preferred = options[opened.activeIndex] && !options[opened.activeIndex].disabled
-      ? opened.activeIndex
-      : select.selectedIndex;
-    const firstEnabled = options.findIndex((option) => !option.disabled && !option.parentElement?.disabled);
-    setActive(preferred >= 0 ? preferred : firstEnabled);
+    if (!opened) return;
+    const index = options[preferred] && !options[preferred].matches(":disabled")
+      ? preferred : options.findIndex((option) => !option.matches(":disabled"));
+    setActive(index);
   }
 
   function open(select) {
     if (opened?.select === select) return;
     close();
-    if (!eligible(select) || select.disabled) return;
+    if (!eligible(select) || select.matches(":disabled")) return;
     const menu = document.createElement("div");
     menu.className = "panel-select-menu";
     menu.id = `panel-select-menu-${++nextId}`;
     menu.setAttribute("role", "listbox");
     menu.setAttribute("aria-label", select.getAttribute("aria-label") || select.labels?.[0]?.textContent?.trim() || "选项");
     (select.closest("dialog[open]") || document.body).append(menu);
-    const observer = new MutationObserver(() => render());
-    opened = { select, menu, observer, activeIndex: select.selectedIndex, search: "", searchedAt: 0 };
+    const observer = new MutationObserver(render);
+    // The select may leave the layout when a dock or dialog closes, without
+    // any changes to the options. Watch only the currently open control.
+    const size = new ResizeObserver(position);
+    opened = { select, menu, observer, size, targets: [], active: null, activeIndex: -1, search: "", searchedAt: 0 };
+    size.observe(select);
     select.setAttribute("aria-expanded", "true");
     select.setAttribute("aria-controls", menu.id);
     observer.observe(select, {
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ["disabled", "label", "value", "selected"],
+      attributeFilter: ["disabled", "hidden", "multiple", "size", "data-native-select", "label", "value", "selected"],
       characterData: true,
     });
     render();
@@ -140,13 +155,18 @@
 
   function commit(index) {
     if (!opened) return;
-    const { select } = opened;
+    const { select, targets } = opened;
     const option = select.options[index];
-    if (!option || option.disabled || option.parentElement?.disabled) return;
-    const changed = select.selectedIndex !== index;
+    const target = targets[index];
+    if (!target) return;
+    // A pointer can arrive before the MutationObserver reconciles changed options.
+    if (option !== target.option || option.value !== target.value) return close();
+    if (option.matches(":disabled")) return;
     close();
     select.focus({ preventScroll: true });
-    if (!changed) return;
+    if (!select.isConnected || !eligible(select) || select.matches(":disabled") ||
+        !select.getClientRects().length || !currentOption(target, select.options[index]) ||
+        select.selectedIndex === index) return;
     select.selectedIndex = index;
     select.dispatchEvent(new Event("input", { bubbles: true }));
     select.dispatchEvent(new Event("change", { bubbles: true }));
@@ -154,7 +174,7 @@
 
   document.addEventListener("pointerdown", (event) => {
     const select = event.target instanceof HTMLSelectElement ? event.target : null;
-    if (select && eligible(select) && !select.disabled && event.button === 0) {
+    if (select && eligible(select) && !select.matches(":disabled") && event.button === 0) {
       event.preventDefault();
       pointerSelect = select;
       pointerAt = event.timeStamp;
@@ -175,7 +195,7 @@
   // A label forwards a click to its select without forwarding pointerdown.
   document.addEventListener("click", (event) => {
     const select = event.target instanceof HTMLSelectElement ? event.target : null;
-    if (!select || !eligible(select) || select.disabled) return;
+    if (!select || !eligible(select) || select.matches(":disabled")) return;
     event.preventDefault();
     if (pointerSelect === select && event.timeStamp - pointerAt < 1000) {
       pointerSelect = null;
@@ -187,8 +207,9 @@
   }, true);
 
   document.addEventListener("keydown", (event) => {
+    if (event.isComposing || event.keyCode === 229) return;
     const select = event.target instanceof HTMLSelectElement ? event.target : null;
-    if (!select || !eligible(select) || select.disabled) return;
+    if (!select || !eligible(select) || select.matches(":disabled")) return;
     if (event.key === "Tab") {
       close();
       return;
@@ -211,7 +232,7 @@
       return;
     }
     const enabled = [...select.options].flatMap((option, index) =>
-      option.disabled || option.parentElement?.disabled ? [] : [index],
+      option.matches(":disabled") ? [] : [index],
     );
     if (!enabled.length) return;
     const current = Math.max(0, enabled.indexOf(opened.activeIndex));
@@ -239,4 +260,9 @@
     if (opened && !opened.menu.contains(event.target)) close();
   }, true);
   window.addEventListener("resize", position);
+  window.addEventListener("blur", close);
+  window.addEventListener("pagehide", close);
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) close();
+  });
 })();
