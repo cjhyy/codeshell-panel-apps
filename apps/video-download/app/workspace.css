@@ -557,6 +557,7 @@ button {
   padding: 9px 10px;
   border-radius: 7px;
 }
+#task-card,
 .queue-section {
   scroll-margin-top: 70px;
 }

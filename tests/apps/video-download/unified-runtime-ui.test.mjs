@@ -2356,6 +2356,66 @@ test("external attempts never inherit the previous attempt's focused retry or ca
   }
 });
 
+test("offscreen task details return to the same keyboard target without starting a pending item", async (t) => {
+  const page = await openPanel(t, { width: 320, height: 568 });
+  await page.evaluate((id) => {
+    for (let index = 0; index < 8; index++) {
+      const next = id.slice(0, -1) + index;
+      window.__jobs[next] = window.__chatJob({ id: next, title: "Same", source: "cli", status: "pending" });
+    }
+    window.__addChatJob({ title: "Same", source: "cli" });
+  }, hostId);
+  await page.locator("#tab-search").focus();
+  await page.keyboard.press("ArrowRight");
+  const open = page.locator(".task-overview-open").first();
+  await open.waitFor();
+  await open.focus();
+  const id = await open.evaluate((node) => node.closest("[data-task-id]").dataset.taskId);
+  const inView = (node) => {
+    const box = node.getBoundingClientRect();
+    const tabs = document.querySelector(".panel-tabs").getBoundingClientRect();
+    return box.height > 0 && box.top >= tabs.bottom && box.bottom <= innerHeight;
+  };
+  const heading = page.locator("#task-title");
+  assert.equal(await heading.evaluate(inView), false);
+  await page.keyboard.press("Enter");
+  assert.equal(await heading.evaluate(inView), true);
+  assert.equal(await page.locator("#task-title:focus").count(), 1);
+  assert.equal(await page.locator("#task-identity code").innerText(), id.slice(4));
+  const reads = (await sharedCalls(page, "list")).length;
+  await page.waitForFunction((reads) =>
+    window.__serviceCalls.filter((call) => call.action === "list").length > reads, reads);
+  await page.keyboard.press("Tab");
+  assert.equal(await page.locator("#task-back:focus").count(), 1);
+  await page.keyboard.press("Enter");
+  const selected = page.locator(`[data-task-id="${id}"] .task-overview-open:focus`);
+  assert.equal(await selected.evaluate(inView), true);
+
+  const queue = page.locator(`.queue-item[data-queue-id="${id}"] .queue-open`);
+  await page.setViewportSize({ width: 320, height: 320 });
+  await page.locator("#queue-settings > summary").press("Enter");
+  await queue.focus();
+  await page.keyboard.press("Space");
+  assert.equal(await heading.evaluate(inView), true);
+  assert.equal(await page.locator("#task-title:focus").count(), 1);
+  await page.keyboard.press("Escape");
+  assert.equal(await queue.evaluate((node) => node === document.activeElement), true);
+  assert.equal(await queue.evaluate(inView), true);
+  // The terminal finishes this task while its details are open. Never return
+  // to another task's start button, even though all display names match.
+  await page.keyboard.press("Enter");
+  await page.evaluate((id) => {
+    Object.assign(window.__jobs[id], { status: "failed", finishedAt: 300 });
+  }, id.slice(4));
+  await page.locator("#task-show-history").waitFor();
+  await page.keyboard.press("Escape");
+  assert.equal(await page.locator("#task-search:focus").count(), 1);
+  assert.equal(await page.locator("#task-search").evaluate(inView), true);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  assert.deepEqual(await page.evaluate(() => window.__serviceCalls.filter((c) => c.action !== "list")), []);
+  assert.deepEqual(await hostCalls(page, "tasks.start"), []);
+});
+
 test("keyboard retry from history brings the exact CLI task and its actions into view at 320px", async (t) => {
   const page = await openPanel(t, { width: 320, height: 640 });
   await page.evaluate((id) => {

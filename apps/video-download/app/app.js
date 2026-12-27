@@ -113,6 +113,7 @@ const elements = {
   analyzeErrorLabel: document.querySelector("#analyze-error-label"),
   errorAnalysisResult: document.querySelector("#error-analysis-result"),
   taskTitle: document.querySelector("#task-title"),
+  taskBack: document.querySelector("#task-back"),
   taskKicker: document.querySelector("#task-kicker"),
   taskStateIcon: document.querySelector("#task-state-icon"),
   taskPercent: document.querySelector("#task-percent"),
@@ -171,6 +172,7 @@ const TAB_NAMES = ["download", "search", "task", "history"];
 
 // currentJob is the task selected in the detail pane, not the only running task.
 let currentJob = null;
+let taskOrigin = null;
 let startingDownload = null;
 let maxConcurrent = 3;
 let highlightedHistoryId = null;
@@ -3103,6 +3105,10 @@ function renderSharedIdentity(element, item) {
 }
 
 function updateTask({ state, title, percent, speed, eta, status }) {
+  if (taskOrigin && currentJob?.queueId !== taskOrigin.id) {
+    taskOrigin = null;
+    elements.taskBack.hidden = true;
+  }
   renderSharedIdentity(document.querySelector("#task-identity"), currentJob);
   document.querySelector("#task-show-history").hidden =
     currentJob?.backend !== "cli" || !FINISHED_DOWNLOAD_STATUSES.has(currentJob.status);
@@ -3726,7 +3732,7 @@ function updateDownloadTask(job, display) {
   }
 }
 
-function selectDownloadTask(job) {
+function selectDownloadTask(job, opener) {
   if (projectBinding?.invalidated) return;
   if (previousSharedTaskId && !sharedObservationError && !serviceConfirmationError)
     document.querySelector("#shared-service-status").textContent =
@@ -3754,6 +3760,34 @@ function selectDownloadTask(job) {
   else clearFailure();
   setControlsBusy(false);
   activateTab("task");
+  taskOrigin = null;
+  elements.taskBack.hidden = true;
+  // Keep the list focused when the details are already visible.
+  // A long, single-column list can put the selected task several screens away.
+  if (!opener || !elements.taskTitle.getClientRects().length) return;
+  const tabs = document.querySelector(".panel-tabs").getBoundingClientRect();
+  if (
+    elements.taskTitle.getBoundingClientRect().top >= tabs.bottom &&
+    elements.taskStatus.getBoundingClientRect().bottom <= innerHeight
+  ) return;
+  const queue = Boolean(opener.closest(".queue-item"));
+  taskOrigin = { id: job.queueId, queue };
+  elements.taskBack.textContent = queue ? "返回队列明细" : "返回任务列表";
+  elements.taskBack.hidden = false;
+  elements.taskTitle.focus({ preventScroll: true });
+  document.querySelector("#task-card").scrollIntoView({ block: "start" });
+}
+
+function returnToTask() {
+  if (projectBinding?.invalidated || !currentJob || taskOrigin?.id !== currentJob.queueId) return;
+  const row = taskOrigin.queue
+    ? [...elements.queueList.children].find((node) => node.dataset.queueId === taskOrigin.id)
+    : taskOverviewRow(currentJob);
+  const open = row?.querySelector(".queue-open, .task-overview-open");
+  // The selected job may have finished or left the filter while reading its details.
+  const target = open?.getClientRects().length ? open : taskSearch;
+  target.focus({ preventScroll: true });
+  target.scrollIntoView({ block: "center" });
 }
 
 function clearHistoryHighlight() {
@@ -7355,6 +7389,12 @@ document.querySelector("#cancel-inspect").addEventListener("click", () => void c
 document
   .querySelector("#retry-inspect")
   .addEventListener("click", () => void inspectVideo({ retryFailed: true }));
+elements.taskBack.addEventListener("click", returnToTask);
+document.querySelector("#task-card").addEventListener("keydown", (event) => {
+  if (event.key !== "Escape" || event.defaultPrevented || elements.taskBack.hidden) return;
+  event.preventDefault();
+  returnToTask();
+});
 document.querySelector("#task-show-history").addEventListener("click", () => {
   if (currentJob?.backend === "cli" && FINISHED_DOWNLOAD_STATUSES.has(currentJob.status))
     showDownloadHistory(currentJob);
@@ -7476,10 +7516,10 @@ function handleDownloadAction(event) {
       (item.backend === "cli" && item.status === "interrupted")
     )
       showDownloadHistory(item);
-    else selectDownloadTask(item);
+    else selectDownloadTask(item, button);
   }
   if (action === "retry-account") void retryWithSelectedAccount(item);
-  if (action === "details") selectDownloadTask(item);
+  if (action === "details") selectDownloadTask(item, button);
   if (action === "history") showDownloadHistory(item);
   if (action === "cancel") void cancelCurrentJob(item);
   if (action === "pause") void pauseDownload(item);

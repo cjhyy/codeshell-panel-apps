@@ -525,7 +525,7 @@
               <span id="task-state-icon" class="task-state-icon" data-state="idle">↓</span>
               <div>
                 <span id="task-kicker" class="step-label">任务详情</span>
-                <h2 id="task-title">还没有下载任务</h2>
+                <h2 id="task-title" tabindex="-1" aria-describedby="task-identity task-status">还没有下载任务</h2>
               </div>
             </div>
             <span id="task-percent" class="task-percent">—</span>
@@ -550,6 +550,9 @@
             <span><i>状态</i><b id="task-status">等待开始</b></span>
           </div>
           <div class="task-actions">
+            <button id="task-back" class="secondary-button" type="button" aria-keyshortcuts="Escape" hidden>
+              返回任务列表
+            </button>
             <button id="task-show-history" class="secondary-button" type="button" hidden>
               查看下载记录
             </button>
