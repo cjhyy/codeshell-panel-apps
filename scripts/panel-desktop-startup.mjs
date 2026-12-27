@@ -33,6 +33,17 @@ async function readReadyGuests({ count, active }) {
   }
 }
 
+async function chooseFromPalette(win, query) {
+  await win.locator('[data-panel-action="new-tab"]').focus();
+  await win.keyboard.press("Control+k");
+  const palette = win.getByRole("dialog", { name: /命令面板|Command palette/i });
+  const search = palette.getByRole("combobox");
+  await search.fill(query);
+  await palette.getByRole("option", { name: new RegExp(query) }).waitFor({ timeout: 5_000 });
+  await search.press("Enter");
+  await palette.waitFor({ state: "hidden" });
+}
+
 // Drive the actual dock, keyboard and xterm output. No direct PTY calls or
 // injected shell commands. Only built-in read-only console controls are used.
 async function verifyPanelTerminals(win, cwd, ids) {
@@ -113,6 +124,16 @@ async function verifyPanelTerminals(win, cwd, ids) {
     assert.equal(await tabs.count(), ids.length + 1);
     revisited.push(id);
   }
+  const paletteReturns = [];
+  for (const [index, id] of ids.entries()) {
+    await chooseFromPalette(win, "CLI " + id);
+    await readOutput(id + ">");
+    assert.equal(await tabs.nth(index + 1).getAttribute("aria-selected"), "true");
+    await enter(":commands ops");
+    await readOutput('"commands":[');
+    assert.equal(await tabs.count(), ids.length + 1);
+    paletteReturns.push(id);
+  }
   for (let index = ids.length - 1; index >= 0; index--) {
     const tab = tabs.nth(index + 1);
     await tab.click();
@@ -130,7 +151,7 @@ async function verifyPanelTerminals(win, cwd, ids) {
   await enter(":quit");
   await restart.waitFor({ timeout: 10_000 });
   console.log("PASS six concurrent panel terminals, project status, exit and explicit reopen");
-  return { launched, revisited, reopened: ids[0] };
+  return { launched, revisited, paletteReturns, reopened: ids[0] };
 }
 
 /** Run once after the six exact package restores, under the same network,
@@ -212,14 +233,7 @@ export async function verifyLauncherStartup({ win, cwd, cases, ipc, harness }) {
   const reloadMs = Date.now() - started;
   const selections = ["design-studio", "job-hunt-hq", first];
   for (const id of selections) {
-    await win.locator('[data-panel-action="new-tab"]').focus();
-    await win.keyboard.press("Control+k");
-    const palette = win.getByRole("dialog", { name: /命令面板|Command palette/i });
-    const search = palette.getByRole("combobox");
-    await search.fill(id);
-    await palette.getByRole("option", { name: new RegExp(id) }).waitFor();
-    await search.press("Enter");
-    await palette.waitFor({ state: "hidden" });
+    await chooseFromPalette(win, id);
     await verify(id);
   }
   const terminals = await verifyPanelTerminals(win, cwd, wanted);
