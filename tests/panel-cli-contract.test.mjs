@@ -146,6 +146,8 @@ for (const [source, id, executable, skillId] of packages) {
         ":commands",
         ":commands " + helpQueries[id].toUpperCase(),
         ":commands definitely-missing-operation",
+        ":commands --read-only",
+        ":commands --read-only " + helpQueries[id],
         ":quit",
         "ops",
       ].join("\n"),
@@ -156,7 +158,7 @@ for (const [source, id, executable, skillId] of packages) {
       .trim()
       .split("\n")
       .map((line) => JSON.parse(line));
-    assert.equal(receipts.length, 17);
+    assert.equal(receipts.length, 19);
     assert.deepEqual(receipts[0], {
       ok: true,
       result: { panel: id, project: await realpath(project) },
@@ -206,6 +208,19 @@ for (const [source, id, executable, skillId] of packages) {
     assert.deepEqual(receipts[14], receipts[7]);
     assert.ok(receipts[15].result.commands.includes(helpQueries[id]));
     assert.deepEqual(receipts[16], { ok: true, result: { commands: [] } });
+    const reads = receipts[17].result.commands;
+    assert.ok(reads.includes(example[0] === "run" ? example.slice(0, 2).join(" ") : example[0]));
+    assert.equal(receipts[18].result.commands.includes(helpQueries[id]), details.readOnly === true);
+    for (const command of reads) {
+      const key = command.replace(/^run /u, "");
+      const operation = catalog.aliases?.[key] ?? key;
+      const declaration = descriptions.find((item) => item.name === operation);
+      assert.equal(
+        declaration?.readOnly ?? catalog.readOnlyCommands?.includes(operation),
+        true,
+        command,
+      );
+    }
     assert.ok(commands.every((name) => !name.startsWith("_")));
     assert.ok(commands.includes(example[0] === "run" ? example.slice(0, 2).join(" ") : example[0]));
     assert.equal(workflows[id][0], example.join(" "));
@@ -264,6 +279,47 @@ for (const [source, id, executable, skillId] of packages) {
     if (id === "starter-panel") assert.equal(last.root, await realpath(project));
   });
 }
+
+test("read-only command filtering trusts only explicit operation metadata and real aliases", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "panel-reads-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const entry = join(root, "console.mjs");
+  const adapter = new URL("../shared/panel-console.mjs", import.meta.url).href;
+  await writeFile(
+    entry,
+    `import { runConsole } from ${JSON.stringify(adapter)};
+    let calls = 0;
+    await runConsole("probe", async ([op]) => {
+      if (op !== "ops" || ++calls !== 1) throw Error("unexpected execution");
+      return {ok:true, result:{
+        commands: [
+          {name:"list", readOnly:true, description:"任务"},
+          {name:"save", readOnly:false, description:"任务"},
+          {name:"mistyped", readOnly:"true"},
+          {name:"unknown"},
+          "count",
+        ],
+        aliases:{ls:"list",put:"save",other:"unknown"},
+        readOnlyCommands: ["count", "save"],
+      }};
+    }, {extra:["manual"]});`,
+  );
+  const run = execute(process.execPath, [entry], {
+    cwd: root,
+    env: { HOME: root, PATH: "" },
+    timeout: 10000,
+  });
+  run.child.stdin.end(":commands --read-only\n:commands 任务 --READ-ONLY\n:commands 任务\n:quit\n");
+  const results = (await run).stdout.trim().split("\n").map(JSON.parse);
+  assert.deepEqual(
+    results.map((item) => item.result.commands),
+    [
+      ["list", "count", "ls"],
+      ["list", "ls"],
+      ["list", "save", "ls", "put"],
+    ],
+  );
+});
 
 test("command search finds compact reads by option in published examples and schema descriptions", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "console-command-search-"));

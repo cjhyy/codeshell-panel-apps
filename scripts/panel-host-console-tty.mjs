@@ -78,6 +78,12 @@ export async function verifyPanelPicker({ host, entry, project, ids, status }) {
       assert.ok(!initial.includes(":switch"));
       send(id + "\r");
       await expect(id + "> ");
+      send(":commands --rea\t");
+      await expect(":commands --read-only");
+      send("\r");
+      const list = await expect(id + "> ");
+      assert.ok(list.includes(id === "starter-panel" ? '"context"' : '"jobs"'));
+      assert.ok(!list.includes('"download"'));
       send(":format pre\t");
       await expect(":format pretty");
       send("\r");

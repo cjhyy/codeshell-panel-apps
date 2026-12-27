@@ -140,7 +140,11 @@ function publicCommands({ result }, extra) {
     commands.set(command, {
       command,
       description: operation.description,
-      readOnly: operation.readOnly ?? result.readOnlyCommands?.includes(name),
+      readOnly:
+        operation.readOnly ??
+        (Array.isArray(result.readOnlyCommands)
+          ? result.readOnlyCommands.includes(name)
+          : undefined),
       inputSchema: operation.inputSchema ?? result.inputSchemas?.[name],
       inputExample: result.inputExamples?.[name] ?? result.inputs?.[name],
     });
@@ -194,7 +198,7 @@ export async function runConsole(name, invoke, { extra = [], example = ["ops"] }
     const launch = "node console.mjs [--project 项目目录]";
     const help = {
       usage:
-        ":commands 列出命令，可加空格分隔的关键词筛选，:help 命令名 查看单个命令，ops 查看全部参数，:status 查看项目，" +
+        ":commands 列出命令，可加关键词或 --read-only 筛选标为只读的命令，:help 命令名 查看单个命令，ops 查看全部参数，:status 查看项目，" +
         (tty ? ":format pretty 分行显示，:format compact 恢复单行，" : "") +
         (picker ? ":switch 切换面板，" : "") +
         ":quit 退出。含空格的参数可用单引号、双引号或 JSON 数组。",
@@ -239,9 +243,12 @@ export async function runConsole(name, invoke, { extra = [], example = ["ops"] }
         historySize: 32,
         removeHistoryDuplicates: true,
         completer: (line) => [
-          (line.startsWith(":help ") ? lookups : choices).filter((choice) =>
-            choice.startsWith(line),
-          ),
+          (line.startsWith(":help ")
+            ? lookups
+            : line.startsWith(":commands ")
+              ? [":commands --read-only"]
+              : choices
+          ).filter((choice) => choice.startsWith(line)),
           line,
         ],
       });
@@ -291,17 +298,25 @@ export async function runConsole(name, invoke, { extra = [], example = ["ops"] }
             throw invalid("找不到这个命令。请从 :commands 中选择完整命令名，不要附加参数。");
           await write({ ok: true, result: detail });
         } else if (/^:commands(?:\s|$)/u.test(text)) {
-          const terms = [...new Set(text.slice(":commands".length).toLowerCase().match(/\S+/gu))];
+          const filters = new Set(text.slice(":commands".length).toLowerCase().match(/\S+/gu));
+          const onlyReads = filters.delete("--read-only");
+          const terms = [...filters];
           const matches = [];
-          for (const { command, description, aliasOf, inputSchema, inputExample } of (
+          for (const { command, description, aliasOf, inputSchema, inputExample, readOnly } of (
             await discover()
           ).values()) {
+            // This filter is for discovery only. Never infer from a command
+            // name, or accept a truthy string in place of an explicit flag.
+            if (onlyReads && readOnly !== true) continue;
             // Each term must be present on this same command. A translated
             // description and a flag in its example can satisfy separate terms.
             if (terms.length) {
               const fields = [command, description, aliasOf, inputSchema?.description];
               if (inputExample !== undefined) fields.push(JSON.stringify(inputExample));
-              const text = fields.filter((part) => typeof part === "string").join("\n").toLowerCase();
+              const text = fields
+                .filter((part) => typeof part === "string")
+                .join("\n")
+                .toLowerCase();
               if (!terms.every((term) => text.includes(term))) continue;
             }
             matches.push(command);
