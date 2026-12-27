@@ -13,13 +13,14 @@ import { PNG } from "pngjs";
 import { cleanupPanelDesktopFixture, closeOwnedPanelElectron } from "./panel-desktop-cleanup.mjs";
 import { preparePanelDesktopNativeFixture, waitForPanelDesktopIdle } from "./panel-desktop-native-fixture.mjs";
 import { prepareManagedNodeNetworkFixture } from "./panel-desktop-managed-node-fixture.mjs";
-import { prepareNativeEntryParentObservation, verifyNativeEntryExit } from "./panel-desktop-native-parent.mjs";
+import { installPanelDesktopBoundaries, prepareNativeEntryParentObservation, verifyNativeEntryExit } from "./panel-desktop-native-parent.mjs";
 import { DESIGN_STUDIO_PROBES, createOwnedGuestCleanup, prepareFidelityGuest, runDesignStudioHostFidelity, withOwnedFidelityGuest } from "./design-studio-host-fidelity-runner.mjs";
 import { HASHED_HOST_BUILD_FILES, buildDesignStudioFidelityFixtures, buildFidelityFailurePartial, claimFidelityOutputs, copyDesignStudioSample,
   describeOwnedCleanup, desktopFixtureSettings, EXTERNAL_AGENT_RUNTIME_BOUNDARY, writeFidelityPartialOnce,
   designStudioProbeSwitches, insertProbeSwitches, parsePanelDesktopArguments, preflightPanelDesktopHost } from "./design-studio-host-fidelity.mjs";
 
 const repository = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const mockKeychain = process.env.CODESHELL_E2E_MOCK_KEYCHAIN === "1";
 // --design-studio-fidelity is a technical opt-in only. It is not user approval to
 // open a Host window, and no environment variable can enable it.
 const { hostArgument, reportArgument, selectedApp, designStudioFidelity } = parsePanelDesktopArguments(process.argv.slice(2));
@@ -96,7 +97,12 @@ try {
     }))).flat() });
   const { prepareConfinedElectronFixture } = await hostModule("packages/desktop/scripts/confined-electron-fixture.mjs");
   const { prepareOwnedElectronControl } = await hostModule("packages/desktop/scripts/owned-electron-control.mjs");
-  const { launchCodeShellElectron, findCodeShellWindow } = await hostModule("packages/desktop/scripts/electron-harness.mjs");
+  const { launchCodeShellElectron, findCodeShellWindow, ACCEPTANCE_APP_NAME, acceptanceMockKeychainRequested } =
+    await hostModule("packages/desktop/scripts/electron-harness.mjs");
+  if (mockKeychain) {
+    assert.equal(acceptanceMockKeychainRequested?.(), true, "Host must support and retain the requested mock keychain");
+    assert.ok(ACCEPTANCE_APP_NAME);
+  }
   const origin = "http://127.0.0.1:9";
   const guardUrl = pathToFileURL(join(hostRoot, "packages/desktop/scripts/runtime-cost-gui-guard.mjs")).href;
   const fixture = await prepareConfinedElectronFixture({ appDir, isolated, origin, guardModule: guardUrl });
@@ -118,9 +124,7 @@ try {
   assert.ok(bootstrap.includes(mainImport), "Host fixture bootstrap contract changed");
   // Install inside Main before the existing confined fixture captures spawn.
   // Its worker guard then calls this OS seam with the original Node argv.
-  const captureSpawn = "const spawn = children.spawn;";
-  assert.equal(bootstrap.split(captureSpawn).length, 2, "Host fixture spawn seam changed");
-  bootstrap = bootstrap.replace(captureSpawn, nativeParentFixture.bootstrap + managedFixture.bootstrap + captureSpawn);
+  bootstrap = installPanelDesktopBoundaries(bootstrap, isolated.home, nativeParentFixture.bootstrap + managedFixture.bootstrap);
   // Probe-only Chromium switches for the owned Electron (never the operator's app), before ready.
   bootstrap = insertProbeSwitches(bootstrap, designStudioProbeSwitches(designStudioFidelity ?? {}));
   bootstrap = bootstrap.replace(mainImport, `for (const [name, path] of Object.entries(${JSON.stringify(nativePaths)})) app.setPath(name, path);
@@ -165,9 +169,10 @@ app.on("session-created", session => {
   await mkdir(join(isolated.codeShellHome, "desktop"), { recursive: true });
   await writeFile(join(isolated.codeShellHome, "desktop/recents.json"), JSON.stringify(
     projects.map(path => ({ path, name: path.split("/").at(-1), lastOpenedAt: Date.now(), pinned: true }))));
-  // Legacy gate: exactly { autoUpdates: false }. Fidelity additionally turns off the Host's
-  // own external-agent-runtime discovery (see EXTERNAL_AGENT_RUNTIME_BOUNDARY).
-  await writeFile(join(isolated.codeShellHome, "settings.json"), JSON.stringify(desktopFixtureSettings({ fidelity: Boolean(designStudioFidelity) })));
+  // Keep the legacy gate unchanged. Isolated tests must not launch unrelated
+  // provider discovery executables installed on the operator's PATH.
+  const settings = desktopFixtureSettings({ fidelity: Boolean(designStudioFidelity), mockKeychain });
+  await writeFile(join(isolated.codeShellHome, "settings.json"), JSON.stringify(settings));
   stage = "launch production Electron";
   launchStarted = true;
   app = await launchCodeShellElectron({ appDir, ...isolated, env: fixture.env,
@@ -181,14 +186,20 @@ app.on("session-created", session => {
   await win.setViewportSize({ width: 1440, height: 980 });
   await fixture.assertWorker(app, { requireWorker: false });
   const viewOnly = win.getByRole("button", { name: /仅查看|View only/i });
-  if (await viewOnly.waitFor({ state: "visible", timeout: 2000 }).then(() => true, () => false))
-    await viewOnly.click();
-  for (const project of projects) await win.evaluate(cwd => window.codeshell.setTrust(cwd, "trusted"), project);
-  if (await viewOnly.isVisible()) await viewOnly.click();
-  await win.getByText("desktop-A", { exact: true }).first().click();
+  // The first no-repo trust gate can arrive while Playwright is already
+  // trying to select A. Only dismiss it as view-only, even on a slow cold boot.
+  await win.addLocatorHandler(viewOnly, () => viewOnly.click());
+  try {
+    for (const project of projects) await win.evaluate(cwd => window.codeshell.setTrust(cwd, "trusted"), project);
+    await win.getByText("desktop-A", { exact: true }).first().click();
+  } finally {
+    await win.removeLocatorHandler(viewOnly);
+  }
   await fixture.assertWorker(app, { requireWorker: false });
 
   const ipc = (method, ...args) => win.evaluate(({ method, args }) => window.codeshell[method](...args), { method, args });
+  const checkStartup = !designStudioFidelity &&
+    await win.evaluate(() => typeof window.codeshell.panelConsolePreference === "function");
   async function whenIdle(id, operation) {
     // Reuse the exact token and preserve refusal fields. An exception is not a
     // structured undispatched BUSY receipt and must never be replayed.
@@ -296,6 +307,17 @@ app.on("session-created", session => {
     assert.ok(originalA.bound && originalA.packageDigest);
     const unboundB = await binding(projectB, id);
     assert.equal(unboundB.bound, false);
+    let approved;
+    if (checkStartup) {
+      const [a, b] = await Promise.all(projects.slice(0, 2).map(cwd => ipc("panelConsolePreference", cwd)));
+      assert.equal(a.selection, null);
+      assert.equal(b.selection, null);
+      const selection = { appId: id, packageDigest: originalA.packageDigest };
+      await assert.rejects(ipc("panelConsolePreference", projectB, { expectedRevision: b.revision, selection }), /UNAUTHORIZED/);
+      approved = await ipc("panelConsolePreference", projectA, { expectedRevision: a.revision, selection });
+      assert.deepEqual(approved.selection, { appId: id, version: originalA.version, current: true });
+      assert.equal((await ipc("panelConsolePreference", projectB)).selection, null);
+    }
     await assert.rejects(ipc("preparePanelApp", (await descriptor(projectA, id)).id, projectB), /not bound|未绑定/);
     await ipc("setPanelAppProjectBinding", projectB, id, true, unboundB.revision);
     const originalB = await binding(projectB, id);
@@ -641,6 +663,12 @@ app.on("session-created", session => {
     assert.equal(currentA.packageDigest, updated.packageDigest);
     assert.notEqual(currentA.packageDigest, originalA.packageDigest);
     assert.equal(currentA.version, originalA.version);
+    if (approved) {
+      const checked = await ipc("panelConsolePreference", projectA);
+      assert.equal(checked.selection.current, false, "a same-version update inherited old console approval");
+      assert.equal(checked.selection.appId, id);
+      assert.equal((await ipc("panelConsolePreference", projectB)).selection, null);
+    }
     // Current Host contract: a catalog install/update supersedes every older
     // project pin. A later reviewed restore pins only that selected project.
     // Assert exact payloads on both sides of each transition, including B.
@@ -683,6 +711,11 @@ app.on("session-created", session => {
     assert.equal(restored.packageDigest, originalA.packageDigest);
     assert.equal((await binding(projectA, id)).packageDigest, originalA.packageDigest);
     assert.equal((await binding(projectB, id)).packageDigest, originalB.packageDigest);
+    if (approved) {
+      assert.deepEqual(await ipc("panelConsolePreference", projectA), approved);
+      const cleared = await ipc("panelConsolePreference", projectA, { expectedRevision: approved.revision, selection: null });
+      assert.equal(cleared.selection, null);
+    }
     const rolledBack = await attach(projectA, id, "restored-A");
     if (manifest.permissions.includes("storage")) {
       const revokedA = await current.call("storage.get", { key: markerKey }).catch(error => ({ ok: false, destroyed: String(error) }));
@@ -701,6 +734,7 @@ app.on("session-created", session => {
       hostVisibleContext: id !== "quant-lab",
       loadedTitle: first.globals.title, actualEntryHtmlBytes: first.globals.html,
       checks: ["review-install-ipc", "unbound-project-denied", "real-sandboxed-entry-and-package-module", "project-partition-isolation",
+        ...(approved ? ["console-startup-scope-same-version-and-exact-restore"] : []),
         manifest.permissions.includes("storage") ? "real-storage-cas-and-project-authority" : "undeclared-storage-denied",
         "changed-review-update-rejected-old-guest-and-data-preserved", "same-version-global-update-exact-digest-in-both-projects",
         "reviewed-other-project-restore-preserves-current-project-digest-and-authority",
@@ -716,7 +750,16 @@ app.on("session-created", session => {
   const guardReceipts = (await readFile(guardLog, "utf8")).trim().split("\n").map(JSON.parse);
   assert.ok(guardReceipts.some(value => value.pid === process.pid && value.negativeProbes === 7));
   assert.ok(guardReceipts.some(value => value.pid === app.process().pid && value.negativeProbes === 7));
-  const keychainReceipt = JSON.parse(await readFile(join(isolated.home, "electron-keychain-context.json"), "utf8"));
+  let keychainReceipt;
+  if (mockKeychain) {
+    const rows = (await readFile(join(isolated.home, "real-keyring-bootstrap.jsonl"), "utf8")).trim().split("\n").map(JSON.parse);
+    const receipt = rows.find(value => value.pid === app.process().pid);
+    assert.equal(receipt?.appName, ACCEPTANCE_APP_NAME);
+    assert.equal(receipt?.mockKeychain, true);
+    keychainReceipt = { mode: "mock", ...receipt };
+  } else {
+    keychainReceipt = JSON.parse(await readFile(join(isolated.home, "electron-keychain-context.json"), "utf8"));
+  }
   const runtime = await app.evaluate(() => ({ electron: process.versions.electron, chrome: process.versions.chrome, node: process.versions.node, platform: process.platform, arch: process.arch }));
   await closeOwnedPanelElectron({ app, ownedChildProcess }); app = undefined;
   const nativeReceipts = await nativeFixture.receipts();
@@ -770,6 +813,7 @@ app.on("session-created", session => {
     hostBuildProvenance: "Record the independently established build commit alongside these file hashes; source HEAD/version do not identify existing outputs.",
     buildHashes, runtime, actualNativePaths, guardReceipts, inspectorReceipts, keychainReceipt, busyRejections, readRateRejections,
     selectedApp: selectedApp ?? null, selectedCaseCount: cases.length, hostPreflight,
+    ...(settings.featureFlags ? { boundaries: { externalAgentRuntime: EXTERNAL_AGENT_RUNTIME_BOUNDARY } } : {}),
     ...(designStudioFidelity ? { designStudioFidelity: fidelityReport ?? { status: "NOT_RUN" } } : {}),
     nativeBoundary: nativeFixture.boundary, nativeNetworkSelfTest: nativeFixture.selfTest, nativeReceipts,
     nativeParentBoundary: nativeParentFixture.spec, nativeExitEvidence,

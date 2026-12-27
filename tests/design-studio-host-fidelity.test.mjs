@@ -1117,16 +1117,19 @@ test("an open that never reaches the requested file is UNVERIFIED with the obser
 });
 
 /* ---- Real-Host run 1: Host external-runtime model discovery is outside the fidelity contract ---- */
-test("fidelity seeds only the private Host flag that disables external agent runtime discovery; the legacy gate is unchanged", async () => {
+test("mock-keychain and fidelity fixtures disable Host provider discovery without changing the legacy gate", async () => {
   const { desktopFixtureSettings, EXTERNAL_AGENT_RUNTIME_BOUNDARY } = await import("../scripts/design-studio-host-fidelity.mjs");
   assert.deepEqual(desktopFixtureSettings({ fidelity: false }), { autoUpdates: false }, "the no-flag desktop gate keeps its exact settings");
   assert.deepEqual(desktopFixtureSettings({ fidelity: true }), { autoUpdates: false, featureFlags: { external_agent_runtime: false } });
+  assert.deepEqual(desktopFixtureSettings({ mockKeychain: true }), desktopFixtureSettings({ fidelity: true }));
+  assert.deepEqual(desktopFixtureSettings({ mockKeychain: false }), desktopFixtureSettings());
   assert.equal(EXTERNAL_AGENT_RUNTIME_BOUNDARY.status, "NOT_APPLICABLE");
   assert.match(EXTERNAL_AGENT_RUNTIME_BOUNDARY.reason, /codex app-server/);
-  assert.match(EXTERNAL_AGENT_RUNTIME_BOUNDARY.reason, /not a Design Studio/);
+  assert.match(EXTERNAL_AGENT_RUNTIME_BOUNDARY.reason, /offline panel test scope/);
   assert.match(EXTERNAL_AGENT_RUNTIME_BOUNDARY.legacyGate, /unchanged/);
   const source = await readFile(join(repository, "scripts/check-panel-desktop.mjs"), "utf8");
-  assert.match(source, /writeFile\(join\(isolated\.codeShellHome, "settings\.json"\), JSON\.stringify\(desktopFixtureSettings\(\{ fidelity: Boolean\(designStudioFidelity\) \}\)\)\)/);
+  assert.match(source, /const settings = desktopFixtureSettings\(\{ fidelity: Boolean\(designStudioFidelity\), mockKeychain \}\)/);
+  assert.match(source, /writeFile\(join\(isolated\.codeShellHome, "settings\.json"\), JSON\.stringify\(settings\)\)/);
   // The NativeEntry custody check still covers every started entry in both modes.
   const verify = source.indexOf("verifyNativeEntryExit({ started");
   const loop = source.lastIndexOf('for (const started of nativeReceipts.filter(value => value.event === "entry-start"))', verify);

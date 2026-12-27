@@ -936,19 +936,19 @@ function serializeFailure(failure, depth = 0) {
  * (useExternalRuntimeModels → externalRuntime:models → ExternalRuntimeModelService
  * .list → discoverCodexModels), which spawns `codex app-server` from PATH when the
  * user-scope feature flag external_agent_runtime (default true) is on. That is a
- * Host provider integration, not a Design Studio rendering/persistence path, so the
- * fidelity opt-in turns the Host's own flag off in its private CODE_SHELL_HOME.
+ * Host provider integration. Both fidelity and mock-keychain tests turn the
+ * Host's own flag off in their private CODE_SHELL_HOME.
  * No provider is mocked and no check is skipped: NativeEntry custody still verifies
  * every started entry, and the legacy no-flag gate keeps its settings unchanged.
  */
 export const EXTERNAL_AGENT_RUNTIME_BOUNDARY = Object.freeze({
   status: "NOT_APPLICABLE",
   setting: "featureFlags.external_agent_runtime=false in the private fixture CODE_SHELL_HOME/settings.json (Host user scope)",
-  reason: "Host startup model discovery spawns `codex app-server` from PATH; external agent runtimes are a Host provider integration, not a Design Studio fidelity surface",
+  reason: "Host startup model discovery spawns `codex app-server` from PATH. Provider discovery is outside the offline panel test scope.",
   legacyGate: "the no-flag desktop gate is unchanged and still exercises (and reports) this Host behaviour",
 });
-export function desktopFixtureSettings({ fidelity = false } = {}) {
-  return fidelity ? { autoUpdates: false, featureFlags: { external_agent_runtime: false } } : { autoUpdates: false };
+export function desktopFixtureSettings({ fidelity = false, mockKeychain = false } = {}) {
+  return fidelity || mockKeychain ? { autoUpdates: false, featureFlags: { external_agent_runtime: false } } : { autoUpdates: false };
 }
 
 export function buildFidelityFailurePartial({ stage, failure, fidelityReport, artifacts = [], cleanup, boundaries = null }) {

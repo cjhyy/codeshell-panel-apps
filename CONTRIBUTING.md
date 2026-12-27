@@ -258,6 +258,9 @@ See [panel startup](docs/panel-startup.md) for lifetime and authorization bounda
 
 To check the built CodeShell CLI against every installed package, run
 `npm run test:host-console -- /absolute/path/to/codeshell` after both builds.
+The Host must include `panel startup --json`. The test checks each installed
+console as the directory default, reads the checked selection, runs the
+foreground command and clears the selection after removing bindings.
 The check installs into a temporary home, binds the apps to a disposable project,
 executes the real `code-shell panel list` and `panel console` commands, and unbinds
 the fixtures. No provider account is required.
@@ -379,6 +382,15 @@ the captured Electron ChildProcess has exited before deleting its temporary HOME
 an unverified live process retains that directory and fails the gate. Fallback
 termination uses only that captured child handle. Final reports are written only
 after verified shutdown and successful directory cleanup.
+
+For an isolated local run on a Host with mock keychain support, set
+`CODESHELL_E2E_MOCK_KEYCHAIN=1`. The runner checks the actual Electron
+bootstrap receipt for the owned PID, acceptance app name and mock switch.
+It disables external agent discovery in the private test home to keep unrelated
+providers on the local PATH out of the run. All native process receipts are
+still required. This mode does not exercise production credential storage. When the Host
+exposes terminal preferences, the standard six-app gate additionally checks
+project isolation, same-version package changes, exact restore and reset.
 
 ## Read-only release ZIP verification
 

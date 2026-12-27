@@ -6,7 +6,20 @@ import { appendFileSync, closeSync, constants, fstatSync, lstatSync, openSync, r
 import { readFile, realpath } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { isAbsolute, join, relative, sep } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+// Older Hosts capture spawn inline. Newer Hosts import the same guard from
+// both Main and a utility process. Keep the original guard intact in either case.
+export function installPanelDesktopBoundaries(bootstrap, home, beforeSpawn) {
+  const inline = "const spawn = children.spawn;";
+  const guard = pathToFileURL(join(home, "guard-worker-spawn.mjs")).href;
+  const imported = `await import(${JSON.stringify(guard)});`;
+  const anchors = [inline, imported].filter(anchor => bootstrap.includes(anchor));
+  assert.equal(anchors.length, 1, "Host fixture spawn seam changed");
+  const [capture] = anchors;
+  assert.equal(bootstrap.split(capture).length, 2, "Host fixture spawn seam is ambiguous");
+  return bootstrap.replace(capture, () => beforeSpawn + capture);
+}
 
 const sha256 = bytes => createHash("sha256").update(bytes).digest("hex");
 const contracts = new Map();
