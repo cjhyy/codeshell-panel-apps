@@ -35,10 +35,12 @@ export function createProjectBinding(host, { onInvalidated = () => {} } = {}) {
   let contextVersion = 0;
   const fieldVersions = new Map();
   let invalidated = false;
+  let closed = false;
   let identityMode, identity, storageMode;
   let sessionInvalidated = false;
 
   function assertCurrent(method = "") {
+    if (closed) throw Object.assign(new Error("项目页面已关闭，请重新打开。"), { code: "PROJECT_CLOSED" });
     if (invalidated) throw Object.assign(new Error(changedMessage), { code: "PROJECT_CHANGED" });
     if (sessionInvalidated && sessionMethod(method))
       throw Object.assign(new Error(sessionMessage), { code: "SESSION_CHANGED" });
@@ -106,7 +108,10 @@ export function createProjectBinding(host, { onInvalidated = () => {} } = {}) {
 
   return {
     get invalidated() {
-      return invalidated;
+      return closed || invalidated;
+    },
+    close() {
+      closed = true;
     },
     assertCurrent,
     panel: {
@@ -131,6 +136,7 @@ export function createProjectBinding(host, { onInvalidated = () => {} } = {}) {
       },
       on(name, handler) {
         return host.on(name, (payload) => {
+          if (closed) return;
           if (name === "context.changed") handler(observe(payload));
           else if (!invalidated) handler(payload);
         });

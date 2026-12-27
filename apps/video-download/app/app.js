@@ -503,11 +503,13 @@ function usesSharedRuntime(item) {
   );
 }
 async function refreshSharedQueue() {
-  if (!sharedServiceReady) return;
+  if (!sharedServiceReady || projectBinding?.invalidated) return;
   sharedQueue = await downloadService.getQueue();
   renderSharedQueue();
 }
+let startingSharedBatch = false;
 function renderSharedQueue() {
+  if (projectBinding?.invalidated) return;
   const controls = document.querySelector("#shared-queue-controls");
   controls.hidden = !sharedServiceReady;
   document.querySelector("#shared-queue-settings").hidden = !sharedServiceReady;
@@ -534,11 +536,12 @@ function renderSharedQueue() {
       !allTasks().some((job) => job.backend === "cli") && !queue.paused;
   }
   const hasPending = allTasks().some((job) => job.backend === "cli" && job.status === "pending");
-  document.querySelector("#shared-start-pending").disabled = !hasPending;
+  document.querySelector("#shared-start-pending").disabled = !hasPending || startingSharedBatch;
   document.querySelector("#shared-start-pending").hidden = !hasPending;
 }
 const sharedActionsPending = new Set();
 async function sharedTaskAction(item, action) {
+  if (projectBinding?.invalidated) return;
   if (sharedActionsPending.has(item.queueId) || item.cancelRequested) return;
   sharedActionsPending.add(item.queueId);
   renderQueue();
@@ -985,6 +988,7 @@ function saveHistory() {
 }
 
 function reportLibraryError(error) {
+  if (projectBinding?.invalidated) return;
   const recovery = ["STORAGE_CONFLICT", "STORAGE_UNCERTAIN"].includes(error?.code)
     ? "队列已暂停；请先复制需要保留的链接，再重新打开面板。"
     : "队列已暂停，请重试或清理记录。";
@@ -1026,6 +1030,7 @@ async function loadLibrary() {
   libraryScope = context.cwd || runtime.directory?.path || "preview";
   try {
     const raw = await libraryStorage.load();
+    projectBinding?.assertCurrent();
     const saved = restoreLibrary(raw, libraryScope);
     if (saved) {
       downloadQueue = saved.queue;
@@ -1048,6 +1053,7 @@ async function loadLibrary() {
           // Older Hosts and changed directories still offer explicit re-selection.
         }
       }
+      projectBinding?.assertCurrent();
       setDestination(
         restored?.handle && directoryIdentity(restored) === directoryIdentity(directoryPreference)
           ? { ...restored, kind: "chosen" }
@@ -1065,6 +1071,7 @@ async function loadLibrary() {
     renderQueue();
     renderHistory();
   } catch (error) {
+    if (projectBinding?.invalidated) return;
     libraryStatus.textContent = `无法读取下载记录，请重新打开面板：${error.message}`;
   } finally {
     searchScopeReadyResolve();
@@ -1124,6 +1131,7 @@ async function checkFiles(item, allowPick = false) {
       checked.push(
         ...(await auxiliary.files(directory, "check", item.files.slice(index, index + 8))),
       );
+    projectBinding?.assertCurrent();
     item.files = checked.map((file, index) => ({
       ...file,
       ...resourceFileFields(item.files[index]),
@@ -1134,11 +1142,13 @@ async function checkFiles(item, allowPick = false) {
     }));
     item.checkError = "";
   } catch (error) {
+    projectBinding?.assertCurrent();
     item.files = (item.files || []).map((file) => ({ ...file, status: "unavailable" }));
     item.checkError = error.message;
+  } finally {
+    releaseAuxiliaryGroup();
   }
   item.checkedAt = Date.now();
-  releaseAuxiliaryGroup();
   return fileInventoryState(item);
 }
 
@@ -1441,8 +1451,10 @@ async function enqueueCandidates(candidates, { copy = false, start = true } = {}
 
 async function restoreQueue(items = null) {
   if (items?.some((item) => item.backend === "cli")) {
-    for (const item of items.filter((item) => item.backend === "cli"))
+    for (const item of items.filter((item) => item.backend === "cli")) {
       await sharedTaskAction(item, item.status === "pending" ? "start" : "retry");
+      if (projectBinding?.invalidated) return;
+    }
     items = items.filter((item) => item.backend !== "cli");
     if (!items.length) return;
   }
@@ -1464,7 +1476,6 @@ async function restoreQueue(items = null) {
       }
       for (const item of selected) {
         if (!item.nativeTaskId && !item.nativeRequestKey) await prepareItem(item, true);
-        item.status = "queued";
         await durableDownloads.resume(item);
       }
       await durableDownloads.configure(false, maxConcurrent);
@@ -2418,23 +2429,31 @@ function currentConfiguration() {
   };
 }
 
-function invalidateProjectBinding(message) {
+function closeProjectRuntime() {
   downloadService?.destroy();
   environmentClient?.destroy();
   libraryReady = false;
+  ++queueControlRevision;
   queuePaused = true;
   durableDownloads?.close();
   clearInterval(durableTimer);
   clearTimeout(cookieReloadTimer);
   cookieRequestId++;
   videoSearch.destroy();
+  searchScopeReadyResolve();
+}
+
+function invalidateProjectBinding(message) {
+  closeProjectRuntime();
   const notice = document.querySelector("#project-binding-notice");
   notice.hidden = false;
   notice.textContent = message;
   libraryStatus.textContent = message;
+  updateActionAvailability();
 }
 
 function updateSessionContext(next) {
+  if (projectBinding?.invalidated) return;
   context = { ...context, ...(next || {}) };
   downloadService?.setVisible(context.visible !== false);
   updateActionAvailability();
@@ -2461,6 +2480,9 @@ async function getInitialPanelContext() {
 }
 
 function showError(message) {
+  // The project notice already explains invalidation. A late task failure is
+  // unrelated to the user's link and must not mark the form invalid.
+  if (projectBinding?.invalidated) return;
   elements.formError.textContent = message;
   elements.formError.hidden = !message;
   elements.urlInput.dataset.invalid = message ? "true" : "false";
@@ -3516,6 +3538,7 @@ function updateDownloadTask(job, display) {
 }
 
 function selectDownloadTask(job) {
+  if (projectBinding?.invalidated) return;
   if (previousSharedTaskId && !sharedObservationError && !serviceConfirmationError)
     document.querySelector("#shared-service-status").textContent =
       "与聊天、终端自动同步 · 关闭面板仍继续下载。" + sharedListNotice;
@@ -3776,6 +3799,7 @@ function updateQueueProgress(job = currentJob) {
 }
 
 function updateQueueControls() {
+  if (projectBinding?.invalidated) return;
   renderTaskOverview();
   renderSharedQueue();
   const waiting = downloadQueue.filter((item) =>
@@ -3820,6 +3844,7 @@ function updateQueueControls() {
 }
 
 function renderQueue() {
+  if (projectBinding?.invalidated) return;
   const tasks = allTasks();
   const waiting = tasks.filter((item) =>
     ["pending", "queued", "restored", "interrupted"].includes(item.status),
@@ -4575,7 +4600,7 @@ function renderHistory() {
       node.title = label;
       node.dataset[shortcut ? "historyShortcut" : "historyAction"] = action;
       node.dataset.historyId = item.queueId;
-      node.disabled = historyActionsPending.has(item.queueId);
+      node.disabled = Boolean(projectBinding?.invalidated || historyActionsPending.has(item.queueId));
       node.setAttribute(
         "aria-label",
         `${label}：${index === undefined ? item.title : historyFileName(files[index]?.path)}`,
@@ -4793,6 +4818,7 @@ async function handleHistoryAction(event) {
         : `${action === "reveal" ? "已在文件夹中定位" : `已交给${result.player || "系统默认应用"}打开`}：${item.title || "下载文件"}`;
     }
   } catch (error) {
+    if (projectBinding?.invalidated) return;
     item.checkError = error.message;
     rememberCliDisplay(item);
     feedback.textContent = error.message;
@@ -4804,7 +4830,6 @@ async function handleHistoryAction(event) {
   } finally {
     historyActionsPending.delete(item.queueId);
     renderHistory();
-    button.disabled = false;
   }
 }
 
@@ -6859,6 +6884,7 @@ async function initializeRuntimeOnce() {
       const directory = await panel.call("filesystem.getKnownDirectory", { name: "project" });
       setDestination({ ...directory, kind: "project" });
     } catch (error) {
+      if (projectBinding?.invalidated) return;
       // Never silently write to Downloads when the requested project grant is unavailable.
       setDestination(null);
       const detail = error instanceof Error ? error.message : String(error);
@@ -6936,9 +6962,11 @@ async function initializeRuntimeOnce() {
     }
     setEnvironmentProgress("library", "正在读取下载记录…");
     await loadLibrary();
+    if (projectBinding?.invalidated) return;
     if (durableDownloads) {
       clearInterval(durableTimer);
       await durableDownloads.refresh();
+      if (projectBinding?.invalidated) return;
       durableTimer = setInterval(
         () => void durableDownloads.refresh().catch((error) => showError(error.message)),
         10000,
@@ -6952,6 +6980,7 @@ async function initializeRuntimeOnce() {
         await downloadService.startObserving();
         sharedServiceReady = true;
       } catch (error) {
+        if (projectBinding?.invalidated) return;
         document.querySelector("#shared-service-status").textContent =
           `共享任务暂不可用：${error.message}；账号与旧版任务保留。`;
         renderServiceConfirmationNotice();
@@ -6960,6 +6989,7 @@ async function initializeRuntimeOnce() {
     await refreshRuntimeDependencies({ initialization: true });
     await refreshCookieAccounts();
   } catch (error) {
+    if (projectBinding?.invalidated) return;
     initializationFailed = true;
     environmentProgress = null;
     environmentCheckError = sanitizeDiagnosticText(error?.message || String(error), 500);
@@ -7184,6 +7214,7 @@ async function retryServiceObservation() {
     environmentProgress = null;
     if (wasPaused) await refreshRuntimeDependencies({ force: true });
   } catch (error) {
+    if (projectBinding?.invalidated) return;
     environmentCheckError = sanitizeDiagnosticText(error?.message || String(error), 500);
     showError(error.message);
   } finally {
@@ -7196,11 +7227,18 @@ async function retryServiceObservation() {
 document.querySelector("#shared-refresh").addEventListener("click", () => {
   void retryServiceObservation();
 });
-document.querySelector("#shared-start-pending").addEventListener("click", async (event) => {
-  event.currentTarget.disabled = true;
-  for (const item of allTasks().filter((job) => job.backend === "cli" && job.status === "pending"))
-    await sharedTaskAction(item, "start");
-  renderSharedQueue();
+document.querySelector("#shared-start-pending").addEventListener("click", async () => {
+  if (startingSharedBatch || projectBinding?.invalidated) return;
+  startingSharedBatch = true;
+  try {
+    for (const item of allTasks().filter((job) => job.backend === "cli" && job.status === "pending")) {
+      if (projectBinding?.invalidated) break;
+      await sharedTaskAction(item, "start");
+    }
+  } finally {
+    startingSharedBatch = false;
+    renderSharedQueue();
+  }
 });
 async function configureSharedQueue(change) {
   if (!sharedServiceReady) return;
@@ -7280,8 +7318,10 @@ elements.clearHistory.addEventListener("click", async () => {
   historyBulkAction = "clear";
   renderHistory();
   try {
-    for (const item of entries.filter((item) => item.backend === "cli"))
+    for (const item of entries.filter((item) => item.backend === "cli")) {
       await downloadService.archive(item.cliJobId);
+      if (projectBinding?.invalidated) return;
+    }
     // Only remove the host records present at click time. Other jobs can finish
     // while the service archives the selected CLI records.
     const selected = new Set(entries.filter((item) => item.backend !== "cli"));
@@ -7300,7 +7340,8 @@ elements.clearHistory.addEventListener("click", async () => {
     document.querySelector("#history-action-status").textContent =
       `已清除 ${entries.length} 条记录，下载文件已保留。`;
   } catch (error) {
-    document.querySelector("#history-action-status").textContent = error.message;
+    if (!projectBinding?.invalidated)
+      document.querySelector("#history-action-status").textContent = error.message;
   } finally {
     historyBulkAction = null;
     renderHistory();
@@ -7380,6 +7421,7 @@ document.querySelector("#history-check").addEventListener("click", async () => {
   try {
     for (const item of entries)
       if (item.files?.length) {
+        if (projectBinding?.invalidated) return;
         if (item.backend === "cli" && projectContains(item.directory?.path))
           await downloadService.check(item.cliJobId);
         else await checkFiles(item);
@@ -7621,8 +7663,6 @@ updateConditionalOptions();
 void initializeRuntime();
 
 window.addEventListener("pagehide", () => {
-  downloadService?.destroy();
-  environmentClient?.destroy();
-  clearInterval(durableTimer);
-  durableDownloads?.close();
+  projectBinding?.close();
+  closeProjectRuntime();
 });

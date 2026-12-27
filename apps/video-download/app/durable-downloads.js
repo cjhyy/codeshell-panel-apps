@@ -25,13 +25,21 @@ export function createDurableDownloads({
     closed = false;
   let calls = Promise.resolve(),
     lastCall = 0;
+  function assertOpen() {
+    if (closed) throw new Error("项目页面已关闭，请重新打开。");
+  }
+  function reportFailure(error) {
+    if (!closed) failed(error);
+  }
   const call = (method, args) => {
     const result = calls.then(async () => {
       const wait = lastCall + requestDelay - Date.now();
       if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
-      if (closed) throw new Error("项目页面已关闭，请重新打开。");
+      assertOpen();
       lastCall = Date.now();
-      return panel.call(method, args);
+      const receipt = await panel.call(method, args);
+      assertOpen();
+      return receipt;
     });
     calls = result.catch(() => {});
     return result;
@@ -39,7 +47,11 @@ export function createDurableDownloads({
   const operations = new Map();
   function forItem(item, operation) {
     const prior = operations.get(item.queueId) || Promise.resolve();
-    const next = prior.catch(() => {}).then(operation);
+    const next = prior.catch(() => {}).then(() => {
+      // A queued pause or retry can outlive the project that scheduled it.
+      assertOpen();
+      return operation();
+    });
     operations.set(item.queueId, next);
     void next
       .finally(() => {
@@ -170,6 +182,7 @@ export function createDurableDownloads({
       try {
         job = await call("tasks.start", input);
       } catch (error) {
+        assertOpen();
         job = await call("tasks.find", { requestKey: item.nativeRequestKey }).catch(() => null);
         if (!job) throw error;
       }
@@ -179,6 +192,7 @@ export function createDurableDownloads({
     return job;
   }
   async function refresh() {
+    assertOpen();
     if (refreshing) return refreshing;
     refreshing = (async () => {
       queue = await call("tasks.queue.get", {});
@@ -205,6 +219,7 @@ export function createDurableDownloads({
         if (!job || (terminal.has(job.status) && item.nativeSequence !== job.sequence)) {
           if (detailReads++ >= 8) continue;
           job = await locate(item);
+          if (closed) return;
         }
         if (!job) {
           item.status = "interrupted";
@@ -215,20 +230,25 @@ export function createDurableDownloads({
         }
         apply(item, job);
       }
-    })().finally(() => {
-      refreshing = null;
-    });
+    })()
+      .catch((error) => {
+        // Closing detaches the observer. A late reply says nothing about the task.
+        if (!closed) throw error;
+      })
+      .finally(() => {
+        refreshing = null;
+      });
     return refreshing;
   }
   function observe(job) {
-    const item = items().find((candidate) => candidate.nativeTaskId === job?.id);
     if (closed) return;
+    const item = items().find((candidate) => candidate.nativeTaskId === job?.id);
     if (!item) {
-      if (discover && job?.entry?.name === "download-runtime") void refresh().catch(failed);
+      if (discover && job?.entry?.name === "download-runtime") void refresh().catch(reportFailure);
       return;
     }
     if (terminal.has(job.status)) {
-      void forItem(item, async () => apply(item, await locate(item))).catch(failed);
+      void forItem(item, async () => apply(item, await locate(item))).catch(reportFailure);
     } else apply(item, job);
   }
   async function configure(paused, maxConcurrent) {
@@ -242,6 +262,7 @@ export function createDurableDownloads({
       });
     } catch (error) {
       // Resolve the current state without replaying a possibly accepted mutation.
+      assertOpen();
       queue = await call("tasks.queue.get", {});
       queueChanged(queue);
       throw new Error(`未确认队列修改，请核对当前设置后再操作：${error.message}`);
@@ -261,6 +282,7 @@ export function createDurableDownloads({
         try {
           await forItem(item, () => submit(item));
         } catch (error) {
+          if (closed) return;
           if (!item.nativeTaskId) {
             item.status = "failed";
             item.running = false;
@@ -282,6 +304,7 @@ export function createDurableDownloads({
       saveError = error;
     });
     const existing = await locate(item);
+    assertOpen();
     if (!existing) {
       item.status = pause ? "paused" : "cancelled";
       item.running = false;
@@ -291,10 +314,11 @@ export function createDurableDownloads({
       saveError = error;
     });
     if (saveError)
-      failed(new Error(`任务已停止，但界面记录未能保存，请重新打开面板：${saveError.message}`));
+      reportFailure(new Error(`任务已停止，但界面记录未能保存，请重新打开面板：${saveError.message}`));
   }
   async function resume(item) {
     const job = await locate(item);
+    assertOpen();
     if (!job) {
       item.nativePaused = false;
       return submit(item);

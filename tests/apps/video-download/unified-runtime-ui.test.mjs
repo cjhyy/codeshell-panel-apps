@@ -374,6 +374,10 @@ async function openPanel(
                 return { ended: true };
               }
               const result = service(input);
+              if (input.action === window.__holdAction) {
+                window.__holdAction = null;
+                await new Promise((resolve) => { window.__releaseAction = resolve; });
+              }
               if (input.action === "submit" && window.__lostSubmit) {
                 window.__lostSubmit = false;
                 finish(args.processId, "lost receipt");
@@ -1224,6 +1228,132 @@ test("a late service read after project invalidation never publishes another pro
   assert.equal(await page.locator(".task-overview-item").count(), 0);
   assert.equal((await sharedCalls(page, "submit")).length, 0);
   assert.equal((await hostCalls(page, "tasks.start")).length, 0);
+});
+
+test("A to B to A during a refresh keeps the selected task and leaves the download form untouched", async (t) => {
+  const page = await openPanel(t);
+  await page.evaluate(() => window.__addChatJob({ title: "Selected in A" }));
+  await page.locator("#tab-task").click();
+  await page.locator(`[data-task-id="cli:${chatId}"] .task-overview-open`).click();
+  const before = await page.locator("#form-error").textContent();
+  await page.evaluate(() => {
+    window.__startupFault = { method: "process.end", entry: "entry-download-service" };
+  });
+  await page.locator("#shared-refresh").click();
+  await page.waitForFunction(() => window.__startupWaiting > 0);
+  const count = await page.evaluate(() => {
+    const calls = window.__calls.length;
+    window.__emit("context.changed", { cwd: "/fixture/project-b" });
+    window.__addChatJob({ title: "Unrelated in B" });
+    window.__emit("context.changed", { cwd: "/fixture/project" });
+    window.__releaseStartup();
+    return calls;
+  });
+  await page.locator("#project-binding-notice").waitFor();
+  assert.equal(await page.locator("#task-title").innerText(), "Selected in A");
+  assert.equal(await page.locator("#shared-refresh").isDisabled(), true);
+  assert.equal(await page.locator("#form-error").textContent(), before);
+  assert.equal(await page.evaluate(() => window.__calls.length), count);
+});
+
+test("closing during the initial queue read cannot install a poller after pagehide", async (t) => {
+  const page = await openPanel(t, {
+    startupFault: { method: "tasks.queue.get" },
+    waitForReady: false,
+  });
+  await page.waitForFunction(() => window.__startupWaiting > 0);
+  const result = await page.evaluate(async () => {
+    const calls = window.__calls.length;
+    const intervals = [];
+    const setInterval = window.setInterval;
+    window.setInterval = (callback, delay, ...args) => {
+      intervals.push(delay);
+      return setInterval(callback, delay, ...args);
+    };
+    window.dispatchEvent(new Event("pagehide"));
+    window.__releaseStartup();
+    await new Promise(requestAnimationFrame);
+    return { intervals, calls: window.__calls.slice(calls).map(({ method }) => method) };
+  });
+  assert.deepEqual(result, { intervals: [], calls: [] });
+});
+
+test("A to B to A while restoring records does not restart polling or misreport a tool failure", async (t) => {
+  for (const method of ["storage.get", "tasks.queue.get"]) {
+    const page = await openPanel(t, { startupFault: { method }, waitForReady: false });
+    await page.waitForFunction(() => window.__startupWaiting > 0);
+    const count = await page.evaluate(() => {
+      const calls = window.__calls.length;
+      window.__emit("context.changed", { cwd: "/fixture/project-b" });
+      window.__emit("context.changed", { cwd: "/fixture/project" });
+      window.__releaseStartup();
+      return calls;
+    });
+    const notice = page.locator("#project-binding-notice");
+    await notice.waitFor();
+    assert.equal(await page.locator("#library-status").textContent(), await notice.textContent());
+    assert.equal(await page.locator("#installed-ytdlp-version").textContent(), "尚未确认");
+    assert.equal(await page.locator("#refresh-versions").isDisabled(), true);
+    assert.equal(await page.evaluate(() => window.__calls.length), count);
+    await page.close();
+  }
+});
+
+test("A to B to A during batch start keeps the selection and stops after the accepted task", async (t) => {
+  const page = await openPanel(t);
+  await page.evaluate((id) => {
+    window.__jobs[id] = window.__chatJob({ id, title: "Terminal", source: "cli", status: "pending" });
+    window.__addChatJob({ title: "Selected", status: "pending" });
+    window.__holdAction = "start";
+  }, hostId);
+  await page.locator("#tab-task").click();
+  await page.locator(`[data-task-id="cli:${chatId}"] .task-overview-open`).click();
+  const start = page.locator("#shared-start-pending");
+  await start.click();
+  await page.waitForFunction(() => window.__releaseAction);
+  const pendingDisabled = await start.isDisabled();
+  await page.evaluate(() => {
+    const scope = { version: 1, environmentId: "fixture-host", projectId: "fixture-project" };
+    for (const rootId of ["root-b", "fixture-root"])
+      window.__emit("context.changed", { projectScope: { ...scope, rootId } });
+    window.__releaseAction();
+  });
+  await page.locator("#project-binding-notice").waitFor();
+  assert.equal((await sharedCalls(page, "start")).length, 1);
+  assert.equal(await page.locator("#task-title").innerText(), "Selected");
+  assert.equal(await start.isDisabled(), true);
+  assert.equal(await page.locator("#shared-queue-pump").isDisabled(), true);
+  assert.equal(pendingDisabled, true);
+  await page.reload();
+  await ready(page);
+  assert.equal(await page.locator("#task-title").innerText(), "Selected");
+  assert.deepEqual(await sharedCalls(page, "start"), []);
+  assert.deepEqual(await page.evaluate(() => Object.values(window.__jobs).map((job) => job.status).sort()), ["pending", "queued"]);
+});
+
+test("A to B during a bulk history check keeps the old page locked and its project notice intact", async (t) => {
+  const page = await openPanel(t);
+  await page.evaluate((id) => {
+    const file = { path: "/fixture/project/downloads/test.mp4", bytes: 123, status: "present" };
+    const done = { status: "completed", finishedAt: 300, files: [file] };
+    window.__jobs[id] = window.__chatJob({ ...done, id, source: "cli", title: "Terminal" });
+    window.__addChatJob(done);
+    window.__holdAction = "check";
+  }, hostId);
+  await page.locator("#tab-history").click();
+  await page.locator("#history-check").click();
+  await page.waitForFunction(() => window.__releaseAction);
+  await page.evaluate(() => {
+    window.__emit("context.changed", { cwd: "/fixture/project-b" });
+    window.__releaseAction();
+  });
+  const notice = page.locator("#project-binding-notice");
+  await notice.waitFor();
+  await page.locator("#history-search").fill("Terminal");
+  assert.equal((await sharedCalls(page, "check")).length, 1);
+  assert.equal(await page.locator(".history-item button:enabled").count(), 0);
+  assert.equal(await page.locator("#history-check").isDisabled(), true);
+  assert.equal(await page.locator("#library-status").textContent(), await notice.textContent());
 });
 
 test("polling preserves a focused active-task action in queue details", async (t) => {

@@ -27,6 +27,24 @@ function fixture(context = { cwd: "/workspace", sessionId: "session-a", host: "h
   };
 }
 
+test("closing a page detaches pending receipts, context events and tools without a project warning", async () => {
+  const f = fixture();
+  await f.binding.panel.getContext();
+  const pending = deferred();
+  f.host.call = (method) => { f.calls.push(method); return pending.promise; };
+  const read = f.binding.panel.call("tasks.list", {});
+  f.binding.panel.registerTool("start", () => f.binding.panel.call("tasks.start", {}));
+  f.binding.close();
+  f.emit("context.changed", { cwd: "/other" });
+  pending.resolve([]);
+  await assert.rejects(read, { code: "PROJECT_CLOSED" });
+  await assert.rejects(f.binding.panel.getContext(), { code: "PROJECT_CLOSED" });
+  assert.throws(() => f.tools.get("start")(), { code: "PROJECT_CLOSED" });
+  assert.equal(f.binding.invalidated, true);
+  assert.equal(f.invalidations, 0);
+  assert.deepEqual(f.calls, ["tasks.list"]);
+});
+
 test("same-path session changes stop saves and tool submissions permanently", async () => {
   const f = fixture();
   await f.binding.panel.getContext();

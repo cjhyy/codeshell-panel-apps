@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { randomUUID } from "node:crypto";
 import { createDurableDownloads } from "../../../apps/video-download/app/durable-downloads.js";
+import { createProjectBinding } from "../../../apps/video-download/app/project-binding.js";
 import {
   serializeLibrary,
   restoreLibrary,
@@ -108,6 +109,115 @@ function fixture() {
     },
   };
 }
+
+function deferred() {
+  let resolve;
+  const promise = new Promise((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+test("A to B to A drops a late admission and queued pause, then reopens by the original request key", async () => {
+  const f = fixture();
+  const first = f.add();
+  f.add();
+  const scope = { version: 1, environmentId: "host", projectId: "project", rootId: "A" };
+  const accepted = deferred();
+  const receipt = deferred();
+  let publish, controller;
+  const binding = createProjectBinding({
+    getContext: async () => ({ projectScope: scope }),
+    on: (_, handler) => { publish = handler; },
+    async call(method, args) {
+      const result = await f.options.panel.call(method, args);
+      if (method === "tasks.start") {
+        accepted.resolve();
+        await receipt.promise;
+      }
+      return result;
+    },
+  }, { onInvalidated: () => controller.close() });
+  binding.panel.on("context.changed", () => {});
+  await binding.panel.getContext();
+  const changes = [];
+  controller = createDurableDownloads({
+    ...f.options,
+    panel: binding.panel,
+    changed: (item) => changes.push(item.status),
+  });
+  const pumping = controller.pump();
+  await accepted.promise;
+  const saved = f.saved();
+  const stopping = assert.rejects(controller.stop(first, true), /关闭/);
+  publish({ projectScope: { ...scope, rootId: "B" } });
+  publish({ projectScope: scope });
+  receipt.resolve();
+  await Promise.all([pumping, stopping]);
+  assert.deepEqual(changes, []);
+  assert.deepEqual(f.errors, []);
+  assert.equal(first.status, "queued");
+  assert.equal(first.nativePaused, undefined);
+  assert.equal(f.saved(), saved);
+  assert.deepEqual(f.calls.map(({ method }) => method), ["tasks.find", "tasks.start"]);
+  f.records.splice(0, f.records.length, ...restoreLibrary(saved, "/project").queue);
+  await f.controller.refresh();
+  assert.equal(f.records[0].nativeTaskId, [...f.jobs.keys()][0]);
+  assert.equal(f.calls.filter(({ method }) => method === "tasks.start").length, 1);
+});
+
+test("closing during a missing task lookup leaves the last known state intact", async () => {
+  const f = fixture();
+  const first = f.add();
+  first.nativeRequestKey = "download:" + first.queueId;
+  const locate = deferred();
+  const reply = deferred();
+  const changes = [];
+  const controller = createDurableDownloads({
+    ...f.options,
+    changed: (item) => changes.push(item.status),
+    panel: {
+      async call(method, args) {
+        if (method !== "tasks.find") return f.options.panel.call(method, args);
+        locate.resolve();
+        return reply.promise;
+      },
+    },
+  });
+  const refreshing = controller.refresh();
+  await locate.promise;
+  controller.close();
+  reply.resolve(null);
+  await refreshing;
+  assert.deepEqual(changes, []);
+  assert.equal(first.status, "queued");
+});
+
+test("a late queue setting receipt neither updates a closed page nor replays the change", async () => {
+  const f = fixture();
+  const accepted = deferred();
+  const receipt = deferred();
+  const changes = [];
+  const controller = createDurableDownloads({
+    ...f.options,
+    queueChanged: (queue) => changes.push(queue),
+    panel: {
+      async call(method, args) {
+        const result = await f.options.panel.call(method, args);
+        if (method === "tasks.queue.set") {
+          accepted.resolve();
+          await receipt.promise;
+        }
+        return result;
+      },
+    },
+  });
+  const change = controller.configure(true, 1);
+  await accepted.promise;
+  controller.close();
+  receipt.resolve();
+  await assert.rejects(change, /关闭/);
+  assert.deepEqual(changes, []);
+  assert.deepEqual(f.calls.map(({ method }) => method), ["tasks.queue.get", "tasks.queue.set"]);
+});
 
 test("package history is displayed and a same-sequence read-only change blocks retry without replacing the task", async () => {
   const f = fixture();
