@@ -1623,6 +1623,29 @@ test("yt-dlp final subtitle paths are retained alongside the primary video", asy
   assert.match(await page.locator("#history-list").textContent(), /video\.zh\.srt/);
 });
 
+test("IME confirmation in the search prompt cannot start AI planning", async (t) => {
+  const page = await openPanel(t);
+  await page.evaluate(() => localStorage.setItem("fixture.ai", "true"));
+  await page.reload();
+  await ready(page);
+  await page.evaluate(() => {
+    window.__searchPayload = { entries: [{ id: "dQw4w9WgXcQ", title: "Fixture video", duration: 120 }] };
+  });
+  await page.locator('[data-tab="search"]').click();
+  await page.locator("[data-search-scope]").selectOption("youtube");
+  await page.locator("[data-search-query]").fill("查找");
+  const ime = await page.context().newCDPSession(page);
+  await ime.send("Input.imeSetComposition", { text: "视频", selectionStart: 2, selectionEnd: 2 });
+  await page.locator("[data-search-start]:enabled").waitFor();
+  await page.keyboard.press("Meta+Enter");
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.equal(await page.evaluate(() => window.__calls.some((call) => call.method === "agent.task.start")), false);
+  await ime.send("Input.insertText", { text: "视频" });
+  await page.keyboard.press("Meta+Enter");
+  await page.locator(".video-search-result").waitFor();
+  assert.equal(await page.evaluate(() => window.__calls.filter((call) => call.method === "agent.task.start").length), 2);
+});
+
 test("the download keyboard shortcut cannot enqueue an old link from the AI search tab", async (t) => {
   const page = await openPanel(t);
   await page.locator("#url-input").fill(firstUrl);

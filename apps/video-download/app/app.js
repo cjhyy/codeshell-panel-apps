@@ -2518,8 +2518,10 @@ function updateDurableTimer(refreshNow = false) {
 // Only discard the interrupted gestures. Chat requests and admitted jobs remain independent.
 const pressedKeys = new Set();
 let interruptedPointer = false;
+let composingField = null;
 function interruptPanelInput() {
   pressedKeys.clear();
+  composingField = null;
   interruptedPointer = true;
 }
 
@@ -7795,12 +7797,27 @@ if (panel) {
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) interruptPanelInput();
   });
+  document.addEventListener("compositionstart", (event) => {
+    if (!background()) composingField = event.target;
+  });
+  const endComposition = (event) => {
+    if (event.target === composingField) composingField = null;
+  };
+  document.addEventListener("compositionend", endComposition);
+  document.addEventListener("focusout", endComposition);
   window.addEventListener("keydown", (event) => {
     const key = inputKey(event);
     const staleShortcut = event.key === "Enter" &&
       ((event.ctrlKey && !pressedKeys.has("Control")) || (event.metaKey && !pressedKeys.has("Meta")));
     if (background() || staleShortcut || (event.repeat && !pressedKeys.has(key))) return discard(event);
     pressedKeys.add(key);
+    if (event.isComposing || event.keyCode === 229 || event.target === composingField) {
+      // Leave candidate selection to the IME, outside the panel's keyboard shortcuts.
+      event.stopPropagation();
+      // Chromium otherwise clears even the committed part of a search field on Escape.
+      if (event.key === "Escape" && event.target instanceof HTMLInputElement && event.target.type === "search")
+        event.preventDefault();
+    }
   }, true);
   window.addEventListener("keyup", (event) => {
     if (pressedKeys.delete(inputKey(event)) && !background()) return;

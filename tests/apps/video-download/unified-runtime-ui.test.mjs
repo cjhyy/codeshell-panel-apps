@@ -593,6 +593,72 @@ test("a trusted click can activate a preloaded page before the visible event arr
   assert.deepEqual(await hostCalls(page, "tasks.start"), []);
 });
 
+test("IME confirmation in the URL editor never submits a download", async (t) => {
+  const page = await openPanel(t);
+  const input = page.locator("#url-input");
+  await input.fill(videoUrl + "&q=");
+  const ime = await page.context().newCDPSession(page);
+  await ime.send("Input.imeSetComposition", { text: "选", selectionStart: 1, selectionEnd: 1 });
+  assert.equal(await page.locator("#download-button").isEnabled(), true);
+  await page.keyboard.press("Control+Enter");
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.deepEqual(await sharedCalls(page, "submit"), []);
+  assert.equal(await input.inputValue(), videoUrl + "&q=选");
+  await ime.send("Input.insertText", { text: "选题" });
+  await page.keyboard.press("Control+Enter");
+  await page.waitForFunction(() => window.__serviceCalls.some((call) => call.action === "submit"));
+  const submissions = await sharedCalls(page, "submit");
+  assert.equal(submissions.length, 1);
+  assert.equal(new URL(submissions[0].request.url).searchParams.get("q"), "选题");
+});
+
+test("IME flags, legacy key 229 and unfinished composition cannot trigger shortcuts", async (t) => {
+  const page = await openPanel(t);
+  const input = page.locator("#url-input");
+  await input.fill(videoUrl);
+  await page.keyboard.down("Meta");
+  for (const flags of [{ isComposing: true }, { keyCode: 229 }]) {
+    const key = { key: "Enter", code: "Enter", metaKey: true, ...flags };
+    await input.dispatchEvent("keydown", key);
+    await input.dispatchEvent("keyup", key);
+  }
+  await page.keyboard.up("Meta");
+  await input.dispatchEvent("compositionstart");
+  await page.keyboard.press("Control+Enter");
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.deepEqual(await sharedCalls(page, "submit"), []);
+  // A Host hide can interrupt composition before the editor receives compositionend.
+  await page.evaluate(() => {
+    window.__emit("context.changed", { visible: false });
+    window.__emit("context.changed", { visible: true });
+  });
+  await input.press("Control+Enter");
+  await page.waitForFunction(() => window.__serviceCalls.some((call) => call.action === "submit"));
+  assert.equal((await sharedCalls(page, "submit")).length, 1);
+});
+
+test("IME Escape preserves task and history queries until composition ends", async (t) => {
+  const page = await openPanel(t, { width: 390 });
+  await page.evaluate(() => window.__addChatJob({ source: "cli", status: "failed", finishedAt: 300 }));
+  await page.waitForFunction(() => document.querySelector(".history-item"));
+  const ime = await page.context().newCDPSession(page);
+  for (const tab of ["task", "history"]) {
+    await page.locator("#tab-" + tab).click();
+    const search = page.locator("#" + tab + "-search");
+    await search.fill("已写");
+    await ime.send("Input.imeSetComposition", { text: "选", selectionStart: 1, selectionEnd: 1 });
+    for (const key of ["ArrowDown", "Enter", "Escape"]) {
+      await page.keyboard.press(key);
+      assert.equal(await search.inputValue(), "已写选");
+      assert.equal(await search.evaluate((field) => field === document.activeElement), true);
+    }
+    await ime.send("Input.insertText", { text: "选" });
+    await page.keyboard.press("Escape");
+    assert.equal(await search.inputValue(), "");
+  }
+  assert.deepEqual(await page.evaluate(() => window.__serviceCalls.filter((call) => call.action !== "list")), []);
+});
+
 test("background shortcuts cannot submit a download, and a fresh foreground shortcut works", async (t) => {
   const page = await openPanel(t);
   await page.locator("#url-input").fill(videoUrl);
