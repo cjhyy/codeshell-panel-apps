@@ -2087,6 +2087,7 @@ async function replace(next: unknown, expectedIdentity?: SessionIdentity): Promi
     sourceAssetId = "";
     mediaPreview = false;
     selectedMedia.clear();
+    search = "";
     pendingMediaDeletion = undefined;
     sourceFrame = 0;
     await roughCutAI.reset();
@@ -2598,8 +2599,12 @@ function observeVisibleThumbnails(): void {
   const container = studio.querySelector<HTMLElement>(".library-panel");
   if (!container || !showingMediaLibrary() || !panelVisible || document.hidden) return;
   const ownGeneration = generation;
+  // Results are rebuilt on each search edit. Index once rather than scanning the
+  // whole project for each new card, and ignore callbacks from the old result set.
+  const assets = new Map(project.assets.map((asset) => [asset.id, asset]));
   thumbnailObserver = new IntersectionObserver(
-    (entries) => {
+    (entries, observer) => {
+      if (observer !== thumbnailObserver || ownGeneration !== generation) return;
       for (const entry of entries) {
         const card = entry.target as HTMLElement;
         if (!entry.isIntersecting) {
@@ -2623,7 +2628,7 @@ function observeVisibleThumbnails(): void {
             if (!cover) return;
             const image = cover.querySelector("img") ?? document.createElement("img");
             image.src = thumbnail;
-            image.alt = project.assets.find((asset) => asset.id === id)?.name ?? "素材封面";
+            image.alt = assets.get(id)?.name ?? "素材封面";
             cover.querySelector("svg")?.remove();
             if (!image.parentElement) cover.prepend(image);
           })
@@ -2635,7 +2640,7 @@ function observeVisibleThumbnails(): void {
     { root: container },
   );
   container.querySelectorAll<HTMLElement>(".asset-card[data-asset]").forEach((card) => {
-    const asset = project.assets.find((item) => item.id === card.dataset.asset);
+    const asset = assets.get(card.dataset.asset!);
     if (asset?.kind === "video" && !library.items.get(asset.id)?.thumbnail)
       thumbnailObserver!.observe(card);
   });
@@ -2805,15 +2810,21 @@ async function requestMediaDeletion(id?: string): Promise<void> {
   if (!ids.length) throw new Error("请先选择要删除的素材");
   if (!editorSession) throw new Error("工程尚未恢复");
   const { usage } = planEditorAssetRemoval(editorSession.read(), ids);
-  if (!usage.used) {
+  if (!usage.used && !hiddenMediaCount(ids)) {
     await deleteMedia(ids);
     return;
   }
   showMediaDeletion(ids);
 }
+function hiddenMediaCount(ids: string[]): number {
+  if (!search.trim() && mediaPreferences.filter === "all") return 0;
+  const visible = new Set(mediaSelectionScope().ids);
+  return ids.filter((id) => !visible.has(id)).length;
+}
 function showMediaDeletion(ids: string[]): void {
   if (!editorSession) throw new Error("工程尚未恢复");
   const { usage } = planEditorAssetRemoval(editorSession.read(), ids);
+  const hidden = hiddenMediaCount(ids);
   stop();
   pendingMediaDeletion = { project, generation, ids };
   const dialog = $<HTMLDialogElement>("#media-delete-dialog");
@@ -2821,11 +2832,12 @@ function showMediaDeletion(ids: string[]): void {
       <h2 id="media-delete-heading">删除 ${ids.length} 份素材？</h2>
       ${tool("close-dialog", "取消", "close")}
     </div>
-    <p>
-      这些素材正在工程中使用。删除后会同时移除 ${usage.clipCount}
-      个画面片段、${usage.audioClipCount} 个音频片段和 ${usage.roughCutCount}
-      个保留段。其余片段的位置保持不变。
-    </p>
+    ${hidden ? `<p>其中 ${hidden} 份不在当前筛选结果中。取消后可先清除筛选，查看所有勾选。</p>` : ""}
+    ${usage.used
+      ? `<p>这些素材正在工程中使用。删除后会同时移除 ${usage.clipCount}
+        个画面片段、${usage.audioClipCount} 个音频片段和 ${usage.roughCutCount}
+        个保留段。其余片段的位置保持不变。</p>`
+      : ""}
     ${usage.multicamClipCount
       ? `<p>其中包含 ${usage.multicamClipCount} 个使用这些素材的多机位片段。</p>`
       : ""}
@@ -2840,7 +2852,7 @@ function showMediaDeletion(ids: string[]): void {
     <div class="dialog-actions">
       ${button("close-dialog", "取消", undefined, "quiet")}${button(
         "confirm-delete-media",
-        "删除素材及使用片段",
+        usage.used ? "删除素材及使用片段" : "删除所选素材",
         "trash",
         "danger",
       )}
@@ -3924,7 +3936,16 @@ async function action(name: string, id?: string): Promise<void> {
       mediaPreferences.filter = "all";
       saveMediaLibraryPreferences(mediaPreferences);
       refreshMediaLibrary();
+      studio.querySelector<HTMLInputElement>("#asset-search")?.focus();
       break;
+    case "keep-visible-selection": {
+      const visible = new Set(mediaSelectionScope().ids);
+      mediaSelectionAnchor = undefined;
+      for (const id of selectedMedia) if (!visible.has(id)) selectedMedia.delete(id);
+      refreshMediaLibrary();
+      studio.querySelector<HTMLButtonElement>('[data-action="clear-media-selection"]')?.focus();
+      break;
+    }
     case "clear-media-selection":
       mediaSelectionAnchor = undefined;
       selectedMedia.clear();
@@ -4588,7 +4609,7 @@ studio.addEventListener("pointerdown", (event) => {
   if (event.button !== 0 || !event.isPrimary) return;
   if (mediaActionPress) finishMediaActionPress(mediaActionPress, true);
   const button = (event.target as Element).closest<HTMLElement>(
-    '.library-panel [data-action="select-media"],.library-panel [data-action="delete-media"]',
+    '.library-panel :is([data-action="select-media"], [data-action="clear-media-filter"], .media-selection-bar button)',
   );
   if (!button || unavailable(button) || !showingMediaLibrary()) return;
   cancelledMediaButtons.delete(button);
@@ -4772,14 +4793,7 @@ studio.addEventListener("input", (event) => {
   }
   if (sourceScrub.matches("[data-select-media]")) {
     if (!selectMediaCheckbox(sourceScrub)) return;
-    const scroll = $(".library-panel").scrollTop;
-    renderMediaLibrary($(".library-panel"), views().renderLibrary());
-    $(".library-panel").scrollTop = scroll;
-    studio
-      .querySelector<HTMLInputElement>(
-        `[data-select-media="${CSS.escape(sourceScrub.dataset.selectMedia!)}"]`,
-      )
-      ?.focus({ preventScroll: true });
+    refreshMediaLibrary();
     return;
   }
   if (
@@ -4803,9 +4817,8 @@ studio.addEventListener("input", (event) => {
   }
   if (target.id === "asset-search") {
     search = target.value;
-    reconcileMediaSelectionAnchor();
     const cursor = target.selectionStart;
-    renderMediaLibrary($(".library-panel"), views().renderLibrary());
+    refreshMediaLibrary();
     const input = $<HTMLInputElement>("#asset-search");
     input.focus();
     if (!(event instanceof InputEvent && event.isComposing)) input.setSelectionRange(cursor, cursor);
@@ -5050,6 +5063,41 @@ $("#project-input").addEventListener("change", async (event) => {
 });
 document.addEventListener("keydown", (event) => {
   if (mediaMenu.active || timelineMenu.active) return;
+  if (
+    (event.key === "/" || event.key === "Escape") &&
+    showingMediaLibrary() &&
+    !event.defaultPrevented &&
+    !event.isComposing &&
+    !event.metaKey &&
+    !event.ctrlKey &&
+    !event.altKey &&
+    !event.shiftKey &&
+    !document.querySelector("dialog[open]") &&
+    event.target instanceof HTMLElement
+  ) {
+    const searchInput = studio.querySelector<HTMLInputElement>("#asset-search");
+    if (
+      event.key === "/" &&
+      searchInput &&
+      !event.target.closest("input,textarea,select,[contenteditable],[role=textbox]")
+    ) {
+      event.preventDefault();
+      showNarrowPanel("library");
+      searchInput.focus();
+      searchInput.select();
+      return;
+    }
+    if (
+      event.key === "Escape" &&
+      event.target === searchInput &&
+      !event.repeat &&
+      (search || mediaPreferences.filter !== "all")
+    ) {
+      event.preventDefault();
+      void action("clear-media-filter").catch(fail);
+      return;
+    }
+  }
   const menuClip = (event.target as HTMLElement).closest<HTMLElement>(
     "[data-clip],[data-audio-clip]",
   );

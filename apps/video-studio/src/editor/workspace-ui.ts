@@ -1,4 +1,5 @@
 import { randomId } from "../ids.js";
+import { mediaSearch } from "../media-library-ui";
 import { escapeHtml as esc, icon } from "../icons";
 import { EditorMarkers } from "./marker-ui";
 import { EditorInspector } from "./inspector-ui";
@@ -766,11 +767,7 @@ export class EditorWorkspace {
   }
 
   private renderAssets(): void {
-    const assets = this.options.session
-      .read()
-      .assets.filter((asset) =>
-        asset.name.toLocaleLowerCase().includes(this.search.toLocaleLowerCase()),
-      );
+    const assets = this.options.session.read().assets.filter(mediaSearch(this.search));
     this.get("[data-ew-assets]").innerHTML = assets.length
       ? assets
           .map((asset) => {
@@ -785,7 +782,9 @@ export class EditorWorkspace {
               .join("")}</button>${unavailable && this.options.reconnectOriginal ? `<button type="button" class="ew-asset-reconnect" data-ew-reconnect="${esc(asset.id)}" aria-label="重新连接原文件：${esc(asset.name)}">重新连接原文件</button>` : ""}`;
           })
           .join("")
-      : '<p class="ew-empty">导入视频、音频或图片后，点击素材加入当前序列。</p>';
+      : this.search.trim()
+        ? '<p class="ew-empty" role="status">没有匹配的素材，清空搜索词可查看全部。</p>'
+        : '<p class="ew-empty">导入视频、音频或图片后，点击素材加入当前序列。</p>';
     void this.checkOriginals();
   }
   /** Ask the Host about in-place originals at most every 15 s; re-render only on change. */

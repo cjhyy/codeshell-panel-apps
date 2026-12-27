@@ -3173,6 +3173,33 @@ dialog .range-inputs {
   min-width: 0;
   padding: 6px 9px;
 }
+.library-find .search-field:focus-within {
+  border-color: #acd4b7;
+}
+.media-filter-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 8px;
+  font-size: 11px;
+  color: #bacac1;
+}
+.media-filter-summary button,
+.media-selection-bar .media-hidden-selection button {
+  padding: 4px 7px;
+  font-size: 11px;
+}
+.media-hidden-selection {
+  flex-basis: 100%;
+  padding: 6px 8px;
+  border-left: 2px solid #dfb36c;
+  background: #332c22;
+  color: #f4d29b;
+  font-size: 11px;
+  line-height: 1.5;
+}
 .library-find .media-view-switch {
   flex: none;
 }

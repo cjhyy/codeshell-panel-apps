@@ -1511,8 +1511,87 @@ test("a same-id project replacement retires the previous native library search e
     await page.waitForFunction(() => document.querySelector('#project-input').value === '');
     assert.equal(await page.evaluate(() => __searchBefore.isConnected), false);
     assert.equal(await page.evaluate(() => __searchBefore === document.querySelector('#asset-search')), false);
+    assert.equal(await page.locator('#asset-search').inputValue(), "");
     await page.locator('#asset-search').fill('Library-');
     await page.locator('[data-action="select-media"]').click();
     assert.equal(await page.locator('[data-select-media]:checked').count(), 3);
+  } finally { await page.close(); }
+});
+
+test("library keyword search recovers from combined filters and preserves sort, selection and project", async () => {
+  const page = await mixedPage();
+  try {
+    // Exercise the default workspace as well as the compatibility view used by this fixture.
+    await page.goto(url);
+    await ready(page);
+    const before = await canonical(page);
+    const video = (await state(page)).project.assets.find((asset) => asset.kind === "video");
+    const search = page.locator("#asset-search");
+    const clear = page.locator('[data-action="clear-media-filter"]');
+    await page.locator('[data-action="media-view"][data-id="list"]').click();
+    await page.locator("[data-media-sort]").selectOption("name");
+    await page.locator("[data-media-filter]").selectOption("video");
+    await search.fill("  Ｚｕｌｕ   视频 Library  ");
+    assert.deepEqual(await visibleIds(page), [video.id]);
+    assert.equal(await clear.isVisible(), true);
+    await page.locator(`[data-select-media="${video.id}"]`).check();
+    await search.fill("图片");
+    assert.equal(await page.getByText("没有匹配的素材", { exact: true }).isVisible(), true);
+    assert.equal(await clear.count(), 1);
+    await clear.click();
+    assert.equal(await search.inputValue(), "");
+    assert.equal(await search.evaluate(input => input === document.activeElement), true);
+    assert.equal(await page.locator("[data-media-filter]").inputValue(), "all");
+    assert.equal(await page.locator("[data-media-sort]").inputValue(), "name");
+    assert.equal(await page.locator(".asset-list").getAttribute("data-view"), "list");
+    assert.equal(await page.locator(`[data-select-media="${video.id}"]`).isChecked(), true);
+    assert.deepEqual(await canonical(page), before);
+  } finally { await page.close(); }
+});
+
+test("hidden library selections are disclosed and can be trimmed to the current results", async () => {
+  const page = await mixedPage();
+  try {
+    const before = await canonical(page);
+    const search = page.locator("#asset-search");
+    await search.fill("Library-");
+    await page.locator('[data-action="select-media"]').click();
+    await search.fill("Bravo");
+    assert.match(await page.locator(".media-selection-bar").innerText(), /2 份不在当前结果/);
+    await page.locator('.media-selection-bar [data-action="delete-media"]').click();
+    const dialog = page.locator("#media-delete-dialog");
+    assert.equal(await dialog.isVisible(), true);
+    assert.match(await dialog.innerText(), /2 份不在当前筛选结果/);
+    assert.doesNotMatch(await dialog.innerText(), /这些素材正在工程中使用/);
+    await page.keyboard.press("Escape");
+    await dialog.waitFor({ state: "hidden" });
+    assert.deepEqual(await canonical(page), before);
+    await page.locator(".library-panel").screenshot({ path: resolve(artifacts, "library-filtered-selection.png") });
+    await page.locator('[data-action="keep-visible-selection"]').click();
+    await page.locator('[data-action="clear-media-filter"]').click();
+    const checked = page.locator("[data-select-media]:checked");
+    assert.equal(await checked.count(), 1);
+    assert.equal(await checked.getAttribute("data-select-media"), (await state(page)).project.assets.find(asset => asset.name === "Library-Bravo.png").id);
+    assert.deepEqual(await canonical(page), before);
+  } finally { await page.close(); }
+});
+
+test("slash focuses library search on narrow screens and Escape respects active composition", async () => {
+  const page = await mixedPage();
+  try {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.locator('button[data-narrow-panel="viewer"]').click();
+    const search = page.locator("#asset-search");
+    await page.keyboard.press("/");
+    assert.equal(await search.evaluate(input => input === document.activeElement), true);
+    await search.fill("Alpha");
+    await page.keyboard.press("/");
+    assert.equal(await search.inputValue(), "Alpha/");
+    await search.dispatchEvent("keydown", { key: "Escape", isComposing: true, bubbles: true });
+    assert.equal(await search.inputValue(), "Alpha/");
+    await page.keyboard.press("Escape");
+    assert.equal(await search.inputValue(), "");
+    assert.equal(await search.evaluate(input => input === document.activeElement), true);
+    assert.equal(await page.locator(".library-panel").evaluate(el => el.scrollWidth <= el.clientWidth), true);
   } finally { await page.close(); }
 });

@@ -31,16 +31,30 @@ export function saveMediaLibraryPreferences(value: MediaLibraryPreferences): voi
     /* This view remains usable when preference storage is unavailable. */
   }
 }
+export const mediaKindLabel = (kind: Asset["kind"]) =>
+  ({ video: "视频", audio: "音频", image: "图片", demo: "示例" })[kind];
+
+const searchKey = (value: string) => value.normalize("NFKC").toLocaleLowerCase();
+
+export function mediaSearch(search: string) {
+  const terms = searchKey(search).split(/\s+/u).filter(Boolean);
+  return (asset: Pick<Asset, "name" | "kind" | "sourcePath">) => {
+    if (!terms.length) return true;
+    const text = searchKey(
+      `${asset.name}\n${asset.sourcePath ?? ""}\n${asset.kind} ${mediaKindLabel(asset.kind)}`,
+    );
+    return terms.every((term) => text.includes(term));
+  };
+}
+
 export function visibleMedia(
   assets: readonly Asset[],
   search: string,
   preferences: MediaLibraryPreferences,
 ): Asset[] {
-  const query = search.trim().toLocaleLowerCase();
+  const matches = mediaSearch(search);
   const result = assets.filter(
-    (asset) =>
-      (preferences.filter === "all" || asset.kind === preferences.filter) &&
-      `${asset.name}\n${asset.sourcePath ?? ""}`.toLocaleLowerCase().includes(query),
+    (asset) => (preferences.filter === "all" || asset.kind === preferences.filter) && matches(asset),
   );
   if (preferences.sort === "name")
     result.sort((a, b) => a.name.localeCompare(b.name, "zh-CN", { numeric: true }));

@@ -9,7 +9,7 @@ import { renderProductionJobs, type ProductionViewState } from "./production-vie
 import { version as panelVersion } from "../.codeshell-panel/panel.json";
 import { demoSceneIndex } from "./demo";
 import { isExternalMedia } from "./external-media";
-import { visibleMedia, type MediaLibraryPreferences } from "./media-library-ui";
+import { mediaKindLabel, visibleMedia, type MediaLibraryPreferences } from "./media-library-ui";
 
 /** Data needed to render a view; no host calls, media controls or state mutations. */
 export interface ViewState {
@@ -116,9 +116,6 @@ export const button = (
 export const tool = (action: string, title: string, glyph: string, disabled = false) =>
   `<button type="button" data-action="${action}" class="icon-button" title="${title}" aria-label="${title}" ${disabled ? "disabled" : ""}>${icon(glyph)}</button>`;
 export const seconds = (value: number) => (value / 30).toFixed(2);
-/** The media kind people read on cards and clip placeholders. */
-const kindLabel = (kind: string) =>
-  ({ video: "视频", audio: "音频", image: "图片", demo: "示例" })[kind] ?? kind;
 
 /** Quote a URL as CSS before escaping the surrounding HTML attribute. */
 function cssUrl(value: string): string {
@@ -527,6 +524,8 @@ ${esc(aiPrompt)}</textarea
     const assets = visibleMedia(project.assets, search, preferences);
     const filteringMedia = Boolean(search.trim()) || preferences.filter !== "all";
     const selectedAssets = project.assets.filter((asset) => state.selectedMedia?.has(asset.id));
+    const visibleSelected = assets.filter((asset) => state.selectedMedia?.has(asset.id)).length;
+    const hiddenSelected = selectedAssets.length - visibleSelected;
     const roughCutSelected = selectedAssets.filter((asset) =>
       ["video", "audio"].includes(asset.kind),
     );
@@ -535,7 +534,7 @@ ${esc(aiPrompt)}</textarea
         ${project.assets.length
           ? button(
               "select-media",
-              search || preferences.filter !== "all" ? "全选当前结果" : "全选",
+              filteringMedia ? "全选当前结果" : "全选",
               undefined,
               "quiet media-select-all",
               !assets.length,
@@ -568,9 +567,13 @@ ${esc(aiPrompt)}</textarea
         <label class="search-field"
           >${icon("search", 15)}<input
             id="asset-search"
+            type="search"
+            maxlength="240"
             value="${esc(search)}"
             placeholder="搜索素材"
+            title="按 / 搜索名称、路径或类型，多个关键词用空格分隔"
             aria-label="搜索素材"
+            aria-keyshortcuts="/ Escape"
         /></label>
         <div class="media-view-switch" role="group" aria-label="素材视图">
           ${(
@@ -623,9 +626,23 @@ ${esc(aiPrompt)}</textarea
           </select></label
         >
       </div>
+      ${filteringMedia && assets.length
+        ? `<div class="media-filter-summary"><span role="status">显示 ${assets.length} / ${project.assets.length} 份</span>${button("clear-media-filter", "清除筛选", undefined, "quiet")}</div>`
+        : ""}
       ${selectedAssets.length
-        ? // Batch actions only take room while something is selected.
-          `<div class="media-selection-bar"><div><span class="media-selection-count">已选 ${selectedAssets.length}</span>${button("clear-media-selection", "清空选择", undefined, "quiet")}</div><div>${button("batch-roughcut", `批量粗剪${roughCutSelected.length ? `（${roughCutSelected.length}）` : ""}`, "cut", "quiet", !roughCutSelected.length)}${button("delete-media", "删除所选", "trash", "quiet danger")}</div></div>`
+        ? html`<div class="media-selection-bar">
+            <div>
+              <span class="media-selection-count">已选 ${selectedAssets.length}</span>
+              ${button("clear-media-selection", "清空选择", undefined, "quiet")}
+            </div>
+            ${hiddenSelected
+              ? `<div class="media-hidden-selection"><span role="status">${hiddenSelected} 份不在当前结果，仍会参与批量操作</span>${visibleSelected ? button("keep-visible-selection", "仅保留可见勾选", undefined, "quiet") : ""}</div>`
+              : ""}
+            <div>
+              ${button("batch-roughcut", `批量粗剪${roughCutSelected.length ? `（${roughCutSelected.length}）` : ""}`, "cut", "quiet", !roughCutSelected.length)}
+              ${button("delete-media", "删除所选", "trash", "quiet danger")}
+            </div>
+          </div>`
         : ""}
       <div class="asset-list" data-view="${preferences.view}">
         ${assets
@@ -699,7 +716,7 @@ ${esc(aiPrompt)}</textarea
                       ? "素材待重连"
                       : asset.kind === "demo"
                         ? "示例画面"
-                        : `${isExternalMedia(asset.mediaId) ? "引用 · " : ""}${kindLabel(asset.kind)}`}
+                        : `${isExternalMedia(asset.mediaId) ? "引用 · " : ""}${mediaKindLabel(asset.kind)}`}
                     ${asset.width ? " · " + asset.width + "×" + asset.height : ""}</span
                   >
                 </div>
@@ -953,7 +970,7 @@ ${esc(aiPrompt)}</textarea
                     >
                       ${item?.thumbnail
                         ? `<img src="${esc(item.thumbnail)}" alt="" draggable="false"/>`
-                        : `<span>${asset.kind === "demo" ? "MIMI" : kindLabel(asset.kind)}</span>`.repeat(
+                        : `<span>${asset.kind === "demo" ? "MIMI" : mediaKindLabel(asset.kind)}</span>`.repeat(
                             12,
                           )}
                     </div>
