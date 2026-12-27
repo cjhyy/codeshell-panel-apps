@@ -75,6 +75,9 @@ export function createNotesController({
   const state = { file: null, document: null, draftLinks: [], saving: false, loading: false, readError: null };
   let originalNote = null;
   let originalDraft = "";
+  let composition = null;
+  const composingDraft = () => composition?.control.form === elements.form;
+  const compositionHint = "请先确认或取消输入法候选字，再保存笔记。";
   let referenceAbort = new AbortController();
   let references = {}, referenceBase = {};
   const sourceContext = () => {
@@ -167,6 +170,7 @@ export function createNotesController({
   }
 
   function closeForm() {
+    if (composingDraft()) composition = null;
     originalNote = null;
     originalDraft = "";
     elements.form.hidden = true;
@@ -177,9 +181,13 @@ export function createNotesController({
     setError();
   }
 
+  function filterText(control) {
+    return (composition?.control === control ? composition.value : control.value).trim();
+  }
+
   function filteredEntries() {
-    const id = elements.filterId.value.trim();
-    const instrumentInput = elements.filterInstrument.value.trim();
+    const id = filterText(elements.filterId);
+    const instrumentInput = filterText(elements.filterInstrument);
     const instrument = instrumentInput.toLocaleUpperCase("zh-CN");
     const resolved = resolveAShare(instrumentInput);
     const resolvedSymbol = resolved?.ok ? resolved.symbol : "";
@@ -194,7 +202,7 @@ export function createNotesController({
           return normalized.includes(instrument) || (resolvedSymbol && normalized === resolvedSymbol);
         });
     });
-    const tag = elements.filterTag.value.trim();
+    const tag = filterText(elements.filterTag);
     const type = elements.filterLink.value;
     return (state.document?.entries ?? []).filter((note) =>
       (!id || note.id === id) &&
@@ -300,7 +308,7 @@ export function createNotesController({
 
   async function save(event) {
     event.preventDefault();
-    if (state.saving || state.loading || state.readError) return;
+    if (state.saving || state.loading || state.readError || composingDraft()) return;
     const existing = editTarget();
     if (originalNote && !existing && !window.confirm(`原笔记 ${originalNote.id} 已不存在。要将草稿另存为新 ID 的笔记吗？`)) return;
     if (existing && existing.fingerprint !== originalNote.fingerprint &&
@@ -415,6 +423,7 @@ export function createNotesController({
   }
 
   function reset() {
+    composition = null;
     referenceAbort.abort(); referenceAbort = new AbortController();
     references = {}; referenceBase = {};
     state.file = null;
@@ -434,7 +443,46 @@ export function createNotesController({
   elements.newButton.addEventListener("click", () => openForm());
   elements.reload.addEventListener("click", () => void load(currentEpoch(), { refresh: true }));
   elements.cancel.addEventListener("click", () => { if (canDiscardDraft()) closeForm(); });
+  // A pointer press otherwise blurs the editor and commits unfinished pinyin
+  // before the submit handler can see that the candidate is still pending.
+  elements.save.addEventListener("pointerdown", event => {
+    if (!composingDraft()) return;
+    event.preventDefault();
+    if (!elements.error.textContent) setError(compositionHint);
+  });
   elements.form.addEventListener("submit", (event) => void save(event));
-  for (const control of [elements.filterId, elements.filterInstrument, elements.filterTag, elements.filterLink]) control.addEventListener("input", renderList);
+  const textFilters = [elements.filterId, elements.filterInstrument, elements.filterTag];
+  for (const control of [elements.title, elements.body, elements.tags, ...textFilters]) {
+    control.addEventListener("compositionstart", () => {
+      composition = {
+        control, value: control.value,
+        start: control.selectionStart, end: control.selectionEnd, direction: control.selectionDirection,
+      };
+    });
+    control.addEventListener("keydown", event => {
+      // IME confirmation can arrive as Process/229 just after compositionend.
+      if (composition?.control !== control && !event.isComposing && event.keyCode !== 229) return;
+      if (event.key === "Enter" || event.key === "Escape" || ["Enter", "NumpadEnter", "Escape"].includes(event.code))
+        event.preventDefault();
+    });
+    control.addEventListener("compositionend", event => {
+      if (composition?.control !== control) return;
+      const { value, start, end, direction } = composition;
+      composition = null;
+      if (elements.error.textContent === compositionHint) setError();
+      // Chromium may delete the selected text on cancellation. Restore only
+      // that exact deletion, never overwrite an unrelated change to the draft.
+      if (!event.data && start !== end && control.value === value.slice(0, start) + value.slice(end)) {
+        control.value = value;
+        control.setSelectionRange(start, end, direction);
+      }
+      if (textFilters.includes(control) && control.value !== value) renderList();
+    });
+  }
+  for (const control of [...textFilters, elements.filterLink]) {
+    control.addEventListener("input", event => {
+      if (!event.isComposing && composition?.control !== control) renderList();
+    });
+  }
   return { load, reset, render, facts, prefill(link) { openForm(link); }, state };
 }
