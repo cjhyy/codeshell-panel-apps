@@ -631,8 +631,10 @@ textarea:focus-visible {
 }
 
 .sidebar-layers {
+  display: grid;
+  grid-template-rows: auto auto minmax(0, 1fr);
   min-height: 0;
-  overflow: auto;
+  overflow: hidden;
 }
 
 .tool {
@@ -1300,8 +1302,32 @@ kbd {
 
 .layers-list {
   display: grid;
+  align-content: start;
+  overflow: auto;
+  overscroll-behavior: contain;
   gap: 1px;
   padding: 5px;
+}
+
+#locate-layer {
+  margin-left: auto;
+}
+
+.layer-row[draggable="true"] {
+  cursor: grab;
+  user-select: none;
+}
+
+.layer-row[data-drop="above"] {
+  box-shadow: inset 0 2px var(--blue);
+}
+
+.layer-row[data-drop="below"] {
+  box-shadow: inset 0 -2px var(--blue);
+}
+
+.layer-row:focus-visible {
+  outline: 2px solid var(--blue);
 }
 
 .delivery-panel {

@@ -277,6 +277,7 @@ const elements = {
   colorTokens: document.querySelector("#color-tokens"),
   addColorToken: document.querySelector("#add-color-token"),
   layersList: document.querySelector("#layers-list"),
+  locateLayer: document.querySelector("#locate-layer"),
   layerFilter: document.querySelector("#layer-filter"),
   duplicateLayer: document.querySelector("#duplicate-layer"),
   makeComponent: document.querySelector("#make-component"),
@@ -1209,7 +1210,7 @@ function containingFrame(point) {
   );
 }
 
-function layerEntries() {
+function layerEntries(revealId) {
   const byId = new Map(),
     childrenByParent = new Map();
   // Reverse once while indexing so roots and siblings retain their canvas stack order.
@@ -1223,6 +1224,15 @@ function layerEntries() {
   }
   const entries = [];
   const expandCollapsed = Boolean(layerFilter.trim());
+  if (revealId && !expandCollapsed) {
+    const seen = new Set();
+    let ancestor = byId.get(revealId)?.parentId;
+    while (ancestor && !seen.has(ancestor)) {
+      seen.add(ancestor);
+      collapsedLayerIds.delete(ancestor);
+      ancestor = byId.get(ancestor)?.parentId;
+    }
+  }
   const visit = (node, depth) => {
     entries.push({ node, depth });
     if (collapsedLayerIds.has(node.id) && !expandCollapsed) return;
@@ -2305,10 +2315,31 @@ function toggleNodeVisibility(node) {
   markChanged();
 }
 
-function renderLayers() {
+let lastLayerSelection = null;
+let layerDrag = null;
+
+function clearLayerDrag() {
+  if (layerDrag?.target) delete layerDrag.target.dataset.drop;
+  layerDrag = null;
+}
+
+function revealLayerRow(row) {
+  const list = elements.layersList;
+  if (!row || !list.clientHeight) return;
+  const bounds = list.getBoundingClientRect();
+  const item = row.getBoundingClientRect();
+  if (item.top < bounds.top) list.scrollTop -= bounds.top - item.top;
+  else if (item.bottom > bounds.bottom) list.scrollTop += item.bottom - bounds.bottom;
+}
+
+function renderLayers(reveal = selectedId !== lastLayerSelection) {
+  lastLayerSelection = selectedId;
+  clearLayerDrag();
   elements.layersList.replaceChildren();
+  elements.locateLayer.disabled = !selectedId;
   const normalizedFilter = layerFilter.trim().toLowerCase();
-  const indexed = layerEntries();
+  const indexed = layerEntries(reveal ? selectedId : null);
+  let activeRow;
   const entries = indexed.entries.filter(({ node }) => {
     if (!normalizedFilter) return true;
     return [node.name, node.id, node.type, node.notes]
@@ -2322,6 +2353,12 @@ function renderLayers() {
     const row = document.createElement("div");
     row.className = `layer-row${selectedIds.has(node.id) ? " active" : ""}`;
     row.dataset.id = node.id;
+    if (selectedId === node.id) activeRow = row;
+    row.setAttribute("draggable", String(!normalizedFilter && !isNodeEffectivelyLocked(node, design.nodes, indexed.byId)));
+    if (row.draggable) {
+      row.title = "拖动调整同级顺序，或按 Alt + ↑ / ↓";
+      row.setAttribute("aria-keyshortcuts", "Alt+ArrowUp Alt+ArrowDown");
+    }
     row.dataset.hidden = String(!isDesignNodeVisible(design, node, indexed.byId));
     row.role = "option";
     row.ariaSelected = String(selectedIds.has(node.id));
@@ -2376,6 +2413,17 @@ function renderLayers() {
       renderAll();
     });
     row.addEventListener("keydown", (event) => {
+      if (event.isComposing || event.metaKey || event.ctrlKey) return;
+      if (event.altKey && ["ArrowUp", "ArrowDown"].includes(event.key)) {
+        event.preventDefault();
+        if (!row.draggable) return;
+        const siblings = indexed.childrenByParent.get(node.parentId || null);
+        const up = event.key === "ArrowUp";
+        const target = siblings[siblings.indexOf(node) + (up ? -1 : 1)];
+        if (target) placeLayer(node.id, target.id, up);
+        focusLayerRow(node.id);
+        return;
+      }
       if (event.key.toLowerCase() === "v") {
         event.preventDefault();
         toggleNodeVisibility(node);
@@ -2410,8 +2458,9 @@ function renderLayers() {
               : event.key === "ArrowDown"
                 ? Math.min(rows.length - 1, index + 1)
                 : -1;
-      if (targetIndex < 0 || targetIndex === index) return;
+      if (targetIndex < 0) return;
       event.preventDefault();
+      if (targetIndex === index) return;
       const targetId = rows[targetIndex].dataset.id;
       selectOnly(targetId);
       setActiveTool("select");
@@ -2420,6 +2469,7 @@ function renderLayers() {
     });
     elements.layersList.append(row);
   }
+  if (reveal) revealLayerRow(activeRow);
   if (entries.length === 0) {
     const empty = document.createElement("div");
     empty.className = "layers-empty";
@@ -2720,12 +2770,12 @@ function renderPageManager() {
   elements.addPageDialog.disabled = design.pages.length >= MAX_DESIGN_PAGES;
 }
 
-function renderAll() {
+function renderAll({ revealLayer } = {}) {
   updateDocumentTitle();
   renderPages();
   renderScene();
   renderProperties();
-  renderLayers();
+  renderLayers(revealLayer);
   renderTokens();
   renderAuditStatus();
   updateLayoutControlState();
@@ -2887,7 +2937,7 @@ function pointerDown(event) {
           guides: [],
         };
       }
-      renderAll();
+      renderAll({ revealLayer: true });
     }
   } else {
     if (!canAddNodes(1)) return;
@@ -3558,6 +3608,31 @@ function releaseSelectedFrame() {
   selectedId = childIds.at(-1) ?? null;
   commitHistory();
   markChanged();
+}
+
+function placeLayer(id, targetId, above) {
+  if (interaction || workspaceLoading || agentMutationActive || layerFilter.trim()) return;
+  const node = nodeById(id);
+  const target = nodeById(targetId);
+  if (!node || !target || node === target || node.parentId !== target.parentId || isEffectivelyLocked(node)) return;
+
+  // The sidebar lists the frontmost sibling first. Restore subtree order before reflow.
+  const ordered = design.nodes.filter((entry) => entry !== node);
+  ordered.splice(ordered.indexOf(target) + (above ? 1 : 0), 0, node);
+  normalizeNodeTreeOrder(ordered);
+  if (ordered.every((entry, i) => entry === design.nodes[i])) return;
+  const next = node.parentId ? clone(ordered) : ordered;
+  if (node.parentId) applyAutoLayouts(next, new Set([node.parentId]));
+  if (design.canvas.mode === "infinite" && !next.every(geometryWithinDesignBudget)) {
+    notify("排序后的图层超出坐标或尺寸范围，已保留原顺序", "error");
+    return;
+  }
+  design.nodes.splice(0, design.nodes.length, ...next);
+  selectOnly(id);
+  setActiveTool("select");
+  commitHistory();
+  markChanged(false);
+  renderAll({ revealLayer: true });
 }
 
 function setOrder(direction) {
@@ -6874,8 +6949,49 @@ elements.makeComponent.addEventListener("click", makeSelectedComponent);
 elements.createInstance.addEventListener("click", createSelectedComponentInstance);
 elements.layerFilter.addEventListener("input", () => {
   layerFilter = elements.layerFilter.value;
-  renderLayers();
+  renderLayers(!layerFilter.trim());
 });
+elements.locateLayer.addEventListener("click", () => {
+  layerFilter = elements.layerFilter.value = "";
+  renderLayers(true);
+});
+elements.layersList.addEventListener("dragstart", (event) => {
+  const row = event.target.closest(".layer-row");
+  if (!row?.draggable || interaction || workspaceLoading || agentMutationActive) {
+    event.preventDefault();
+    return;
+  }
+  layerDrag = { row, parentId: nodeById(row.dataset.id)?.parentId };
+  event.dataTransfer.effectAllowed = "move";
+  event.dataTransfer.setData("application/x-design-layer", row.dataset.id);
+});
+elements.layersList.addEventListener("dragover", (event) => {
+  if (!layerDrag) return;
+  const target = event.target.closest(".layer-row");
+  if (layerDrag.target) delete layerDrag.target.dataset.drop;
+  layerDrag.target = null;
+  if (!target || target === layerDrag.row || nodeById(target.dataset.id)?.parentId !== layerDrag.parentId) return;
+  event.preventDefault();
+  event.dataTransfer.dropEffect = "move";
+  const bounds = target.getBoundingClientRect();
+  target.dataset.drop = event.clientY < bounds.top + bounds.height / 2 ? "above" : "below";
+  layerDrag.target = target;
+});
+elements.layersList.addEventListener("dragleave", (event) => {
+  if (layerDrag?.target && !elements.layersList.contains(event.relatedTarget)) {
+    delete layerDrag.target.dataset.drop;
+    layerDrag.target = null;
+  }
+});
+elements.layersList.addEventListener("drop", (event) => {
+  if (!layerDrag) return;
+  event.preventDefault();
+  const { row, target } = layerDrag;
+  const above = target?.dataset.drop === "above";
+  clearLayerDrag();
+  if (target && target.contains(event.target)) placeLayer(row.dataset.id, target.dataset.id, above);
+});
+elements.layersList.addEventListener("dragend", clearLayerDrag);
 elements.stage.addEventListener("pointerdown", pointerDown);
 elements.stage.addEventListener("pointermove", pointerMove);
 elements.stage.addEventListener("pointerup", pointerUp);
@@ -7125,6 +7241,7 @@ function setResponsivePanel(panel, open) {
     button.title = `${expanded ? "关闭" : "打开"}${label}`;
     button.setAttribute("aria-label", button.title);
   }
+  if (open && panel === "layers") renderLayers(true);
 }
 elements.submitAi.addEventListener("click", () => void submitToAgent());
 document
