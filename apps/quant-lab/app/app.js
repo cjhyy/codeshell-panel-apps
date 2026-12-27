@@ -4683,6 +4683,9 @@ function updateContext(next) {
     renderDataset();
     watchlist = [];
     watchlistStorageValue = { items: [] };
+    // History is also included in recovery backups if the next read fails.
+    watchEvents = [];
+    resetWatchEditor();
     watchMigrationBlocked = false;
     watchMigrationConflicts = [];
     watchStore = null;
@@ -5081,6 +5084,18 @@ async function restoreWatchlistState(savedWatch, store, current) {
   watchStorageError = errorMessage;
   renderWatchlist();
   renderWatchMigrationState();
+}
+
+function resetWatchEditor() {
+  for (const field of [elements.watchSymbol, elements.watchThreshold,
+    elements.watchConditionAValue, elements.watchConditionBValue]) {
+    field.value = field.defaultValue;
+  }
+  for (const menu of [elements.watchRule, elements.watchCompoundOperator,
+    elements.watchConditionA, elements.watchConditionB]) {
+    menu.selectedIndex = 0;
+  }
+  syncWatchThresholdField();
 }
 
 // Rules that need a number expose the threshold field; the others hide it.
