@@ -226,22 +226,52 @@ test("resident panel blocks hidden shortcuts before focused layers or the window
   assert.deepEqual(f.errors, []);
 });
 
+async function indexedTitles(t) {
+  const design = JSON.parse(source("First"));
+  const title = { type: "text", name: "标题", y: 80, width: 160, height: 40, fill: "#333333",
+    stroke: "transparent", strokeWidth: 0, opacity: 1, rotation: 0, cornerRadius: 0, visible: true,
+    locked: false, fontSize: 18, fontWeight: 400, lineHeight: 1.2, textAlign: "left" };
+  design.pages[0].children.push({ ...title, id: "a", text: "甲", x: 20 }, { ...title, id: "b", text: "乙", x: 240 });
+  design.pages.push({ id: "page-2", name: "Second", children: [] });
+  const plan = await createDesignIndexPersistencePlan({ document: normalizeDesignDocument(design),
+    sha256: async value => createHash("sha256").update(value).digest("hex") });
+  const f = await fixture(t, { clock: true, initialSource: plan.primarySource,
+    extraFiles: plan.parts.map(part => [part.path, part.content]) });
+  return { ...f, secondPagePart: plan.parts[1].path };
+}
+
+test("indexed layer properties autosave while focused and survive a hidden panel reload after IME confirmation", async t => {
+  const f = await indexedTitles(t);
+  const { page } = f;
+  const field = page.locator("#prop-name");
+  const writes = () => f.calls.filter(c => c.method === "workspace.writeText" && c.path === initialPath);
+  await page.locator('.layer-row[data-id="b"]').click();
+  await field.fill("标题");
+  await field.selectText();
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send("Input.imeSetComposition", { text: "biaoti", selectionStart: 6, selectionEnd: 6 });
+  await page.clock.runFor(1200);
+  assert.equal(writes().length, 0);
+  await cdp.send("Input.insertText", { text: "新标题" });
+  await page.evaluate(() => window.showPanel(false));
+  await page.clock.runFor(1200);
+  await page.evaluate(() => window.showPanel(true));
+  await page.waitForFunction(() => document.querySelector("#save-state").textContent === "已保存");
+  assert.equal(writes().length, 1);
+  await page.reload();
+  await page.waitForFunction(() => !document.querySelector(".workspace").inert);
+  assert.equal((await canvasNode(page, "a")).name, "标题");
+  assert.equal((await canvasNode(page, "b")).name, "新标题");
+  assert.deepEqual(f.errors, []);
+});
+
 for (const change of ["selection", "property edit"]) {
   test(`resident panel cancels a delayed indexed layer deletion after a new ${change}`, { timeout: 9000 }, async t => {
-    const design = JSON.parse(source("First"));
-    const title = { type: "text", name: "标题", y: 80, width: 160, height: 40, fill: "#333333",
-      stroke: "transparent", strokeWidth: 0, opacity: 1, rotation: 0, cornerRadius: 0, visible: true,
-      locked: false, fontSize: 18, fontWeight: 400, lineHeight: 1.2, textAlign: "left" };
-    design.pages[0].children.push({ ...title, id: "a", text: "甲", x: 20 }, { ...title, id: "b", text: "乙", x: 240 });
-    design.pages.push({ id: "page-2", name: "Second", children: [] });
-    const plan = await createDesignIndexPersistencePlan({ document: normalizeDesignDocument(design),
-      sha256: async value => createHash("sha256").update(value).digest("hex") });
-    const f = await fixture(t, { clock: true, initialSource: plan.primarySource,
-      extraFiles: plan.parts.map(part => [part.path, part.content]) });
+    const f = await indexedTitles(t);
     const { page } = f;
     const first = page.locator('.layer-row[data-id="a"]'), second = page.locator('.layer-row[data-id="b"]');
     await first.click();
-    const pending = f.pauseCall("workspace.readText", ({ path }) => path === plan.parts[1].path);
+    const pending = f.pauseCall("workspace.readText", ({ path }) => path === f.secondPagePart);
     await page.keyboard.press("Delete");
     await pending.entered;
     await page.evaluate(() => { window.showPanel(false); window.showPanel(true); });
@@ -262,6 +292,12 @@ for (const change of ["selection", "property edit"]) {
       await second.waitFor();
     } else {
       assert.equal(await page.locator("#prop-text").inputValue(), "新标题");
+      await page.keyboard.press("Tab");
+      await page.clock.runFor(1200);
+      await page.waitForFunction(() => document.querySelector("#save-state").textContent === "已保存");
+      assert.equal(f.calls.filter(c => c.method === "workspace.writeText" && c.path === initialPath).length, 1);
+      await page.reload();
+      await page.waitForFunction(() => !document.querySelector(".workspace").inert);
       assert.equal((await canvasNode(page, "a")).text, "新标题");
     }
     assert.deepEqual(f.errors, []);

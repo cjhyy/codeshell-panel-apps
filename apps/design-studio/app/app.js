@@ -6480,6 +6480,7 @@ function bindPropertyInput(input, update, eventName = "input", layoutEffect = "n
   bindCommittedInput(input, eventName, () => {
     const node = selectedNode();
     if (!node || isEffectivelyLocked(node)) return;
+    const indexedBefore = currentPageCache ? JSON.stringify(node) : null;
     const previousNodes = design.canvas.mode === "infinite" ? clone(design.nodes) : null;
     const before = isContainerNode(node) ? { ...node } : node.textRanges !== undefined ? clone(node) : null;
     try {
@@ -6516,6 +6517,11 @@ function bindPropertyInput(input, update, eventName = "input", layoutEffect = "n
       notify("此次修改会使图层超出坐标或尺寸范围，已保留原设计", "error");
       return;
     }
+    // History groups a whole focus session. Autosave needs the changed page
+    // now, or serializeEditorState will reuse its previous on-disk hash.
+    if (indexedBefore !== null && currentPageCache?.has(design.activePageId) &&
+        JSON.stringify(selectedNode()) !== indexedBefore)
+      currentPageCache.markDirty(design.activePageId);
     markChanged();
   });
   // Empty operation records are ignored, while a valid intermediate input in
