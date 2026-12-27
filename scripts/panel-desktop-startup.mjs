@@ -169,6 +169,42 @@ async function verifyPanelTerminals(win, cwd, ids) {
     assert.equal(await tabs.count(), ids.length + 1);
     paletteReturns.push(id);
   }
+  // The dock launcher can only select existing panel terminals. The shell is
+  // still tab 1 and must never appear here. Verify fresh input at each target.
+  const firstReads = {
+    "design-studio": "run list",
+    "job-hunt-hq": "run get_job_search_context",
+    "quant-lab": "presets",
+    "video-download": "jobs",
+    "video-studio": "overview",
+    "starter-panel": "context",
+  };
+  const launcherReturns = [];
+  for (const [index, id] of ids.entries()) {
+    await win.locator('[data-panel-action="new-tab"]').click();
+    const launcher = win.locator("[data-panel-launcher]");
+    const cards = launcher.locator("[data-launcher-terminal]");
+    const search = launcher.getByRole("searchbox");
+    await cards.first().waitFor({ timeout: 5000 });
+    assert.equal(await cards.count(), 2);
+    if (!index) {
+      await launcher.getByRole("button", { name: /查看全部 6 个|View all 6/ }).click();
+      assert.equal(await cards.count(), ids.length);
+      assert.equal(await search.evaluate((node) => document.activeElement === node), true);
+    }
+    await search.fill("CLI " + id + " #" + (index + 2));
+    await cards.filter({ hasText: id }).waitFor({ timeout: 5000 });
+    assert.equal(await cards.count(), 1);
+    if (index % 2 === 0) await search.press("Enter");
+    else await cards.click();
+    await readOutput(id + ">");
+    assert.equal(await tabs.nth(index + 1).getAttribute("aria-selected"), "true");
+    await enter(":commands --read-only");
+    await readOutput(JSON.stringify(firstReads[id]));
+    assert.equal(await tabs.count(), ids.length + 1);
+    launcherReturns.push(id);
+  }
+  console.log("PASS launcher finds each existing CLI and preserves all six input targets");
   for (let index = ids.length - 1; index >= 0; index--) {
     const tab = tabs.nth(index + 1);
     await tab.click();
@@ -186,7 +222,7 @@ async function verifyPanelTerminals(win, cwd, ids) {
   await enter(":quit");
   await restart.waitFor({ timeout: 10_000 });
   console.log("PASS six concurrent panel terminals, project status, exit and explicit reopen");
-  return { launched, revisited, paletteReturns, reopened: ids[0] };
+  return { launched, revisited, paletteReturns, launcherReturns, reopened: ids[0] };
 }
 
 /** Run once after the six exact package restores, under the same network,
