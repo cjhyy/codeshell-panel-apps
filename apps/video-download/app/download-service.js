@@ -200,9 +200,9 @@ export function createDownloadService({
     return response.result;
   }
 
-  function publish(result) {
+  function publish(result, sameIdleList = false) {
     if (closed) return;
-    onChanged(records.slice(), result);
+    onChanged(records.slice(), result, { sameIdleList });
   }
 
   async function readQueue() {
@@ -236,12 +236,23 @@ export function createDownloadService({
   }
 
   async function readList() {
+    const previousRecords = records;
+    const previousQueue = queue;
     const result = await readSnapshot().catch(failedRead);
+    const recovering = stale;
     stale = false;
     records = result.jobs.slice();
     queue = result.queue;
     observeIdle(result);
-    publish(result);
+    // A matching polling signature alone cannot rule out edits to titles or file metadata.
+    // Compare one record at a time without retaining a second serialized history.
+    const sameIdleList =
+      !recovering &&
+      idleReads > 0 &&
+      previousRecords.length === records.length &&
+      JSON.stringify(previousQueue) === JSON.stringify(queue) &&
+      records.every((job, i) => JSON.stringify(job) === JSON.stringify(previousRecords[i]));
+    publish(result, sameIdleList);
     return result;
   }
 

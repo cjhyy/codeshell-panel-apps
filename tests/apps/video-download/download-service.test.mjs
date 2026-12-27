@@ -79,9 +79,9 @@ function fixture({ run, call, changed } = {}) {
       if (invalidated)
         throw Object.assign(new Error("project changed"), { code: "PROJECT_CHANGED" });
     },
-    onChanged(records, result) {
+    onChanged(records, result, details) {
       changes.push({ records, result });
-      changed?.(records, result);
+      changed?.(records, result, details);
     },
     onError(value) {
       errors.push(value);
@@ -203,6 +203,39 @@ test("only complete, idle and unchanged history can reduce automatic list reads"
     await tick(6);
     assert.equal(app.runs.length - before, 6, JSON.stringify(change));
   }
+});
+
+test("only identical idle data can reuse history, and a failed read forces a fresh display", async (t) => {
+  const done = job({ status: "completed", files: [{ path: "video.mp4", bytes: 9 }] });
+  let snapshot = { jobs: [done], queue: queue() };
+  const identical = [];
+  const app = fixture({
+    run() {
+      if (!snapshot) throw new Error("offline");
+      return response(snapshot);
+    },
+    changed(_records, _result, details) { identical.push(details.sameIdleList); },
+  });
+  t.after(() => app.service.destroy());
+  const read = async (expected) => {
+    await app.service.refresh();
+    assert.equal(identical.at(-1), expected);
+  };
+  await read(false);
+  await read(true);
+  done.files[0].bytes++;
+  await read(false);
+  snapshot = null;
+  await assert.rejects(app.service.refresh(), /offline/);
+  snapshot = { jobs: [done], queue: queue() };
+  await read(false);
+  await read(true);
+  snapshot.truncated = true;
+  await read(false);
+  snapshot = { jobs: [job()], queue: queue({ active: 1 }) };
+  await read(false);
+  await read(false);
+  assert.equal(app.runs.length, 9, "each explicit refresh must still read the project");
 });
 
 test("explicit reads, visibility, and user activity wake idle polling without repeating work", async (t) => {

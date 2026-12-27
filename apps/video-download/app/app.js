@@ -413,9 +413,17 @@ const downloadService = panel
       processes: serviceProcesses,
       getContext: () => context,
       assertCurrent: () => projectBinding?.assertCurrent(),
-      onChanged(records, result) {
+      onChanged(records, result, { sameIdleList = false } = {}) {
         if (!libraryReady) return;
         syncSharedIdentities(records);
+        // Replacing the history rows drops selected UUIDs and interrupts keyboard focus.
+        // Keep observing freshness and refresh relative dates when the local day changes.
+        const keepHistory =
+          sameIdleList &&
+          sharedServiceReady &&
+          !sharedObservationError &&
+          !sharedListIncomplete() &&
+          new Date(sharedObservationUpdatedAt).toDateString() === new Date().toDateString();
         if (Array.isArray(result?.jobs)) {
           sharedObservationUpdatedAt = Date.now();
           sharedObservationError = null;
@@ -474,7 +482,7 @@ const downloadService = panel
             selected.error || selected.progress?.message || "任务状态已同步。";
         }
         renderQueue();
-        renderHistory();
+        if (!keepHistory) renderHistory();
         renderSharedQueue();
         setControlsBusy(false);
         document.querySelector("#shared-service-status").textContent =

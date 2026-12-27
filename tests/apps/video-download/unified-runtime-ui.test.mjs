@@ -1243,6 +1243,35 @@ test("a changed CLI file drops its cached preview and cannot open until it passe
   );
 });
 
+test("idle reads keep a selected history UUID intact and show external edits with the same timestamp", async (t) => {
+  const page = await openPanel(t, { width: 360, height: 760 });
+  await page.evaluate(() => window.__addChatJob({
+    source: "cli", title: "Original", status: "failed", finishedAt: 300,
+  }));
+  await page.locator("#tab-history").click();
+  const row = page.locator(".history-item");
+  await row.locator(".history-row-heading").press("Enter");
+  const reads = await row.locator(".shared-identity code").evaluate((code) => {
+    window.__selectedId = code;
+    const range = document.createRange();
+    range.selectNodeContents(code);
+    const selection = window.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+    return window.__serviceCalls.filter((call) => call.action === "list").length;
+  });
+  await page.waitForFunction(
+    (count) => window.__serviceCalls.filter((call) => call.action === "list").length >= count + 2,
+    reads,
+  );
+  assert.equal(await page.evaluate(() => window.__selectedId.isConnected), true);
+  assert.equal(await page.evaluate(() => window.getSelection().toString()), chatId);
+  await page.evaluate((id) => { window.__jobs[id].title = "Edited"; }, chatId);
+  await row.getByText("Edited", { exact: true }).waitFor();
+  assert.equal(await row.locator(".history-files[open]").count(), 1);
+  assert.deepEqual(await page.evaluate(() => window.__serviceCalls.filter((call) => call.action !== "list")), []);
+});
+
 test("polling preserves an open history menu and its keyboard focus", async (t) => {
   const page = await openPanel(t);
   await page.evaluate(() =>
