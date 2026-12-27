@@ -303,6 +303,8 @@ export const suites = [
     commands: [
       [
         "--test",
+        // The timeout and cancellation fixtures must boot real child processes before signalling.
+        "--test-concurrency=2",
         ...[
           "cli",
           "environment",
