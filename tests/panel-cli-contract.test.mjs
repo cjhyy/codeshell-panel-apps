@@ -259,6 +259,36 @@ for (const replaced of ["project", "entry"]) {
   });
 }
 
+test("Ctrl+C cancels pasted terminal commands before a queued line can dispatch", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "console-interrupt-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const entry = join(root, "entry.mjs");
+  const adapter = new URL("../shared/panel-console.mjs", import.meta.url).href;
+  await writeFile(
+    entry,
+    `
+    import { runConsole } from ${JSON.stringify(adapter)};
+    for (const stream of [process.stdin, process.stderr])
+      Object.defineProperty(stream, "isTTY", { value: true });
+    process.stdin.setRawMode = () => {};
+    await runConsole("fixture", async ([command]) => {
+      if (command === "ops") return { result: { commands: ["write"] } };
+      return { ok: true, command };
+    });
+  `,
+  );
+  const run = execute(process.execPath, [entry], {
+    cwd: root,
+    env: { HOME: root, PATH: "" },
+    timeout: 10000,
+  });
+  const finished = run.catch((error) => error);
+  run.child.stdin.end("write\rwrite\r\x03");
+  const result = await finished;
+  assert.equal(result.stdout, "");
+  assert.equal(result.code, 130);
+});
+
 test(
   "a cancelled command cannot dispatch the next buffered request",
   { skip: process.platform === "win32" },

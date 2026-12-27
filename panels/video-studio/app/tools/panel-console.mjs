@@ -103,6 +103,11 @@ async function* terminalLines(terminal) {
 
 export async function runConsole(name, invoke, { extra = [], example = ["ops"] } = {}) {
   let terminal;
+  let stopped = false;
+  const stop = (signal) => {
+    stopped = true;
+    process.exitCode = signal === "SIGINT" ? 130 : 143;
+  };
   try {
     const args = process.argv.slice(2);
     if (args.length && (args.length !== 2 || args[0] !== "--project" || !args[1]))
@@ -146,23 +151,22 @@ export async function runConsole(name, invoke, { extra = [], example = ["ops"] }
       // Raw-mode terminals deliver Ctrl+C to readline. Forward it to the same
       // cancellation handlers as a signal from a non-interactive parent.
       terminal.on("SIGINT", () => {
-        if (process.listenerCount("SIGINT")) process.emit("SIGINT", "SIGINT");
-        else terminal.close();
+        // readline can queue entire pasted lines before the first await resumes.
+        // Closing the interface alone still delivers those queued lines.
+        stop("SIGINT");
+        terminal.close();
+        process.emit("SIGINT", "SIGINT");
       });
       terminal.prompt();
     }
     const input = terminal ? terminalLines(terminal) : lines(process.stdin);
     for await (const { text, error } of input) {
-      if (text === ":quit" || text === ":exit") break;
+      if (stopped || text === ":quit" || text === ":exit") break;
       if (initial !== (await identity(project)) || entry !== (await identity(process.argv[1])))
         throw invalid("项目或安装包已更换，请重新打开控制台。");
+      if (stopped) break;
       // A foreground CLI may handle its own cancellation and resolve afterwards.
       // Never continue with buffered commands when that happens.
-      let stopped = false;
-      const stop = (signal) => {
-        stopped = true;
-        process.exitCode = signal === "SIGINT" ? 130 : 143;
-      };
       process.once("SIGINT", stop);
       process.once("SIGTERM", stop);
       try {
