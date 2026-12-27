@@ -58,6 +58,12 @@ export async function verifyPanelPicker({ host, entry, project, ids, status }) {
   // Use a real terminal for completion and filtering. Configuring startup
   // should return to the caller without entering the selected package.
   const zh = "zh_CN.UTF-8";
+  await session(["panel", "list"], zh, async (_send, expect) => {
+    await expect(project);
+    const list = await expect("code-shell panel startup --choose");
+    assert.ok(list.includes("我的面板应用") && !list.includes("[启动页]"));
+    for (const id of ids) assert.ok(list.includes("code-shell panel console " + id));
+  });
   await session(["panel", "startup", "--choose"], zh, async (send, expect) => {
     const initial = await expect("回车取消");
     assert.ok(initial.includes("每次启动时选择"));
@@ -98,11 +104,19 @@ export async function verifyPanelPicker({ host, entry, project, ids, status }) {
     });
     assert.deepEqual(status(), { project, state: "menu" });
   }
-  for (const [key, code] of [["\x03", 130], ["\x04", 0]]) {
-    await session([], "en_US.UTF-8", async (send, expect) => {
-      await expect("Enter for chat");
-      send(key);
-    }, code);
+  for (const [key, code] of [
+    ["\x03", 130],
+    ["\x04", 0],
+  ]) {
+    await session(
+      [],
+      "en_US.UTF-8",
+      async (send, expect) => {
+        await expect("Enter for chat");
+        send(key);
+      },
+      code,
+    );
   }
   assert.deepEqual(status(), { project, state: "menu" });
   console.log("PASS on-demand startup menu, per-terminal formatting, Ctrl+C and EOF");
@@ -123,6 +137,26 @@ export async function verifyPanelPicker({ host, entry, project, ids, status }) {
   const saved = status();
   assert.equal(saved.state, "ready");
   assert.equal(saved.appId, "starter-panel");
+  for (const [locale, name, marker, ready] of [
+    [zh, "我的面板应用", "[启动页]", "已就绪"],
+    ["en_US.UTF-8", "My Panel App", "[startup]", "(ready)"],
+  ]) {
+    await session(["panel", "list"], locale, async (_send, expect) => {
+      await expect(project);
+      const result = await expect("code-shell panel startup --off");
+      const marked = result.split(/\r?\n/).filter((line) => line.includes(marker));
+      assert.equal(marked.length, 1);
+      assert.ok(marked[0].includes(name) && marked[0].includes(saved.appId));
+    });
+    await session(["panel", "startup"], locale, async (_send, expect) => {
+      await expect(project);
+      assert.ok((await expect(ready)).includes(saved.appId + " " + saved.version));
+    });
+    await session(["panel", "startup", "--json"], locale, async (_send, expect) => {
+      assert.deepEqual(JSON.parse(await expect("\n")), saved);
+    });
+  }
+  console.log("PASS localized project listings, single verified marker and unchanged JSON");
   const order = [saved.appId, ...ids.filter((id) => id !== saved.appId)];
   await session([], "en_US.UTF-8", async (send, expect) => {
     await expect("Panel startup active.");
