@@ -172,6 +172,11 @@ function renderContext(context) {
 let generation = 0;
 let unsubscribe;
 let slowTimer;
+let hadBridge = false;
+
+function showConnectionFailure() {
+  showWorkspace("无法读取当前项目", "连接失败", { action: "重新连接" });
+}
 
 function disconnect() {
   panelVisible = false;
@@ -179,7 +184,11 @@ function disconnect() {
   generation++;
   clearTimeout(slowTimer);
   pathObserver.disconnect();
-  unsubscribe?.();
+  try {
+    unsubscribe?.();
+  } catch {
+    // The Host may already be gone. The retired generation ignores late events.
+  }
   unsubscribe = undefined;
 }
 
@@ -188,9 +197,11 @@ async function connect() {
   panelVisible = true;
   const bridge = window.codeshellPanel;
   if (!bridge) {
-    showWorkspace("浏览器预览", "未连接 CodeShell");
+    if (hadBridge) showConnectionFailure();
+    else showWorkspace("浏览器预览", "未连接 CodeShell");
     return;
   }
+  hadBridge = true;
 
   const current = generation;
   let changed = false;
@@ -210,9 +221,7 @@ async function connect() {
     // A newer event is authoritative even if the original read later succeeds or fails.
     if (current === generation && !changed) renderContext(context);
   } catch {
-    if (current === generation && !changed) {
-      showWorkspace("无法读取当前项目", "连接失败", { action: "重新连接" });
-    }
+    if (current === generation && !changed) showConnectionFailure();
   } finally {
     if (current === generation) clearTimeout(slowTimer);
   }

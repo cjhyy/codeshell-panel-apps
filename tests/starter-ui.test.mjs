@@ -68,6 +68,7 @@ async function fixture(t, mode = "pending", width = 390) {
           return () => {
             window.__subscriptions--;
             delete window.__listeners[name];
+            if (mode === "closed" && !window.codeshellPanel) throw Error("bridge closed");
           };
         },
         getContext() {
@@ -164,6 +165,41 @@ test("host failure is visible and a later context event recovers the view", asyn
   );
   assert.equal(await page.locator("#workspace").textContent(), "/reconnected");
   assert.equal(await page.locator("#retry").isVisible(), false);
+});
+
+test("a restored Host panel can retry a lost bridge without reviving the old identity", async (t) => {
+  const page = await fixture(t, "closed", 320);
+  const old = { cwd: "/same", appId: "first", host: "desktop", trusted: true };
+  const current = { ...old, appId: "second" };
+  await page.evaluate((ctx) => window.__initialContext(ctx), old);
+  await page.locator("#increment").click();
+  const command = page.locator("#terminal code");
+  assert.equal(await command.innerText(), "code-shell panel console first");
+  await page.evaluate(() => {
+    window.__retired = window.__listeners["context.changed"];
+    window.__bridge = window.codeshellPanel;
+    delete window.codeshellPanel;
+    window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+    window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+  });
+  const retry = page.getByRole("button", { name: "重新连接" });
+  assert.equal(await retry.isVisible(), true);
+  assert.equal(await command.textContent(), "");
+  assert.equal(await page.locator("#workspace").getAttribute("title"), "");
+  assert.equal(await page.evaluate(() => window.__subscriptions), 0);
+  await page.evaluate(() => {
+    window.codeshellPanel = window.__bridge;
+  });
+  await retry.press("Enter");
+  await page.evaluate((ctx) => window.__initialContext(ctx), { ...current, trusted: false });
+  await page.evaluate((ctx) => window.__retired(ctx), old);
+  assert.equal(await page.locator("#status").innerText(), "只读上下文");
+  assert.equal(await command.isVisible(), false);
+  await page.evaluate((ctx) => window.__listeners["context.changed"](ctx), current);
+  assert.equal(await command.innerText(), "code-shell panel console second");
+  assert.equal(await page.locator("#count").innerText(), "1 次点击");
+  assert.equal(await page.evaluate(() => window.__subscriptions), 1);
+  assert.equal(await page.evaluate(() => window.__requests.length), 2);
 });
 
 test("manual retry keeps local count and a context change wins over late failure", async (t) => {
