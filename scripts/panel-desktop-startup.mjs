@@ -276,9 +276,19 @@ export async function verifyLauncherStartup({ win, cwd, cases, ipc, harness, rec
   // All console tabs have exited. Their saved layout cannot authorize
   // anything on its own. Opt in through each package's desktop control.
   const configure = async (enabled) => {
-    await win.locator('[data-panel-action="new-tab"]').click();
     const center = win.locator("[data-panel-launcher]");
-    await center.locator("[data-panel-startup-settings]").click();
+    if (enabled) {
+      await chooseFromPalette(win, "Panel startup");
+      await win.waitForFunction(() =>
+        document.activeElement?.matches('[data-panel-launcher] input[type="search"]'),
+      );
+    } else {
+      await win.locator('[data-panel-action="new-tab"]').click();
+      await center.locator("[data-panel-startup-settings]").click();
+    }
+    await center.locator("[data-panel-startup-overview]").waitFor();
+    assert.equal(await center.getByRole("article").count(), wanted.length);
+    assert.equal(await center.getByRole("switch").count(), wanted.length * 2);
     const toggles = center.getByRole("switch", {
       name: /桌面启动时运行|Run .* CLI at desktop startup/,
     });
@@ -297,6 +307,8 @@ export async function verifyLauncherStartup({ win, cwd, cases, ipc, harness, rec
         timeout: 15000,
       });
       assert.equal(await control.isChecked(), !enabled);
+      const autoOpen = card.getByRole("switch", { name: /启动时自动打开|Open .* on startup/ });
+      assert.equal(await autoOpen.isChecked(), true);
       await control.click();
       await card
         .getByText(
@@ -304,6 +316,7 @@ export async function verifyLauncherStartup({ win, cwd, cases, ipc, harness, rec
         )
         .waitFor({ timeout: 15000 });
       assert.equal(await control.isChecked(), enabled);
+      assert.equal(await autoOpen.isChecked(), true, "CLI opt-in must not change the panel view");
     }
     await win.getByRole("button", { name: /^(关闭标签|Close tab): (新标签页|New tab)$/ }).click();
     assert.equal((await ipc("panelConsolePreference", cwd)).selection, null);
