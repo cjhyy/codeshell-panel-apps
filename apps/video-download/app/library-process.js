@@ -152,7 +152,9 @@ export function createLibraryProcess(
           let end = Math.min(json.length, offset + 4096);
           if (end < json.length && /[\uD800-\uDBFF]/.test(json[end - 1])) end--;
           if (signal?.aborted) throw new Error("已取消");
-          await panel.call("process.write", { processId: id, text: json.slice(offset, end) });
+          // Only an explicit pre-dispatch rate rejection can retry this chunk.
+          // For unknown write results, cancel without sending EOF.
+          await lifecycle("process.write", { processId: id, text: json.slice(offset, end) });
           offset = end;
         }
         await lifecycle("process.end", { processId: id });

@@ -97,8 +97,14 @@ own current Host executable grants; no opaque handles or credentials are cached.
 The initial task list includes queue state, avoiding redundant native startup
 queries. Short process lifecycle calls back off within a fixed budget only when
 the Host explicitly rejects them with `RATE_LIMITED`; unknown replies are never
-replayed. Failed commands await a bounded stop request, and the Host retains
-execution custody until the actual process has exited.
+replayed. If an input write has an unknown result, the panel requests cancellation
+without sending EOF. The task and environment helpers discard input and exit if
+EOF does not arrive within 15 seconds. This deadline ends before execution starts.
+Failed commands await a bounded stop request, and the Host retains execution
+custody until the actual process has exited. Scheduled task reads wait for the
+environment helper to finish. Manual refresh remains available. Hiding the panel
+pauses scheduled reads of both the shared service and Host task queue. Reopening
+refreshes them without resuming queued work.
 
 The panel distinguishes connecting to the Host, restoring tasks and records,
 requesting a helper process, and checking tool results. A pending process request

@@ -150,6 +150,7 @@ export function createDownloadService({
         "INVALID_ARGUMENT",
         "INVALID_REQUEST",
         "INVALID_INPUT",
+        "INPUT_TIMEOUT",
         "OUTSIDE_PROJECT",
         "QUEUE_CONFLICT",
         "ATTEMPT_CONFLICT",
@@ -223,6 +224,10 @@ export function createDownloadService({
     observingTimer = undefined;
     if (!observingInterval || !visible || closed || invalidated) return;
     observingTimer = setInterval(() => {
+      // The environment probe shares this runner. Do not start another
+      // automatic helper while it is waiting for a grant, EOF or a result.
+      // Explicit refresh and restoring a visible panel remain available.
+      if (processes.busy) return;
       void refresh().catch(() => {});
     }, observingInterval);
     observingTimer.unref?.();

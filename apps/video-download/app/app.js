@@ -2481,10 +2481,25 @@ function invalidateProjectBinding(message) {
   updateActionAvailability();
 }
 
+function updateDurableTimer(refreshNow = false) {
+  clearInterval(durableTimer);
+  durableTimer = null;
+  if (!durableDownloads || !libraryReady || context.visible === false) return;
+  const poll = () => {
+    if (!libraryReady || context.visible === false) return;
+    void durableDownloads.refresh().catch((error) => showError(error.message));
+  };
+  durableTimer = setInterval(poll, 10000);
+  if (refreshNow) poll();
+}
+
 function updateSessionContext(next) {
   if (projectBinding?.invalidated) return;
+  const wasVisible = context.visible !== false;
   context = { ...context, ...(next || {}) };
-  downloadService?.setVisible(context.visible !== false);
+  const visible = context.visible !== false;
+  downloadService?.setVisible(visible);
+  if (visible !== wasVisible) updateDurableTimer(visible);
   updateActionAvailability();
 }
 
@@ -7085,10 +7100,7 @@ async function initializeRuntimeOnce() {
       clearInterval(durableTimer);
       await durableDownloads.refresh();
       if (projectBinding?.invalidated) return;
-      durableTimer = setInterval(
-        () => void durableDownloads.refresh().catch((error) => showError(error.message)),
-        10000,
-      );
+      updateDurableTimer();
     }
     if (context.availableMethods?.includes("process.resolveEntry")) {
       try {

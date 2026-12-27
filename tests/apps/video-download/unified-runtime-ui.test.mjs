@@ -650,6 +650,26 @@ test("initialization retry shares a coordinator refresh already started by a tas
   assert.deepEqual(await hostCalls(page, "tasks.start"), []);
 });
 
+test("automatic list reads yield to a stalled environment helper and resume after it exits", async (t) => {
+  const page = await openPanel(t, {
+    startupFault: { method: "process.end", entry: "entry-download-environment" },
+    waitForReady: false,
+  });
+  await page.waitForFunction(() => window.__startupWaiting > 0);
+  const before = (await sharedCalls(page, "list")).length;
+  await page.waitForTimeout(750); // More than two observation ticks in this fixture.
+  const after = (await sharedCalls(page, "list")).length;
+  await page.evaluate(() => window.__releaseStartup());
+  await ready(page);
+  await page.waitForFunction(
+    (reads) => window.__serviceCalls.filter((input) => input.action === "list").length > reads,
+    after,
+  );
+  assert.equal(after, before);
+  assert.deepEqual(await hostCalls(page, "process.cancel"), []);
+  assert.deepEqual(await hostCalls(page, "tasks.start"), []);
+});
+
 test("an accepted environment process shows checking and a Host timeout clears that state", async (t) => {
   const page = await openPanel(t, {
     width: 390,
@@ -1850,6 +1870,41 @@ test("history bulk check and archive operate on matches only, with a keyboard-ac
   assert.equal(await search.evaluate((field) => field === document.activeElement), true);
   assert.equal(await page.locator(".history-item").count(), 1);
   assert.match(await page.locator(".history-item").innerText(), /Terminal/);
+});
+
+test("a hidden panel suspends Host queue polling and reads it once when shown again", async (t) => {
+  const page = await openPanel(t, {
+    startupFault: { method: "tasks.queue.get" },
+    waitForReady: false,
+  });
+  await page.waitForFunction(() => window.__startupWaiting > 0);
+  await page.evaluate(() => {
+    const setInterval = window.setInterval;
+    window.setInterval = (callback, delay, ...args) => {
+      if (delay === 10000) window.__durableTick = () => callback(...args);
+      return setInterval(callback, delay, ...args);
+    };
+    window.__releaseStartup();
+  });
+  await ready(page);
+  const count = (await hostCalls(page, "tasks.queue.get")).length;
+  await page.evaluate(() => {
+    window.__emit("context.changed", { visible: false });
+    window.__durableTick();
+  });
+  await page.waitForTimeout(600); // Beyond the coordinator's normal 450ms call spacing.
+  assert.equal((await hostCalls(page, "tasks.queue.get")).length, count);
+  await page.evaluate(() => {
+    window.__emit("context.changed", { visible: true });
+    window.__emit("context.changed", { visible: true });
+  });
+  await page.waitForFunction(
+    (reads) => window.__calls.filter(({ method }) => method === "tasks.queue.get").length > reads,
+    count,
+  );
+  assert.equal((await hostCalls(page, "tasks.queue.get")).length, count + 1);
+  assert.deepEqual(await hostCalls(page, "tasks.start"), []);
+  assert.deepEqual(await hostCalls(page, "tasks.queue.set"), []);
 });
 
 test("hiding and reopening observes the worker without replaying it or inferring archival on a missing list row", async (t) => {

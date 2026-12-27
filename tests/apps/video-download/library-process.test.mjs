@@ -132,6 +132,29 @@ test("a full 30-call Host window delays stdin EOF without spawning or submitting
   assert.equal(app.process.busy, false);
 });
 
+test("a rejected input chunk can be retried without repeating earlier chunks or skipping EOF", async () => {
+  let received = "", rejected = false;
+  const input = { action: "list", fixture: "中".repeat(5000) };
+  const app = fixture({
+    "process.write": ({ text }) => {
+      if (received && !rejected) {
+        rejected = true;
+        throw rateLimited(0);
+      }
+      received += text;
+      return { written: text.length };
+    },
+    "process.end": () => {
+      assert.deepEqual(JSON.parse(received), input);
+      return { ended: true };
+    },
+  });
+  await app.process.run({ ...args, input });
+  assert.deepEqual(app.calls.map(({ method }) => method), [
+    "process.spawn", "process.write", "process.write", "process.write", "process.end", "process.get",
+  ]);
+});
+
 test("a known pre-dispatch rate rejection may retry spawn once without duplicating a helper", async () => {
   const budget = windowBudget();
   budget.fill();
@@ -192,6 +215,11 @@ test("unknown lifecycle replies are never replayed and cleanup uncertainty prese
     });
     await assert.rejects(app.process.run({ ...args, input: {} }), (error) => error === unknown);
     assert.equal(app.calls.filter((call) => call.method === method).length, 1);
+    if (method === "process.write") {
+      assert.deepEqual(app.calls.map((call) => call.method), [
+        "process.spawn", "process.write", "process.cancel",
+      ], "unknown input must be cancelled without dispatching a potentially incomplete request");
+    }
   }
   const original = new Error("invalid native result"),
     cleanup = new Error("cancel reply lost");

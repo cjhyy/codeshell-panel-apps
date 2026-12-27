@@ -346,14 +346,16 @@ test("an explicitly uncertain backend receipt is read back without being treated
 });
 
 test("an explicit backend rejection is surfaced without resubmission or an unrelated recovery read", async (t) => {
-  const app = fixture({ run: () => ({ ...failure("QUEUE_CONFLICT"), code: 1 }) });
-  t.after(() => app.service.destroy());
-  await assert.rejects(
-    app.service.configure({ expectedRevision: 0, paused: false, maxConcurrent: 2 }),
-    { code: "QUEUE_CONFLICT" },
-  );
-  assert.equal(app.runs.length, 1);
-  assert.equal(app.service.queue, null);
+  for (const code of ["QUEUE_CONFLICT", "INPUT_TIMEOUT"]) {
+    const app = fixture({ run: () => ({ ...failure(code), code: 1 }) });
+    t.after(() => app.service.destroy());
+    await assert.rejects(
+      app.service.configure({ expectedRevision: 0, paused: false, maxConcurrent: 2 }),
+      { code },
+    );
+    assert.equal(app.runs.length, 1);
+    assert.equal(app.service.queue, null);
+  }
 });
 
 test("mismatched mutation results are uncertain and a recovery list owns the visible truth", async (t) => {
