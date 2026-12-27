@@ -1249,6 +1249,7 @@ button {
   border-radius: 3px;
 }
 .task-overview-selection {
+  white-space: nowrap;
   color: var(--muted);
   font-size: 10px;
 }
@@ -1779,6 +1780,10 @@ button {
 .history-source-label {
   display: inline-block;
   width: fit-content;
+  max-width: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  white-space: normal;
   border-radius: 4px;
   padding: 1px 5px;
   background: var(--surface-muted);

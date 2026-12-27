@@ -1827,6 +1827,88 @@ test("declining startup Node confirmation pauses all automatic shared checks unt
   assert.equal(await page.evaluate((id) => window.__jobs[id].status, chatId), "pending");
 });
 
+test("same-name CLI tasks with the same suffix stay distinct after an external archive at 320px", async (t) => {
+  const page = await openPanel(t, { width: 320, height: 660 });
+  const second = "87654321-1234-4567-8901-123456789abc";
+  await page.evaluate(({ first, second }) => {
+    const failed = {
+      source: "cli", status: "failed", title: "Same".repeat(100), finishedAt: 300, attempt: 3,
+      error: { code: "NETWORK_ERROR", message: "Failed".repeat(70) },
+    };
+    window.__jobs[second] = window.__chatJob({
+      ...failed, id: second, url: `https://example.invalid/${first}`,
+    });
+    window.__addChatJob(failed);
+  }, { first: chatId, second });
+  await page.locator("#tab-history").click();
+  const search = page.locator("#history-search");
+  await search.fill("#789abc");
+  await page.locator(".history-item").nth(1).waitFor();
+  for (const id of [chatId, second]) {
+    const label = page.locator(`.history-item[data-history-id="cli:${id}"] .history-source-label`);
+    assert.ok((await label.innerText()).includes(id));
+  }
+  await search.fill(chatId);
+  const row = page.locator(".history-item");
+  assert.equal(await row.count(), 1);
+  await row.locator(".history-row-heading").press("Enter");
+  assert.equal(await row.locator(".shared-identity code").innerText(), chatId);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  await page.evaluate((id) => { window.__jobs[id].archivedAt = 400; }, chatId);
+  await row.waitFor({ state: "detached" });
+  assert.equal(await page.locator("#history-search:focus").count(), 1);
+  assert.equal(await page.locator("#clear-history").isDisabled(), true);
+});
+
+test("an external start cannot turn Enter on a focused start button into a cancellation", async (t) => {
+  const page = await openPanel(t, { width: 320, height: 660 });
+  await page.evaluate(() => window.__addChatJob({ source: "cli", status: "pending" }));
+  await page.locator("#tab-task").click();
+  await page.locator('[data-task-action="start"]').focus();
+  await page.evaluate(() => window.__addChatJob({ source: "cli", status: "queued" }));
+  await page.locator('[data-task-action="cancel"]').waitFor();
+  assert.equal(await page.locator(".task-overview-open:focus").count(), 1);
+  await page.keyboard.press("Enter");
+  assert.deepEqual(await sharedCalls(page, "cancel"), []);
+});
+
+test("external attempts never inherit the previous attempt's focused retry or cancel button", async (t) => {
+  const page = await openPanel(t, { width: 320, height: 660 });
+  await page.evaluate(() => window.__addChatJob({
+    source: "cli", status: "failed", attempt: 3, finishedAt: 300,
+  }));
+  await page.locator("#tab-history").click();
+  await page.locator('[data-history-shortcut="retry"]').focus();
+  await page.evaluate((id) => { window.__jobs[id].attempt = 4; }, chatId);
+  await page.waitForFunction(() =>
+    document.querySelector(".history-item .shared-identity")?.textContent.includes("第 4 次"),
+  );
+  assert.equal(await page.locator(".history-row-heading:focus").count(), 1);
+  await page.keyboard.press("Enter");
+  assert.equal(await page.locator(".history-files[open]").count(), 1);
+  assert.deepEqual(await sharedCalls(page, "retry"), []);
+
+  await page.evaluate(() => window.__addChatJob({ source: "cli", attempt: 5 }));
+  await page.locator("#tab-task").click();
+  for (const [attempt, button, target] of [
+    [6, '[data-task-action="cancel"]', ".task-overview-open"],
+    [7, "#cancel-button", "#task-identity"],
+    [8, '[data-queue-action="cancel"]', ".queue-open"],
+  ]) {
+    if (attempt === 8) {
+      await page.locator("#tab-download").click();
+      await openDetails(page, "queue-settings");
+    }
+    await page.locator(button).focus();
+    await page.evaluate(({ id, attempt }) => { window.__jobs[id].attempt = attempt; }, { id: chatId, attempt });
+    await page.waitForFunction((attempt) =>
+      document.querySelector("#task-identity").textContent.includes(`第 ${attempt} 次`), attempt);
+    assert.equal(await page.locator(`${target}:focus`).count(), 1, button);
+    await page.keyboard.press("Enter");
+    assert.deepEqual(await sharedCalls(page, "cancel"), []);
+  }
+});
+
 test("keyboard retry from history brings the exact CLI task and its actions into view at 320px", async (t) => {
   const page = await openPanel(t, { width: 320, height: 640 });
   await page.evaluate((id) => {

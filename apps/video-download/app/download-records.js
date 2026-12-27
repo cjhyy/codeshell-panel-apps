@@ -43,7 +43,14 @@ export function downloadSearch(query) {
       record.backend === "cli" ? record.source : "panel",
       ...(record.files || []).map((file) => file.path),
     ].join(" ").toLowerCase();
-    return terms.every((term) => searchable.includes(term));
+    return terms.every((term) => {
+      // A link, filename or title can reference a different task, even after its archive.
+      if (jobId.test(term) || (term.startsWith("cli:") && jobId.test(term.slice(4))))
+        return record.queueId?.toLowerCase() === term || record.cliJobId?.toLowerCase() === term;
+      if (/^#[a-f0-9]{6}$/u.test(term))
+        return record.backend === "cli" && record.cliJobId?.toLowerCase().endsWith(term.slice(1));
+      return searchable.includes(term);
+    });
   };
 }
 

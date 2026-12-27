@@ -42,6 +42,22 @@ test("download search combines terms across display fields but never includes pr
     assert.equal(downloadSearch(query)(item), false, query);
 });
 
+test("pasted IDs and tagged suffixes only match identities, even inside a multi-term query", () => {
+  const task = normalizeCliRecord(cli());
+  const reference = normalizeCliRecord(cli({
+    id: otherId,
+    title: `CLI video #789abc cli:${id}`,
+    url: `https://example.invalid/watch?v=${id}`,
+    files: [{ path: `/downloads/${id}.mp4` }],
+  }));
+  for (const query of [id, id.toUpperCase(), `cli:${id}`, "#789abc", `聊天 ${id}`]) {
+    assert.equal(downloadSearch(query)(task), true);
+    assert.equal(downloadSearch(query)(reference), false);
+  }
+  assert.equal(downloadSearch(id)({ queueId: id }), true);
+  assert.equal(downloadSearch("video")(reference), true);
+});
+
 test("CLI records adapt to the shared display shape without inheriting Host grants", () => {
   const record = normalizeCliRecord(
     cli({

@@ -413,8 +413,9 @@ const downloadService = panel
       processes: serviceProcesses,
       getContext: () => context,
       assertCurrent: () => projectBinding?.assertCurrent(),
-      onChanged(_records, result) {
+      onChanged(records, result) {
         if (!libraryReady) return;
+        syncSharedIdentities(records);
         if (Array.isArray(result?.jobs)) {
           sharedObservationUpdatedAt = Date.now();
           sharedObservationError = null;
@@ -2979,8 +2980,43 @@ function setDestination(directory) {
   updateDownloadAvailability();
 }
 
+const sharedActionStates = new Map();
+const duplicateSuffixes = new Set();
+function syncSharedIdentities(records) {
+  const active = document.activeElement;
+  const row = active?.closest(".task-overview-item, .queue-item, .history-item, #task-card");
+  const id = row?.dataset.taskId || row?.dataset.queueId || row?.dataset.historyId ||
+    (row?.id === "task-card" && currentJob?.queueId);
+  const previous = sharedActionStates.get(id);
+  sharedActionStates.clear();
+  duplicateSuffixes.clear();
+  const seen = new Set();
+  for (const record of records) {
+    sharedActionStates.set(`cli:${record.id}`, {
+      attempt: record.attempt,
+      pending: record.status === "pending",
+    });
+    const suffix = record.id.slice(-6).toLowerCase();
+    if (seen.has(suffix)) duplicateSuffixes.add(suffix);
+    seen.add(suffix);
+  }
+  // Enter must not target a newer attempt or cancel a task another client just started.
+  const next = sharedActionStates.get(id);
+  if (!previous || !next || (previous.attempt === next.attempt && previous.pending === next.pending))
+    return;
+  if (!active.matches(".task-overview-actions button, .queue-actions button, .history-item button, #cancel-button"))
+    return;
+  const anchor = row.querySelector(".task-overview-open, .queue-open, .history-row-heading, #task-identity");
+  row.querySelector(".history-menu")?.removeAttribute("open");
+  if (anchor?.id === "task-identity") anchor.tabIndex = -1;
+  anchor?.focus({ preventScroll: true });
+}
+
 function sharedTaskSuffix(item) {
-  return item.backend === "cli" ? ` · #${item.cliJobId.slice(-6)}` : "";
+  if (item.backend !== "cli") return "";
+  const suffix = item.cliJobId.slice(-6);
+  const id = duplicateSuffixes.has(suffix.toLowerCase()) ? item.cliJobId : `#${suffix}`;
+  return ` · ${id}${item.attempt > 1 ? ` · 第 ${item.attempt} 次` : ""}`;
 }
 
 function renderSharedIdentity(element, item) {
