@@ -12,7 +12,7 @@ export async function verifyPanelPicker({ host, entry, project, ids, status }) {
   assert.ok(ids.includes("starter-panel"));
   assert.equal(status().state, "off");
 
-  async function session(args, locale, interact) {
+  async function session(args, locale, interact, expectedExitCode = 0) {
     const pty = spawn(process.execPath, [entry, ...args], {
       cols: 140,
       rows: 32,
@@ -45,7 +45,7 @@ export async function verifyPanelPicker({ host, entry, project, ids, status }) {
     try {
       await interact((text) => pty.write(text), expect);
       await wait(() => exit, "normal shutdown");
-      assert.equal(exit.exitCode, 0);
+      assert.equal(exit.exitCode, expectedExitCode);
       assert.ok(!exit.signal);
     } finally {
       if (!exit) {
@@ -58,6 +58,37 @@ export async function verifyPanelPicker({ host, entry, project, ids, status }) {
   // Use a real terminal for completion and filtering. Configuring startup
   // should return to the caller without entering the selected package.
   const zh = "zh_CN.UTF-8";
+  await session(["panel", "startup", "--choose"], zh, async (send, expect) => {
+    const initial = await expect("回车取消");
+    assert.ok(initial.includes("每次启动时选择"));
+    send("*\r");
+    await expect("code-shell panel startup --off");
+  });
+  assert.deepEqual(status(), { project, state: "menu" });
+  for (const id of ["starter-panel", "video-download"]) {
+    await session([], zh, async (send, expect) => {
+      const initial = await expect("回车进入聊天");
+      for (const listed of ids) assert.ok(initial.includes(listed));
+      assert.ok(!initial.includes(":switch"));
+      send(id + "\r");
+      await expect(id + "> ");
+      send(":status\r");
+      await expect(JSON.stringify({ ok: true, result: { panel: id, project } }));
+      send(":quit\r");
+    });
+    assert.deepEqual(status(), { project, state: "menu" });
+  }
+  for (const [key, code] of [["\x03", 130], ["\x04", 0]]) {
+    await session([], "en_US.UTF-8", async (send, expect) => {
+      await expect("Enter for chat");
+      send(key);
+    }, code);
+  }
+  assert.deepEqual(status(), { project, state: "menu" });
+  console.log("PASS on-demand startup menu, independent launches, Ctrl+C and EOF");
+  await session(["panel", "startup", "--off"], zh, async (_send, expect) => {
+    await expect("已恢复普通聊天");
+  });
   await session(["panel", "startup", "--choose"], zh, async (send, expect) => {
     const initial = await expect("回车取消");
     assert.ok(initial.includes("普通聊天") && initial.includes("[已保存]"));
