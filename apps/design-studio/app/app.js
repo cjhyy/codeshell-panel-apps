@@ -427,6 +427,7 @@ let copiedParentFrames = new Map();
 let documentEpoch = 0;
 let designStateSequence = 0;
 let layerFilter = "";
+let composition = null;
 let checkingExternalChange = null;
 let lastExternalCheckAt = 0;
 let warnedExternalVersion = null;
@@ -2146,6 +2147,9 @@ function updateLayoutControlState() {
 }
 
 function renderProperties() {
+  // Replacing a focused property's value can end native composition without
+  // an end event. Drop it here even if the user switches straight back.
+  if (composition && !compositionIsCurrent(composition)) composition = null;
   const nodes = selectedNodes();
   const node = selectedNode();
   const single = nodes.length === 1 ? node : null;
@@ -2623,7 +2627,7 @@ function renderTokens() {
         )
       );
     };
-    bindModelInput(name, "input", () => {
+    bindCommittedInput(name, "input", () => {
       const candidate = name.value.slice(0, 80);
       const valid = validTokenName(candidate);
       name.dataset.invalid = String(!valid);
@@ -2652,7 +2656,7 @@ function renderTokens() {
     value.maxLength = 7;
     value.spellcheck = false;
     value.setAttribute("aria-label", `${token.name} 色值`);
-    bindModelInput(value, "input", () => {
+    bindCommittedInput(value, "input", () => {
       const valid = validHex(value.value);
       value.dataset.invalid = String(!valid);
       if (!valid) return;
@@ -4831,7 +4835,10 @@ function fileSwitchStatus(message, kind = "idle") {
 function renderFileInventory(closeDialog) {
   const inventory = closeDialog ? fileDialogInventory : repoFileInventory;
   if (!inventory?.files || inventory.epoch !== workspaceEpoch) return;
-  const query = (closeDialog ? elements.fileSearch : elements.repoFileSearch).value.trim();
+  // A delayed inventory can arrive while the user is still choosing a word.
+  const search = closeDialog ? elements.fileSearch : elements.repoFileSearch;
+  const query = (composition?.target === search && compositionIsCurrent(composition)
+    ? composition.value : search.value).trim();
   const files = visibleDesignFiles(inventory.files, {
     query,
     activePath: currentSourcePath,
@@ -6432,9 +6439,9 @@ async function submitElementComment() {
   });
 }
 
-// Inspector inputs modify the document immediately. Keep IME candidates local
-// to the field until compositionend, including across the autosave debounce.
-function bindModelInput(input, eventName, apply) {
+// Keep candidates local until compositionend. Preedit must not update the
+// design, trigger autosave or replace the currently visible search results.
+function bindCommittedInput(input, eventName, apply) {
   input.addEventListener(eventName, (event) => {
     if (eventName === "input" && composition?.target === input) composition.apply = apply;
     else if (!event.isComposing) apply();
@@ -6442,7 +6449,7 @@ function bindModelInput(input, eventName, apply) {
 }
 
 function bindPropertyInput(input, update, eventName = "input", layoutEffect = "none") {
-  bindModelInput(input, eventName, () => {
+  bindCommittedInput(input, eventName, () => {
     const node = selectedNode();
     if (!node || isEffectivelyLocked(node)) return;
     const previousNodes = design.canvas.mode === "infinite" ? clone(design.nodes) : null;
@@ -6489,7 +6496,7 @@ function bindPropertyInput(input, update, eventName = "input", layoutEffect = "n
 }
 
 function bindCanvasInput(input, update, eventName = "input") {
-  bindModelInput(input, eventName, () => {
+  bindCommittedInput(input, eventName, () => {
     update(input.value);
     markChanged();
   });
@@ -7155,7 +7162,7 @@ elements.groupSelection.addEventListener("click", groupSelectedNodes);
 elements.releaseFrame.addEventListener("click", releaseSelectedFrame);
 elements.makeComponent.addEventListener("click", makeSelectedComponent);
 elements.createInstance.addEventListener("click", createSelectedComponentInstance);
-elements.layerFilter.addEventListener("input", () => {
+bindCommittedInput(elements.layerFilter, "input", () => {
   layerFilter = elements.layerFilter.value;
   renderLayers(!layerFilter.trim());
 });
@@ -7246,7 +7253,7 @@ elements.inlineTextEditor.addEventListener("beforeinput", () => {
     inlineTextEdit.selection = { start, end, affinity: start === end ? "before" : "after" };
   }
 });
-bindModelInput(elements.inlineTextEditor, "input", () => {
+bindCommittedInput(elements.inlineTextEditor, "input", () => {
   if (!inlineTextEdit?.draft) return;
   try {
     const selection = inlineTextEdit.selection;
@@ -7358,7 +7365,12 @@ function bindFileNavigation(search, list) {
     renderFileInventory(list === elements.filesList);
   };
   const options = () => [...list.querySelectorAll(".file-row:not(:disabled)")];
-  search.addEventListener("input", render);
+  // Starting a replacement still cancels a slow open. Re-enable the same
+  // matches until the replacement is confirmed.
+  search.addEventListener("input", () => {
+    if (composition?.target === search && fileSwitchPending?.container === list) render();
+  });
+  bindCommittedInput(search, "input", render);
   search.addEventListener("keydown", (event) => {
     if (event.isComposing) return;
     if (event.key === "Escape" && search.value) {
@@ -7589,11 +7601,19 @@ elements.path.addEventListener("change", () => {
   void refreshRepoFilesPanel();
 });
 
-let composition = null;
+function compositionIsCurrent(state) {
+  if (state.workspaceEpoch !== workspaceEpoch) return false;
+  // File filters belong to the project. Layer filters follow the document
+  // across pages. Property edits belong to the original page and selection.
+  if (state.target === elements.fileSearch || state.target === elements.repoFileSearch) return true;
+  if (state.target === elements.layerFilter) return state.documentEpoch === documentEpoch;
+  return interactionIsCurrent(state) && selectedId === state.selectedId;
+}
+
 function startComposition({ target }) {
   if (typeof target.value !== "string") return;
   composition = {
-    target, value: target.value, start: target.selectionStart, end: target.selectionEnd,
+    target, value: target.value, start: target.selectionStart, end: target.selectionEnd, direction: target.selectionDirection,
     workspaceEpoch, documentEpoch, pageId: design.activePageId, selectedId, suspended: !panelVisible(),
   };
   textInputSelections.delete(target);
@@ -7608,15 +7628,13 @@ window.addEventListener("compositionend", ({ target, data }) => {
   if (target !== composition?.target) return;
   const finished = composition;
   composition = null;
-  if (!interactionIsCurrent(finished) || selectedId !== finished.selectedId) return;
-  const { value, start, end } = finished;
+  if (!compositionIsCurrent(finished)) return;
+  const { value, start, end, direction } = finished;
   // Chromium may remove the original selection on cancellation. Its IME
   // beforeinput is also non-cancelable, even if the Host has hidden us.
   if (!panelVisible() || (data === "" && start < end && target.value === value.slice(0, start) + value.slice(end))) {
     target.value = value;
-    if (start != null) target.setSelectionRange(start, end);
-    if ([elements.fileSearch, elements.repoFileSearch, elements.layerFilter].includes(target))
-      target.dispatchEvent(new Event("input"));
+    if (start != null) target.setSelectionRange(start, end, direction);
   } else if (value !== target.value) finished.apply?.();
 }, true);
 window.addEventListener("focusout", ({ target }) => {

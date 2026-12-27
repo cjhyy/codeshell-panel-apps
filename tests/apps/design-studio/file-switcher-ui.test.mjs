@@ -231,6 +231,53 @@ test("a Chinese IME confirmation cannot submit the file dialog or open its first
   assert.deepEqual(f.errors, []);
 });
 
+for (const drawer of [false, true]) {
+  test(`IME replacement in the ${drawer ? "drawer" : "picker"} keeps the confirmed matches during a slow listing or open`,
+    { timeout: 10000 }, async t => {
+    const original = "designs/纯中文版.codesign.json", target = "designs/纯英文版.codesign.json";
+    const f = await fixture(t, { extraFiles: [[original, source("中文")], [target, source("英文")]] });
+    const { page } = f;
+    await page.setViewportSize({ width: 320, height: 568 });
+    await page.locator("#repo-files-list .file-row").first().waitFor({ state: "attached" });
+    const listing = f.pauseCall("workspace.list", ({ path }) => path === "designs");
+    if (drawer) {
+      await page.locator("#toggle-inspector").click();
+      await page.locator("#repo-files-tab-button").click();
+    } else await page.keyboard.press("Control+o");
+    await listing.entered;
+    const search = page.locator(drawer ? "#repo-file-search" : "#design-file-search");
+    const list = page.locator(drawer ? "#repo-files-list" : "#files-list");
+    const paths = list.locator(".file-copy span");
+    const cdp = await page.context().newCDPSession(page);
+    const replace = async () => {
+      await search.evaluate(el => el.setSelectionRange(1, 3, "backward"));
+      await cdp.send("Input.imeSetComposition", { text: "ying", selectionStart: 4, selectionEnd: 4 });
+    };
+    await search.fill("纯中文版");
+    await replace();
+    listing.release();
+    await list.locator(".file-row, .files-empty").first().waitFor();
+    assert.deepEqual(await paths.allTextContents(), [original]);
+    await cdp.send("Input.imeSetComposition", { text: "", selectionStart: 0, selectionEnd: 0 });
+    assert.equal(await search.inputValue(), "纯中文版");
+    const opening = f.pauseCall("workspace.readText", ({ path }) => path === original);
+    await search.press("Enter");
+    await opening.entered;
+    await replace();
+    assert.equal(await list.getAttribute("aria-busy"), null);
+    assert.equal(await list.locator(".file-row").isEnabled(), true);
+    opening.release();
+    await cdp.send("Input.imeSetComposition", { text: "英文", selectionStart: 2, selectionEnd: 2 });
+    assert.deepEqual(await paths.allTextContents(), [original]);
+    await cdp.send("Input.insertText", { text: "英文" });
+    assert.deepEqual(await paths.allTextContents(), [target]);
+    await search.press("Enter");
+    await page.waitForFunction(path => document.querySelector("#document-path").value === path, target);
+    noWrites(f);
+    assert.deepEqual(f.errors, []);
+  });
+}
+
 test("startup picker provides keyboard access to fresh, distinguishable paths in the narrow file drawer", async t => {
   const f = await fixture(t, { blank: true, extraFiles: manyFiles() });
   const { page } = f;
@@ -286,6 +333,9 @@ test("startup picker refreshes a reopened drawer and forgets its filter across p
   assert.equal(await search.inputValue(), "");
   assert.equal(await page.locator("#repo-files-list .file-row").count(), 3);
   await search.fill("experiment-12");
+  await search.selectText();
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send("Input.imeSetComposition", { text: "zhong", selectionStart: 5, selectionEnd: 5 });
   await switchProject(f);
   await page.locator("#repo-files-list .file-row").first().waitFor({ timeout: 1400 });
   assert.equal(await search.inputValue(), "");

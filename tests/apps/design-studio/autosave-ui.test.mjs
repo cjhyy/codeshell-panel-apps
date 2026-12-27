@@ -11,13 +11,16 @@ const savedName = (f, path = initialPath, scope = "/project/A") => JSON.parse(f.
 const panelReads = f => f.calls.filter(call => call.method === "workspace.readText" && call.path === initialPath).length;
 const repaint = page => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
 
-async function residentLayers(t, options) {
+async function residentLayers(t, { secondPage = false, ...options } = {}) {
   const design = JSON.parse(source("First"));
   const shape = { type: "rectangle", x: 120, y: 200, width: 130, height: 90, fill: "#333333", stroke: "transparent",
     strokeWidth: 0, opacity: 1, rotation: 0, cornerRadius: 0, visible: true, locked: false };
   design.pages[0].children.push({ ...shape, id: "back", name: "Back" },
     { ...shape, id: "title", name: "Title", type: "text", x: 420, text: "Original", fontSize: 18,
       fontWeight: 400, lineHeight: 1.2, textAlign: "left" });
+  if (secondPage) design.pages.push({ id: "page-2", name: "Second", children: [
+    { ...shape, id: "other", name: "Title 2" }, { ...shape, id: "heading", name: "中文标题" },
+  ] });
   return fixture(t, { ...options, initialSource: JSON.stringify(design) });
 }
 
@@ -68,18 +71,19 @@ test("IME Enter in page rename keeps the field focused until a separate Enter co
 });
 
 test("IME cancellation restores selected characters and an unchanged candidate can commit after hiding", async t => {
-  const f = await residentLayers(t, { clock: true });
+  const f = await fixture(t, { clock: true, initialSource: source("纯中文版") });
   const { page } = f;
   const name = page.locator("#prop-document-name");
+  const range = () => name.evaluate(el => [el.selectionStart, el.selectionEnd, el.selectionDirection]);
   const cdp = await page.context().newCDPSession(page);
   await name.focus();
-  await name.evaluate(el => el.setSelectionRange(1, 4));
+  await name.evaluate(el => el.setSelectionRange(1, 3, "backward"));
   await cdp.send("Input.imeSetComposition", { text: "zhong", selectionStart: 5, selectionEnd: 5 });
   await page.keyboard.press("Escape");
   await cdp.send("Input.imeSetComposition", { text: "", selectionStart: 0, selectionEnd: 0 });
   await page.clock.runFor(1200);
-  assert.equal(await name.inputValue(), "First");
-  assert.deepEqual(await name.evaluate(el => [el.selectionStart, el.selectionEnd]), [1, 4]);
+  assert.equal(await name.inputValue(), "纯中文版");
+  assert.deepEqual(await range(), [1, 3, "backward"]);
   for (const startedHidden of [false, true]) {
     if (startedHidden) await page.evaluate(() => window.showPanel(false));
     await cdp.send("Input.imeSetComposition", { text: "zhong", selectionStart: 5, selectionEnd: 5 });
@@ -87,9 +91,11 @@ test("IME cancellation restores selected characters and an unchanged candidate c
     await cdp.send("Input.insertText", { text: "中文" });
     await page.evaluate(() => window.showPanel(true));
     await page.clock.runFor(1200);
-    assert.equal(await name.inputValue(), "First");
-    assert.deepEqual(await name.evaluate(el => [el.selectionStart, el.selectionEnd]), [1, 4]);
+    assert.equal(await name.inputValue(), "纯中文版");
+    assert.deepEqual(await range(), [1, 3, "backward"]);
   }
+  await page.keyboard.press("Shift+ArrowRight");
+  assert.deepEqual(await range(), [2, 3, "backward"]);
   assert.equal(f.calls.some(c => c.method === "workspace.writeText" || c.value?.record), false);
   await name.selectText();
   await cdp.send("Input.imeSetComposition", { text: "中文", selectionStart: 2, selectionEnd: 2 });
@@ -98,6 +104,49 @@ test("IME cancellation restores selected characters and an unchanged candidate c
   await page.clock.runFor(1200);
   await page.evaluate(() => window.codeshellPanel.call("workspace.info", {}));
   assert.equal(savedName(f), "中文");
+  assert.deepEqual(f.errors, []);
+});
+
+test("layer search keeps the last confirmed filter across pages while an IME candidate changes", async t => {
+  const { page, errors } = await residentLayers(t, { secondPage: true });
+  const search = page.locator("#layer-filter");
+  const matches = () => page.locator(".layer-row").evaluateAll(rows => rows.map(row => row.dataset.id));
+  const cdp = await page.context().newCDPSession(page);
+  await search.fill("Title");
+  await search.selectText();
+  await cdp.send("Input.imeSetComposition", { text: "zhong", selectionStart: 5, selectionEnd: 5 });
+  assert.deepEqual(await matches(), ["title"]);
+  await page.locator("#active-page").selectOption("page-2");
+  await page.waitForFunction(() => document.querySelector(".sidebar-page[data-active=true]").title === "Second");
+  assert.deepEqual(await matches(), ["other"]);
+  await cdp.send("Input.imeSetComposition", { text: "", selectionStart: 0, selectionEnd: 0 });
+  assert.equal(await search.inputValue(), "Title");
+  await cdp.send("Input.imeSetComposition", { text: "中文", selectionStart: 2, selectionEnd: 2 });
+  assert.deepEqual(await matches(), ["other"]);
+  await cdp.send("Input.insertText", { text: "中文" });
+  assert.deepEqual(await matches(), ["heading"]);
+  assert.deepEqual(errors, []);
+});
+
+test("a page change interrupting IME cannot swallow subsequent document edits or shortcuts", async t => {
+  const f = await residentLayers(t, { secondPage: true, clock: true });
+  const { page } = f;
+  const name = page.locator("#prop-document-name");
+  const cdp = await page.context().newCDPSession(page);
+  await name.selectText();
+  await cdp.send("Input.imeSetComposition", { text: "zhong", selectionStart: 5, selectionEnd: 5 });
+  await page.locator("#active-page").selectOption("page-2");
+  await page.waitForFunction(() => document.querySelector(".sidebar-page[data-active=true]").title === "Second");
+  await page.locator("#active-page").selectOption("page-1");
+  await page.waitForFunction(() => document.querySelector(".sidebar-page[data-active=true]").title === "One");
+  assert.equal(await name.evaluate(el => document.activeElement === el), true);
+  await page.keyboard.press("End");
+  await page.keyboard.type("!");
+  await page.clock.runFor(1200);
+  await page.waitForFunction(() => document.querySelector("#save-state").textContent === "已保存");
+  assert.equal(savedName(f), "First!");
+  await page.keyboard.press("Control+o");
+  assert.equal(await page.locator("#files-dialog").isVisible(), true);
   assert.deepEqual(f.errors, []);
 });
 
