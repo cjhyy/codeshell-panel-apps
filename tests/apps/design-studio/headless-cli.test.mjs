@@ -4,7 +4,7 @@ import { spawn, execFileSync } from "node:child_process";
 import { cp, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { createHash } from "node:crypto";
 import {
   normalizeDesignDocument,
@@ -210,6 +210,48 @@ test("run inspect and brief --path are read-only shorthands for the existing JSO
   await symlink(join(f.project, prd), join(f.project, "alias.md"));
   assert.equal((await f.invoke(["run", "brief", "--path", "alias.md"])).value.error.code, "UNSAFE_PATH");
   assert.equal((await f.invoke(["run", "inspect", "--path", "../outside.codesign.json"])).value.error.code, "UNSAFE_PATH");
+});
+
+test("malformed local JSON never exposes excerpts and the same CLI instance can retry", async t => {
+  const f = await fixture(t);
+  const { main } = await import(pathToFileURL(join(f.installed, "app/tools/design-studio.mjs")));
+  const run = (...args) => main(["run", ...args], { cwd: f.project });
+  const broken = '{"n":PRIVATE_MARKER}';
+  await f.put(path, broken);
+  assert.equal((await run("list")).result.suggestedPath, path);
+  const cli = await f.invoke(["run", "inspect", "--path", path]);
+  assert.equal(cli.code, 2);
+  assert.equal(cli.value.error.code, "INVALID_DESIGN");
+  assert.doesNotMatch(cli.output, /PRIVATE_MARKER/u);
+  await assert.rejects(run("inspect", "--path", path), error => {
+    assert.ok(error instanceof SyntaxError);
+    assert.doesNotMatch(error.message, /PRIVATE_MARKER/u);
+    return true;
+  });
+  const request = "request.json";
+  for (const bad of [broken, '{"PRIVATE_MARKER":true}']) {
+    await f.put(request, bad);
+    for (const op of ["list", "inspect", "brief"]) {
+      await assert.rejects(run(op, "--input-file", request), error => {
+        assert.equal(error.code, "INVALID_ARGUMENT");
+        assert.doesNotMatch(error.message, /PRIVATE_MARKER/u);
+        return true;
+      });
+    }
+  }
+  const trailingComma = '{\n  "x": "PRIVATE_MARKER",\n}';
+  for (const file of [path, request]) await f.put(file, trailingComma);
+  for (const options of [["--path", path], ["--input-file", request]]) {
+    const result = await f.invoke(["run", "inspect", ...options]);
+    assert.doesNotMatch(result.output, /PRIVATE_MARKER/u);
+    assert.match(result.value.error.message, /position 27/u);
+  }
+  await f.put(path, JSON.stringify(document("Repaired")));
+  await f.put(request, JSON.stringify({path}));
+  assert.equal((await run("inspect", "--input-file", request)).result.name, "Repaired");
+  await f.put("PRD.md", "# Repaired brief\n");
+  await f.put(request, JSON.stringify({path: "PRD.md"}));
+  assert.equal((await run("brief", "--input-file", request)).result.title, "Repaired brief");
 });
 
 test("read-only CLI shortcuts reject ambiguous or unsupported arguments before opening files", async t => {

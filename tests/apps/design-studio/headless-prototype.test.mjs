@@ -116,7 +116,7 @@ test("valid saved links and verified resources export all pages create-only with
 
 test("malformed, oversized and present-but-incomplete companions never silently default", async t => {
   const f = await fixture(t), original = await readFile(join(f.project, path));
-  const cases = ["", "{", JSON.stringify({ ...prototype(), format: "foreign" }), " ".repeat(2 * 1024 * 1024 + 1)];
+  const cases = ["", "{", '{"n":PRIVATE_MARKER}', JSON.stringify({ ...prototype(), format: "foreign" }), " ".repeat(2 * 1024 * 1024 + 1)];
   const plan = await createDesignSidecarPlan(JSON.stringify(prototype()) + " ".repeat(400 * 1024), { sha256: async value => hash(value) });
   cases.push(plan.primarySource); // The primary exists; its absent part must be invalid.
   cases.push(JSON.stringify({ format: "codeshell.design.sidecar", version: 1, bytes: 2 * 1024 * 1024 + 1, sha256: "a".repeat(64), parts: [] }));
@@ -125,8 +125,10 @@ test("malformed, oversized and present-but-incomplete companions never silently 
     const checked = (await f.run("validate", { path })).value.result;
     assert.equal(checked.valid, false); assert.equal(checked.errorCount, 1); assert.equal(checked.blockingIssueCount, 1);
     assert.equal(checked.prototype.status, "invalid"); assert.equal(checked.prototype.defaulted, undefined);
+    assert.doesNotMatch(JSON.stringify(checked), /PRIVATE_MARKER/u);
     const exported = await f.run("frontend", { path, prototype: true, output: "designs/invalid.html" });
     assert.equal(exported.code, 2); assert.equal(exported.value.error.code, "INVALID_DESIGN");
+    assert.doesNotMatch(exported.value.error.message, /PRIVATE_MARKER/u);
     assert.equal(await readFile(join(f.project, companion), "utf8"), content);
   }
   await assert.rejects(readFile(join(f.project, "designs/invalid.html")), { code: "ENOENT" });

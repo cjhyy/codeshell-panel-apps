@@ -7,7 +7,7 @@ import {
   MAX_PROTOTYPE_BYTES,
 } from "../prototype.mjs";
 import { isMissingDesignSidecar, readDesignSidecar } from "../design-sidecar.mjs";
-import { sha256 } from "./node-project.mjs";
+import { parseLocalJson, sha256 } from "./node-project.mjs";
 
 const MAX_DIAGNOSTICS = 100;
 
@@ -42,7 +42,7 @@ export async function readSavedPrototype(project, designPath, document) {
   }
   try {
     // Reject an oversized declaration before readDesignSidecar requests parts.
-    const header = JSON.parse(primary.content);
+    const header = parseLocalJson(primary.content, "Prototype");
     if (header?.format === "codeshell.design.sidecar" && header.bytes > MAX_PROTOTYPE_BYTES)
       throw Error("Prototype sidecar exceeds its complete 2 MiB budget.");
     const source = await readDesignSidecar({
@@ -54,7 +54,7 @@ export async function readSavedPrototype(project, designPath, document) {
     });
     if (Buffer.byteLength(source.content) > MAX_PROTOTYPE_BYTES)
       throw Error("Prototype sidecar exceeds its complete 2 MiB budget.");
-    const model = normalizePrototype(JSON.parse(source.content));
+    const model = normalizePrototype(parseLocalJson(source.content, "Prototype"));
     const diagnostics = prototypeDiagnostics(model, document);
     return result(diagnostics.length ? "invalid" : "valid", model, diagnostics, primary.revision);
   } catch (error) {

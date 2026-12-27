@@ -28,6 +28,18 @@ export const MAX_PROJECT_READ_BYTES = 64 * 1024 * 1024;
 // before the shared picker filters out everything except saved designs.
 const workspaceText = /\.(?:css|csv|html|json|md|svg|tsv|txt|yaml|yml)$/iu;
 
+export function parseLocalJson(source, label) {
+  try {
+    return JSON.parse(source);
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    // V8 may quote private file contents in SyntaxError.message. Keep only
+    // the numeric location, and preserve the CLI's existing SyntaxError mapping.
+    const location = / at position \d{1,9}(?: \(line \d{1,9} column \d{1,9}\))?$/u.exec(error.message);
+    throw new SyntaxError(`${label} is not valid JSON${location?.[0] ?? ""}.`);
+  }
+}
+
 export function readTextFile(path, limit = MAX_INPUT_BYTES) {
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {

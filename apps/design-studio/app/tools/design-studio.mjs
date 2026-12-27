@@ -32,6 +32,7 @@ import {
   fail,
   isPortableProjectPath,
   MAX_INPUT_BYTES,
+  parseLocalJson,
   readTextFile,
   sha256,
 } from "./node-project.mjs";
@@ -161,7 +162,7 @@ function validateInput(operation, input) {
   const { properties, required } = operation.inputSchema;
   for (const key of Object.keys(input))
     if (!Object.hasOwn(properties, key))
-      throw fail("INVALID_ARGUMENT", `Unknown argument: ${key}.`);
+      throw fail("INVALID_ARGUMENT", `Unknown argument. Allowed fields: ${Object.keys(properties).join(", ") || "none"}.`);
   for (const key of required)
     if (!Object.hasOwn(input, key)) throw fail("INVALID_ARGUMENT", `Missing argument: ${key}.`);
   for (const [key, value] of Object.entries(input)) {
@@ -244,7 +245,7 @@ async function loadDesign(project, path) {
       "INPUT_TOO_LARGE",
       "Logical design exceeds the CLI's 16 MiB budget; use the Panel's bounded page tools.",
     );
-  const document = normalizeDesignDocument(JSON.parse(source));
+  const document = normalizeDesignDocument(parseLocalJson(source, "Design"));
   const canonical = serializeDesignDocument(document);
   const primaryCanonical = indexed
     ? primary.content === serializeDesignIndexManifest(indexed.manifest)
@@ -554,10 +555,12 @@ export async function main(argv, { cwd = process.cwd() } = {}) {
   let input = parsed.options["--path"] ? { path: parsed.options["--path"] } : {};
   try {
     if (parsed.options["--input-file"])
-      input = JSON.parse(readTextFile(resolve(cwd, parsed.options["--input-file"])).content);
+      input = parseLocalJson(readTextFile(resolve(cwd, parsed.options["--input-file"])).content, "input-file");
   } catch (error) {
-    if (error instanceof SyntaxError)
-      throw fail("INVALID_ARGUMENT", pathExamples.has(parsed.name) ? requestHint(parsed.name) : "input-file is not valid JSON.");
+    if (error instanceof SyntaxError) {
+      const hint = pathExamples.has(parsed.name) ? ` ${requestHint(parsed.name)}` : "";
+      throw fail("INVALID_ARGUMENT", error.message + hint);
+    }
     throw error;
   }
   if (pathExamples.has(parsed.name) && typeof input?.format === "string" && /^codeshell\.design(?:\.|$)/u.test(input.format))
@@ -592,8 +595,7 @@ if (await isMain()) {
           ? "INVALID_DESIGN"
           : "OPERATION_FAILED"
     ).slice(0, 100);
-    // Validation errors can include a caller-controlled field name. Keep the
-    // failure envelope bounded too, even when that name fills the input budget.
+    // Bound the failure envelope as well as successful responses.
     const message = String(error?.message || error).slice(0, 4096);
     process.stdout.write(`${JSON.stringify({ ok: false, error: { code, message } })}\n`);
     process.exitCode =
