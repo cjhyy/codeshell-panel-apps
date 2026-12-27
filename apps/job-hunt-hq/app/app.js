@@ -4224,7 +4224,8 @@ async function syncProjectContext({
 function hasUnsavedProjectEditors() {
   const draft = state.careerDraft;
   const field = textComposition?.target;
-  if (field && (field === elements.resumeEditor || field.matches?.("[data-career-field]")) &&
+  if (field && (field === elements.resumeEditor || field.matches?.("[data-career-field]") ||
+      Object.values(applicationInputs).includes(field)) &&
       field.value !== textComposition.before) return true;
   return Boolean((draft?.dirty && (!draft.id || !draft.base)) ||
     (resumeMode === "edit" && resumeManualEditRevisionStarted) || candidateProfileHasUnsavedChanges());
@@ -15564,18 +15565,32 @@ function bindPanelKeydown(target, handler) {
 
 function bindEvents() {
   document.addEventListener("compositionstart", ({ target }) => {
-    textComposition = { target, before: target.value };
+    const { value: before, selectionStart: start, selectionEnd: end, selectionDirection: direction } = target;
+    textComposition = { target, before, start, end, direction };
   }, true);
   document.addEventListener("compositionend", event => {
     if (textComposition?.target !== event.target) return;
-    const { before, commit } = textComposition;
+    const { target, before, start, end, direction, cancelling, commit } = textComposition;
     textComposition = null;
-    if (event.target.value !== before) commit?.(event);
+    // Chromium drops the original selection when the candidate is cancelled.
+    // Restore only that exact gap, never a replacement or a newly loaded value.
+    if (cancelling && event.data === "" && start < end) {
+      if (target.selectionStart === start && target.selectionEnd === start &&
+          target.value === before.slice(0, start) + before.slice(end)) {
+        target.setRangeText(before.slice(start, end), start, start);
+        target.setSelectionRange(start, end, direction);
+      }
+      return;
+    }
+    if (target.value !== before) commit?.(event);
   }, true);
   document.addEventListener("focusout", event => {
     if (textComposition?.target === event.target) textComposition = null;
   }, true);
   document.addEventListener("beforeinput", event => {
+    if (textComposition?.target === event.target) {
+      textComposition.cancelling = event.isComposing && event.inputType === "insertCompositionText" && event.data === "";
+    }
     // Enter can implicitly submit a form even when its keydown was ignored.
     if (event.inputType === "insertLineBreak" && composingText(event)) event.preventDefault();
   }, true);
@@ -15595,7 +15610,7 @@ function bindEvents() {
     renderSessionInstructionPreview();
     elements.sessionInstruction.focus();
   });
-  elements.sessionInstruction.addEventListener("input", renderSessionInstructionPreview);
+  elements.sessionInstruction.addEventListener("input", committedInput(renderSessionInstructionPreview));
   elements.sessionTraceFilters.addEventListener("click", (event) => {
     const button = event.target.closest("[data-session-trace-filter]");
     if (!button) return;
@@ -16050,7 +16065,7 @@ function bindEvents() {
     elements.profileTarget,
     elements.profileSummary,
   ]) {
-    control.addEventListener("input", updateCandidateProfileEditState);
+    control.addEventListener("input", committedInput(updateCandidateProfileEditState));
   }
   elements.reviewProjectConflict.addEventListener("click", () => {
     state.activeView = "materials";
@@ -16401,13 +16416,13 @@ function bindEvents() {
       renderQuestionBank();
     });
   });
-  elements.questionBankSearch.addEventListener("input", () => {
+  elements.questionBankSearch.addEventListener("input", committedInput(() => {
     focusedQuestionBankId = "";
     state.interviewBankSearch = elements.questionBankSearch.value.slice(0, 160);
     questionBankVisibleLimit = 60;
     persist();
     renderQuestionBank();
-  });
+  }));
   elements.questionBankStatusFilter.addEventListener("change", () => {
     focusedQuestionBankId = "";
     state.interviewBankStatusFilter = elements.questionBankStatusFilter.value;
@@ -16535,9 +16550,7 @@ function bindEvents() {
     renderMockInterviewSessions();
   });
 
-  document.querySelector("#question-bank-form").addEventListener("input", () => {
-    renderQuestionBankEditorReadiness();
-  });
+  document.querySelector("#question-bank-form").addEventListener("input", committedInput(renderQuestionBankEditorReadiness));
   document.querySelector("#question-bank-form").addEventListener("change", () => {
     renderQuestionBankEditorReadiness();
   });
@@ -16579,9 +16592,9 @@ function bindEvents() {
     });
   });
 
-  elements.jdIntakeText.addEventListener("input", () => {
+  elements.jdIntakeText.addEventListener("input", committedInput(() => {
     if (elements.jdIntakeText.value.trim()) setJdIntakeError();
-  });
+  }));
   elements.chooseJdFiles.addEventListener("click", () => elements.jdFileInput.click());
   elements.jdFileInput.addEventListener("change", () => {
     addPendingJdFiles(elements.jdFileInput.files);
@@ -16976,7 +16989,7 @@ function bindEvents() {
     }
   });
   for (const input of Object.values(applicationInputs)) {
-    input.addEventListener("input", rememberApplicationEdit);
+    input.addEventListener("input", committedInput(rememberApplicationEdit));
     input.addEventListener("change", rememberApplicationEdit);
   }
   elements.discardApplicationDraft.addEventListener("click", () => {

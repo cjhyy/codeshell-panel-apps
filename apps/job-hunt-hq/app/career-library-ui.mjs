@@ -172,6 +172,7 @@ export function mountCareerLibrary({ root, getState, getScopeKey, committedInput
     finally { if (expectedScope === getScopeKey()) { busy = false; updateBusy(); } }
   }
   root.addEventListener("input", committedInput(event => {
+    if (event.target.id === "career-search") { search = event.target.value; cursor = 0; renderList(); return; }
     const field = event.target.dataset.careerField;
     if (field && editor) {
       editor[field] = LIST_FIELDS.has(field) ? event.target.value.split(/\n/).map(value => value.trim()).filter(Boolean) : event.target.value;
@@ -188,7 +189,6 @@ export function mountCareerLibrary({ root, getState, getScopeKey, committedInput
     if (event.target.dataset.careerSource && editor) { editor.sourceIds = [...root.querySelectorAll("[data-career-source]:checked")].map(input => input.dataset.careerSource); dirty = true; keepDraft(); }
     if (event.target.id === "career-filter") { status = event.target.value; cursor = 0; renderList(); }
   });
-  el("search").addEventListener("input", event => { search = event.target.value; cursor = 0; renderList(); });
   root.addEventListener("submit", event => { if (event.target.id === "career-form") { event.preventDefault(); void action("save"); } });
   root.addEventListener("click", event => {
     const button = event.target.closest("button"); if (!button || busy) return;

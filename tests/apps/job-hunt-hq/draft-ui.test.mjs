@@ -2647,6 +2647,18 @@ async function inputMethod(page) {
   };
 }
 
+async function cancelOverSelection(ime, field, direction = "backward") {
+  const original = await field.inputValue();
+  await field.evaluate((input, direction) => input.setSelectionRange(2, 4, direction), direction);
+  await ime.compose("pinyin");
+  await ime.compose("pin");
+  assert.equal(await field.inputValue(), original.slice(0, 2) + "pin" + original.slice(4));
+  await ime.compose("");
+  const restored = await field.evaluate(input =>
+    [input.value, input.selectionStart, input.selectionEnd, input.selectionDirection]);
+  assert.deepEqual(restored, [original, 2, 4, direction]);
+}
+
 for (const kind of ["job", "resume"]) test("IME candidate keys preserve the CLI " + kind + " ID lookup", async t => {
   const page = kind === "job" ? await applicationFixture(t) : await fixture(t, { scoped: true });
   await ready(page);
@@ -2658,6 +2670,7 @@ for (const kind of ["job", "resume"]) test("IME candidate keys preserve the CLI 
   const id = kind === "job" ? "second" : "resume-a";
   const ime = await inputMethod(page);
   await input.fill(id);
+  await cancelOverSelection(ime, input, kind === "job" ? "forward" : "backward");
   await input.dispatchEvent("keydown", { key: "Enter", isComposing: true });
   await ime.enter229();
   assert.equal(await input.evaluate(field => document.activeElement === field), true);
@@ -2681,21 +2694,70 @@ test("IME confirmation does not submit a career title or replace its recoverable
   await page.locator("#career-add").click();
   await page.locator('[data-career-field="excerpt"]').fill("仅用于测试的材料");
   const title = page.locator('[data-career-field="title"]');
-  await title.fill("标题");
+  await title.fill("保留原文内容");
   const ime = await inputMethod(page);
+  await cancelOverSelection(ime, title, "forward");
   await ime.compose("zhong");
   await title.press("Enter");
-  await page.waitForFunction(() => window.__fixture.projects.a.storage["job-hunt-state-v1"]?.careerDraft?.record?.title === "标题",
+  await page.waitForFunction(() => window.__fixture.projects.a.storage["job-hunt-state-v1"]?.careerDraft?.record?.title === "保留原文内容",
     undefined, { timeout: 2500 });
   assert.equal(await title.evaluate(field => document.activeElement === field), true);
   assert.equal(await page.evaluate(() => JSON.stringify(localStorage).includes("zhong")), false);
   await ime.commit("中");
   await ime.enter229();
-  assert.equal(await title.inputValue(), "标题中");
+  assert.equal(await title.inputValue(), "保留中内容");
   assert.equal(await page.evaluate(() => window.__fixture.calls.some(c => c.method === "workspace.writeText")), false);
   await title.press("Enter");
-  await page.waitForFunction(() => window.__fixture.projects.a.files["job-hunt-panel.json"].sourceMaterials?.[0]?.title === "标题中",
+  await page.waitForFunction(() => window.__fixture.projects.a.files["job-hunt-panel.json"].sourceMaterials?.[0]?.title === "保留中内容",
     undefined, { timeout: 2500 });
+});
+
+test("IME cancellation restores the selected resume text without writing or replacing another project", async t => {
+  const project = markdown => ({
+    schemaVersion: 2, updatedAt: "2026-01-01T00:00:00Z", careerLibraryMigrationVersion: 1,
+    jobs: [], versions: [], profile: {}, resume: { versionId: "base", kind: "base", title: "示例", markdown },
+  });
+  const page = await fixture(t, { scoped: true, projectSnapshots: {
+    a: project("保留原文内容"), b: project("保留内容"),
+  } });
+  await ready(page);
+  await page.locator('.side-nav [data-view-target="resumes"]').click();
+  await page.locator('[data-resume-mode="edit"]').click();
+  const editor = page.locator("#resume-editor");
+  const ime = await inputMethod(page);
+  await editor.focus();
+  await cancelOverSelection(ime, editor);
+  await page.waitForTimeout(650);
+  assert.equal(await page.evaluate(() => window.__fixture.calls.some(c => c.method === "workspace.writeText")), false);
+  await ime.compose("xin");
+  await ime.commit("新词");
+  await page.waitForFunction(() => window.__fixture.projects.a.files["job-hunt-panel.json"].resume.markdown === "保留新词内容",
+    undefined, { timeout: 2500 });
+  await editor.evaluate(field => field.setSelectionRange(2, 4, "backward"));
+  await ime.compose("pin");
+  await page.evaluate(() => window.__fixture.switch("b"));
+  await ready(page);
+  await editor.dispatchEvent("compositionend", { data: "" });
+  assert.equal(await editor.inputValue(), "保留内容");
+  await page.waitForTimeout(650);
+  assert.equal(await page.evaluate(() => window.__fixture.calls.filter(c => c.method === "workspace.writeText").length), 1);
+});
+
+test("IME cancellation retains application notes across filters and still allows explicit deletion", async t => {
+  const page = await applicationFixture(t);
+  await page.locator(".application-disclosure summary").click();
+  const note = page.locator("#application-note");
+  await note.fill("保留原文内容");
+  await cancelOverSelection(await inputMethod(page), note);
+  const search = page.locator("#job-search-query");
+  await search.fill("second");
+  await search.fill("first");
+  assert.equal(await note.inputValue(), "保留原文内容");
+  await note.focus();
+  await note.evaluate(field => field.setSelectionRange(2, 4, "forward"));
+  await note.press("Backspace");
+  assert.equal(await note.inputValue(), "保留内容");
+  assert.equal(await page.evaluate(() => window.__fixture.calls.some(c => c.method === "workspace.writeText")), false);
 });
 
 test("IME cancellation makes no resume revision and the final Chinese text saves exactly once", async t => {
@@ -2744,7 +2806,9 @@ test("IME Enter and Escape keep interview and session drafts open without submit
     }, { capture: true });
   });
   const instruction = page.locator("#session-instruction");
-  await instruction.fill("待核对");
+  await instruction.fill("保留原文内容");
+  await cancelOverSelection(ime, instruction);
+  assert.equal(await page.locator("#session-instruction-count").textContent(), "6 / 2000");
   await ime.compose("zhong");
   await page.keyboard.press("Control+Enter");
   await page.keyboard.press("Escape");
@@ -2756,6 +2820,10 @@ test("IME Enter and Escape keep interview and session drafts open without submit
   await page.locator("#quick-practice-interview-question").click();
   const answer = page.locator("#panel-interview-answer");
   await answer.fill("待补充的回答");
+  await cancelOverSelection(ime, answer);
+  await page.waitForFunction(() => window.__fixture.projects.a.storage["job-hunt-state-v1"]?.interviewDraft?.answer === "待补充的回答",
+    undefined, { timeout: 2500 });
+  await answer.press("End");
   await ime.compose("zhong");
   for (const key of ["Control+Enter", "Enter", "Escape"]) await page.keyboard.press(key);
   assert.equal(await answer.isVisible(), true);
