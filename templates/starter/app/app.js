@@ -5,6 +5,9 @@ const contextTitle = document.querySelector("#context-title");
 const status = document.querySelector("#status");
 const togglePath = document.querySelector("#toggle-path");
 const retry = document.querySelector("#retry");
+const terminal = document.querySelector("#terminal");
+const command = terminal.querySelector("code");
+const initialTitle = document.title;
 const count = document.querySelector("#count");
 const increment = document.querySelector("#increment");
 const reset = document.querySelector("#reset");
@@ -57,7 +60,10 @@ function updatePath(expanded) {
   togglePath.textContent = expanded ? "收起路径" : "展开路径";
   showContextButton(
     togglePath,
-    expanded || (workspace.title !== "" && workspace.scrollWidth > workspace.clientWidth),
+    expanded ||
+      (workspace.title !== "" &&
+        (workspace.scrollWidth > workspace.clientWidth ||
+          workspace.scrollHeight > workspace.clientHeight)),
   );
 }
 
@@ -70,7 +76,7 @@ const pathObserver = new ResizeObserver(() => {
   if (!workspace.classList.contains("expanded")) updatePath(false);
 });
 
-function showWorkspace(text, label, { path = "", trusted = false, action = "" } = {}) {
+function showWorkspace(text, label, { path = "", trusted = false, action = "", appId = "" } = {}) {
   if (workspace.textContent !== text || workspace.title !== path) {
     workspace.textContent = text;
     workspace.title = path;
@@ -83,14 +89,28 @@ function showWorkspace(text, label, { path = "", trusted = false, action = "" } 
   }
   if (action && retry.textContent !== action) retry.textContent = action;
   showContextButton(retry, Boolean(action));
+  const launch = appId ? `code-shell panel console ${appId}` : "";
+  if (command.textContent !== launch) {
+    command.textContent = launch;
+    terminal.hidden = !launch;
+    document.title = appId || initialTitle;
+  }
 }
 
 function renderContext(context) {
   const path = typeof context?.cwd === "string" ? context.cwd : "";
   const trusted = Boolean(path) && context?.trusted === true;
+  // Use only a validated desktop ID. Workspace paths are not shell arguments.
+  const id = context?.appId;
+  const local =
+    trusted &&
+    context.host === "desktop" &&
+    typeof id === "string" &&
+    /^[a-z][a-z0-9-]{0,63}$/.test(id);
   showWorkspace(path || "未绑定项目", trusted ? "可信工作区" : "只读上下文", {
     path,
     trusted,
+    appId: local ? id : "",
     action: trusted ? "" : "刷新工作区",
   });
 }

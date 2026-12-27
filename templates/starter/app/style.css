@@ -120,9 +120,28 @@ kbd {
 }
 
 .context-heading,
-#workspace {
+#workspace,
+#terminal {
   flex-basis: 100%;
   min-width: 0;
+}
+
+#terminal {
+  margin: 0;
+}
+
+#terminal code {
+  display: block;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  text-wrap: balance;
+  user-select: all;
+}
+
+#workspace {
+  max-height: 1.6em;
+  line-height: 1.6;
+  white-space: pre;
 }
 
 #workspace.expanded {
@@ -130,7 +149,6 @@ kbd {
   overflow: auto;
   overflow-wrap: anywhere;
   white-space: pre-wrap;
-  line-height: 1.6;
   user-select: text;
 }
 

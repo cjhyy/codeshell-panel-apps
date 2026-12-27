@@ -45,7 +45,8 @@ MCP 或普通 Plugin manifest。完整格式和 Host API 见
 
 ## 常驻 CLI
 
-在目标项目目录运行以下命令。将 `demo-counter` 换成列表中的面板 ID。
+可信桌面项目中，可点选工作区路径下方的命令，复制到该目录的终端执行。
+也可以运行以下命令。将 `demo-counter` 换成列表中的面板 ID。
 列表为空时，先确认当前目录，再到 **扩展 → Panel Apps** 检查项目绑定。
 
 ```sh

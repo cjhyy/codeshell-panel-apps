@@ -104,6 +104,57 @@ test("context changes arriving during discovery survive a late initial response"
   assert.equal(await page.locator("#status").getAttribute("data-ready"), "false");
 });
 
+test("visible workspace paths preserve the exact spaces used by the CLI", async (t) => {
+  const page = await fixture(t, "pending", 320);
+  const folder = "/项目/A  B";
+  await page.evaluate((cwd) => window.__initialContext({ cwd, trusted: true }), folder);
+  const workspace = page.locator("#workspace");
+  assert.equal(await workspace.innerText(), folder);
+  await page.evaluate((cwd) => window.__listeners["context.changed"]({ cwd }), folder + "\nnext");
+  const toggle = page.locator("#toggle-path");
+  assert.equal(await toggle.isVisible(), true);
+  await toggle.click();
+  assert.equal(await workspace.innerText(), folder + "\nnext");
+});
+
+test("the trusted desktop shows the renamed panel's current console command only", async (t) => {
+  const page = await fixture(t, "pending", 320);
+  const current = { appId: "counter-lab", cwd: "/项目/Lab's  #2", host: "desktop", trusted: true };
+  const update = (patch) =>
+    page.evaluate((context) => window.__listeners["context.changed"](context), {
+      ...current,
+      ...patch,
+    });
+  const initialTitle = await page.title();
+  await update({});
+  await page.evaluate(() =>
+    window.__initialContext({ appId: "stale", host: "desktop", cwd: "/old", trusted: true }),
+  );
+  assert.equal(await page.title(), current.appId);
+  const command = page.locator("#terminal code");
+  const expected = "code-shell panel console counter-lab";
+  assert.equal(await command.innerText(), expected);
+  await command.click();
+  assert.equal(await page.evaluate(() => window.getSelection().toString()), expected);
+  for (const patch of [
+    { host: "hub" },
+    { trusted: false },
+    { cwd: "" },
+    { appId: "bad;echo x" },
+    { appId: ["alias"] },
+  ]) {
+    await update(patch);
+    assert.equal(await command.isVisible(), false);
+    assert.equal(await command.textContent(), "");
+    assert.equal(await page.title(), initialTitle);
+    await update({});
+  }
+  const longId = "x".repeat(64);
+  await update({ appId: longId });
+  assert.equal(await command.innerText(), "code-shell panel console " + longId);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+});
+
 test("host failure is visible and a later context event recovers the view", async (t) => {
   const page = await fixture(t, "failure");
   await page.getByRole("status").filter({ hasText: "连接失败" }).waitFor();
