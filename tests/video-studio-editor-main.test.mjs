@@ -1509,6 +1509,146 @@ test("main restores a same-ID historical v2 document with monotonic revision and
   assert.deepEqual(await saved(page), restored);
 });
 
+/** Exercise the bundled CLI against a private directory, with no desktop storage or credentials. */
+async function cliExchangeProject() {
+  const folder = await mkdtemp(resolve(directory, "exchange-"));
+  const cli = resolve(directory, "package/app/tools/video-studio.mjs");
+  async function run(command, input) {
+    const args = [cli, command, "--project", folder];
+    if (input) {
+      const file = resolve(folder, "request.json");
+      await writeFile(file, JSON.stringify(input));
+      args.push("--input-file", file);
+    }
+    const { stdout } = await promisify(execFile)(process.execPath, args, {
+      cwd: folder,
+      env: { HOME: folder, PATH: "" },
+      timeout: 15000,
+    });
+    const receipt = JSON.parse(stdout);
+    assert.equal(receipt.ok, true);
+    return receipt.result;
+  }
+  const initial = await run("init", {
+    name: "CLI 工作副本",
+    frameRate: { numerator: 30000, denominator: 1001 },
+  });
+  const output = "exports/to-panel.json";
+  await run("export", { output, expectedRevision: initial.revision });
+  return { run, initial, file: resolve(folder, output), slot: resolve(folder, "video-studio-cli.json") };
+}
+
+async function chooseProjectJSON(page) {
+  const choosing = page.waitForEvent("filechooser");
+  await oldAction(page, "open-project").click();
+  return choosing;
+}
+
+test("CLI exchange preserves a desktop edit made while the JSON file chooser was open", async (t) => {
+  const { file, run, initial } = await cliExchangeProject();
+  const page = await openPage(t);
+  await oldAction(page, "projects").click();
+  const chooser = await chooseProjectJSON(page);
+  const writes = await page.evaluate(async () => {
+    const session = __mainReadAudit.session();
+    session.dispatch([{ type: "project.rename", name: "选择文件期间的改动" }],
+      session.getState().identity, "后台改名");
+    await session.flush();
+    return __mainHost.attempted.length;
+  });
+  const changed = await saved(page);
+  assert.equal(changed.name, "选择文件期间的改动");
+  await chooser.setFiles(file);
+  await page.waitForFunction(() => document.querySelector("#project-input").value === "");
+  assert.deepEqual(await saved(page), changed, "A stale file picker must not replace the edited document");
+  assert.equal(await page.evaluate(() => __mainHost.attempted.length), writes);
+  assert.equal((await run("inspect")).revision, initial.revision);
+  const dialog = page.locator("#plan-dialog[open]");
+  assert.match(await dialog.locator('[role="alert"]').innerText(), /工程已变化.*重新选择/);
+  assert.match(await dialog.locator('[role="status"]').innerText(), /选择文件期间的改动.*已自动保存/);
+  assert.equal(await oldAction(page, "open-project").evaluate((el) => el === document.activeElement), true);
+  const fresh = await chooseProjectJSON(page);
+  await fresh.setFiles(file);
+  await page.waitForFunction((id) => __mainHost.current().id === id, initial.id);
+  assert.equal((await waitSaved(page)).name, initial.name);
+});
+
+test("CLI exchange ignores a pending read after closing and reopening the project dialog", async (t) => {
+  const page = await openPage(t);
+  const original = await saved(page);
+  await oldAction(page, "projects").click();
+  const picker = await chooseProjectJSON(page);
+  await page.evaluate(() => {
+    const text = File.prototype.text;
+    File.prototype.text = async function () {
+      File.prototype.text = text;
+      await new Promise((resolve) => { window.__finishProjectRead = resolve; });
+      return text.call(this);
+    };
+  });
+  await picker.setFiles({
+    name: "late.json",
+    mimeType: "application/json",
+    buffer: Buffer.from(JSON.stringify({ ...original, name: "迟到的替换" })),
+  });
+  await page.waitForFunction(() => !!window.__finishProjectRead);
+  await page.keyboard.press("Escape");
+  await oldAction(page, "projects").click();
+  await page.evaluate(() => window.__finishProjectRead());
+  await page.waitForFunction(() => document.querySelector("#project-input").value === "");
+  assert.deepEqual(await saved(page), original);
+  assert.equal(await page.locator("#plan-dialog[open]").count(), 1);
+  assert.equal(await page.locator('#plan-dialog [role="alert"]').isVisible(), false);
+});
+
+test("CLI exchange round-trips a 390px desktop backup without implicit writes to the CLI slot", async (t) => {
+  const { file, run, initial, slot } = await cliExchangeProject();
+  const page = await openPage(t, { viewport: { width: 390, height: 844 } });
+  const original = await saved(page);
+  await oldAction(page, "projects").click();
+  const dialog = page.locator("#plan-dialog[open]");
+  const invalid = await chooseProjectJSON(page);
+  await invalid.setFiles({ name: "bad.json", mimeType: "application/json", buffer: Buffer.from("{") });
+  await page.waitForFunction(() => document.querySelector("#project-input").value === "");
+  assert.deepEqual(await saved(page), original);
+  assert.match(await dialog.locator('[role="alert"]').innerText(), /JSON/);
+  const fresh = await chooseProjectJSON(page);
+  await fresh.setFiles(file);
+  await page.waitForFunction((id) => __mainHost.current().id === id, initial.id);
+  const opened = await waitSaved(page);
+  assert.deepEqual(opened, JSON.parse(await readFile(file, "utf8")));
+  await page.locator("#project-name").fill("面板编辑的版本");
+  await page.locator("#project-name").press("Tab");
+  const edited = await waitSaved(page);
+  assert.equal(edited.name, "面板编辑的版本");
+  assert.equal(edited.revision, opened.revision + 1);
+  await oldAction(page, "projects").click();
+  assert.match(await dialog.innerText(), /面板编辑的版本.*修订 1.*已自动保存/);
+  await dialog.locator("summary").press("Enter");
+  assert.match(await dialog.innerText(), /expectedRevision/);
+  assert.equal(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth), true);
+  assert.equal(await dialog.locator(".project-json .dialog-actions button").evaluateAll(
+    (buttons) => buttons.length === 2 && buttons.every((el) => {
+      const box = el.getBoundingClientRect();
+      return box.left >= 0 && box.right <= innerWidth && box.top >= 0 && box.bottom <= innerHeight;
+    }),
+  ), true);
+  const pending = page.waitForEvent("download");
+  await dialog.getByRole("button", { name: "下载当前工程 JSON" }).click();
+  const backup = await (await pending).path();
+  assert.deepEqual(JSON.parse(await readFile(backup, "utf8")), edited);
+  const inspected = await run("inspect");
+  assert.equal(inspected.revision, initial.revision);
+  assert.equal(inspected.name, initial.name);
+  await run("import", { documentFile: backup, expectedRevision: inspected.revision });
+  await assert.rejects(
+    run("import", { documentFile: file, expectedRevision: inspected.revision }),
+    (error) => error.code === 3 && JSON.parse(error.stdout).error.code === "REVISION_CONFLICT",
+  );
+  assert.deepEqual(JSON.parse(await readFile(slot, "utf8")), edited);
+  assert.deepEqual(await saved(page), edited);
+});
+
 test("main rejects a failed restore without replacing its current document", async (t) => {
   const page = await openPage(t);
   await clickEditorAction(page, "rectangle");

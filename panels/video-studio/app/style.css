@@ -1872,10 +1872,54 @@ dialog .range-inputs {
 }
 .recent-project > span {
   flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
   text-align: left;
 }
 .recent-project small {
   color: #8fa595;
+}
+.project-json {
+  display: grid;
+  gap: 10px;
+  margin-top: 18px;
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
+  font-size: 12px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.project-json p {
+  margin: 0;
+  color: #a2b6aa;
+}
+.project-json [data-project-json-status] {
+  color: #d9e7de;
+}
+.project-json summary {
+  color: var(--accent);
+  cursor: pointer;
+}
+.project-json summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+.project-json details p {
+  margin-top: 6px;
+}
+.project-json [role="alert"] {
+  color: #f1c28d;
+}
+.project-json [role="alert"]:empty {
+  display: none;
+}
+.project-json .dialog-actions {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(160px, 100%), 1fr));
+  margin-top: 2px;
+}
+.project-json .dialog-actions button {
+  min-height: 38px;
 }
 .upgrade-backup {
   display: grid;

@@ -1669,6 +1669,8 @@ function updateSave(): void {
     $("#save-state").textContent = saveText;
     $("#save-state").title = projectError;
   }
+  const current = studio.querySelector("[data-project-json-status]");
+  if (current) current.textContent = `当前工程　${project.name} · 修订 ${project.revision} · ${saveText}`;
 }
 function refreshEditorSaveStatus(): void {
   const state = editorSession?.getState();
@@ -2007,10 +2009,7 @@ function showEmptyProjectLibrary(doc: EditorDocument): void {
 }
 async function replace(next: unknown, expectedIdentity?: SessionIdentity): Promise<void> {
   assertEditable();
-  if (
-    expectedIdentity &&
-    JSON.stringify(editorSession?.getState().identity) !== JSON.stringify(expectedIdentity)
-  )
+  if (expectedIdentity && !sameIdentity(editorSession?.getState().identity, expectedIdentity))
     throw new Error("工程已变化，请重新打开工程包");
   recording.assertSafeToLeave();
   if (roughCutAI.busy) await roughCutAI.cancel();
@@ -4095,11 +4094,7 @@ async function action(name: string, id?: string): Promise<void> {
           <h2>最近工程</h2>
           ${tool("close-dialog", "关闭", "close")}
         </div>
-        <p class="section-description">
-          切换前保留完整工程快照；重要项目也可以下载工程备份。归档空间不足时会保留原数据并提示处理。${production.enabled
-            ? "持久素材会自动恢复。"
-            : "原素材仍需重新连接。"}
-        </p>
+        <p class="section-description">切换前先保存并归档当前工程。归档失败时会保留当前工程。</p>
         <div class="recent-projects">
           ${items.length
             ? items
@@ -4110,9 +4105,21 @@ async function action(name: string, id?: string): Promise<void> {
                 .join("")
             : '<p class="muted">还没有最近工程。</p>'}
         </div>
-        <div class="dialog-actions">
-          ${button("open-project", "打开工程 JSON", "folder", "primary")}
-        </div>`;
+        <section class="project-json" aria-label="工程 JSON">
+          <p data-project-json-status role="status">${esc(saveText)}</p>
+          <details>
+            <summary>与 CLI 交换工程</summary>
+            <p>面板和 CLI 分开保存。用 CLI 的 <code>export</code> 导出 JSON，在这里打开。</p>
+            <p>要替换 CLI 工程，先下载当前工程，用 <code>inspect</code> 核对目标。执行 <code>import</code> 时，<code>expectedRevision</code> 取自 <code>result.revision</code>，<code>documentFile</code> 填下载的文件路径。</p>
+          </details>
+          <p>JSON 不含原素材。打开后可能需要重新连接原文件。</p>
+          <p data-project-file-error role="alert"></p>
+          <div class="dialog-actions">
+            ${editorSession ? button("download-current-project", "下载当前工程 JSON", "download") : ""}
+            ${button("open-project", "打开工程 JSON", "folder", "primary")}
+          </div>
+        </section>`;
+      refreshEditorSaveStatus();
       dialog.querySelectorAll<HTMLElement>("[data-project]").forEach((button) =>
         button.addEventListener("click", () => {
           const target = items.find((item) => item.id === button.dataset.project);
@@ -4125,6 +4132,7 @@ async function action(name: string, id?: string): Promise<void> {
     case "open-project":
       $("#project-input").click();
       break;
+    case "download-current-project":
     case "save-project":
       download(
         new Blob([JSON.stringify(editorSession?.read() ?? project, null, 2)], {
@@ -5116,28 +5124,50 @@ $("#voice-reference-input").addEventListener("change", (event) => {
 $("#voice-reference-input").addEventListener("cancel", () => {
   voiceReferenceImport = undefined;
 });
-$("#project-input").addEventListener("change", async (event) => {
-  const input = event.target as HTMLInputElement;
-  const initialGeneration = generation,
-    initialRevision = project.revision;
+// A background edit may finish while the native picker is still open, before change fires.
+const projectInput = $<HTMLInputElement>("#project-input");
+let projectPick: { identity?: SessionIdentity; trigger: HTMLButtonElement | null } | undefined;
+projectInput.addEventListener("click", () => {
+  const trigger = studio.querySelector<HTMLButtonElement>('#plan-dialog[open] [data-action="open-project"]');
+  projectPick = { identity: editorSession?.getState().identity, trigger };
+  const message = trigger?.closest(".project-json")?.querySelector("[data-project-file-error]");
+  if (message) message.textContent = "";
+});
+projectInput.addEventListener("cancel", () => { projectPick = undefined; });
+projectInput.addEventListener("change", async () => {
+  const pick = (projectPick ??= { identity: editorSession?.getState().identity, trigger: null });
+  const current = () =>
+    projectPick === pick &&
+    (!pick.trigger || (pick.trigger.isConnected && !!pick.trigger.closest("#plan-dialog[open]")));
   try {
-    const file = input.files?.[0];
-    if (!file) return;
+    const file = projectInput.files?.[0];
+    if (!file || !current()) return;
     if (file.size > 32 * 1024 * 1024) throw new Error("工程 JSON 不能超过 32 MB");
-    const next = JSON.parse(await file.text());
+    const text = await file.text();
+    if (!current()) return;
+    if (!pick.identity) throw new Error("工程存储尚未恢复");
+    if (!sameIdentity(pick.identity, editorSession?.getState().identity))
+      throw new Error("选择文件期间工程已变化，已保留当前修改。请重新选择工程 JSON。");
+    let next: unknown;
+    try {
+      next = JSON.parse(text);
+    } catch {
+      throw new Error("文件不是有效的工程 JSON，请重新选择文件。");
+    }
     readEditorDocument(next);
-    if (initialGeneration !== generation || initialRevision !== project.revision)
-      throw new Error("读取文件期间工程已变化，请重新打开");
-    await replace(next);
-    toast(
-      production.enabled
-        ? "工程已打开，持久素材已自动恢复"
-        : "工程已打开，请重新选择原素材以恢复预览",
-    );
+    await replace(next, pick.identity);
+    toast(project.assets.length ? "工程已打开，缺失的原素材需要重新连接。" : "工程已打开");
   } catch (error) {
-    fail(error);
+    const message = pick.trigger?.closest("#plan-dialog[open]")?.querySelector("[data-project-file-error]");
+    if (message && current()) {
+      message.textContent = userFacingError(error);
+      pick.trigger?.focus();
+    } else if (projectPick === pick) fail(error);
   } finally {
-    input.value = "";
+    if (projectPick === pick) {
+      projectInput.value = "";
+      projectPick = undefined;
+    }
   }
 });
 document.addEventListener("keydown", (event) => {
