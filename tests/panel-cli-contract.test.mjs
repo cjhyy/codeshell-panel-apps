@@ -29,7 +29,7 @@ const packages = [
 ];
 
 const workflows = {
-  "design-studio": ["run brief --input-file brief.json"],
+  "design-studio": ["run list", "run brief --input-file brief.json"],
   "job-hunt-hq": ["init", "run get_job_search_context --input-file scope.json"],
   "quant-lab": ["presets"],
   "video-download": ["jobs"],

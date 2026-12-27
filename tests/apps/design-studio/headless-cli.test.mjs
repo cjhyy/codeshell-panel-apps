@@ -101,9 +101,82 @@ test("installed package discovers CLI schemas without a webview, dependencies or
   assert.equal(result.value.ok, true);
   assert.deepEqual(
     result.value.result.map((op) => op.name),
-    ["inspect", "read", "validate", "svg", "frontend", "brief", "compare", "create", "edit"],
+    ["inspect", "read", "validate", "svg", "frontend", "brief", "compare", "create", "edit", "list"],
   );
+  const list = result.value.result.find((op) => op.name === "list");
+  assert.equal(list.readOnly, true);
+  assert.deepEqual(list.inputSchema.required, []);
+  assert.equal(list.inputSchema.additionalProperties, false);
   assert.deepEqual(await readdir(f.project), []);
+});
+
+test("run list needs no request, leaves an empty project untouched and refreshes saved paths", async (t) => {
+  const f = await fixture(t);
+  const empty = await f.invoke(["run", "list", "--project", f.project], { cwd: f.root });
+  assert.equal(empty.code, 0);
+  assert.deepEqual(empty.value.result.files, []);
+  assert.equal(empty.value.result.suggestedPath, null);
+  assert.equal(empty.value.result.truncated, false);
+  assert.match(empty.value.result.nextStep, /保存.*run list/u);
+  assert.deepEqual(await readdir(f.project), []);
+  assert.deepEqual((await f.run("list", {})).value, empty.value);
+  assert.equal((await f.run("list", { path })).value.error.code, "INVALID_ARGUMENT");
+  assert.equal((await f.invoke(["run", "inspect"])).value.error.code, "INVALID_ARGUMENT");
+
+  const nested = "designs/首页 方案/mobile.codesign.json";
+  await f.put(nested, JSON.stringify(document("Mobile")));
+  assert.equal((await f.invoke(["run", "list"])).value.result.suggestedPath, nested);
+  await f.put(path, JSON.stringify(document("Default")));
+  // A partially written file may be listed. Discovery must never parse its contents.
+  await f.put("designs/partial.codesign.json", "incomplete");
+  await f.put("designs/design.prototype.json", "{}");
+  await f.put("designs/codesign-data/internal.codesign.json", "internal");
+  await f.put("designs/.hidden/private.codesign.json", "hidden");
+  await f.put("designs/node_modules/foreign.codesign.json", "foreign");
+  const listing = (await f.invoke(["run", "list"])).value.result;
+  assert.equal(listing.suggestedPath, path);
+  assert.equal(listing.truncated, false);
+  assert.deepEqual(listing.files.map((file) => file.path).sort(), [path, nested, "designs/partial.codesign.json"].sort());
+  assert.ok(listing.files.every((file) => file.size > 0 && Number.isFinite(file.modifiedAt)));
+  assert.match(listing.nextStep, /Ctrl\+O/u);
+  assert.equal((await f.run("inspect", { path: nested })).value.result.name, "Mobile");
+});
+
+test("run list refuses a linked designs root and skips linked files and directories", async (t) => {
+  const f = await fixture(t);
+  const outside = join(f.root, "outside");
+  const directory = join(f.project, "designs");
+  await mkdir(outside);
+  await writeFile(join(outside, "private.codesign.json"), "{}");
+  await symlink(outside, directory, "dir");
+  const linked = await f.invoke(["run", "list"]);
+  assert.equal(linked.value.error.code, "UNSAFE_PATH");
+  await rm(directory);
+  await f.put(path, JSON.stringify(document()));
+  await symlink(outside, join(directory, "linked"), "dir");
+  await symlink(join(outside, "private.codesign.json"), join(directory, "alias.codesign.json"));
+  const listing = (await f.invoke(["run", "list"])).value.result;
+  assert.deepEqual(listing.files.map((file) => file.path), [path]);
+});
+
+test("run list marks partial results when the desktop discovery budgets are exhausted", async (t) => {
+  const f = await fixture(t);
+  for (let i = 0; i < 16; i++) await f.put(`designs/group-${i}/a.codesign.json`, "{}");
+  const nested = (await f.invoke(["run", "list"])).value.result;
+  assert.equal(nested.files.length, 15);
+  assert.equal(nested.truncated, true);
+  const flat = await fixture(t);
+  for (let i = 0; i < 201; i++) await flat.put(`designs/design-${i}.codesign.json`, "{}");
+  const many = (await flat.invoke(["run", "list"])).value.result;
+  assert.equal(many.files.length, 200);
+  assert.equal(many.truncated, true);
+  // Companion files also consume the Host's per-directory listing budget.
+  const companions = await fixture(t);
+  for (let i = 0; i < 201; i++) await companions.put(`designs/design-${i}.prototype.json`, "{}");
+  const partial = (await companions.invoke(["run", "list"])).value.result;
+  assert.deepEqual(partial.files, []);
+  assert.equal(partial.truncated, true);
+  assert.doesNotMatch(partial.nextStep, /保存/u);
 });
 
 test("create/read/CAS preserve companions and report malformed metadata before zero-warning validation", async (t) => {

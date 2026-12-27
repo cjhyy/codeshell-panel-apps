@@ -107,7 +107,7 @@ import {
 import { mountPrototypeEditor } from "./prototype-ui.mjs";
 import { exportDesignPrototype, normalizePrototype } from "./prototype.mjs";
 import { createRecoverySession } from "./recovery-session.mjs";
-import { chooseRepoDesignFile, DEFAULT_DESIGN_PATH } from "./repository.mjs";
+import { chooseRepoDesignFile, DEFAULT_DESIGN_PATH, discoverRepoDesignFiles } from "./repository.mjs";
 import { designFileName, recentDesignPaths, rememberDesignPath, visibleDesignFiles } from "./file-navigation.mjs";
 import { auditDesignPages, auditMarkdown, summarizeAudit } from "./audit.mjs";
 import { designPaintSvg } from "./paint.mjs";
@@ -4763,53 +4763,12 @@ async function discoverDesignFiles() {
   if (fileDiscoveryCache && now - fileDiscoveryCachedAt < 3_000) {
     return fileDiscoveryCache;
   }
-  const queue = ["designs"];
-  const files = [];
-  const maxDirectories = 16;
-  const maxFiles = 200;
-  let truncated = false;
-  let processedDirectories = 0;
-  for (
-    let index = 0;
-    index < queue.length && index < maxDirectories && files.length < maxFiles;
-    index += 1
-  ) {
-    let listing;
-    try {
-      listing = await hostCall("workspace.list", { path: queue[index] });
-    } catch (error) {
-      assertWorkspaceEpoch(operationWorkspaceEpoch);
-      if (queue[index] === "designs") {
-        if (!isMissingDesignSidecar(error)) throw error;
-        fileDiscoveryCache = { files: [], truncated: false };
-        fileDiscoveryCachedAt = Date.now();
-        return fileDiscoveryCache;
-      }
-      truncated = true;
-      continue;
-    }
-    processedDirectories += 1;
-    assertWorkspaceEpoch(operationWorkspaceEpoch);
-    if (listing?.truncated) truncated = true;
-    for (const entry of listing?.entries ?? []) {
-      if (entry.kind === "file" && entry.path.endsWith(".codesign.json")) {
-        if (files.length < maxFiles) files.push(entry);
-        else truncated = true;
-      } else if (
-        entry.kind === "directory" &&
-        entry.path !== "designs/codesign-data" &&
-        !queue.includes(entry.path)
-      ) {
-        queue.push(entry.path);
-      }
-    }
-  }
-  if (queue.length > maxDirectories || queue.length > processedDirectories) truncated = true;
+  const discovery = await discoverRepoDesignFiles(
+    (path) => hostCall("workspace.list", { path }),
+    () => assertWorkspaceEpoch(operationWorkspaceEpoch),
+  );
   assertWorkspaceEpoch(operationWorkspaceEpoch);
-  fileDiscoveryCache = {
-    files: files.sort((left, right) => left.path.localeCompare(right.path)),
-    truncated,
-  };
+  fileDiscoveryCache = discovery;
   fileDiscoveryCachedAt = Date.now();
   return fileDiscoveryCache;
 }

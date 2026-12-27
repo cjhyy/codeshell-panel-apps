@@ -24,6 +24,7 @@ import { exportDesignPrototype } from "../prototype.mjs";
 import { readSavedPrototype } from "./prototype-source.mjs";
 import { parseProductBrief, isSafeProductBriefPath } from "../product-brief.mjs";
 import { compareDesignDocuments } from "../design-compare.mjs";
+import { chooseRepoDesignFile, discoverRepoDesignFiles } from "../repository.mjs";
 import { svgExportWarnings } from "../svg-export-warnings.mjs";
 import {
   createNodeProject,
@@ -139,6 +140,13 @@ export const operations = [
       ["path", "expected_revision", "document"],
     ),
   },
+  {
+    name: "list",
+    readOnly: true,
+    description:
+      "List saved design paths and metadata under designs/. Use 'run list' without --input-file. The suggested path can be pasted into the desktop file picker.",
+    inputSchema: schema({}, []),
+  },
 ];
 
 function validateInput(operation, input) {
@@ -168,7 +176,7 @@ function validateInput(operation, input) {
     if (rule.type === "boolean" && typeof value !== "boolean")
       throw fail("INVALID_ARGUMENT", `Invalid ${key}.`);
   }
-  if (operation.name !== "brief" && !isSafeDesignPath(input.path))
+  if (!["brief", "list"].includes(operation.name) && !isSafeDesignPath(input.path))
     throw fail("UNSAFE_PATH", "Design path must be a portable designs/*.codesign.json path.");
   if (input.actual_path !== undefined && !isSafeDesignPath(input.actual_path))
     throw fail("UNSAFE_PATH", "actual_path must be a portable designs/*.codesign.json path.");
@@ -389,6 +397,19 @@ export async function runOperation(project, name, input) {
   const operation = operations.find((item) => item.name === name);
   if (!operation) throw fail("INVALID_ARGUMENT", `Unsupported operation: ${name}. Use ops.`);
   validateInput(operation, input);
+  if (name === "list") {
+    const { files, truncated } = await discoverRepoDesignFiles(project.listDesignDirectory);
+    return {
+      files: files.map(({ path, size, modifiedAt }) => ({ path, size, modifiedAt })),
+      suggestedPath: chooseRepoDesignFile(files)?.path ?? null,
+      truncated,
+      nextStep: files.length
+        ? (truncated ? "仅列出部分文件。" : "") + "在同一项目的 Design Studio 按 Ctrl+O 或 ⌘O，粘贴文件路径并按回车。"
+        : truncated
+          ? "未能完整列出 designs/，请检查子目录和读取权限。"
+          : "在同一项目的 Design Studio 编辑并保存画布，然后再次运行 run list。",
+    };
+  }
   if (["create", "edit"].includes(name)) return saveDesign(project, name, input);
   if (name === "brief")
     return parseProductBrief(project.read(input.path, 512 * 1024).content, { path: input.path });
@@ -483,7 +504,7 @@ function parse(argv) {
   if (command !== "run" || !name || name.startsWith("--"))
     throw fail(
       "INVALID_ARGUMENT",
-      "Usage: design-studio.mjs ops | run <operation> --input-file request.json [--project directory]",
+      "Usage: design-studio.mjs ops | run list [--project directory] | run <operation> --input-file request.json [--project directory]",
     );
   const options = {};
   while (rest.length) {
@@ -498,16 +519,18 @@ function parse(argv) {
       throw fail("INVALID_ARGUMENT", `Invalid option: ${flag}.`);
     options[flag] = value;
   }
-  if (!options["--input-file"]) throw fail("INVALID_ARGUMENT", "run requires --input-file.");
+  if (name !== "list" && !options["--input-file"])
+    throw fail("INVALID_ARGUMENT", "run requires --input-file.");
   return { command, name, options };
 }
 
 export async function main(argv, { cwd = process.cwd() } = {}) {
   const parsed = parse(argv);
   if (parsed.command === "ops") return { ok: true, result: operations };
-  let input;
+  let input = {};
   try {
-    input = JSON.parse(readTextFile(resolve(cwd, parsed.options["--input-file"])).content);
+    if (parsed.options["--input-file"])
+      input = JSON.parse(readTextFile(resolve(cwd, parsed.options["--input-file"])).content);
   } catch (error) {
     if (error instanceof SyntaxError)
       throw fail("INVALID_ARGUMENT", "input-file is not valid JSON.");

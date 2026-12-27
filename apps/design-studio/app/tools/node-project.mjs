@@ -8,6 +8,7 @@ import {
   linkSync,
   lstatSync,
   mkdirSync,
+  opendirSync,
   openSync,
   readSync,
   realpathSync,
@@ -23,6 +24,9 @@ export const fail = (code, message) => Object.assign(new Error(message), { code 
 export const sha256 = (value) => createHash("sha256").update(value).digest("hex");
 export const MAX_INPUT_BYTES = 16 * 1024 * 1024;
 export const MAX_PROJECT_READ_BYTES = 64 * 1024 * 1024;
+// Match workspace.list so other project text files consume the same budget
+// before the shared picker filters out everything except saved designs.
+const workspaceText = /\.(?:css|csv|html|json|md|svg|tsv|txt|yaml|yml)$/iu;
 
 export function readTextFile(path, limit = MAX_INPUT_BYTES) {
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -124,6 +128,47 @@ export function createNodeProject(projectRoot) {
     const result = readTextFile(pathFor(path), Math.min(limit, MAX_PROJECT_READ_BYTES - readBytes));
     readBytes += result.bytes;
     return { path, ...result };
+  };
+  const listDesignDirectory = (path) => {
+    const directory = pathFor(path);
+    const identity = lstatSync(directory);
+    if (!identity.isDirectory()) throw fail("UNSAFE_PATH", "Expected a design directory.");
+    const verify = () => {
+      const current = lstatSync(pathFor(path));
+      if (current.dev !== identity.dev || current.ino !== identity.ino)
+        throw fail("UNSAFE_PATH", "Design directory changed.");
+    };
+    const entries = [];
+    let truncated = false;
+    const listing = opendirSync(directory);
+    try {
+      verify();
+      // Bound enumeration even in directories dominated by unrelated files.
+      for (let examined = 0; ; examined++) {
+        const entry = listing.readSync();
+        if (!entry) break;
+        if (examined >= 4096) {
+          truncated = true;
+          break;
+        }
+        const child = `${path}/${entry.name}`;
+        if (entry.isSymbolicLink() || !isPortableProjectPath(child)) continue;
+        if (!entry.isDirectory() && !workspaceText.test(entry.name)) continue;
+        const info = lstatSync(join(directory, entry.name), { throwIfNoEntry: false });
+        if (!info || (!info.isDirectory() && !info.isFile())) continue;
+        if (entries.length >= 200) {
+          truncated = true;
+          break;
+        }
+        if (info.isDirectory()) entries.push({ kind: "directory", path: child });
+        else entries.push({ kind: "file", path: child, size: info.size, modifiedAt: info.mtimeMs });
+      }
+      verify();
+    } finally {
+      listing.closeSync();
+    }
+    entries.sort((a, b) => a.path.localeCompare(b.path));
+    return { entries, truncated };
   };
   const withLock = async (lock, verify, fn) => {
     const deadline = Date.now() + 5_000;
@@ -241,6 +286,7 @@ export function createNodeProject(projectRoot) {
   return {
     root,
     read,
+    listDesignDirectory,
     write,
     withWriteLock: (fn) => withLock(join(root, ".design-studio-write.lock"), check, fn),
   };

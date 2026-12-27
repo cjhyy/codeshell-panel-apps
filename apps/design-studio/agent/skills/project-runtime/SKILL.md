@@ -52,6 +52,7 @@ any Host concurrently using that project must still support the shared protocol.
 
 | Operation | Input and result |
 | --- | --- |
+| `list` | No request file needed. Lists saved designs under `designs/`, a suggested path and whether the scan was truncated. |
 | `inspect` | `path`; saved primary-file SHA-256 `revision`, canvas, tokens, resources and page catalog. |
 | `read` | `path`, optional `page_id` or `node_id`; a complete saved v3 document, page or node subtree. For a node, optional `max_depth` is 0–32. `descendantsTruncated` marks omitted descendants. |
 | `validate` | `path`; shared document/all-page audit and existing prototype companion diagnostics. Invalid companions contribute to error/blocking counts. Up to400 issues plus100 companion diagnostics are returned with truncation counts. |
@@ -119,5 +120,6 @@ active before manually removing a crash-left lock.
 For an operator who wants to keep this CLI open, use the same selected package
 and project with `node -- "<package>/app/tools/console.mjs" --project "<project>"`.
 Type `:status` to check the root, `ops` to discover commands, and `:quit` to exit.
+Start with `run list` to locate saved designs without opening or changing them.
 Omit `--project` on each subsequent line. Pass arguments containing spaces as a
 JSON array of strings. Use the one-shot CLI for non-interactive agent calls.

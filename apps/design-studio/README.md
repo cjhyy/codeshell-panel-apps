@@ -532,12 +532,27 @@ checkout. `ops` lists the current JSON request schemas:
 
 ```sh
 node "<selected-package>/app/tools/design-studio.mjs" ops
+node "<selected-package>/app/tools/design-studio.mjs" run list --project "/absolute/project"
 node "<selected-package>/app/tools/design-studio.mjs" run inspect \
   --project "/absolute/project" --input-file "/absolute/request.json"
 ```
 
+Start with `run list`. It needs no request file, reads only directory metadata
+and leaves an empty project untouched. In the resident console, enter
+`:help run list` for the schema, then `run list`. Save a design in the same
+project and repeat the command to see the new path. To open a listed design,
+press **Ctrl+O** or **⌘O** in Design Studio, paste its path and press Enter.
+
+Discovery checks up to 16 directories and returns up to 200 design paths under
+`designs/`. The desktop listing limit of 200 entries per directory also counts
+subdirectories and other supported text files. Check `truncated` for partial results.
+The suggested path favors
+`designs/design.codesign.json` and otherwise the most recently modified file.
+The desktop may restore a prior document or unsaved draft first. To check a
+file's contents use `inspect` or `validate`.
+
 An inspect request is `{ "path": "designs/design.codesign.json" }`. Operations
-include `inspect`, bounded `read`, all-page `validate`, `svg`, HTML
+include `list`, `inspect`, bounded `read`, all-page `validate`, `svg`, HTML
 `frontend`, PRD `brief`, saved-design `compare`, `create`, and `edit`. Frontend
 defaults to one static page; explicit `prototype: true` exports all pages using
 the saved `.prototype.json` companion and verified design resources. It cannot
