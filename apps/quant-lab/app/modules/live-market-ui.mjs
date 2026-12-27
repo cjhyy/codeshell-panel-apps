@@ -490,9 +490,8 @@ function deltaLabel(change) {
   return parts.length ? parts.join(" · ") : "本轮无结构变化";
 }
 
-function freshnessLabel(snapshot, instant) {
+function freshnessLabel(snapshot, instant, displayPhase) {
   if (!snapshot) return "等待首份快照";
-  const displayPhase = displayedAShareSessionPhase(snapshot, instant);
   if (displayPhase === "settling") return "收盘结算中 · 保留最后盘中数据";
   if (displayPhase === "close-pending") return "等待完整收盘 · 保留最后盘中数据";
   if (snapshot.session.phase !== "intraday") {
@@ -505,9 +504,15 @@ function freshnessLabel(snapshot, instant) {
   return `行情 ${formatClock(snapshot.asOf, true)}`;
 }
 
+// Assigning even the same text removes the existing text node and its selection.
+function setLabel(node, text) {
+  if (node.textContent !== text) node.textContent = text;
+}
+
 export function createLiveMarketController({
   hostCall,
   autoRefresh = true,
+  realtimeVisible = true,
   automaticAllowed = () => true,
   onActivity = () => undefined,
   onHostEvent,
@@ -616,38 +621,39 @@ export function createLiveMarketController({
         : lastRefreshFailed || degraded
           ? "warning"
           : "ready";
-    elements.realtime.dataset.state = state;
-    elements.clock.textContent = formatClock(instant);
-    elements.coverage.textContent = `${availableSources} / ${SOURCE_STATUS_KEYS.length}`;
-    elements.delta.textContent = deltaLabel(lastDelta);
-    elements.age.textContent = freshnessLabel(snapshot, instant);
+    if (elements.realtime.dataset.state !== state) elements.realtime.dataset.state = state;
+    setLabel(elements.clock, formatClock(instant));
+    setLabel(elements.coverage, `${availableSources} / ${SOURCE_STATUS_KEYS.length}`);
+    setLabel(elements.delta, deltaLabel(lastDelta));
+    setLabel(elements.age, freshnessLabel(snapshot, instant, displayPhase));
+    let connection, countdown;
     if (loading && !networkLoading) {
-      elements.connection.textContent = "正在读取本地行情";
-      elements.countdown.textContent = "读取快照中";
+      connection = "正在读取本地行情";
+      countdown = "读取快照中";
     } else if (!autoRefresh && !loading) {
-      elements.connection.textContent = lastRefreshFailed ? "本次刷新失败" : snapshot ? "已保留行情快照" : "暂无本地行情快照";
-      elements.countdown.textContent = "自动刷新已关闭";
+      connection = lastRefreshFailed ? "本次刷新失败" : snapshot ? "已保留行情快照" : "暂无本地行情快照";
+      countdown = "自动刷新已关闭";
     } else if (state === "connecting") {
-      elements.connection.textContent = "正在连接公开行情";
-      elements.countdown.textContent = "首份快照读取中";
+      connection = "正在连接公开行情";
+      countdown = "首份快照读取中";
     } else if (state === "refreshing") {
-      elements.connection.textContent = "正在采集并校验";
-      elements.countdown.textContent = "旧快照继续显示";
+      connection = "正在采集并校验";
+      countdown = "旧快照继续显示";
     } else if (state === "error") {
-      elements.connection.textContent = "行情刷新失败";
-      elements.countdown.textContent = "可手动重试";
+      connection = "行情刷新失败";
+      countdown = "可手动重试";
     } else if (state === "waiting") {
-      elements.connection.textContent = "等待行情连接";
-      elements.countdown.textContent = "准备更新";
+      connection = "等待行情连接";
+      countdown = "准备更新";
     } else if (!active) {
-      elements.connection.textContent = degraded ? "行情可用 · 辅助源降级" : "行情快照已就绪";
-      elements.countdown.textContent = "返回本页后续更";
+      connection = degraded ? "行情可用 · 辅助源降级" : "行情快照已就绪";
+      countdown = "返回本页后续更";
     } else if (lastRefreshFailed) {
-      elements.connection.textContent = "刷新失败 · 已保留旧快照";
+      connection = "刷新失败 · 已保留旧快照";
     } else if (degraded) {
-      elements.connection.textContent = "行情可用 · 辅助源降级";
+      connection = "行情可用 · 辅助源降级";
     } else {
-      elements.connection.textContent = displayPhase === "settling"
+      connection = displayPhase === "settling"
         ? "收盘数据结算中"
         : displayPhase === "close-pending"
           ? "等待完整收盘快照"
@@ -655,22 +661,23 @@ export function createLiveMarketController({
             ? "盘中更新正常"
             : "收盘更新正常";
     }
+    let width = "0%";
     if (["ready", "warning"].includes(state) && active && autoRefresh) {
       const remainingMs = Math.max(0, (nextRefreshAt ?? instant.getTime()) - instant.getTime());
       const minutes = Math.floor(remainingMs / 60_000);
       const seconds = Math.floor((remainingMs % 60_000) / 1_000);
-      elements.countdown.textContent = `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")} 后刷新`;
+      countdown = `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")} 后刷新`;
       const ratio = refreshDelayMs ? Math.min(1, Math.max(0, 1 - remainingMs / refreshDelayMs)) : 0;
-      elements.progress.style.width = `${(ratio * 100).toFixed(2)}%`;
-    } else {
-      elements.progress.style.width = "0%";
+      width = `${Number((ratio * 100).toFixed(2))}%`;
     }
+    setLabel(elements.connection, connection);
+    setLabel(elements.countdown, countdown);
+    if (elements.progress.style.width !== width) elements.progress.style.width = width;
   }
 
   function startUiTimer() {
-    clearUiTimer();
     renderRealtime();
-    if (!active) return;
+    if (!active || !realtimeVisible || !elements.realtime || uiTimer != null) return;
     uiTimer = window.setInterval(renderRealtime, 1_000);
   }
 
@@ -1466,6 +1473,14 @@ export function createLiveMarketController({
     // load() observes active=false and stops after the verified snapshot.
     refreshOnce() {
       return load();
+    },
+    // Other home sections use the same market data. Pause only the display
+    // clock, leaving the snapshot refresh deadline and in-flight work intact.
+    setRealtimeVisible(visible) {
+      if (realtimeVisible === visible) return;
+      realtimeVisible = visible;
+      if (!visible) clearUiTimer();
+      else if (active) startUiTimer();
     },
     setAutoRefresh(enabled) {
       if (autoRefresh === enabled) return;

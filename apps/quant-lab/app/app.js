@@ -867,6 +867,7 @@ function activeModuleStorageKey(workspaceRoot = context.cwd ?? "preview") {
 function activateHomeSection(section, { focus = false } = {}) {
   const next = Object.hasOwn(HOME_SECTIONS, section) ? section : "opportunity";
   elements.todayPanel.dataset.homeSection = next;
+  liveMarketController?.setRealtimeVisible(next === "market");
   elements.homeSectionSummary.textContent = HOME_SECTIONS[next];
   for (const button of homeSectionButtons) {
     const selected = button.dataset.homeSection === next;
@@ -2156,6 +2157,7 @@ function renderMarketInsightOverview(insights) {
 
 liveMarketController = createLiveMarketController({
   autoRefresh: false,
+  realtimeVisible: elements.todayPanel.dataset.homeSection === "market",
   automaticAllowed: automaticSelectionAllowed,
   onActivity: updateMarketRefreshButtons,
   hostCall,
