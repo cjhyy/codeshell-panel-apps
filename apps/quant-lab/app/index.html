@@ -2354,11 +2354,15 @@
               <h1 id="module-notes-title" tabindex="-1">笔记</h1>
               <p>记录当时的判断、依据和复盘结果；可关联标的、交易、资讯或规则。</p>
             </div>
-            <button id="notes-new" type="button" class="primary-button">新建笔记</button>
+            <div class="notes-actions">
+              <button id="notes-reload" type="button" class="ghost-button">重新读取</button>
+              <button id="notes-new" type="button" class="primary-button">新建笔记</button>
+            </div>
           </header>
           <p id="notes-live" class="notes-live" role="status" aria-live="polite">正在读取本地笔记…</p>
           <form id="notes-form" class="notes-form" hidden>
             <input id="notes-edit-id" type="hidden" />
+            <p id="notes-edit-status" role="status" hidden></p>
             <label>标题 <input id="notes-title" maxlength="160" required /></label>
             <label>正文（纯文本） <textarea id="notes-body" rows="6" maxlength="100000"></textarea></label>
             <label>标签（逗号分隔） <input id="notes-tags" maxlength="300" placeholder="AAPL, 复盘" /></label>
@@ -2370,6 +2374,7 @@
             </div>
           </form>
           <div class="notes-filters" aria-label="笔记筛选">
+            <label>笔记 ID <input id="notes-filter-id" type="search" maxlength="96" autocomplete="off" placeholder="粘贴完整 ID" /></label>
             <label>标的 <input id="notes-filter-instrument" maxlength="80" autocomplete="off" list="a-share-stock-options" placeholder="名称或代码" /></label>
             <label>标签 <input id="notes-filter-tag" placeholder="全部" /></label>
             <label>关联类型 <select id="notes-filter-link"><option value="all">全部</option><option value="instrument">标的</option><option value="transaction">交易</option><option value="news">资讯</option><option value="rule">规则</option></select></label>

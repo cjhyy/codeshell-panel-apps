@@ -6302,6 +6302,92 @@ const newsFiles = {
   "data/news/feed.json": `${JSON.stringify(newsFeed, null, 2)}\n`,
 };
 
+// A CLI page can contain indistinguishable titles. Use its actual ID to find
+// the same record, even after an external edit or deletion during a draft.
+{
+  const { mkdir, mkdtemp, rm, writeFile } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { main } = await import(pathToFileURL(join(panelDir, "tools", "quant-lab.mjs")).href);
+  const path = "portfolio/journal.json";
+  const at = "2026-08-25T09:00:00.000Z";
+  const source = { title: "X".repeat(160), body: "同名记录", tags: [], links: [] };
+  const entries = [7, 6, 5, 4, 3, 2, 1].map(i => createNote(source, {
+    id: `record-0${i}-`.padEnd(96, "a"), now: at,
+  }));
+  const journal = notes => serializeNotes({ ...createEmptyNotes(at), entries: notes });
+  const project = await mkdtemp(join(tmpdir(), "quant-notes-"));
+  let id;
+  try {
+    await mkdir(join(project, "portfolio"));
+    await writeFile(join(project, path), journal(entries));
+    await writeFile(join(project, "request.json"), "{}");
+    const { result } = await main(["notes", "--summary", "--page", "2", "--project", project, "--input-file", "request.json"]);
+    assert.equal(result.entries.length, 2);
+    id = result.entries[0].id;
+    assert.equal(id, entries[1].id);
+  } finally {
+    await rm(project, { recursive: true, force: true });
+  }
+  const { scenarioContext, scenarioPage: p } = await openScenario([[activeTabKey, "notes"]], {
+    workspaceFiles: { [path]: journal(entries) },
+  });
+  await p.setViewportSize({ width: 320, height: 720 });
+  await p.waitForSelector(".note-card");
+  const fits = () => p.evaluate(() => ["#module-notes", "#notes-list", ".note-card", "#notes-form"]
+    .every(selector => { const el = document.querySelector(selector); return el.scrollWidth <= el.clientWidth; }));
+  assert.equal(await fits(), true);
+  assert.equal(await p.locator(".note-card").nth(5).getAttribute("data-note-id"), id);
+  await p.fill("#notes-filter-id", id.slice(0, -1));
+  assert.equal(await p.locator(".note-card").count(), 0);
+  await p.fill("#notes-filter-id", id);
+  assert.equal(await p.locator(".note-card .note-id").innerText(), `ID ${id}`);
+  await p.locator(".note-actions button").filter({ hasText: "编辑" }).click();
+  await p.fill("#notes-body", "本地未保存的修改");
+  const replaceFile = content => p.evaluate(({ path, content }) => {
+    window.__files.set(path, { content, modifiedAt: "200", revision: "200" });
+  }, { path, content });
+  const confirm = async (selector, pattern, accept = false) => {
+    let message;
+    p.once("dialog", dialog => {
+      message = dialog.message();
+      return accept ? dialog.accept() : dialog.dismiss();
+    });
+    await p.click(selector);
+    assert.match(message, pattern);
+  };
+  await confirm("#notes-new", /放弃/u);
+  await replaceFile("{invalid");
+  await p.click("#notes-reload");
+  await p.waitForFunction(() => document.querySelector("#notes-live").textContent.includes("读取失败"));
+  assert.equal(await p.isDisabled("#notes-save"), true);
+  const renamed = createNote({ ...source, title: "另一个窗口的新标题" },
+    { id, createdAt: at, now: "2026-08-26T09:00:00.000Z", revision: 2 });
+  const remaining = entries.filter(note => note.id !== id);
+  await replaceFile(journal([...remaining, renamed]));
+  await p.click("#notes-reload");
+  await p.waitForFunction(() => document.querySelector(".note-card h3")?.textContent === "另一个窗口的新标题");
+  assert.match(await p.innerText("#notes-edit-status"), /另一个窗口的新标题/u);
+  assert.equal((await p.innerText(".note-card header")).includes(renamed.updatedAt), true);
+  assert.equal(await fits(), true);
+  await confirm("#notes-save", /确认覆盖/u);
+  assert.equal(await p.inputValue("#notes-body"), "本地未保存的修改");
+  await replaceFile(journal(remaining));
+  await confirm("#notes-save", /确认覆盖/u, true);
+  await p.waitForFunction(() => document.querySelector("#notes-save").textContent === "另存为新笔记");
+  assert.equal(await p.locator(".note-card").count(), 0);
+  await confirm("#notes-save", /另存/u);
+  assert.equal(await p.inputValue("#notes-body"), "本地未保存的修改");
+  assert.equal(await p.evaluate(() => window.__hostCalls.some(call =>
+    ["workspace.writeText", "process.spawn", "tasks.start", "agent.task.start"].includes(call.method))), false);
+  await confirm("#notes-save", /另存/u, true);
+  await p.waitForFunction(() => document.querySelector(".note-card .note-body")?.textContent === "本地未保存的修改");
+  const newId = await p.inputValue("#notes-filter-id");
+  assert.notEqual(newId, id);
+  assert.equal(await p.locator(".note-card").getAttribute("data-note-id"), newId);
+  assert.equal(await p.evaluate(() => window.__hostCalls.filter(call => call.method === "workspace.writeText").length), 1);
+  await scenarioContext.close();
+}
+
 // M5 link resolution is visible in the real DOM: a deleted transaction stays
 // as an orphan, while a still-present news item whose fingerprint changed is
 // marked changed and shows both saved and current evidence.

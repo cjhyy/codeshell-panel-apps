@@ -88,6 +88,22 @@ test("Notes without links reads only its journal, and invalid referenced files n
   assert.deepEqual(rule.calls.map(call => call.params.path), ["portfolio", "portfolio/journal.json"], "rule links do not trigger hidden history loading");
 }));
 
+test("failed refresh retains the previous list but cannot report it as current or permit saves", () => withDom(async () => {
+  const f = fixture();
+  await f.controller.load();
+  const original = f.files.get("portfolio/journal.json");
+  f.files.set("portfolio/journal.json", "{bad");
+  await f.controller.load(undefined, { refresh: true });
+  assert.equal(f.elements.get("notes-list").children.length, 1);
+  assert.equal(f.controller.facts().reason, "notes-read-failed");
+  assert.equal(f.elements.get("notes-save").disabled, true);
+  f.files.set("portfolio/journal.json", original);
+  await f.controller.load(undefined, { refresh: true });
+  assert.equal(f.elements.get("notes-save").disabled, false);
+  assert.equal(f.controller.facts().status, "available");
+  assert.ok(f.calls.every(call => ["workspace.list", "workspace.readText"].includes(call.method)));
+}));
+
 test("a live controller resetting behind the reference-read barrier cannot replace verified local links with unconfirmed absence", () => withDom(async () => {
   const entered = deferred(), release = deferred();
   const f = fixture({ initialContext: { ledger, news: feed, rules: [], unavailableSources: { ledger: false, rules: true } },

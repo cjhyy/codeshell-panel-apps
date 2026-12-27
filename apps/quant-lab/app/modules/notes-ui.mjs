@@ -66,12 +66,15 @@ export function createNotesController({
   const byId = (id) => root.querySelector(`#${id}`);
   const elements = {
     live: byId("notes-live"), newButton: byId("notes-new"), form: byId("notes-form"), editId: byId("notes-edit-id"),
+    reload: byId("notes-reload"), editStatus: byId("notes-edit-status"), filterId: byId("notes-filter-id"),
     title: byId("notes-title"), body: byId("notes-body"), tags: byId("notes-tags"), draftLinks: byId("notes-draft-links"),
     error: byId("notes-form-error"), save: byId("notes-save"), cancel: byId("notes-cancel"), count: byId("notes-count"),
     empty: byId("notes-empty"), list: byId("notes-list"), timeline: byId("notes-timeline"),
     filterInstrument: byId("notes-filter-instrument"), filterTag: byId("notes-filter-tag"), filterLink: byId("notes-filter-link"),
   };
-  const state = { file: null, document: null, draftLinks: [], saving: false, readError: null };
+  const state = { file: null, document: null, draftLinks: [], saving: false, loading: false, readError: null };
+  let originalNote = null;
+  let originalDraft = "";
   let referenceAbort = new AbortController();
   let references = {}, referenceBase = {};
   const sourceContext = () => {
@@ -91,7 +94,7 @@ export function createNotesController({
   const setError = (text = "") => { elements.error.textContent = text; };
 
   function facts() {
-    if (!state.document) return { status: "unavailable", reason: state.readError ? "notes-read-failed" : "notes-not-created", source: "portfolio/journal.json" };
+    if (state.readError || !state.document) return { status: "unavailable", reason: state.readError ? "notes-read-failed" : "notes-not-created", source: "portfolio/journal.json" };
     const ctx = sourceContext();
     if (ctx.unavailableSources?.ledger) return { status: "unavailable", reason: "ledger-not-available", source: "portfolio/transactions.json" };
     return buildDecisionFacts(state.document.entries, ctx.ledger?.transactions ?? [], now());
@@ -109,6 +112,7 @@ export function createNotesController({
       remove.type = "button";
       remove.setAttribute("aria-label", `移除关联 ${linkLabel(link)}`);
       remove.addEventListener("click", () => {
+        if (state.saving) return;
         const target = JSON.stringify(link);
         state.draftLinks = state.draftLinks.filter((item) => JSON.stringify(item) !== target);
         renderDraftLinks();
@@ -117,26 +121,64 @@ export function createNotesController({
     }
   }
 
+  function editTarget() {
+    if (!originalNote) return null;
+    return state.document?.entries.find(note => note.id === originalNote.id);
+  }
+
+  function renderEditor() {
+    const current = editTarget();
+    const changed = originalNote && originalNote.fingerprint !== current?.fingerprint;
+    elements.editStatus.hidden = !originalNote;
+    elements.editStatus.dataset.tone = changed ? "warning" : "idle";
+    elements.editStatus.textContent = !originalNote ? ""
+      : !current ? `原笔记 ID ${originalNote.id} 已不存在。草稿已保留，可另存为新笔记。`
+      : changed ? `笔记 ID ${current.id} 已于 ${current.updatedAt} 更改。项目中的标题为「${current.title}」。当前草稿已保留。`
+      : `编辑笔记 ID ${current.id} · 更新于 ${current.updatedAt}`;
+    elements.save.textContent = !changed ? "确认保存" : current ? "用草稿覆盖" : "另存为新笔记";
+  }
+
+  function renderBusy() {
+    elements.reload.disabled = state.loading || state.saving;
+    elements.save.disabled = state.loading || state.saving || Boolean(state.readError);
+    for (const control of [elements.title, elements.body, elements.tags, elements.cancel, elements.newButton])
+      control.disabled = state.saving;
+  }
+
+  function canDiscardDraft() {
+    return elements.form.hidden || originalDraft === JSON.stringify(draft()) ||
+      window.confirm("当前草稿尚未保存，确认放弃？");
+  }
+
   function openForm(link = null, note = null) {
+    if (state.saving || !canDiscardDraft()) return;
+    originalNote = note;
     elements.form.hidden = false;
     elements.editId.value = note?.id ?? "";
     elements.title.value = note?.title ?? "";
     elements.body.value = note?.body ?? "";
     elements.tags.value = note?.tags.join(", ") ?? "";
     state.draftLinks = note ? structuredClone(note.links) : link ? [structuredClone(link)] : [];
+    originalDraft = JSON.stringify(draft());
+    renderEditor();
     setError();
     renderDraftLinks();
     queueMicrotask(() => elements.title.focus());
   }
 
   function closeForm() {
+    originalNote = null;
+    originalDraft = "";
     elements.form.hidden = true;
-    elements.editId.value = "";
+    elements.editId.value = elements.title.value = elements.body.value = elements.tags.value = "";
     state.draftLinks = [];
+    elements.draftLinks.replaceChildren();
+    renderEditor();
     setError();
   }
 
   function filteredEntries() {
+    const id = elements.filterId.value.trim();
     const instrumentInput = elements.filterInstrument.value.trim();
     const instrument = instrumentInput.toLocaleUpperCase("zh-CN");
     const resolved = resolveAShare(instrumentInput);
@@ -155,6 +197,7 @@ export function createNotesController({
     const tag = elements.filterTag.value.trim();
     const type = elements.filterLink.value;
     return (state.document?.entries ?? []).filter((note) =>
+      (!id || note.id === id) &&
       (!instrument || matchesInstrument(note)) &&
       (!tag || note.tags.includes(tag)) &&
       (type === "all" || note.links.some((link) => link.type === type)));
@@ -168,6 +211,9 @@ export function createNotesController({
       ? `${entries.length} 条 · ${completeness.linkedTransactions} 笔交易有笔记 / ${completeness.unlinkedTransactions} 笔无关联笔记`
       : `${entries.length} 条${completeness ? " · 交易关联待核对" : ""}`;
     elements.empty.hidden = entries.length > 0;
+    elements.empty.textContent = state.document?.entries.length
+      ? "没有匹配的笔记。请核对完整 ID 和其他筛选条件，或重新读取项目笔记。"
+      : "尚无笔记。点击「新建笔记」开始记录。";
     for (const note of entries) {
       const resolved = resolveNoteLinks(note, sourceContext());
       const card = document.createElement("article");
@@ -177,6 +223,7 @@ export function createNotesController({
       const header = document.createElement("header");
       const identity = document.createElement("div");
       appendText(identity, "h3", note.title);
+      appendText(identity, "small", `ID ${note.id}`, "note-id");
       const updated = appendText(identity, "small", `更新于 ${note.updatedAt}`);
       updated.title = `笔记标识 ${note.id} · 版本 ${note.revision}`;
       header.append(identity);
@@ -244,7 +291,7 @@ export function createNotesController({
     }
   }
 
-  function render() { renderList(); renderTimeline(); }
+  function render() { renderList(); renderTimeline(); renderEditor(); }
 
   function draft() {
     const tags = elements.tags.value.split(/[,，]/u).map((item) => item.trim()).filter(Boolean);
@@ -253,34 +300,39 @@ export function createNotesController({
 
   async function save(event) {
     event.preventDefault();
-    if (state.saving) return;
+    if (state.saving || state.loading || state.readError) return;
+    const existing = editTarget();
+    if (originalNote && !existing && !window.confirm(`原笔记 ${originalNote.id} 已不存在。要将草稿另存为新 ID 的笔记吗？`)) return;
+    if (existing && existing.fingerprint !== originalNote.fingerprint &&
+        !window.confirm(`确认覆盖笔记 ${existing.id}「${existing.title}」的最新标题、正文、标签和关联？`)) return;
     state.saving = true;
-    elements.save.disabled = true;
+    renderBusy();
     const expectedEpoch = currentEpoch();
     const value = draft();
     try {
-      const existing = state.document?.entries.find((note) => note.id === elements.editId.value);
-      const change = existing ? { type: "update", id: existing.id, expectedRevision: existing.revision, draft: value } : { type: "create", draft: value };
+      const change = existing
+        ? { type: "update", id: existing.id, expectedRevision: existing.revision, draft: value }
+        : { type: "create", copiedFrom: originalNote?.id, draft: value };
       const result = await commitNoteChange(hostCall, change, { baseFile: state.file, expectedEpoch, currentEpoch, now: now().toISOString() });
       if (currentEpoch() !== expectedEpoch) return;
       state.file = result.file;
       state.document = result.document;
       state.readError = null;
+      if (!existing && elements.filterId.value.trim()) elements.filterId.value = result.note.id;
       closeForm();
       render();
-      setLive("笔记已保存并重新读取核对。", "success");
+      setLive(`笔记已保存并重新读取核对。ID ${result.note.id}`, "success");
       onChange(facts());
-      elements.newButton.focus();
     } catch (error) {
       if (currentEpoch() !== expectedEpoch) return;
       if (error instanceof NotesStoreConflictError) {
         // Re-sync the file baseline so the user's next explicit confirmation can succeed;
         // the form and draft links stay untouched, nothing is written here.
-        const resynced = await resyncAfterConflict(expectedEpoch);
+        const resynced = await load(expectedEpoch, { refresh: true });
         if (currentEpoch() !== expectedEpoch) return;
         setError(
           `冲突：草稿已冻结并保留。${error.message}${
-            resynced ? " 已重新读取最新文件并刷新列表；核对后再次确认保存将以当前草稿写入。" : " 重新读取失败，草稿仍保留，请稍后重试。"
+            resynced ? " 已重新读取最新文件并刷新列表，请核对后再保存。" : " 重新读取失败，请稍后点击「重新读取」。"
           }`,
         );
       } else {
@@ -288,29 +340,19 @@ export function createNotesController({
       }
       elements.error.focus();
     } finally {
-      state.saving = false;
-      elements.save.disabled = false;
-    }
-  }
-
-  async function resyncAfterConflict(expectedEpoch) {
-    try {
-      const result = await loadNotes(hostCall, { expectedEpoch, currentEpoch });
-      if (currentEpoch() !== expectedEpoch) return false;
-      state.file = result.file;
-      state.document = result.document;
-      state.readError = null;
-      render();
-      onChange(facts());
-      return true;
-    } catch (error) {
-      if (currentEpoch() === expectedEpoch) state.readError = error instanceof Error ? error.message : "notes read failed";
-      return false;
+      if (currentEpoch() === expectedEpoch) {
+        state.saving = false;
+        renderBusy();
+        if (elements.form.hidden) elements.newButton.focus();
+      }
     }
   }
 
   async function removeNote(note) {
-    if (!window.confirm(`确认删除笔记 ${note.title}？关联对象不会被删除。`)) return;
+    if (state.saving || state.loading || state.readError) return;
+    if (!window.confirm(`确认删除笔记 ${note.id}「${note.title}」？关联对象不会被删除。`)) return;
+    state.saving = true;
+    renderBusy();
     const expectedEpoch = currentEpoch();
     try {
       const result = await commitNoteChange(hostCall, { type: "delete", id: note.id, expectedRevision: note.revision }, { baseFile: state.file, expectedEpoch, currentEpoch, now: now().toISOString() });
@@ -321,23 +363,34 @@ export function createNotesController({
       setLive("笔记已删除；关联对象未级联删除。", "success");
       onChange(facts());
     } catch (error) {
-      setLive(error instanceof NotesStoreConflictError ? "删除冲突；未改写文件。" : error.message, "error");
+      if (currentEpoch() === expectedEpoch)
+        setLive(error instanceof NotesStoreConflictError ? "删除冲突，请重新读取后核对。" : error.message, "error");
+    } finally {
+      if (currentEpoch() === expectedEpoch) {
+        state.saving = false;
+        renderBusy();
+      }
     }
   }
 
-  async function load(expectedEpoch = currentEpoch()) {
-    reset();
+  async function load(expectedEpoch = currentEpoch(), { refresh = false } = {}) {
+    if (!refresh) reset();
+    state.loading = true;
+    renderBusy();
     const signal = referenceAbort.signal;
-    referenceBase = context?.() ?? {};
+    const base = context?.() ?? {};
     setLive("正在读取本地笔记…");
     try {
       const result = await loadNotes(hostCall, { expectedEpoch, currentEpoch });
       if (expectedEpoch !== currentEpoch() || signal.aborted) return;
       const linked = await readNoteReferences(result.document?.entries ?? [], { hostCall, expectedEpoch, currentEpoch, signal });
       if (expectedEpoch !== currentEpoch() || signal.aborted) return;
+      referenceBase = base;
       references = linked.context;
       state.file = result.file;
       state.document = result.document;
+      state.readError = null;
+      setError();
       setLive(
         result.document
           ? `已读取 ${result.document.entries.length} 条笔记。${linked.errors.length ? `部分关联暂不可核对：${linked.errors.join("；")}` : ""}`
@@ -346,11 +399,18 @@ export function createNotesController({
       );
       render();
       onChange(facts());
+      return true;
     } catch (error) {
       if (expectedEpoch !== currentEpoch() || signal.aborted) return;
       state.readError = error instanceof Error ? error.message : "notes read failed";
-      setLive(`笔记读取失败；已冻结写入：${state.readError}`, "error");
+      setLive(`笔记读取失败，已暂停保存。${state.document ? "列表仍显示上次读取的内容。" : ""}${state.readError}`, "error");
       onChange(facts());
+      return false;
+    } finally {
+      if (expectedEpoch === currentEpoch() && !signal.aborted) {
+        state.loading = false;
+        renderBusy();
+      }
     }
   }
 
@@ -361,16 +421,20 @@ export function createNotesController({
     state.document = null;
     state.draftLinks = [];
     state.saving = false;
+    state.loading = false;
     state.readError = null;
     closeForm();
+    renderBusy();
+    elements.filterId.value = "";
     elements.list.replaceChildren();
     elements.timeline.replaceChildren();
     elements.count.textContent = "0 条";
   }
 
   elements.newButton.addEventListener("click", () => openForm());
-  elements.cancel.addEventListener("click", closeForm);
+  elements.reload.addEventListener("click", () => void load(currentEpoch(), { refresh: true }));
+  elements.cancel.addEventListener("click", () => { if (canDiscardDraft()) closeForm(); });
   elements.form.addEventListener("submit", (event) => void save(event));
-  for (const control of [elements.filterInstrument, elements.filterTag, elements.filterLink]) control.addEventListener("input", renderList);
+  for (const control of [elements.filterId, elements.filterInstrument, elements.filterTag, elements.filterLink]) control.addEventListener("input", renderList);
   return { load, reset, render, facts, prefill(link) { openForm(link); }, state };
 }

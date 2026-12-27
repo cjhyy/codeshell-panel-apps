@@ -49,11 +49,14 @@ function sameFile(base, current) {
   return base.content === current.content;
 }
 
-function nextId(document, now) {
+function nextId(document, now, copiedFrom) {
   const stem = `note-${new Date(now).toISOString().replace(/[-:.TZ]/gu, "").slice(0, 14)}`;
-  if (!document.entries.some((entry) => entry.id === stem)) return stem;
+  // The original can disappear within the same second a draft is saved as a copy.
+  const taken = new Set(document.entries.map(entry => entry.id));
+  if (copiedFrom) taken.add(copiedFrom);
+  if (!taken.has(stem)) return stem;
   let suffix = 2;
-  while (document.entries.some((entry) => entry.id === `${stem}-${suffix}`)) suffix += 1;
+  while (taken.has(`${stem}-${suffix}`)) suffix += 1;
   return `${stem}-${suffix}`;
 }
 
@@ -61,7 +64,7 @@ function applyChange(document, change, now) {
   const next = structuredClone(document);
   let note = null;
   if (change.type === "create") {
-    note = createNote(change.draft, { id: nextId(next, now), now });
+    note = createNote(change.draft, { id: nextId(next, now, change.copiedFrom), now });
     if (next.entries.some((entry) => entry.id === note.id)) throw new Error("duplicate note id");
     next.entries.push(note);
   } else {
