@@ -11,10 +11,10 @@ export function createSelectionRefreshSetting({
   let session = null;
   let enabled = false;
 
-  function apply(next) {
-    if (enabled === next) return;
+  function apply(next, resumed = false) {
+    if (enabled === next && !resumed) return;
     enabled = next;
-    onChange(next);
+    onChange(next, resumed);
   }
 
   function render() {
@@ -34,8 +34,14 @@ export function createSelectionRefreshSetting({
 
   const current = target => session === target && target.epoch === currentEpoch();
 
-  async function restore() {
-    if (session && current(session) && (session.loading || session.saving)) return;
+  async function restore({ resumed = false } = {}) {
+    if (session && current(session)) {
+      if (session.saving) {
+        if (resumed) session.recheck = true;
+        return;
+      }
+      if (session.loading && !resumed) return;
+    }
     const target = {
       epoch: currentEpoch(), loading: true, saving: false, error: "",
       store: createProjectSetting({
@@ -43,7 +49,9 @@ export function createSelectionRefreshSetting({
       }),
     };
     session = target;
-    apply(false);
+    // A new foreground read supersedes older pending reads. While loading,
+    // block *new* automatic work but let a bounded batch finish normally.
+    if (!resumed) apply(false);
     render();
     try {
       const value = await target.store.load();
@@ -51,9 +59,13 @@ export function createSelectionRefreshSetting({
       if (value != null && (value.format !== FORMAT || typeof value.enabled !== "boolean"))
         throw new Error("设置格式无法识别");
       target.record = value ?? { format: FORMAT, enabled: true };
-      apply(target.record.enabled);
+      target.loading = false;
+      apply(target.record.enabled, resumed);
     } catch (error) {
-      if (current(target)) target.error = `设置读取失败，暂不自动联网。请重读设置。${error?.message ?? ""}`;
+      if (current(target)) {
+        target.error = `设置读取失败，暂不自动联网。请重读设置。${error?.message ?? ""}`;
+        apply(false);
+      }
     } finally {
       if (current(target)) { target.loading = false; render(); }
     }
@@ -70,6 +82,10 @@ export function createSelectionRefreshSetting({
     try {
       await target.store.save(record);
       if (!current(target)) return;
+      if (target.recheck) {
+        target.saving = false;
+        return restore({ resumed: true });
+      }
       target.record = record;
       apply(record.enabled);
     } catch {
@@ -83,9 +99,9 @@ export function createSelectionRefreshSetting({
   reload.addEventListener("click", () => void restore());
   render();
   return {
-    get enabled() { return enabled; },
+    get enabled() { return enabled && !session?.loading; },
     restore,
-    resume() { if (!session?.error) return restore(); },
+    resume() { if (session && !session.error) return restore({ resumed: true }); },
     reset() { session = null; apply(false); render(); },
   };
 }

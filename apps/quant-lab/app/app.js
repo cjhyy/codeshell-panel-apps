@@ -711,6 +711,7 @@ let portfolioTodayState = {
 };
 
 const bootstrap = createPanelBootstrap({ currentEpoch: () => workspaceEpoch });
+let selectionVisible = false;
 const selectionRefresh = createSelectionRefreshSetting({
   hostCall,
   getContext: () => context,
@@ -721,9 +722,10 @@ const selectionRefresh = createSelectionRefreshSetting({
     status: document.querySelector("#selection-refresh-status"),
     reload: document.querySelector("#selection-refresh-reload"),
   },
-  onChange(enabled) {
+  onChange(enabled, resumed) {
     liveMarketController?.setAutoRefresh(enabled);
     aShareSelectionController?.setAutoRefresh(enabled);
+    if (resumed) syncSelectionActivity();
     if (activeModule !== "today" && context.visible !== false && marketProbeDue()) void runBackgroundMarketProbe();
     else scheduleBackgroundMarketProbe();
     renderDataCapabilityMatrix();
@@ -734,8 +736,18 @@ const selectionRefresh = createSelectionRefreshSetting({
 function selectionState() {
   return { ready: bootstrap.isOpen(), visible: context.visible !== false && document.visibilityState !== "hidden", module: activeModule, backgroundRestored: backgroundWatchRestored };
 }
+function automaticSelectionAllowed() {
+  return selectionVisible && selectionRefresh.enabled && selectionState().visible;
+}
 function syncSelectionActivity() {
-  const state = selectionActivity(selectionState());
+  const current = selectionState();
+  const resumed = current.visible && !selectionVisible;
+  selectionVisible = current.visible;
+  // Host and document visibility can arrive in either order. Read once at
+  // the combined visible edge, before either controller checks freshness.
+  if (resumed && context.trusted) void selectionRefresh.resume();
+  const state = selectionActivity(current);
+  liveMarketController?.setActive(state.active && current.module === "today");
   aShareSelectionController?.setActive(state.active, { backgroundWatch: state.backgroundWatch });
 }
 function scheduleBackgroundWatchRestore() {
@@ -761,6 +773,7 @@ function scheduleBackgroundWatchRestore() {
 
 document.addEventListener("visibilitychange", () => {
   syncSelectionActivity();
+  if (!selectionVisible) clearBackgroundMarketProbe();
   if (document.visibilityState !== "hidden") scheduleBackgroundWatchRestore();
 });
 
@@ -776,7 +789,7 @@ function currentInstant() {
 }
 
 function marketProbeDue(instant = currentInstant()) {
-  if (!selectionRefresh.enabled || !bootstrap.isOpen() || !bootstrap.has("today")) return false;
+  if (!automaticSelectionAllowed() || !bootstrap.isOpen() || !bootstrap.has("today")) return false;
   if (!Number.isFinite(lastMarketProbeAt)) return true;
   const current = chinaMarketClock(instant);
   const previous = chinaMarketClock(new Date(lastMarketProbeAt));
@@ -792,7 +805,7 @@ function clearBackgroundMarketProbe() {
 
 function scheduleBackgroundMarketProbe(delayOverride = null) {
   clearBackgroundMarketProbe();
-  if (!selectionRefresh.enabled || !bootstrap.isOpen() || !bootstrap.has("today") || context.visible === false || activeModule === "today" || !liveMarketController) return;
+  if (!automaticSelectionAllowed() || !bootstrap.isOpen() || !bootstrap.has("today") || activeModule === "today" || !liveMarketController) return;
   const instant = currentInstant();
   const delay = Number.isFinite(delayOverride)
     ? Math.max(250, delayOverride)
@@ -805,8 +818,7 @@ function scheduleBackgroundMarketProbe(delayOverride = null) {
 
 async function runBackgroundMarketProbe() {
   if (
-    !selectionRefresh.enabled || !bootstrap.isOpen() || !bootstrap.has("today") ||
-    context.visible === false ||
+    !automaticSelectionAllowed() || !bootstrap.isOpen() || !bootstrap.has("today") ||
     activeModule === "today" ||
     !liveMarketController ||
     visibilityMarketProbeInFlight
@@ -1363,7 +1375,6 @@ function activateModule(moduleId, { focusTarget = "tab", persist = true } = {}) 
     panel.hidden = candidate !== nextModule;
   }
   holdingsController?.setActive(bootstrap.isOpen() && ["holdings", "today"].includes(nextModule) && context.visible !== false);
-  liveMarketController?.setActive(bootstrap.isOpen() && nextModule === "today" && context.visible !== false);
   syncSelectionActivity();
   if (nextModule !== "today" && context.visible !== false && marketProbeDue()) {
     void runBackgroundMarketProbe();
@@ -2138,6 +2149,7 @@ function renderMarketInsightOverview(insights) {
 
 liveMarketController = createLiveMarketController({
   autoRefresh: false,
+  automaticAllowed: automaticSelectionAllowed,
   onActivity: updateMarketRefreshButtons,
   hostCall,
   onHostEvent: typeof window.codeshellPanel?.on === "function"
@@ -2173,13 +2185,13 @@ liveMarketController = createLiveMarketController({
     renderSelectionCockpit();
     renderDataCapabilityMatrix();
     if (
-      selectionRefresh.enabled &&
+      automaticSelectionAllowed() &&
       ["close", "previous-close"].includes(next?.session?.phase) &&
       next.session.provisional === false
     ) void (async () => {
       const epoch = workspaceEpoch;
       await historyDataController?.autoFillThrough(next.marketDate, next.session.phase);
-      if (epoch === workspaceEpoch && selectionRefresh.enabled) await historyDataController?.autoFillProjectDatasets(next.marketDate);
+      if (epoch === workspaceEpoch && automaticSelectionAllowed()) await historyDataController?.autoFillProjectDatasets(next.marketDate);
     })();
   },
   elements: {
@@ -2254,6 +2266,7 @@ liveMarketController = createLiveMarketController({
 
 aShareSelectionController = createAShareSelectionController({
   autoRefresh: false,
+  automaticAllowed: automaticSelectionAllowed,
   onActivity: updateMarketRefreshButtons,
   hostCall,
   getContext: () => context,
@@ -2277,7 +2290,7 @@ aShareSelectionController = createAShareSelectionController({
     renderStrategyCatalog();
     renderMarketInsightOverview(marketInsightsController?.insights ?? []);
     renderDataCapabilityMatrix();
-    if (selectionRefresh.enabled && ["close", "previous-close"].includes(next?.session?.phase) && next.session.provisional === false) {
+    if (automaticSelectionAllowed() && ["close", "previous-close"].includes(next?.session?.phase) && next.session.provisional === false) {
       void historyDataController?.autoFillThrough(next.marketDate, next.session.phase);
     }
   },
@@ -4129,7 +4142,6 @@ async function ensureActiveModule() {
     }
     if (epoch !== workspaceEpoch) return;
     holdingsController.setActive(["today", "holdings"].includes(activeModule) && context.visible !== false);
-    liveMarketController.setActive(activeModule === "today" && context.visible !== false);
     if (["today", "watch"].includes(moduleId)) backgroundWatchRestored = true;
     syncSelectionActivity();
     scheduleBackgroundWatchRestore();
@@ -4655,7 +4667,6 @@ function updateContext(next) {
     else selectionRefresh.reset();
   }
   holdingsController?.setActive(bootstrap.isOpen() && ["holdings", "today"].includes(activeModule) && context.visible !== false);
-  liveMarketController?.setActive(bootstrap.isOpen() && activeModule === "today" && context.visible !== false);
   syncSelectionActivity();
   scheduleBackgroundWatchRestore();
   const isVisible = context.visible !== false;

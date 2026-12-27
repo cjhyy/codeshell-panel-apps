@@ -1644,6 +1644,7 @@ function eventRow(event) {
 export function createAShareSelectionController({
   hostCall,
   autoRefresh = true,
+  automaticAllowed = () => true,
   onActivity = () => undefined,
   onHostEvent,
   storageKey,
@@ -1761,7 +1762,7 @@ export function createAShareSelectionController({
   }
 
   function canMaintain() {
-    return autoRefresh && (active || (backgroundWatchActive && (watch.stocks.length > 0 || watch.sectors.length > 0)));
+    return autoRefresh && automaticAllowed() && (active || (backgroundWatchActive && (watch.stocks.length > 0 || watch.sectors.length > 0)));
   }
 
   function freshnessNeedsRefresh() {
@@ -3780,7 +3781,7 @@ export function createAShareSelectionController({
   });
 
   async function refresh({ manual = false, continuation = false, watchChanged = false } = {}) {
-    if (!manual && !autoRefresh) return snapshot;
+    if (!manual && (!autoRefresh || !automaticAllowed())) return snapshot;
     if (!canSaveWatch()) {
       if (manual) notify(watchStorageError || "请先完成长期关注读取或保存。", "error");
       return snapshot;
@@ -3977,7 +3978,7 @@ export function createAShareSelectionController({
   elements.technologyAction.addEventListener("click", () => {
     technologyVisible = !technologyVisible;
     renderTechnologyHotspots();
-    if (autoRefresh && technologyVisible && !snapshot && !loading) {
+    if (autoRefresh && automaticAllowed() && technologyVisible && !snapshot && !loading) {
       void refresh({ manual: true }).catch((error) => {
         notify(error instanceof Error ? error.message : "科技热点刷新失败", "error");
       });
@@ -4273,6 +4274,11 @@ export function createAShareSelectionController({
     setActive(next, { backgroundWatch = false } = {}) {
       active = Boolean(next);
       backgroundWatchActive = Boolean(backgroundWatch);
+      if (loading && !manualRefresh && !activeProcessId && !automaticAllowed()) {
+        // Do not count a launch still waiting in the Host queue as a scan.
+        lastAttemptAt = null;
+        pauseScan({ userInitiated: false });
+      }
       if (!active) {
         clearTimer();
       }

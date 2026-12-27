@@ -4652,6 +4652,166 @@ async function openScenario(storageSeed, options) {
   await scenarioContext.close();
 }
 
+// Two panel documents for one project. The bridge fixture keeps one storage
+// map per document, so copy only A's committed record into B's Host storage.
+{
+  const key = scopedStorageKey("selectionAutoRefresh", workspaceRoot);
+  const a = await openScenario([]);
+  const b = await openScenario([]);
+  const writer = a.scenarioPage;
+  const reader = b.scenarioPage;
+  for (const panel of [writer, reader]) await panel.waitForFunction(() =>
+    document.querySelector("#live-market-board").dataset.state === "ready" &&
+    !document.querySelector("#selection-refresh-once").disabled);
+  const network = () => reader.evaluate(() => window.__hostCalls
+    .filter(call => call.method === "process.spawn" &&
+      ["entry:build-a-share-selection", "entry:build-market-pulse"].includes(call.params.entryHandle) &&
+      !call.params.args.includes("--read-local"))
+    .map(call => call.params.entryHandle).sort());
+  const hostVisibility = visible => reader.evaluate(visible => {
+    window.__panelContext.visible = visible;
+    for (const handler of window.__contextChangedHandlers) handler(structuredClone(window.__panelContext));
+  }, visible);
+  const documentVisibility = visible => reader.evaluate(visible => {
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: visible ? "visible" : "hidden" });
+    document.dispatchEvent(new Event("visibilitychange"));
+  }, visible);
+  const reads = () => reader.evaluate(key => window.__hostCalls.filter(call =>
+    call.method === "storage.getSnapshot" && call.params.key === key).length, key);
+  const toggle = reader.locator("#selection-auto-refresh");
+  const settled = () => reader.waitForFunction(() => !document.querySelector("#selection-auto-refresh").disabled);
+  await hostVisibility(false);
+  await writer.locator("#selection-auto-refresh").uncheck();
+  await writer.waitForFunction(key => window.__storage.get(key)?.enabled === false, key);
+  const saved = await writer.evaluate(key => window.__storage.get(key), key);
+  await reader.evaluate(({ key, saved }) => {
+    window.__hostCalls.length = 0;
+    window.__storage.set(key, saved);
+    window.__holdStorageReads.add(key);
+    window.__quantLabNow = "2026-08-27T02:00:00.000Z"; // local selection is now due
+  }, { key, saved });
+  await hostVisibility(true);
+  await reader.waitForFunction(key => window.__pendingStorageReads.has(key) ||
+    window.__hostCalls.some(call => call.method === "process.spawn" && !call.params.args.includes("--read-local")), key);
+  assert.deepEqual(await network(), [], "a due selection must wait for the new foreground read");
+  assert.equal(await toggle.isDisabled(), true);
+  await reader.evaluate(key => {
+    window.__holdStorageReads.delete(key);
+    window.__pendingStorageReads.get(key)();
+  }, key);
+  await settled();
+  assert.equal(await toggle.isChecked(), false);
+  assert.deepEqual(await network(), []);
+  assert.equal(await reads(), 1);
+
+  // A second foreground transition must supersede a slow 'enabled' read.
+  // Host-visible alone does not authorize collection in a hidden document.
+  await documentVisibility(false);
+  await hostVisibility(false);
+  await reader.evaluate(key => {
+    window.__storage.delete(key);
+    window.__pendingStorageReads.delete(key);
+    window.__holdStorageReads.add(key);
+  }, key);
+  await hostVisibility(true);
+  assert.equal(await reads(), 1);
+  await documentVisibility(true);
+  await reader.waitForFunction(key => window.__pendingStorageReads.has(key), key);
+  await documentVisibility(false);
+  await reader.evaluate(({ key, saved }) => {
+    window.__storage.set(key, saved);
+    window.__holdStorageReads.delete(key);
+  }, { key, saved });
+  await documentVisibility(true);
+  await settled();
+  await reader.evaluate(key => window.__pendingStorageReads.get(key)(), key);
+  await hostVisibility(true);
+  await documentVisibility(true);
+  assert.equal(await reads(), 3);
+  assert.equal(await toggle.isChecked(), false);
+  assert.deepEqual(await network(), []);
+
+  // A pending opt-in receipt may itself be older than a new project record.
+  await reader.evaluate(key => { window.__holdStorageWrites.add(key); }, key);
+  await toggle.click();
+  await reader.waitForFunction(key => window.__pendingStorageWrites.has(key), key);
+  await hostVisibility(false);
+  await hostVisibility(true);
+  await reader.evaluate(({ key, saved }) => {
+    window.__pendingStorageWrites.get(key)();
+    window.__storage.set(key, saved);
+    window.__holdStorageWrites.delete(key);
+  }, { key, saved });
+  await settled();
+  assert.equal(await toggle.isChecked(), false);
+  assert.equal(await reads(), 4);
+  assert.deepEqual(await network(), []);
+
+  // A queued launch from the previous visible period is still unstarted.
+  await hostVisibility(false);
+  await reader.evaluate(key => {
+    window.__storage.delete(key);
+    window.__entries = [];
+    const bridge = window.codeshellPanel.call.bind(window.codeshellPanel);
+    window.codeshellPanel.call = async (method, params) => {
+      if (method === "process.resolveEntry" && ["build-market-pulse", "build-a-share-selection"].includes(params.name))
+        await new Promise(resolve => window.__entries.push(resolve));
+      return bridge(method, params);
+    };
+    window.__restoreBridge = () => { window.codeshellPanel.call = bridge; };
+  }, key);
+  await hostVisibility(true);
+  await reader.waitForFunction(() => window.__entries.length === 2);
+  await hostVisibility(false);
+  await reader.evaluate(({ key, saved }) => {
+    window.__storage.set(key, saved);
+    window.__pendingStorageReads.delete(key);
+    window.__holdStorageReads.add(key);
+  }, { key, saved });
+  await hostVisibility(true);
+  await reader.waitForFunction(key => window.__pendingStorageReads.has(key), key);
+  await reader.evaluate(() => {
+    window.__restoreBridge();
+    for (const release of window.__entries) release();
+  });
+  await reader.waitForFunction(() => !document.querySelector("#selection-refresh-once").disabled);
+  assert.deepEqual(await network(), [], "unstarted automatic launches must not escape the foreground gate");
+  await reader.evaluate(key => {
+    window.__holdStorageReads.delete(key);
+    window.__pendingStorageReads.get(key)();
+  }, key);
+  await settled();
+  assert.equal(await toggle.isChecked(), false);
+
+  // A valid opt-in restores both collectors. A subsequent failed read must
+  // block automatic work, while an explicit one-shot still works exactly once.
+  await documentVisibility(false);
+  await reader.evaluate(key => window.__storage.delete(key), key);
+  await documentVisibility(true);
+  await settled();
+  await reader.waitForFunction(() => !document.querySelector("#selection-refresh-once").disabled);
+  assert.equal(await toggle.isChecked(), true);
+  assert.deepEqual(await network(), ["entry:build-a-share-selection", "entry:build-market-pulse"]);
+  await documentVisibility(false);
+  await reader.evaluate(key => {
+    window.__hostCalls.length = 0;
+    window.__rejectStorageReads.add(key);
+    window.__quantLabNow = "2026-08-28T02:00:00.000Z";
+  }, key);
+  await documentVisibility(true);
+  await reader.locator("#selection-refresh-reload").waitFor();
+  assert.match(await reader.locator("#selection-refresh-status").innerText(), /设置读取失败/u);
+  assert.deepEqual(await network(), []);
+  await reader.locator("#selection-refresh-once").click();
+  await reader.waitForFunction(() => !document.querySelector("#selection-refresh-once").disabled);
+  await hostVisibility(false);
+  await hostVisibility(true);
+  assert.deepEqual(await network(), ["entry:build-a-share-selection", "entry:build-market-pulse"]);
+  assert.equal(await reads(), 1, "failed settings require explicit recovery");
+  await a.scenarioContext.close();
+  await b.scenarioContext.close();
+}
+
 // The new beginner flow exercises real controls and invalidates stale reports.
 {
   const { scenarioContext, scenarioPage: p } = await openScenario([], { versionedStorage: true });

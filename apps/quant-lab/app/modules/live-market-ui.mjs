@@ -508,6 +508,7 @@ function freshnessLabel(snapshot, instant) {
 export function createLiveMarketController({
   hostCall,
   autoRefresh = true,
+  automaticAllowed = () => true,
   onActivity = () => undefined,
   onHostEvent,
   elements,
@@ -586,7 +587,7 @@ export function createLiveMarketController({
 
   function scheduleRefresh() {
     clearRefreshTimer();
-    if (!active || !autoRefresh) {
+    if (!active || !autoRefresh || !automaticAllowed()) {
       renderRealtime();
       return;
     }
@@ -1287,7 +1288,7 @@ export function createLiveMarketController({
   }
 
   async function load({ manual = false } = {}) {
-    if (loading || (!manual && !autoRefresh && localRead)) return snapshot;
+    if (loading || (!manual && (!autoRefresh || !automaticAllowed()) && localRead)) return snapshot;
     const loadGeneration = generation;
     clearRefreshTimer();
     loading = true;
@@ -1312,7 +1313,7 @@ export function createLiveMarketController({
         }
       }
       if (loadGeneration !== generation) return snapshot;
-      if (!manual && !autoRefresh) {
+      if (!manual && (!autoRefresh || !automaticAllowed())) {
         showLocalStatus();
         return snapshot;
       }
@@ -1478,6 +1479,12 @@ export function createLiveMarketController({
     },
     setActive(next) {
       active = Boolean(next);
+      // A queued launch may still be resolving its reviewed Host entry.
+      if (networkLoading && !manualRefresh && !activeProcessId && !automaticAllowed()) {
+        cancelLoad();
+        showLocalStatus();
+        render();
+      }
       if (!active) {
         clearRefreshTimer();
         clearUiTimer();
