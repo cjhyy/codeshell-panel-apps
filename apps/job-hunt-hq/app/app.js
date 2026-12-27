@@ -1477,6 +1477,7 @@ const projectContext = {
   snapshotUnreadable: false,
   snapshotRestoreNotice: false,
   snapshotConflict: false,
+  snapshotReloading: false,
   externalSnapshotRevision: "",
   snapshotSemanticKey: "",
   snapshotStorageMigrationPending: false,
@@ -1562,7 +1563,7 @@ let panelMicrophoneStatus = { checked: false, checking: false, granted: false, m
 let interviewFollowUpSavePending = false;
 let activeResumeVariantEditId = "";
 let applicationProgressSavePending = false;
-// Job objects belong to one loaded project. Never persist these edits or reuse them by ID.
+// Application forms stay in memory, scoped to job objects rather than reusable IDs.
 const applicationEdits = new WeakMap();
 const applicationInputs = {
   status: elements.applicationStage,
@@ -3817,7 +3818,7 @@ async function writeProjectSnapshotNow(scope = currentProject()) {
 }
 
 function writeProjectSnapshot() {
-  if (!projectReady) return Promise.resolve(false);
+  if (!projectReady || projectContext.snapshotConflict) return Promise.resolve(false);
   const scope = currentProject();
   clearTimeout(projectSnapshotTimer);
   projectSnapshotTimer = null;
@@ -3835,7 +3836,9 @@ function writeProjectSnapshot() {
       }
       return saved;
     })().finally(() => {
-      if (scope.active()) projectSnapshotSaveInFlight = null;
+      if (!scope.active()) return;
+      projectSnapshotSaveInFlight = null;
+      if (projectContext.snapshotConflict) elements.reloadProjectConflict.disabled = false;
     });
   }
   return projectSnapshotSaveInFlight.then(
@@ -3844,7 +3847,7 @@ function writeProjectSnapshot() {
 }
 
 function scheduleProjectSnapshotSave(delay = 500) {
-  if (!projectReady) return;
+  if (!projectReady || projectContext.snapshotConflict) return;
   const scope = currentProject();
   clearTimeout(projectSnapshotTimer);
   projectContext.snapshotDirty = true;
@@ -3985,6 +3988,20 @@ async function importScheduledDiscoveryRuns() {
   }
 }
 
+function projectRefreshKey() {
+  const snapshot = projectSnapshotPayload();
+  // Filtering the pool can move its selection without changing a job.
+  delete snapshot.selectedJobId;
+  return projectSnapshotSemanticKey(snapshot);
+}
+
+function pendingEditorKey() {
+  return JSON.stringify([
+    projectSnapshotRequestedVersion, projectRefreshKey(), criticalDraftRecoverySnapshot(),
+    candidateProfileFormFields(), state.jobs.map(job => applicationEdits.get(job)),
+  ]);
+}
+
 async function syncProjectContext({
   quiet = true,
   localStateSource = state,
@@ -3993,6 +4010,8 @@ async function syncProjectContext({
   beforeAdopt = null,
 } = {}) {
   const scope = currentProject();
+  const retry = !quiet && projectContext.snapshotReloading;
+  const confirmedEdits = retry ? pendingEditorKey() : null;
   let localState = compactPanelLocalState(localStateSource);
   try {
     const [info, listing] = await Promise.all([
@@ -4016,9 +4035,19 @@ async function syncProjectContext({
       if (parsed?.schemaVersion !== 1 && parsed?.schemaVersion !== 2) {
         throw new Error("项目快照 schemaVersion 不受支持");
       }
+      if (Object.hasOwn(parsed, "jobs") && (!Array.isArray(parsed.jobs) ||
+          parsed.jobs.some(job => !job || typeof job !== "object" || Array.isArray(job)))) {
+        throw new Error("项目快照的岗位列表格式无效");
+      }
       // Background reads must recheck the live editor after all IO. The user
       // may have typed or saved since this reload captured its local baseline.
       if (beforeAdopt && !beforeAdopt(snapshot)) return false;
+      if (retry && (confirmedEdits !== pendingEditorKey() || projectSnapshotSaveInFlight)) {
+        markProjectSnapshotConflict(snapshot, "重新读取期间有新的编辑，当前输入已保留。请再次确认后读取");
+        return false;
+      }
+      if (beforeAdopt) localState = compactPanelLocalState(state);
+      if (retry) localState = { ...compactPanelLocalState(state), resumeDraft: localState.resumeDraft };
       let projectSnapshotNeedsMigration = parsed.schemaVersion === 1;
       const projectStorageNeedsMigration = projectSnapshotStorageNeedsMigration(root, parsed);
       const selectedDrafts = selectSnapshotLocalState(parsed, localState, browserRecoveries);
@@ -4031,6 +4060,10 @@ async function syncProjectContext({
       }
       projectContext.snapshotRestoreNotice = selectedDrafts.retired.length > 0;
       const migrated = mergeState({ ...parsed, ...localState });
+      if (!retry && !carryApplicationEdits(migrated)) {
+        markProjectSnapshotConflict(snapshot, "待保存的投递进度与外部岗位变更冲突。已保留本页输入，未覆盖项目内容");
+        return false;
+      }
       // Empty legacy projects need no eager write. Migrate actual facts with
       // a backup; otherwise persist the marker with the next explicit edit.
       projectSnapshotNeedsMigration ||= Number(parsed.careerLibraryMigrationVersion || 0) < 1 &&
@@ -4040,6 +4073,16 @@ async function syncProjectContext({
       if (!Array.isArray(parsed.preparationPlans)) migrated.preparationPlans = [];
       if (!Array.isArray(parsed.interviewDebriefs)) migrated.interviewDebriefs = [];
       state = migrated;
+      if (state.activeView === "dashboard") {
+        renderSourceFilter();
+        alignSelectedJobToCurrentFilter();
+      }
+      if (retry) {
+        candidateProfileEditMode = false;
+        resumeManualEditRevisionStarted = false;
+        projectSnapshotRequestedVersion = projectSnapshotCommittedVersion;
+        persist();
+      }
       projectContext.hasSnapshot = true;
       projectContext.lastSyncedAt = parsed.updatedAt || "";
       projectContext.snapshotRevision = snapshot.revision || "";
@@ -4075,10 +4118,9 @@ async function syncProjectContext({
       if (!scope.active()) return;
       const message = error instanceof Error ? error.message : String(error || "");
       const snapshotMissing = /ENOENT|no such file|file not found/i.test(message);
-      if (beforeAdopt) {
-        projectContext.snapshotError = `无法安全读取外部项目更新：${message.slice(0, 240)}`;
+      if (retry || (beforeAdopt && (!snapshotMissing || projectContext.hasSnapshot))) {
         projectContext.snapshotUnreadable = true;
-        renderMaterials();
+        markProjectSnapshotConflict({}, "无法安全读取外部项目更新。当前输入已保留，请检查项目文件后重试");
         return false;
       }
       projectContext.hasSnapshot = false;
@@ -4132,6 +4174,24 @@ function hasUnsavedProjectEditors() {
   return Boolean(state.careerDraft?.dirty || (resumeMode === "edit" && resumeManualEditRevisionStarted) || candidateProfileHasUnsavedChanges());
 }
 
+function refreshOpenProject({ quiet }) {
+  const baseline = projectRefreshKey();
+  const savedThrough = projectSnapshotRequestedVersion;
+  return syncProjectContext({
+    quiet,
+    beforeAdopt: latest => {
+      if (projectContext.snapshotDirty || hasUnsavedProjectEditors() || careerMutationPending ||
+          projectSnapshotSaveInFlight || savedThrough !== projectSnapshotRequestedVersion ||
+          baseline !== projectRefreshKey()) {
+        markProjectSnapshotConflict(latest);
+        notify("读取更新期间有新的编辑，当前输入已保留，请处理同步冲突", "error");
+        return false;
+      }
+      return true;
+    },
+  });
+}
+
 async function checkProjectSnapshotRevision({ notifyOnReload = true } = {}) {
   const scope = currentProject();
   if (
@@ -4141,6 +4201,7 @@ async function checkProjectSnapshotRevision({ notifyOnReload = true } = {}) {
     !window.codeshellPanel?.call ||
     !context.cwd ||
     document.hidden ||
+    projectContext.snapshotConflict ||
     projectContext.snapshotUnreadable
   ) {
     return;
@@ -4157,20 +4218,7 @@ async function checkProjectSnapshotRevision({ notifyOnReload = true } = {}) {
       }
       return;
     }
-    const baseline = projectSnapshotSemanticKey(projectSnapshotPayload());
-    const savedThrough = projectSnapshotRequestedVersion;
-    const reloaded = await syncProjectContext({
-      quiet: true,
-      localStateSource: compactPanelLocalState(state),
-      beforeAdopt: latest => {
-        if (projectContext.snapshotDirty || hasUnsavedProjectEditors() || careerMutationPending || projectSnapshotSaveInFlight || savedThrough !== projectSnapshotRequestedVersion || baseline !== projectSnapshotSemanticKey(projectSnapshotPayload())) {
-          markProjectSnapshotConflict(latest);
-          notify("读取更新期间有新的编辑；当前输入已保留，请处理同步冲突", "error");
-          return false;
-        }
-        return true;
-      },
-    });
+    const reloaded = await refreshOpenProject({ quiet: true });
     if (reloaded && scope.active() && notifyOnReload) {
       notify(
         state.resume.source === "cli"
@@ -5942,6 +5990,26 @@ function savedApplicationFields(job) {
   };
 }
 
+function carryApplicationEdits(next) {
+  for (const job of state.jobs) {
+    const draft = applicationEdits.get(job);
+    if (!draft) continue;
+    if (next.snapshotRestoreId !== state.snapshotRestoreId) return false;
+    const incoming = next.jobs.find(item => item.id === job.id);
+    if (!incoming || jobDedupeKey(incoming) !== jobDedupeKey(job)) return false;
+    const previous = savedApplicationFields(normalizeJobApplication(job));
+    const current = savedApplicationFields(incoming);
+    const changes = {};
+    for (const [key, value] of Object.entries(draft)) {
+      if (value === current[key]) continue;
+      if (previous[key] !== current[key]) return false;
+      changes[key] = value;
+    }
+    if (Object.keys(changes).length) applicationEdits.set(incoming, changes);
+  }
+  return true;
+}
+
 function renderApplicationDraftStatus(job) {
   const editing = applicationEdits.has(job) && !applicationProgressSavePending;
   elements.applicationDraft.hidden = !editing;
@@ -6995,11 +7063,9 @@ function renderJdInbox() {
 function renderMaterials() {
   elements.projectSyncConflict.hidden = !projectContext.snapshotConflict;
   elements.projectSyncConflictDetail.textContent = projectContext.snapshotConflict
-    ? projectContext.snapshotDirty
-      ? "为避免覆盖新内容，本次保存已经停止；当前面板中的修改仍然保留。"
-      : "项目数据已经变化，请重新读取后继续。"
+    ? projectContext.snapshotError || "当前输入已保留，请重新读取项目后继续。"
     : "";
-  elements.reloadProjectConflict.disabled = Boolean(projectSnapshotSaveInFlight);
+  elements.reloadProjectConflict.disabled = Boolean(projectSnapshotSaveInFlight || projectContext.snapshotReloading);
   elements.projectContextName.textContent = projectContext.name;
   elements.projectContextState.textContent = context.cwd ? "已绑定" : "未绑定";
   elements.codeshellFileState.textContent = projectContext.hasCodeshellFile ? "已发现" : "未发现";
@@ -7028,8 +7094,10 @@ function renderMaterials() {
   elements.projectSnapshotError.textContent = projectContext.snapshotError
     ? `${projectContext.snapshotError}。${
         projectContext.snapshotUnreadable
-          ? "请先修复或备份这个文件，再重新读取；面板不会自动覆盖。"
-          : "当前修改仍保留在本次打开的面板中，可以重试保存。"
+          ? "请先修复或备份这个文件，再重新读取。"
+          : projectContext.snapshotConflict
+            ? "请先核对当前输入，再重新读取项目。"
+            : "当前修改仍保留在本次打开的面板中，可以重试保存。"
       }`
     : "";
   elements.saveProjectSnapshot.hidden =
@@ -15709,10 +15777,13 @@ function bindEvents() {
     return runDashboardAction("import");
   });
   document.querySelector("#sync-project-context").addEventListener("click", () => {
+    if (projectContext.snapshotConflict) {
+      return notify("请先核对当前输入，再从上方的冲突提示重新读取项目", "error");
+    }
     if (projectContext.snapshotDirty) {
       return notify("当前有未同步修改，请先保存后再重新读取项目", "error");
     }
-    void syncProjectContext({ quiet: false });
+    void refreshOpenProject({ quiet: false });
   });
   elements.editCandidateProfile.addEventListener("click", beginCandidateProfileEdit);
   elements.cancelCandidateProfile.addEventListener("click", cancelCandidateProfileEdit);
@@ -15730,6 +15801,7 @@ function bindEvents() {
   }
   elements.reviewProjectConflict.addEventListener("click", () => {
     state.activeView = "materials";
+    state.dataWorkspaceMode = "sync";
     persist();
     renderAll();
     const details = document.querySelector("#project-details");
@@ -15739,20 +15811,29 @@ function bindEvents() {
   elements.reloadProjectConflict.addEventListener("click", async () => {
     if (
       !window.confirm(
-        "重新读取会放弃当前面板中尚未保存的修改，但不会删除项目里已经保存的内容。继续吗？",
+        "读取成功后会采用最新项目内容，放弃未同步的项目修改、投递表单和简历正文。经历与答题草稿仍会保留。继续吗？",
       )
     ) {
       return;
     }
     clearTimeout(projectSnapshotTimer);
     projectSnapshotTimer = null;
-    projectSnapshotRequestedVersion = projectSnapshotCommittedVersion;
-    projectContext.snapshotDirty = false;
-    projectContext.snapshotError = "";
-    clearProjectSnapshotConflict();
-    state.resumeDraft = normalizeResumeEditorDraft();
-    persist();
-    await syncProjectContext({ quiet: false, localStateSource: compactPanelLocalState(state) });
+    const scope = currentProject();
+    projectContext.snapshotReloading = true;
+    elements.reloadProjectConflict.disabled = true;
+    // Stage the discard in a copy. A failed read must not retire a live draft.
+    const reload = (state) => {
+      state.resumeDraft = normalizeResumeEditorDraft();
+      return syncProjectContext({ quiet: false, localStateSource: compactPanelLocalState(state) });
+    };
+    try {
+      await reload({ ...state });
+    } finally {
+      if (scope.active()) {
+        projectContext.snapshotReloading = false;
+        elements.reloadProjectConflict.disabled = Boolean(projectSnapshotSaveInFlight);
+      }
+    }
   });
   elements.initializeJobHuntProject.addEventListener("click", () => {
     void initializeJobHuntProject();
@@ -15797,6 +15878,9 @@ function bindEvents() {
     runDashboardAction(elements.dashboardFocusSecondary.dataset.dashboardAction),
   );
   elements.saveProjectSnapshot.addEventListener("click", async () => {
+    if (projectContext.snapshotConflict) {
+      return notify("仍未能写入项目，外部内容已更新。请先核对当前输入，再重新读取项目", "error");
+    }
     elements.saveProjectSnapshot.disabled = true;
     const saved = await writeProjectSnapshot();
     elements.saveProjectSnapshot.disabled = false;
@@ -16639,6 +16723,7 @@ function bindEvents() {
     elements.applicationNote.focus();
   });
   elements.updateApplication.addEventListener("click", async () => {
+    if (projectContext.snapshotConflict) return notify("投递输入已保留，请先核对外部更新", "error");
     const scope = currentProject();
     const job = selectedJob();
     if (!job || applicationProgressSavePending) return;

@@ -1983,3 +1983,220 @@ test("application edits keep untouched fields current and are discarded on reque
   assert.equal(await page.evaluate(() =>
     JSON.stringify([window.__fixture.projects, window.__fixture.calls, localStorage]).includes("本页未保存的备注")), false);
 });
+
+async function externalApplicationChange(page, patch, { hold = false } = {}) {
+  await page.evaluate(({ patch, hold }) => {
+    const host = window.__fixture;
+    if (hold) host.hold = "workspace.info";
+    const root = host.projects.a.files["job-hunt-panel.json"];
+    Object.assign(root.jobs[0], patch);
+    root.profile.name = "CLI 版本";
+    window.dispatchEvent(new Event("focus"));
+  }, { patch, hold });
+  if (hold) {
+    await page.waitForFunction(() => Boolean(window.__fixture.release), undefined, { timeout: 2000 });
+  }
+}
+
+async function waitForExternalUpdate(page) {
+  await page.waitForFunction(() =>
+    document.querySelector("#profile-name").value === "CLI 版本" ||
+    !document.querySelector("#project-sync-conflict").hidden, undefined, { timeout: 2500 });
+}
+
+test("live project refresh keeps per-job notes alongside new CLI progress and respects the current filter", async t => {
+  const page = await applicationFixture(t);
+  await page.locator("#job-status-filter").selectOption("saved");
+  await page.locator(".application-disclosure summary").click();
+  const note = page.locator("#application-note");
+  await note.fill("未发送的第一条");
+  await externalApplicationChange(page, { status: "interviewing", application: { nextAction: "CLI 的下一步" } });
+  await waitForExternalUpdate(page);
+  assert.equal(await page.locator("#project-sync-conflict").isVisible(), false);
+  assert.equal(await page.locator("#job-status-filter").inputValue(), "saved");
+  assert.equal(await page.locator("#job-detail-title").textContent(), "岗位 second");
+  assert.equal(await note.inputValue(), "");
+  await page.locator("#job-status-filter").selectOption("interviewing");
+  assert.equal(await page.locator("#job-detail-title").textContent(), "岗位 first");
+  assert.equal(await note.inputValue(), "未发送的第一条");
+  assert.equal(await page.locator("#application-next-action").inputValue(), "CLI 的下一步");
+  assert.equal(await page.evaluate(() => window.__fixture.calls.some(c => c.method === "workspace.writeText")), false);
+  await page.locator("#update-application").click();
+  await page.waitForFunction(() => !document.querySelector("#update-application").disabled);
+  const saved = await page.evaluate(() => window.__fixture.projects.a.files["job-hunt-panel.json"]);
+  assert.equal(saved.profile.name, "CLI 版本");
+  assert.equal(saved.jobs[0].status, "interviewing");
+  assert.equal(saved.jobs[0].application.nextAction, "CLI 的下一步");
+  assert.equal(saved.jobs[0].application.history[0].note, "未发送的第一条");
+});
+
+test("live project refresh uses the filters and selection made while the CLI snapshot was loading", async t => {
+  const page = await applicationFixture(t);
+  await externalApplicationChange(page, { location: "深圳" }, { hold: true });
+  await page.locator("#job-status-filter").selectOption("saved");
+  await page.locator("#job-search-query").fill("second");
+  await page.locator("#job-sort").selectOption("company");
+  await page.locator(".application-disclosure summary").click();
+  await page.locator("#application-note").fill("第二条备注");
+  await page.evaluate(() => { window.__fixture.hold = null; window.__fixture.release(); });
+  await waitForExternalUpdate(page);
+  assert.equal(await page.locator("#project-sync-conflict").isVisible(), false);
+  assert.equal(await page.locator("#profile-name").inputValue(), "CLI 版本");
+  assert.equal(await page.locator("#job-status-filter").inputValue(), "saved");
+  assert.equal(await page.locator("#job-search-query").inputValue(), "second");
+  assert.equal(await page.locator("#job-sort").inputValue(), "company");
+  assert.equal(await page.locator("#job-detail-title").textContent(), "岗位 second");
+  assert.equal(await page.locator("#application-note").inputValue(), "第二条备注");
+});
+
+test("live project conflict protects both competing actions and opens the visible sync details", async t => {
+  const page = await applicationFixture(t);
+  await page.locator(".application-disclosure summary").click();
+  const action = page.locator("#application-next-action");
+  await action.fill("本地跟进");
+  await externalApplicationChange(page, { application: { nextAction: "CLI 跟进" } });
+  await waitForExternalUpdate(page);
+  assert.equal(await page.locator("#project-sync-conflict").isVisible(), true);
+  assert.match(await page.locator("#project-sync-conflict-detail").textContent(), /投递/u);
+  assert.equal(await action.inputValue(), "本地跟进");
+  await page.locator("#review-project-conflict").click();
+  assert.equal(await page.locator("#project-details").isVisible(), true);
+  assert.equal(await page.locator("#project-snapshot-error").isVisible(), true);
+  await page.locator("#save-project-snapshot").click();
+  assert.match(await page.locator("#toast").textContent(), /外部内容已更新/u);
+  assert.match(await page.locator("#project-sync-conflict-detail").textContent(), /投递/u);
+  await page.locator('.side-nav [data-view-target="dashboard"]').click();
+  page.once("dialog", d => d.dismiss());
+  await page.locator("#reload-project-conflict").click();
+  assert.equal(await action.inputValue(), "本地跟进");
+  assert.equal(await page.locator("#project-sync-conflict").isVisible(), true);
+  page.once("dialog", d => d.accept());
+  await page.locator("#reload-project-conflict").click();
+  await page.locator("#project-sync-conflict").waitFor({ state: "hidden", timeout: 2500 });
+  assert.equal(await action.inputValue(), "CLI 跟进");
+  assert.equal(await page.evaluate(() => window.__fixture.calls.some(c => c.method === "workspace.writeText")), false);
+});
+
+test("live project conflict remains recoverable after a failed forced reload", async t => {
+  const page = await fixture(t, { scoped: true });
+  await ready(page);
+  await page.locator("#career-add").click();
+  const title = page.locator('[data-career-field="title"]');
+  await title.fill("当前页面的独立输入");
+  await page.evaluate(() => {
+    window.__fixture.projects.a.files["job-hunt-panel.json"].profile.name = "CLI 版本";
+    window.dispatchEvent(new Event("focus"));
+  });
+  await waitForExternalUpdate(page);
+  const banner = page.locator("#project-sync-conflict");
+  const bounds = await banner.boundingBox();
+  assert.ok(bounds && bounds.y >= 0 && bounds.y + bounds.height <= page.viewportSize().height, JSON.stringify(bounds));
+  await page.evaluate(() => {
+    const files = window.__fixture.projects.a.files;
+    window.__goodFile = files["job-hunt-panel.json"];
+    files["job-hunt-panel.json"] = "{broken";
+  });
+  page.once("dialog", d => d.accept());
+  await page.locator("#reload-project-conflict").click();
+  await page.waitForFunction(() => document.querySelector("#project-snapshot-error").textContent.includes("读取"),
+    undefined, { timeout: 2500 });
+  assert.equal(await banner.isVisible(), true);
+  assert.equal(await title.inputValue(), "当前页面的独立输入");
+  await page.evaluate(() => { window.__fixture.projects.a.files["job-hunt-panel.json"] = window.__goodFile; });
+  page.once("dialog", d => d.accept());
+  await page.locator("#reload-project-conflict").click();
+  await banner.waitFor({ state: "hidden", timeout: 2500 });
+  assert.equal(await page.locator("#profile-name").inputValue(), "CLI 版本");
+  assert.equal(await page.evaluate(() => window.__fixture.calls.some(c => c.method === "workspace.writeText")), false);
+});
+
+test("live project reload does not apply an earlier discard decision to typing during the read", async t => {
+  const page = await applicationFixture(t);
+  await page.locator(".application-disclosure summary").click();
+  await page.locator("#application-next-action").fill("本地跟进");
+  await externalApplicationChange(page, { application: { nextAction: "外部跟进" } });
+  await waitForExternalUpdate(page);
+  const reload = page.locator("#reload-project-conflict");
+  await page.evaluate(() => { window.__fixture.hold = "workspace.info"; });
+  page.once("dialog", d => d.accept());
+  await reload.click();
+  await page.waitForFunction(() => Boolean(window.__fixture.release), undefined, { timeout: 2500 });
+  assert.equal(await reload.isEnabled(), false);
+  await page.locator("#application-note").fill("读取期间的新输入");
+  await page.evaluate(() => { window.__fixture.hold = null; window.__fixture.release(); });
+  await page.waitForFunction(() => !document.querySelector("#reload-project-conflict").disabled);
+  assert.match(await page.locator("#project-sync-conflict-detail").textContent(), /新的编辑/u);
+  assert.equal(await page.locator("#application-note").inputValue(), "读取期间的新输入");
+  assert.equal(await page.evaluate(() => window.__fixture.calls.some(c => c.method === "workspace.writeText")), false);
+});
+
+for (const replacement of ["removed job", "reused ID", "restored project"]) {
+  test("live project refresh protects unsaved notes after external changes — " + replacement, async t => {
+    const page = await applicationFixture(t);
+    await page.locator(".application-disclosure summary").click();
+    await page.locator("#application-note").fill("仅属于原岗位");
+    await page.evaluate(mode => {
+      const file = window.__fixture.projects.a.files["job-hunt-panel.json"];
+      if (mode === "removed job") file.jobs.shift();
+      if (mode === "reused ID") file.jobs[0].company = "New company";
+      if (mode === "restored project") file.snapshotRestoreId = "g-" + "2".repeat(32);
+      file.profile.name = "CLI 版本";
+      window.dispatchEvent(new Event("focus"));
+    }, replacement);
+    await waitForExternalUpdate(page);
+    assert.equal(await page.locator("#project-sync-conflict").isVisible(), true);
+    await page.evaluate(() => { window.dispatchEvent(new Event("focus")); });
+    await page.locator("#update-application").click();
+    assert.match(await page.locator("#project-sync-conflict-detail").textContent(), /投递/u);
+    assert.equal(await page.locator("#application-note").inputValue(), "仅属于原岗位");
+    assert.equal(await page.evaluate(() => window.__fixture.calls.some(c => c.method === "workspace.writeText")), false);
+  });
+}
+
+test("live project reload keeps an unsynced resume recoverable until a valid replacement is ready", async t => {
+  const page = await fixture(t, { scoped: true });
+  await ready(page);
+  await page.locator('.side-nav [data-view-target="resumes"]').click();
+  await page.locator('[data-resume-mode="edit"]').click();
+  await page.locator("#resume-editor").fill("# 未同步的简历");
+  await page.evaluate(() => {
+    const root = window.__fixture.projects.a.files["job-hunt-panel.json"];
+    root.resume.markdown = "# CLI 的简历";
+    window.dispatchEvent(new Event("focus"));
+  });
+  const banner = page.locator("#project-sync-conflict");
+  await banner.waitFor({ state: "visible", timeout: 2500 });
+  await page.evaluate(() => {
+    const files = window.__fixture.projects.a.files;
+    window.__validResumeFile = files["job-hunt-panel.json"];
+    delete files["job-hunt-panel.json"];
+  });
+  page.once("dialog", d => d.accept());
+  await page.locator("#reload-project-conflict").click();
+  await page.waitForFunction(() => document.querySelector("#project-snapshot-error").textContent.includes("读取"),
+    undefined, { timeout: 2500 });
+  assert.equal(await banner.isVisible(), true);
+  assert.equal(await page.locator("#resume-editor").inputValue(), "# 未同步的简历");
+  assert.equal((await backup(page)).current.drafts.resumeDraft.markdown, "# 未同步的简历");
+  await page.evaluate(() => { window.__fixture.projects.a.files["job-hunt-panel.json"] = window.__validResumeFile; });
+  page.once("dialog", d => d.accept());
+  await page.locator("#reload-project-conflict").click();
+  await banner.waitFor({ state: "hidden", timeout: 2500 });
+  assert.equal(await page.locator("#resume-editor").inputValue(), "# CLI 的简历");
+  assert.equal((await backup(page)).current.drafts.resumeDraft.markdown, "");
+  assert.equal(await page.evaluate(() => window.__fixture.calls.some(c => c.method === "workspace.writeText")), false);
+});
+
+test("live project refresh does not accept a corrupt jobs field as an empty job pool", async t => {
+  const page = await applicationFixture(t);
+  await page.evaluate(() => {
+    const root = window.__fixture.projects.a.files["job-hunt-panel.json"];
+    root.jobs = "partial output";
+    root.profile.name = "CLI 版本";
+    window.dispatchEvent(new Event("focus"));
+  });
+  await waitForExternalUpdate(page);
+  assert.equal(await page.locator("#project-sync-conflict").isVisible(), true);
+  assert.equal(await page.locator("#job-list .job-card").count(), 2);
+  assert.equal(await page.evaluate(() => window.__fixture.calls.some(c => c.method === "workspace.writeText")), false);
+});
