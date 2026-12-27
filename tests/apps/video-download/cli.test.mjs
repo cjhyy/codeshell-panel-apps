@@ -246,6 +246,44 @@ test("unreadable CLI records keep a safe ID and warning, then recover on the nex
   assert.doesNotMatch(stdout, /PRIVATE_MARKER|media\.invalid/);
 });
 
+test("jobs read batches preserve warning order and see external repairs without a new process", async (t) => {
+  const project = await realpath(await mkdtemp(join(tmpdir(), "video-list-")));
+  t.after(() => rm(project, { recursive: true, force: true }));
+  const jobs = join(project, ".mimi-download-cli", "jobs");
+  await mkdir(jobs, { recursive: true, mode: 0o700 });
+  const id = (i) => "12345678-1234-4567-8901-" + String(i).padStart(12, "0");
+  const write = (i, attempt) => writeFile(join(jobs, id(i), "task.json"), JSON.stringify({
+    schemaVersion: 1, id: id(i), attempt, status: "completed", source: "cli",
+    url: "https://example.invalid/video", request: {}, outputDirectory: "/fixture/downloads",
+    createdAt: i, updatedAt: 100, ...(i === 6 ? { archivedAt: 101 } : {}),
+  }), { mode: 0o600 });
+  const errors = new Map([[1, "INVALID_RECORD"], [2, "UNSAFE_RECORD"], [5, "ENOENT"], [8, "INVALID_RECORD"]]);
+  for (let i = 1; i <= 9; i++) {
+    const path = join(jobs, id(i));
+    if (i === 2) {
+      await writeFile(path, "not a directory");
+      continue;
+    }
+    await mkdir(path, { mode: 0o700 });
+    if (errors.get(i) === "INVALID_RECORD") await writeFile(join(path, "task.json"), "{", { mode: 0o600 });
+    if (!errors.has(i)) await write(i, 1);
+  }
+  const expected = (await readdir(jobs, { withFileTypes: true }))
+    .map(({ name }) => ({ id: name, code: errors.get(Number(name.slice(-12))) }))
+    .filter(({ code }) => code);
+  const list = async () => (await main(["jobs", "--summary", "--project", project])).result;
+  const before = await list();
+  assert.deepEqual(before.warnings, expected);
+  assert.deepEqual(before.jobs.map((job) => job.id), [9, 7, 4, 3].map(id));
+  await write(8, 2);
+  await write(9, 3);
+  const after = await list();
+  assert.deepEqual(after.warnings, expected.filter((warning) => warning.id !== id(8)));
+  assert.deepEqual(after.jobs.map((job) => job.id), [9, 8, 7, 4, 3].map(id));
+  assert.deepEqual(after.jobs.slice(0, 2).map((job) => job.attempt), [3, 2]);
+  assert.deepEqual(await readdir(join(project, ".mimi-download-cli")), ["jobs"]);
+});
+
 test("jobs summary narrows duplicate names before truncation and omits private task fields", async (t) => {
   const f = await fixture(t);
   const store = await createCliStore(f.project, { create: true });

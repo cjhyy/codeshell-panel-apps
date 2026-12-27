@@ -832,15 +832,25 @@ export async function listCliJobs(project, { limit = 100, includeArchived = fals
   }
   const jobs = [],
     warnings = [];
-  for (const entry of entries.slice(0, 1000)) {
-    if (!UUID.test(entry.name)) continue;
+  const candidates = entries.slice(0, 1000).filter((entry) => UUID.test(entry.name));
+  const readEntry = async (entry) => {
     try {
       if (!entry.isDirectory() || entry.isSymbolicLink())
         throw cliError("UNSAFE_RECORD", "任务目录包含链接。");
       const record = await store.read(entry.name);
-      if (includeArchived || !record.archivedAt) jobs.push(publicCliRecord(record));
+      if (includeArchived || !record.archivedAt) return { job: publicCliRecord(record) };
     } catch (error) {
-      warnings.push({ id: entry.name, code: error.code || "INVALID_RECORD" });
+      return { warning: { id: entry.name, code: error.code || "INVALID_RECORD" } };
+    }
+  };
+  // Overlap a few independent reads without caching records or skipping path checks.
+  // Consume each batch in directory order so warnings stay deterministic.
+  const batchSize = 4;
+  for (let start = 0; start < candidates.length; start += batchSize) {
+    const rows = await Promise.all(candidates.slice(start, start + batchSize).map(readEntry));
+    for (const row of rows) {
+      if (row?.job) jobs.push(row.job);
+      if (row?.warning) warnings.push(row.warning);
     }
   }
   const active = new Set(["pending", "queued", "running", "cancelling"]);
