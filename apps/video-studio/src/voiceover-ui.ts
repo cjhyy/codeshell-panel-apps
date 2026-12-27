@@ -413,8 +413,10 @@ export function createVoiceoverUI(production: ProductionController, context: Voi
       referenceProjectId = context.projectId();
       context.changed();
     } else if (target.id === "voiceover-reference-text") {
+      // Removing a focused transcript can emit change after the source already changed.
+      if (target.dataset.referenceAsset !== referenceAssetId || referenceProjectId !== context.projectId())
+        return true;
       referenceText = target.value;
-      referenceProjectId = context.projectId();
       syncDraftUI();
     } else if (target.id === "voiceover-rate") {
       rate = Number(target.value);
@@ -655,6 +657,7 @@ export function createVoiceoverUI(production: ProductionController, context: Voi
               <label class="input-label"
                 >参考录音逐字稿<textarea
                   id="voiceover-reference-text"
+                  data-reference-asset="${esc(referenceAssetId)}"
                   rows="3"
                   maxlength="1000"
                   placeholder="把这段参考录音里说的话原样填在这里；下方配音文案填写要新读的内容。"

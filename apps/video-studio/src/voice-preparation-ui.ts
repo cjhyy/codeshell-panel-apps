@@ -668,6 +668,9 @@ export function createVoicePreparationUI(production: ProductionController, conte
     if (!target.id.startsWith("voice-prep-")) return false;
     if (!loaded || locked || !current() || busy || working()) return true;
     const field = target.id.slice("voice-prep-".length);
+    // A closing editor can still emit change or compositionend for the old recording.
+    if (field === "transcript" && target.dataset?.referenceAsset !== undefined &&
+        target.dataset.referenceAsset !== (selected()?.referenceAssetId ?? "")) return true;
     // Blur after composition and a cancelled IME edit need no extra write or invalidation.
     if ((field === "transcript" && target.value === (selected()?.referenceText ?? "")) ||
         (field === "sample" && target.value === sampleText())) return true;
@@ -1108,6 +1111,7 @@ export function createVoicePreparationUI(production: ProductionController, conte
                 <label class="input-label"
                   >参考录音逐字稿<textarea
                     id="voice-prep-transcript"
+                    data-reference-asset="${esc(value.referenceAssetId ?? "")}"
                     rows="3"
                     maxlength="1000"
                     placeholder="原样填写这段录音说的话；有改词或漏字请一起修改。"

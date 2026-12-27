@@ -2004,12 +2004,21 @@ test("local voice cloning validates its own recording, uses real model preview, 
       assert.equal(await sample.isDisabled(), true);
       assert.match(await page.locator("#voiceover-reference-status").textContent(), /3–30 秒/);
     }
+    const previousTranscript = await page.locator("#voiceover-reference-text").elementHandle();
     await page.locator("#voiceover-reference").selectOption("my-reference");
     assert.equal(
       await page.locator("#voiceover-reference-text").inputValue(),
       "",
       "Changing the source cannot retain a different recording's transcript",
     );
+    // A delayed change from the previous editor must not enable preview on a new recording.
+    await previousTranscript.evaluate((element) => {
+      element.value = "旧录音迟到的逐字稿";
+      element.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await page.evaluate(() => __legacyZoomAudit.render());
+    assert.equal(await page.locator("#voiceover-reference-text").inputValue(), "");
+    assert.equal(await sample.isDisabled(), true);
     assert.equal(await generate.isDisabled(), true);
     await page.locator("#voiceover-reference-text").fill(referenceText);
     assert.equal(await sample.isDisabled(), false);
@@ -2087,6 +2096,7 @@ test("local voice cloning validates its own recording, uses real model preview, 
     await page.getByRole("button", { name: "修改文案 / 重新配音", exact: true }).click();
     assert.equal(await page.locator("#voiceover-reference").inputValue(), "my-reference");
     assert.equal(await page.locator("#voiceover-reference-text").inputValue(), referenceText);
+    const loadedTranscript = await page.locator("#voiceover-reference-text").elementHandle();
     assert.equal(await page.locator("#voiceover-text").inputValue(), speech.text);
     await page.setViewportSize({ width: 642, height: 1100 });
     await page.screenshot({
@@ -2150,6 +2160,10 @@ test("local voice cloning validates its own recording, uses real model preview, 
       initial.id,
     );
     await page.locator('[data-tab="voiceover"]').click();
+    await loadedTranscript.evaluate((element) => {
+      element.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await page.evaluate(() => __legacyZoomAudit.render());
     assert.equal(await page.locator("#voiceover-reference").inputValue(), "");
     assert.equal(await page.locator("#voiceover-reference-text").inputValue(), "");
     assert.equal(await page.locator('[data-action="sample-voiceover"]').isDisabled(), true);

@@ -2281,6 +2281,9 @@ function refreshWritingPanel(container: Element, next: Element, active: Element 
       !container.contains(active)) return false;
   const replacement = next.querySelector<HTMLTextAreaElement>(`#${active.id}`);
   if (!replacement || replacement.disabled) return false;
+  // A transcript belongs to one recording. Its pending IME events must stay
+  // with the old node when a different reference is selected.
+  if (active.dataset.referenceAsset !== replacement.dataset.referenceAsset) return false;
   // Voice drafts may be nested in a disclosure, section and label. Check the entire
   // path before patching siblings so a real mode change still replaces the panel.
   const branch: [Element, Element][] = [];
@@ -2466,6 +2469,7 @@ function render(): void {
     if (!next || next === draft.element) continue;
     // A mode change can detach a field without a matching compositionend.
     draftCompositions.delete(draft.element);
+    if (draft.element.dataset.referenceAsset !== next.dataset.referenceAsset) continue;
     syncEditorAttributes(draft.element, next);
     draft.element.value = next.value;
     next.replaceWith(draft.element);

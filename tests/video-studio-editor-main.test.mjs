@@ -4129,6 +4129,42 @@ test("resident studio saves only committed Chinese text to the voice preparation
   assert.deepEqual(await page.evaluate(() => __voiceHost.requests), []);
 });
 
+test("resident studio never transfers a pending transcript to the next voice recording", async (t) => {
+  const references = ["a", "b"].map((id) => ({
+    id, name: "录音" + id, kind: "audio", durationFrames: 300,
+    mediaId: "asset-" + id.repeat(64), mimeType: "audio/mpeg",
+  }));
+  const page = await openPage(t, {
+    seed: { ...seed, assets: [...seed.assets, ...references] },
+    voiceover: {},
+  });
+  const cdp = await page.context().newCDPSession(page);
+  await production(page);
+  await page.locator("#voice-prep-model").selectOption("audio8-tts");
+  const reference = page.locator("#voice-prep-reference");
+  const transcript = page.locator("#voice-prep-transcript");
+  await reference.selectOption("a");
+  await transcript.fill("第一段录音");
+  await cyclePanelVisibility(page);
+  await beginChineseInput(cdp, transcript, "diyi");
+  await reference.selectOption("b");
+  await cdp.send("Input.imeSetComposition", { text: "", selectionStart: 0, selectionEnd: 0 });
+  await cyclePanelVisibility(page);
+  assert.equal(await transcript.inputValue(), "");
+  const writes = () => page.evaluate((key) => __mainHost.calls
+    .filter(({ method, args }) => method === "storage.set" && args.key === key &&
+      args.value.selection?.referenceAssetId === "b")
+    .map(({ args }) => args.value.selection.referenceText), "video-studio-voice-preparation-" + seed.id);
+  assert.deepEqual(await writes(), [""]);
+  await beginChineseInput(cdp, transcript, "dier");
+  await cyclePanelVisibility(page);
+  await cdp.send("Input.insertText", { text: "第二段录音" });
+  await transcript.press("Tab");
+  await settle(page);
+  assert.deepEqual(await writes(), ["", "第二段录音"]);
+  assert.deepEqual(await page.evaluate(() => __voiceHost.requests), []);
+});
+
 test("resident studio restores selected text when an IME replacement is cancelled", async (t) => {
   const page = await openPage(t, { voiceover: {} });
   const cdp = await page.context().newCDPSession(page);
