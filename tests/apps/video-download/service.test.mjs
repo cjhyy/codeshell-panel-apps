@@ -23,6 +23,7 @@ import {
   readServiceInput,
 } from "../../../apps/video-download/app/tools/service.mjs";
 import { main } from "../../../apps/video-download/app/tools/video-download.mjs";
+import { getHistoryRecords, getTaskRecords } from "../../../apps/video-download/app/download-records.js";
 import { ungroupedExitConfirmed } from "../../../apps/video-download/app/tools/download-runtime.mjs";
 import {
   createCliStore,
@@ -151,6 +152,37 @@ process.on('SIGTERM',()=>{clearTimeout(timer);fs.appendFileSync(process.env.MIMI
   });
   return { root, project, home, bin, env, events, request, call, invoke, log, finish };
 }
+
+test("CLI and panel hand off same-title tasks by ID while paused without spawning a worker", async (t) => {
+  const f = await fixture(t);
+  const cli = async (command, ...args) =>
+    (await main([command, "--project", f.project, ...args], { env: f.env })).result;
+  assert.deepEqual((await cli("jobs")).jobs, []);
+  await f.call({ action: "configure", expectedRevision: 0, paused: true, maxConcurrent: 1 });
+  const input = join(f.root, "terminal.json");
+  const title = "Same title";
+  await writeFile(input, JSON.stringify({ url: "https://example.invalid/terminal", title }));
+  const terminal = await cli("download", "--input-file", input, "--background");
+  const panel = (await f.call(f.request("panel", { title, start: false }))).result;
+  assert.notEqual(terminal.id, panel.id);
+  assert.equal((await cli("status", "--job", panel.id)).status, "pending");
+  await cli("start", "--job", panel.id, "--expected-attempt", "1", "--background");
+  await cli("cancel", "--job", terminal.id);
+  const { jobs } = (await f.call({ action: "list" })).result;
+  const [cancelled] = getHistoryRecords([], jobs);
+  const [waiting] = getTaskRecords([], jobs);
+  assert.equal(cancelled.cliJobId, terminal.id);
+  assert.equal(cancelled.status, "cancelled");
+  assert.equal(cancelled.cancelRequested, false);
+  assert.equal(waiting.cliJobId, panel.id);
+  assert.equal(waiting.status, "queued");
+  await f.call({ action: "retry", id: cancelled.cliJobId, expectedAttempt: cancelled.attempt });
+  const retried = await cli("status", "--job", terminal.id);
+  assert.equal(retried.attempt, 2);
+  assert.equal(retried.status, "queued");
+  assert.equal((await cli("status", "--job", panel.id)).attempt, 1);
+  assert.deepEqual(await f.log(), []);
+});
 
 test("service validates complete input before state changes and read-only calls create nothing", async (t) => {
   const f = await fixture(t);

@@ -526,6 +526,7 @@
             </div>
             <span id="task-percent" class="task-percent">—</span>
           </div>
+          <p id="task-identity" class="shared-identity" hidden></p>
           <p id="task-guidance" class="task-guidance">
             添加视频后，可在这里查看进度、取消下载或处理失败任务。
           </p>
@@ -545,6 +546,9 @@
             <span><i>状态</i><b id="task-status">等待开始</b></span>
           </div>
           <div class="task-actions">
+            <button id="task-show-history" class="secondary-button" type="button" hidden>
+              查看下载记录
+            </button>
             <button id="task-add-download" class="secondary-button" type="button">添加下载</button>
             <button id="pause-button" class="secondary-button" type="button" hidden>
               暂停下载
@@ -619,7 +623,7 @@
           </div>
           <p id="library-status" class="library-status" role="status" aria-live="polite"></p>
           <p id="queue-filter-note" class="queue-resume-note" hidden>
-            明细只显示筛选结果。队列设置和批量操作仍作用于整个队列。
+            仅开始匹配的待下载任务。暂停、继续和并发设置仍作用于整个队列。
           </p>
           <div id="shared-queue-controls" class="shared-queue-controls" hidden>
             <p id="shared-queue-state" class="queue-summary" role="status"></p>

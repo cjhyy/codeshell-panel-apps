@@ -35,6 +35,7 @@ export function downloadSearch(query) {
     const searchable = [
       record.title,
       record.queueId,
+      record.backend === "cli" && record.cliJobId ? `#${record.cliJobId.slice(-6)}` : "",
       record.url,
       record.directory?.name,
       record.directory?.path,
@@ -110,7 +111,10 @@ export function normalizeCliRecord(record) {
     source: Object.hasOwn(sourceNames, record.source) ? record.source : "cli",
     error: text(typeof record.error === "string" ? record.error : record.error?.message, 500),
     running: ["running", "cancelling"].includes(record.status),
-    cancelRequested: Boolean(record.cancelRequestedAt) || record.status === "cancelling",
+    // The CLI retains the request timestamp after the worker has stopped.
+    cancelRequested: !FINISHED_DOWNLOAD_STATUSES.has(record.status) &&
+      (Boolean(record.cancelRequestedAt) || record.status === "cancelling"),
+    heartbeatExpired: record.status === "interrupted" && record.error?.code === "HEARTBEAT_EXPIRED",
     ...(text(record.requestKey, 160) ? { requestKey: text(record.requestKey, 160) } : {}),
   };
 }

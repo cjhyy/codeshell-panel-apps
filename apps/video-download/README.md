@@ -38,16 +38,19 @@ original directory to be selected before panel file actions.
 
 Use space-separated words to find downloads by title, source (聊天 / 终端 / 面板),
 task ID, URL, directory or output filename. Task filters apply to both the cards
-and queue details. Queue controls and Chat queries still cover the entire
-project. In History, **Check files** and **Clear results** apply only to matching
-records at click time. **Clear filters** restores the full list.
+and queue details. **Start pending downloads** starts only matching pending
+records in the current list. Pausing, continuing and configuring the shared queue
+still affect the whole project. Chat queries use the unfiltered records.
+In History, **Check files** and **Clear results** apply only to matching records
+at click time. **Clear filters** restores the full list.
 
 When the Host hides the panel, periodic shared worker queries stop. Chat can
 still request a current snapshot on demand. Showing the panel refreshes the
 list without starting downloads. Refused execution stays paused until a manual
 retry. With a Host project scope and browser storage, reopening the panel
-selects the last explicitly viewed shared task if it remains active. Only its
-ID is saved as a view preference, never the query, URL or account details.
+selects the last explicitly viewed shared task, even when it has since moved to
+History. Only its ID is saved as a view preference. If a partial list omits that
+ID, the panel displays it for verification and waits for a matching record.
 
 ## AI search accounts
 
@@ -129,17 +132,55 @@ video. Dependency changes are observed by the next cached environment check.
 ## Standalone CLI
 
 Resolve `app/tools/video-download.mjs` from the project's selected installed
-package, not a development checkout. `ops` describes current commands and schemas.
+package. `ops` describes current commands and schemas.
 All commands except `ops`/`help` require an explicit absolute `--project`.
+
+### Continue a panel task from the terminal
+
+Use the same project directory and execution host as the panel. For duplicate
+titles, use the six-character suffix beside the source label to filter the
+list (for example, `#789abc`). Copy the **full UUID** from Task details or an
+expanded History row into `--job`. The internal
+`cli:` prefix belongs only to the panel. The following checks are read-only.
+
+```sh
+tool="<package>/app/tools/video-download.mjs"
+project="/absolute/path/to/project"
+node "$tool" jobs --project "$project"
+node "$tool" queue --project "$project"
+node "$tool" status --project "$project" --job "<full-uuid>"
+```
+
+`jobs` returns up to 100 unarchived records. If `result.truncated` is true or
+`result.warnings` contains unreadable records, verify a known ID with `status`
+before resubmitting. An empty list creates no project state. Account-backed Host
+tasks use the panel's separate authorized queue.
+
+| Observed state | How to continue |
+| --- | --- |
+| `pending` | Use **开始下载** or `start` with the current `--expected-attempt`. |
+| `queued` | Check `queue`. If paused, **恢复队列** or `resume` resumes the whole project. |
+| `running` with `cancelRequestedAt` | Wait for the worker to exit and check `status` again. |
+| `cancelled` or `failed` | Review the result in History. An explicit retry keeps the ID and advances the attempt. |
+| `interrupted` | Verify the original process has exited before retrying. See [Queue admission and recovery](#queue-admission-and-recovery-0243). |
+| `completed` | Check the files in History or run `check` against that ID. |
+
+A terminal status of `cancelled`, `failed` or `interrupted` can produce exit
+code 1 with a valid JSON result. Inspect `result.status` and `result.attempt`.
+Returning to the panel refreshes the latest record without creating another
+attempt. Select **查看下载记录** to open the matching History row.
+
+### Command examples
 
 ```sh
 node "<package>/app/tools/video-download.mjs" ops
 node "<package>/app/tools/video-download.mjs" doctor --project "/path/to/project"
 node "<package>/app/tools/video-download.mjs" inspect --project "/path/to/project" --input-file inspect.json
 node "<package>/app/tools/video-download.mjs" search --project "/path/to/project" --input-file search.json
-node "<package>/app/tools/video-download.mjs" download --project "/path/to/project" --input-file download.json --background --request-key "stable-operation-id" --source chat
+node "<package>/app/tools/video-download.mjs" download --project "/path/to/project" --input-file download.json --background --request-key "stable-operation-id" --source cli
 node "<package>/app/tools/video-download.mjs" jobs --project "/path/to/project"
 node "<package>/app/tools/video-download.mjs" status --project "/path/to/project" --job "<task-id>"
+node "<package>/app/tools/video-download.mjs" start --project "/path/to/project" --job "<task-id>" --expected-attempt 1 --background
 node "<package>/app/tools/video-download.mjs" cancel --project "/path/to/project" --job "<task-id>"
 node "<package>/app/tools/video-download.mjs" retry --project "/path/to/project" --job "<task-id>" --expected-attempt 1 --background
 node "<package>/app/tools/video-download.mjs" check --project "/path/to/project" --job "<task-id>"
@@ -147,7 +188,7 @@ node "<package>/app/tools/video-download.mjs" archive --project "/path/to/projec
 node "<package>/app/tools/video-download.mjs" queue --project "/path/to/project"
 ```
 
-Input examples:
+Example download request
 
 ```json
 {

@@ -340,6 +340,7 @@ let sharedObservationTruncated = false;
 let sharedObservationWarnings = [];
 let sharedQueue = null;
 let sharedListNotice = "";
+const sharedListIncomplete = () => sharedObservationTruncated || sharedObservationWarnings.length > 0;
 let previousSharedTaskId = null;
 let restoreSharedSelection = true;
 const pendingSubmissions = new Map();
@@ -418,18 +419,22 @@ const downloadService = panel
         sharedServiceReady = true;
         sharedQueue = downloadService.queue;
         const active = allTasks().filter((job) => job.backend === "cli");
-        const selectedId = currentJob?.backend === "cli" ? currentJob.queueId : previousSharedTaskId;
+        let selectedId = currentJob?.backend === "cli" ? currentJob.queueId : previousSharedTaskId;
+        if (restoreSharedSelection && Array.isArray(result?.jobs)) {
+          restoreSharedSelection = false;
+          if (!currentJob) selectedId = storedSharedTaskId();
+        }
         let selected = selectedId
           ? active.find((job) => job.queueId === selectedId) ||
             allHistory().find((job) => job.queueId === selectedId)
           : null;
-        if (restoreSharedSelection && Array.isArray(result?.jobs)) {
-          restoreSharedSelection = false;
-          if (!currentJob) selected = preferredSharedTask(active);
-        }
-        if (currentJob?.backend === "cli" && !selected) {
+        if (
+          selectedId &&
+          !selected &&
+          (currentJob?.backend === "cli" || (!currentJob && sharedListIncomplete()))
+        ) {
           // An incomplete list cannot prove that this worker was archived.
-          previousSharedTaskId = currentJob.queueId;
+          previousSharedTaskId = selectedId;
           currentJob = null;
           elements.taskLog.textContent = "";
         }
@@ -456,7 +461,9 @@ const downloadService = panel
         setControlsBusy(false);
         document.querySelector("#shared-service-status").textContent =
           "与聊天、终端自动同步 · 关闭面板仍继续下载。" + sharedListNotice +
-          (previousSharedTaskId ? "本次未找到所选任务，请刷新核对或选择其他任务。" : "");
+          (previousSharedTaskId
+            ? `本次未找到所选任务 ${previousSharedTaskId.slice(4)}，请刷新核对或选择其他任务。`
+            : "");
         renderServiceConfirmationNotice();
       },
       onError(error) {
@@ -517,6 +524,7 @@ function renderSharedQueue() {
     sharedServiceReady && !downloadQueue.length && !elements.cookieSelect.value;
   if (!sharedServiceReady) return;
   const queue = sharedQueue || downloadService.queue;
+  const tasks = allTasks();
   if (queue) {
     document.querySelector("#shared-concurrency").value = String(queue.maxConcurrent);
     document.querySelector("#shared-queue-toggle").textContent = queue.paused
@@ -533,11 +541,9 @@ function renderSharedQueue() {
     document.querySelector("#queue-settings-summary").textContent =
       `同时下载 ${queue.maxConcurrent} 项${queue.paused ? " · 已暂停" : ""}`;
     document.querySelector("#shared-queue-actions").hidden =
-      !allTasks().some((job) => job.backend === "cli") && !queue.paused;
+      !tasks.some((job) => job.backend === "cli") && !queue.paused;
   }
-  const hasPending = allTasks().some((job) => job.backend === "cli" && job.status === "pending");
-  document.querySelector("#shared-start-pending").disabled = !hasPending || startingSharedBatch;
-  document.querySelector("#shared-start-pending").hidden = !hasPending;
+  updatePendingStart(tasks);
 }
 const sharedActionsPending = new Set();
 async function sharedTaskAction(item, action) {
@@ -575,11 +581,11 @@ function sharedSelectionKey() {
   return identity ? `video-download.selected-task.v1:${identity}` : null;
 }
 
-function preferredSharedTask(active) {
+function storedSharedTaskId() {
   try {
     const key = sharedSelectionKey();
     const id = key && localStorage.getItem(key);
-    return active.find((job) => job.queueId === id);
+    return /^cli:[a-f0-9-]{36}$/i.test(id) ? id : null;
   } catch {
     return null;
   }
@@ -2921,7 +2927,28 @@ function setDestination(directory) {
   updateDownloadAvailability();
 }
 
+function sharedTaskSuffix(item) {
+  return item.backend === "cli" ? ` · #${item.cliJobId.slice(-6)}` : "";
+}
+
+function renderSharedIdentity(element, item) {
+  element.hidden = item?.backend !== "cli";
+  if (element.hidden) {
+    element.replaceChildren();
+    return;
+  }
+  const label = `${downloadSourceLabel(item)} · 第 ${item.attempt} 次 · 任务 ID `;
+  // Keep the selectable UUID intact while the worker publishes progress.
+  if (element.textContent === label + item.cliJobId) return;
+  const id = document.createElement("code");
+  id.textContent = item.cliJobId;
+  element.replaceChildren(label, id);
+}
+
 function updateTask({ state, title, percent, speed, eta, status }) {
+  renderSharedIdentity(document.querySelector("#task-identity"), currentJob);
+  document.querySelector("#task-show-history").hidden =
+    currentJob?.backend !== "cli" || !FINISHED_DOWNLOAD_STATUSES.has(currentJob.status);
   elements.taskStateIcon.dataset.state = state;
   elements.taskStateIcon.textContent =
     state === "completed"
@@ -2934,7 +2961,10 @@ function updateTask({ state, title, percent, speed, eta, status }) {
             ? "Ⅱ"
             : "↓";
   elements.taskTitle.textContent = title;
-  elements.taskKicker.textContent = state === "running" ? "任务详情 · 正在下载" : "任务详情";
+  elements.taskKicker.textContent =
+    currentJob?.backend === "cli" && currentJob.cancelRequested
+      ? "任务详情 · 正在取消"
+      : state === "running" ? "任务详情 · 正在下载" : "任务详情";
   document.querySelector("#task-guidance").hidden = state !== "idle";
   const progress = elements.progressBar.parentElement;
   if (Number.isFinite(percent))
@@ -3474,8 +3504,10 @@ function defaultTaskTitle(url) {
 
 function queueStatusText(item) {
   if (item.backend === "cli") {
+    if (item.heartbeatExpired) return "心跳已过期，请先确认原进程已退出";
     if (item.status === "cancelling" || item.cancelRequested) return "正在取消，等待进程退出";
-    if (item.status === "queued") return "等待后台队列空位";
+    if (item.status === "queued")
+      return sharedQueue?.paused ? "队列已暂停，等待恢复" : "等待后台队列空位";
     if (item.status === "pending") return "待开始 · 手动下载";
     if (item.status === "running")
       return [
@@ -3557,11 +3589,9 @@ function selectDownloadTask(job) {
     job.display
       ? { ...job.display, title: job.title }
       : {
-          state: job.running
-            ? "running"
-            : ["paused", "pending"].includes(job.status)
-              ? job.status
-              : "idle",
+          state: job.backend === "cli" || ["paused", "pending"].includes(job.status)
+            ? job.status
+            : job.running ? "running" : "idle",
           title: job.title,
           percent: job.percent,
           status: queueStatusText(job),
@@ -3615,10 +3645,11 @@ function updateTaskOverviewItem(job, row) {
     (job.backend === "cli" && job.status === "interrupted");
   const open = row.querySelector(".task-overview-open");
   open.setAttribute("aria-pressed", String(selected));
-  open.setAttribute("aria-label", `${finished ? "查看下载记录" : "查看任务详情"}：${job.title}`);
+  const suffix = sharedTaskSuffix(job);
+  open.setAttribute("aria-label", `${finished ? "查看下载记录" : "查看任务详情"}：${job.title}${suffix}`);
   row.querySelector(".task-overview-title").textContent = job.title;
   row.querySelector(".task-overview-title").title = job.title;
-  row.querySelector(".task-overview-source").textContent = downloadSourceLabel(job);
+  row.querySelector(".task-overview-source").textContent = downloadSourceLabel(job) + suffix;
   row.querySelector(".task-overview-status").textContent = queueStatusText(job);
   row.querySelector(".task-overview-selection").textContent = selected
     ? "当前详情"
@@ -3680,7 +3711,7 @@ function updateTaskOverviewItem(job, row) {
     primary.disabled =
       job.status === "cancelling" || job.cancelRequested || sharedActionsPending.has(job.queueId);
     if (job.cancelRequested) primary.textContent = "正在取消…";
-    primary.setAttribute("aria-label", `${primary.textContent}：${job.title}`);
+    primary.setAttribute("aria-label", `${primary.textContent}：${job.title}${suffix}`);
     secondary.hidden = true;
     return;
   }
@@ -3701,16 +3732,37 @@ const taskStates = {
   finished: ["completed", "failed", "cancelled"],
 };
 
-function applyTaskFilter(tasks = allTasks()) {
+const isSharedPending = (job) => job.backend === "cli" && job.status === "pending";
+const taskFilterActive = () => Boolean(taskStates[taskFilter.value] || taskSearch.value.trim());
+function filteredTasks(tasks) {
+  if (!taskFilterActive()) return tasks;
   const states = taskStates[taskFilter.value];
-  const filtering = Boolean(states || taskSearch.value.trim());
+  const matches = downloadSearch(taskSearch.value);
+  return tasks.filter((job) => (!states || states.includes(job.status)) && matches(job));
+}
+
+function updatePendingStart(tasks, matches = filteredTasks(tasks)) {
+  if (!sharedServiceReady || projectBinding?.invalidated) return;
+  const button = document.querySelector("#shared-start-pending");
+  const count = matches.filter(isSharedPending).length;
+  button.hidden = !tasks.some(isSharedPending);
+  button.disabled = !count || startingSharedBatch;
+  button.textContent = !taskFilterActive()
+    ? "开始待下载任务"
+    : count ? `开始匹配的 ${count} 项` : "没有匹配的待下载任务";
+}
+
+function applyTaskFilter(tasks = allTasks()) {
+  const matches = filteredTasks(tasks);
+  const filtering = taskFilterActive();
+  updatePendingStart(tasks, matches);
   const info = document.querySelector("#task-filter-info");
   const wasFiltered = !info.hidden;
   document.querySelector("#task-tools").hidden = !tasks.length && !filtering;
   info.hidden = !filtering;
   document.querySelector("#queue-filter-note").hidden = !filtering;
   document.querySelector("#task-overview-empty").hidden =
-    tasks.length > 0 || filtering || Boolean(previousSharedTaskId);
+    tasks.length > 0 || filtering || Boolean(previousSharedTaskId || currentJob);
   const count = document.querySelector("#task-overview-count");
   const details = document.querySelector("#task-card");
   if (!filtering) {
@@ -3723,12 +3775,7 @@ function applyTaskFilter(tasks = allTasks()) {
     return;
   }
   // Keep the underlying queue, admission settings and agent receipts unfiltered.
-  const matches = downloadSearch(taskSearch.value);
-  const visible = new Set(
-    tasks
-      .filter((job) => (!states || states.includes(job.status)) && matches(job))
-      .map((job) => job.queueId),
-  );
+  const visible = new Set(matches.map((job) => job.queueId));
   for (const row of elements.taskOverviewList.children) row.hidden = !visible.has(row.dataset.taskId);
   for (const row of elements.queueList.children) row.hidden = !visible.has(row.dataset.queueId);
   details.hidden = !currentJob || !visible.has(currentJob.queueId);
@@ -3793,7 +3840,7 @@ function updateQueueProgress(job = currentJob) {
   if (!row) return;
   row.querySelector(".queue-status").textContent = queueStatusText(job);
   row.querySelector(".queue-copy strong").textContent = job.title;
-  row.querySelector(".queue-open").setAttribute("aria-label", `查看任务进度：${job.title}`);
+  row.querySelector(".queue-open").setAttribute("aria-label", `查看任务进度：${job.title}${sharedTaskSuffix(job)}`);
   const bar = row.querySelector(".queue-progress span");
   if (bar) bar.style.width = `${Math.min(100, Math.max(0, Number(job.percent) || 0))}%`;
 }
@@ -3881,7 +3928,8 @@ function renderQueue() {
     const finished = ["completed", "failed", "cancelled", "interrupted"].includes(item.status);
     copy.dataset.queueAction = "open";
     copy.dataset.queueId = item.queueId;
-    copy.setAttribute("aria-label", `${finished ? "查看下载记录" : "查看任务进度"}：${item.title}`);
+    const suffix = sharedTaskSuffix(item);
+    copy.setAttribute("aria-label", `${finished ? "查看下载记录" : "查看任务进度"}：${item.title}${suffix}`);
     const title = document.createElement("strong");
     title.textContent = item.title;
     const meta = document.createElement("small");
@@ -3894,7 +3942,7 @@ function renderQueue() {
     status.textContent = queueStatusText(item);
     const source = document.createElement("span");
     source.className = "queue-source";
-    source.textContent = downloadSourceLabel(item);
+    source.textContent = downloadSourceLabel(item) + suffix;
     copy.append(source, title, meta, status);
     if (item.nativeTaskId) {
       const version = document.createElement("small");
@@ -3980,7 +4028,7 @@ function renderQueue() {
         item.cancelRequested ||
         sharedActionsPending.has(item.queueId);
       if (item.cancelRequested) button.textContent = "正在取消…";
-      button.setAttribute("aria-label", `${button.textContent}：${item.title}`);
+      button.setAttribute("aria-label", `${button.textContent}：${item.title}${suffix}`);
       actions.append(button);
     }
     row.append(copy, actions);
@@ -4483,7 +4531,8 @@ function renderHistory() {
     document.querySelector("#history-filter").value !== "all",
   );
   document.querySelector("#history-filter-info").hidden = !filtering;
-  elements.clearHistory.textContent = filtering ? "清除结果" : "清空记录";
+  const partial = sharedListIncomplete();
+  elements.clearHistory.textContent = filtering ? "清除结果" : partial ? "清除所列记录" : "清空记录";
   const unavailable = Boolean(historyBulkAction || projectBinding?.invalidated || !entries.length);
   elements.clearHistory.disabled = unavailable;
   document.querySelector("#history-check").disabled = unavailable;
@@ -4493,9 +4542,11 @@ function renderHistory() {
   if (!entries.length) {
     const empty = document.createElement("p");
     empty.className = "empty-history";
-    empty.textContent = filtering
-      ? "没有找到相关记录，试试其他关键词或状态。"
-      : "还没有下载记录，完成后会显示在这里。";
+    empty.textContent = partial
+      ? "当前列表范围内没有匹配的记录。可在终端使用 status 和完整任务 ID 核对。"
+      : filtering
+        ? "没有找到相关记录，试试其他关键词或状态。"
+        : "还没有下载记录，完成后会显示在这里。";
     elements.historyList.append(empty);
     return;
   }
@@ -4548,7 +4599,8 @@ function renderHistory() {
     information.textContent = `${quality} · ${files.length} 个文件`;
     const source = document.createElement("span");
     source.className = "history-source-label";
-    source.textContent = downloadSourceLabel(item);
+    const suffix = sharedTaskSuffix(item);
+    source.textContent = downloadSourceLabel(item) + suffix;
     const time = document.createElement("time");
     time.className = "history-time";
     time.textContent = historyTimeLabel(item.finishedAt);
@@ -4578,6 +4630,12 @@ function renderHistory() {
           : "文件待检查";
     if (!item.filesComplete) inventoryNote.textContent += " · 文件清单不完整";
     body.append(destination, inventoryNote);
+    if (item.backend === "cli") {
+      const identity = document.createElement("p");
+      identity.className = "shared-identity";
+      renderSharedIdentity(identity, item);
+      body.append(identity);
+    }
     if (item.nativeTaskId) {
       const version = document.createElement("p");
       version.className = "history-package";
@@ -4603,7 +4661,7 @@ function renderHistory() {
       node.disabled = Boolean(projectBinding?.invalidated || historyActionsPending.has(item.queueId));
       node.setAttribute(
         "aria-label",
-        `${label}：${index === undefined ? item.title : historyFileName(files[index]?.path)}`,
+        `${label}：${index === undefined ? item.title : historyFileName(files[index]?.path)}${suffix}`,
       );
       if (index !== undefined) node.dataset.fileIndex = String(index);
       return node;
@@ -4676,7 +4734,7 @@ function renderHistory() {
     menu.open = openMenus.has(item.queueId);
     const menuTrigger = document.createElement("summary");
     menuTrigger.className = "history-icon-button";
-    menuTrigger.setAttribute("aria-label", `更多操作：${item.title || "未命名视频"}`);
+    menuTrigger.setAttribute("aria-label", `更多操作：${item.title || "未命名视频"}${suffix}`);
     menuTrigger.title = "更多操作";
     menuTrigger.append(historyIcon("more"));
     const menuBody = document.createElement("div");
@@ -4748,7 +4806,20 @@ async function handleHistoryAction(event) {
       else if (action === "retry") await downloadService.retry(item.cliJobId, item.attempt);
       else if (projectContains(item.directory?.path)) await downloadService.check(item.cliJobId);
       else await checkFiles(item, true);
-      if (action === "retry") activateTab("task");
+      if (
+        action === "retry" &&
+        !projectBinding?.invalidated &&
+        !document.querySelector("#page-history").hidden
+      ) {
+        const retried = allTasks().find((job) => job.queueId === item.queueId);
+        if (retried) {
+          if (!filteredTasks([retried]).length) {
+            taskSearch.value = "";
+            taskFilter.value = "all";
+          }
+          selectDownloadTask(retried);
+        }
+      }
       renderHistory();
       return;
     }
@@ -7051,6 +7122,10 @@ document.querySelector("#cancel-inspect").addEventListener("click", () => void c
 document
   .querySelector("#retry-inspect")
   .addEventListener("click", () => void inspectVideo({ retryFailed: true }));
+document.querySelector("#task-show-history").addEventListener("click", () => {
+  if (currentJob?.backend === "cli" && FINISHED_DOWNLOAD_STATUSES.has(currentJob.status))
+    showDownloadHistory(currentJob);
+});
 document.querySelector("#task-add-download").addEventListener("click", () => {
   activateTab("download", { focus: true });
   elements.urlInput.focus();
@@ -7231,7 +7306,7 @@ document.querySelector("#shared-start-pending").addEventListener("click", async 
   if (startingSharedBatch || projectBinding?.invalidated) return;
   startingSharedBatch = true;
   try {
-    for (const item of allTasks().filter((job) => job.backend === "cli" && job.status === "pending")) {
+    for (const item of filteredTasks(allTasks()).filter(isSharedPending)) {
       if (projectBinding?.invalidated) break;
       await sharedTaskAction(item, "start");
     }

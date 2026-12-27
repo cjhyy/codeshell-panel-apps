@@ -639,6 +639,21 @@ button {
   line-height: 1.8;
   color: var(--muted);
   margin: 14px 0;
+  overflow-wrap: anywhere;
+}
+.shared-identity {
+  margin: 8px 0;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+.shared-identity code {
+  display: inline-block;
+  max-width: 100%;
+  color: var(--text);
+  -webkit-user-select: all;
+  user-select: all;
 }
 .task-percent {
   color: var(--accent);

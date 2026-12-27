@@ -35,6 +35,8 @@ test("download search combines terms across display fields but never includes pr
   };
   assert.equal(downloadSearch("  CHAT\tguide.MP4 12345678  ")(item), true);
   assert.equal(downloadSearch("聊天 fixture  downloads")(item), true);
+  assert.equal(downloadSearch("#789ABC")(item), true);
+  assert.equal(downloadSearch("#789def")(item), false);
   assert.equal(downloadSearch("面板")({ title: "local task" }), true);
   for (const query of ["private-account", "private-worker", "private-handle", "operation-key", "聊天 unknown"])
     assert.equal(downloadSearch(query)(item), false, query);

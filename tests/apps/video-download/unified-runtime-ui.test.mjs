@@ -106,7 +106,7 @@ async function openPanel(
       window.__lostSubmit = false;
       window.__hideJobsReads = 0;
       window.__holdList = false;
-      window.__listTruncated = false;
+      window.__listTruncated = localStorage.getItem("fixture.truncated") === "true";
       window.__listWarnings = [];
       window.__startupFault = startupFault;
       window.__startupWaiting = 0;
@@ -796,10 +796,11 @@ test("cancel waits for worker truth and retry/check/archive target the shared re
     "an acknowledged cancel request must be visible while worker exit is still unconfirmed",
   );
   assert.equal(await row.locator('[data-task-action="cancel"]').isDisabled(), true);
+  assert.match(await page.locator("#task-kicker").innerText(), /正在取消/);
   const queuedRow = page.locator(`[data-queue-id="cli:${chatId}"].queue-item`);
   assert.equal(await queuedRow.locator('[data-queue-action="cancel"]').isDisabled(), true);
   assert.equal((await hostCalls(page, "tasks.cancel")).length, 0);
-  await page.evaluate(() => window.__addChatJob({ status: "cancelled", finishedAt: 300 }));
+  await page.evaluate(() => window.__addChatJob({ status: "cancelled", cancelRequestedAt: 250, finishedAt: 300 }));
   await page.locator('[data-tab="history"]').click();
   const history = page.locator(`.history-item[data-history-id="cli:${chatId}"]`);
   await history.waitFor();
@@ -808,6 +809,8 @@ test("cancel waits for worker truth and retry/check/archive target the shared re
     0,
     "cancelled CLI work moves out of active tasks and into history",
   );
+  assert.equal(await history.locator(".history-status").innerText(), "已取消");
+  assert.doesNotMatch(await page.locator("#task-kicker").textContent(), /正在取消/);
   await history.locator('[data-history-shortcut="retry"]').click();
   await page.waitForFunction(() => window.__jobs[Object.keys(window.__jobs)[0]].attempt === 2);
   await page.locator("#page-task").waitFor({ state: "visible" });
@@ -1566,6 +1569,111 @@ test("declining startup Node confirmation pauses all automatic shared checks unt
   );
   assert.equal((await hostCalls(page, "process.spawn")).length, 1);
   assert.equal(await page.evaluate((id) => window.__jobs[id].status, chatId), "pending");
+});
+
+test("reopening follows the selected CLI ID into history and retry reveals that attempt despite a stale filter", async (t) => {
+  const page = await openPanel(t, { width: 320 });
+  await page.evaluate((id) => {
+    window.__jobs[id] = window.__chatJob({ id, title: "Same", source: "cli" });
+    window.__addChatJob({ title: "Same", source: "cli", attempt: 3 });
+  }, hostId);
+  await page.locator("#tab-task").click();
+  const selected = page.locator(`[data-task-id="cli:${chatId}"]`);
+  await selected.locator(".task-overview-open").click();
+  await page.evaluate(() => window.__addChatJob({
+    title: "Same", source: "cli", attempt: 3, status: "interrupted", cancelRequestedAt: 250,
+    error: { code: "HEARTBEAT_EXPIRED", message: "任务心跳已过期" },
+  }));
+  await page.reload();
+  await ready(page);
+  assert.match(await page.locator("#task-status").innerText(), /心跳.*确认/);
+  assert.equal(await page.locator("#task-identity code").innerText(), chatId);
+  assert.match(await page.locator("#task-identity").innerText(), /第 3 次/);
+  assert.deepEqual(await sharedCalls(page, "retry"), []);
+  await page.locator("#task-show-history").click();
+  const history = page.locator(`[data-history-id="cli:${chatId}"].history-item`);
+  await history.locator("summary.history-row-heading").click();
+  assert.equal(await history.locator(".shared-identity code").innerText(), chatId);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  await page.locator("#tab-task").click();
+  await page.locator("#task-search").fill(hostId);
+  await page.locator("#tab-history").click();
+  await history.locator('[data-history-shortcut="retry"]').click();
+  await selected.waitFor();
+  assert.deepEqual(await sharedCalls(page, "retry"), [{ action: "retry", id: chatId, expectedAttempt: 3 }]);
+  assert.equal(await selected.locator(".task-overview-open").getAttribute("aria-pressed"), "true");
+  assert.match(await selected.innerText(), new RegExp(chatId.slice(-6)));
+  assert.match(await page.locator("#task-identity").innerText(), /第 4 次/);
+  assert.equal(await page.locator("#task-guidance").isHidden(), true);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+});
+
+test("reopening on an incomplete list never substitutes a same-title task for the missing ID", async (t) => {
+  const page = await openPanel(t);
+  await page.evaluate(() => window.__addChatJob({ title: "Same" }));
+  await page.locator("#tab-task").click();
+  await page.locator(".task-overview-open").click();
+  await page.evaluate((id) => {
+    localStorage.setItem("fixture.truncated", "true");
+    localStorage.setItem("fixture.shared.jobs", JSON.stringify({
+      [id]: window.__chatJob({ id, title: "Same" }),
+    }));
+  }, hostId);
+  await page.reload();
+  await ready(page);
+  assert.equal(await page.locator("#task-card").isHidden(), true);
+  assert.match(await page.locator("#shared-service-status").textContent(), /未找到所选任务/);
+  assert.match(await page.locator("#shared-service-status").textContent(), new RegExp(chatId));
+  await page.locator("#tab-history").click();
+  assert.match(await page.locator(".empty-history").innerText(), /列表.*范围/);
+  await page.evaluate(() => {
+    window.__listTruncated = false;
+    window.__addChatJob({ title: "Back" });
+  });
+  await page.locator("#tab-task").click();
+  await page.locator("#task-card").waitFor();
+  assert.equal(await page.locator("#task-title").innerText(), "Back");
+  assert.equal(await page.locator("#task-identity code").innerText(), chatId);
+  assert.deepEqual(await page.evaluate(() => window.__serviceCalls.filter((call) => call.action !== "list")), []);
+});
+
+test("starting filtered pending tasks never admits a hidden same-title record", async (t) => {
+  const page = await openPanel(t, { width: 390 });
+  await page.evaluate((id) => {
+    const job = { title: "Same", source: "cli", status: "pending" };
+    window.__jobs[id] = window.__chatJob({ ...job, id });
+    window.__addChatJob(job);
+  }, hostId);
+  await page.locator("#tab-task").click();
+  await page.locator(".task-overview-item").first().waitFor();
+  const start = page.locator("#shared-start-pending");
+  await page.locator("#task-search").fill(`#${chatId.slice(-6)}`);
+  assert.equal(await start.innerText(), "开始匹配的 1 项");
+  await start.click();
+  await page.waitForFunction(() => window.__serviceCalls.some((call) => call.action === "queue"));
+  assert.deepEqual((await sharedCalls(page, "start")).map((call) => call.id), [chatId]);
+  assert.equal(await page.evaluate((id) => window.__jobs[id].status, hostId), "pending");
+  assert.equal(await start.isDisabled(), true);
+  await page.locator("#task-reset").click();
+  assert.equal(await start.isEnabled(), true);
+});
+
+test("a CLI queued while paused follows the shared queue on reopening without an implicit resume", async (t) => {
+  const page = await openPanel(t);
+  await page.locator("#tab-task").click();
+  await page.evaluate(() => {
+    window.__queue.paused = true;
+    window.__addChatJob({ source: "cli", status: "queued" });
+  });
+  await page.reload();
+  await ready(page);
+  const status = page.locator(".task-overview-status");
+  assert.match(await status.innerText(), /队列已暂停/);
+  assert.match(await page.locator("#task-status").innerText(), /队列已暂停/);
+  assert.equal(await page.locator("#shared-queue-pump").isDisabled(), true);
+  await page.evaluate(() => { window.__queue.paused = false; });
+  await page.waitForFunction(() => document.querySelector("#task-status").textContent.includes("等待后台队列空位"));
+  assert.deepEqual(await page.evaluate(() => window.__serviceCalls.filter((call) => call.action !== "list")), []);
 });
 
 test("task search filters cards and details without changing admission; reopening restores the project selection", async (t) => {
