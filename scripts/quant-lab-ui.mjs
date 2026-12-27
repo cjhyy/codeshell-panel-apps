@@ -4555,6 +4555,103 @@ async function openScenario(storageSeed, options) {
   return { scenarioContext, scenarioPage };
 }
 
+// A saved opt-out must win before any collector runs, even if its read arrives
+// after local data, after several visibility changes or after a project switch.
+{
+  const key = scopedStorageKey("selectionAutoRefresh", workspaceRoot);
+  const secondRoot = "/tmp/quant-refresh-second";
+  const secondKey = scopedStorageKey("selectionAutoRefresh", secondRoot);
+  const { scenarioContext, scenarioPage: p } = await openScenario([]);
+  const toggle = p.locator("#selection-auto-refresh");
+  const once = p.locator("#selection-refresh-once");
+  const ready = () => p.waitForFunction(() =>
+    ["ready", "warning"].includes(document.querySelector("#live-market-board").dataset.state) &&
+    document.querySelector("#a-share-selection-workbench").dataset.state === "ready" &&
+    !document.querySelector("#selection-refresh-once").disabled);
+  const network = () => p.evaluate(() => window.__hostCalls
+    .filter(({ method, params }) => method === "process.spawn" &&
+      ["entry:build-market-pulse", "entry:build-a-share-selection"].includes(params.entryHandle) &&
+      !params.args.includes("--read-local"))
+    .map(({ params }) => params.entryHandle).sort());
+  const cycleVisibility = () => p.evaluate(() => {
+    for (const visible of [false, true, false, true, false, true]) {
+      window.__panelContext.visible = visible;
+      for (const handler of window.__contextChangedHandlers) handler(structuredClone(window.__panelContext));
+    }
+  });
+  await ready();
+  assert.equal(await toggle.isChecked(), true);
+  assert.equal(await p.evaluate(key => window.__storage.has(key), key), false);
+  assert.deepEqual(await network(), ["entry:build-market-pulse"]);
+  await toggle.uncheck();
+  await p.waitForFunction(key => window.__storage.get(key)?.enabled === false, key);
+  await p.reload();
+  await ready();
+  assert.equal(await toggle.isChecked(), false);
+  assert.match(await p.locator("#selection-status").textContent(), /已保留.*选股快照/u);
+  assert.match(await p.locator("#live-market-countdown").textContent(), /已关闭/u);
+  await cycleVisibility();
+  await p.click('[data-module-tab="watch"]');
+  await p.click('[data-module-tab="today"]');
+  await ready();
+  assert.deepEqual(await network(), []);
+  await once.click();
+  await ready();
+  await cycleVisibility();
+  assert.deepEqual(await network(), ["entry:build-a-share-selection", "entry:build-market-pulse"]);
+  assert.equal(await toggle.isChecked(), false);
+  // Another panel wins the versioned write. A failed opt-in is never allowed
+  // to start a collector, even while the original write is in flight.
+  await p.evaluate(key => { window.__holdStorageWrites.add(key); }, key);
+  await toggle.click();
+  await p.waitForFunction(key => window.__pendingStorageWrites.has(key), key);
+  await cycleVisibility();
+  await p.evaluate(key => {
+    window.__storage.set(key, { ...window.__storage.get(key), extra: 1 });
+    window.__pendingStorageWrites.get(key)();
+    window.__rejectStorageReads.add(key);
+  }, key);
+  await p.locator("#selection-refresh-reload").click();
+  await p.waitForFunction(() => document.querySelector("#selection-refresh-status").textContent.includes("设置读取失败"));
+  await p.evaluate(key => window.__rejectStorageReads.delete(key), key);
+  await p.locator("#selection-refresh-reload").click();
+  await p.waitForFunction(() => !document.querySelector("#selection-auto-refresh").disabled);
+  assert.equal(await toggle.isChecked(), false);
+  assert.deepEqual(await network(), ["entry:build-a-share-selection", "entry:build-market-pulse"]);
+  await p.evaluate(({ secondKey, secondRoot }) => {
+    window.__hostCalls.length = 0;
+    window.__holdStorageReads.add(secondKey);
+    window.__switchWorkspace(secondRoot);
+  }, { secondKey, secondRoot });
+  await ready();
+  assert.equal(await toggle.isDisabled(), true);
+  assert.equal(await p.evaluate(key => window.__pendingStorageReads.has(key), secondKey), true);
+  await cycleVisibility();
+  assert.deepEqual(await network(), []);
+  await p.evaluate(root => window.__switchWorkspace(root), workspaceRoot);
+  await ready();
+  await p.evaluate(key => {
+    window.__holdStorageReads.delete(key);
+    window.__pendingStorageReads.get(key)();
+  }, secondKey);
+  await cycleVisibility();
+  assert.equal(await toggle.isChecked(), false);
+  assert.deepEqual(await network(), []);
+  await p.evaluate(root => window.__switchWorkspace(root), secondRoot);
+  await ready();
+  assert.equal(await toggle.isChecked(), true);
+  assert.deepEqual(await network(), ["entry:build-market-pulse"]);
+  await p.evaluate(key => {
+    window.__storage.set(key, { format: "quant.selection-refresh/1", enabled: false });
+    window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+  }, secondKey);
+  await p.waitForFunction(() => !document.querySelector("#selection-auto-refresh").disabled);
+  await cycleVisibility();
+  assert.equal(await toggle.isChecked(), false);
+  assert.deepEqual(await network(), ["entry:build-market-pulse"]);
+  await scenarioContext.close();
+}
+
 // The new beginner flow exercises real controls and invalidates stale reports.
 {
   const { scenarioContext, scenarioPage: p } = await openScenario([], { versionedStorage: true });

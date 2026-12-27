@@ -2,6 +2,7 @@ import { createPortfolioBaseReady } from "./modules/portfolio-tool-ready.mjs";
 import { createCollectorScopeBridge } from "./modules/reviewed-entry.mjs";
 import { selectionActivity, canApplySelectionSource } from "./modules/selection-activation.mjs";
 import { createPanelBootstrap } from "./modules/panel-bootstrap.mjs";
+import { createSelectionRefreshSetting } from "./modules/selection-refresh-setting.mjs";
 import { buildResearchReport, parseResearchMetadata, RESEARCH_PRESETS, researchPreset } from "./research-report.mjs";
 import { createProjectSetting } from "./modules/project-setting.mjs";
 import { projectContextChanged, projectContextKey, projectIdentity } from "./project-context.mjs";
@@ -279,6 +280,7 @@ const elements = {
   stockDetailDiagnosisSources: document.querySelector("#stock-detail-diagnosis-sources"),
   marketHomeOverview: document.querySelector("#market-home-overview"),
   marketHomeRefresh: document.querySelector("#market-home-refresh"),
+  selectionRefreshOnce: document.querySelector("#selection-refresh-once"),
   marketHomeSession: document.querySelector("#market-home-session"),
   marketHomeIndexes: document.querySelector("#market-home-indexes"),
   marketEnvironmentCard: document.querySelector("#market-environment-card"),
@@ -709,6 +711,25 @@ let portfolioTodayState = {
 };
 
 const bootstrap = createPanelBootstrap({ currentEpoch: () => workspaceEpoch });
+const selectionRefresh = createSelectionRefreshSetting({
+  hostCall,
+  getContext: () => context,
+  currentEpoch: () => workspaceEpoch,
+  storageKey: () => scopedStorageKey("selectionAutoRefresh", projectIdentity(context.projectScope) ?? context.cwd ?? "preview"),
+  elements: {
+    toggle: document.querySelector("#selection-auto-refresh"),
+    status: document.querySelector("#selection-refresh-status"),
+    reload: document.querySelector("#selection-refresh-reload"),
+  },
+  onChange(enabled) {
+    liveMarketController?.setAutoRefresh(enabled);
+    aShareSelectionController?.setAutoRefresh(enabled);
+    if (activeModule !== "today" && context.visible !== false && marketProbeDue()) void runBackgroundMarketProbe();
+    else scheduleBackgroundMarketProbe();
+    renderDataCapabilityMatrix();
+    renderSelectionCockpit();
+  },
+});
 
 function selectionState() {
   return { ready: bootstrap.isOpen(), visible: context.visible !== false && document.visibilityState !== "hidden", module: activeModule, backgroundRestored: backgroundWatchRestored };
@@ -718,6 +739,7 @@ function syncSelectionActivity() {
   aShareSelectionController?.setActive(state.active, { backgroundWatch: state.backgroundWatch });
 }
 function scheduleBackgroundWatchRestore() {
+  updateMarketRefreshButtons();
   if (!bootstrap.isOpen() || !bootstrap.isReady(activeModule) || context.visible === false || document.visibilityState === "hidden" || backgroundWatchRestored || backgroundWatchRestoreTimer != null || backgroundWatchRestoreFlight) return;
   const epoch = workspaceEpoch, revision = backgroundWatchRevision;
   backgroundWatchRestoreTimer = setTimeout(async () => {
@@ -742,6 +764,11 @@ document.addEventListener("visibilitychange", () => {
   if (document.visibilityState !== "hidden") scheduleBackgroundWatchRestore();
 });
 
+window.addEventListener("pageshow", event => {
+  // A cached document may have an older preference than a newly opened panel.
+  if (event.persisted && context.trusted && bootstrap.isOpen()) void selectionRefresh.resume();
+});
+
 function currentInstant() {
   const override = window.__quantLabNow;
   const value = override ? new Date(override) : new Date();
@@ -749,7 +776,7 @@ function currentInstant() {
 }
 
 function marketProbeDue(instant = currentInstant()) {
-  if (!bootstrap.isOpen() || !bootstrap.has("today")) return false;
+  if (!selectionRefresh.enabled || !bootstrap.isOpen() || !bootstrap.has("today")) return false;
   if (!Number.isFinite(lastMarketProbeAt)) return true;
   const current = chinaMarketClock(instant);
   const previous = chinaMarketClock(new Date(lastMarketProbeAt));
@@ -765,7 +792,7 @@ function clearBackgroundMarketProbe() {
 
 function scheduleBackgroundMarketProbe(delayOverride = null) {
   clearBackgroundMarketProbe();
-  if (!bootstrap.isOpen() || !bootstrap.has("today") || context.visible === false || activeModule === "today" || !liveMarketController) return;
+  if (!selectionRefresh.enabled || !bootstrap.isOpen() || !bootstrap.has("today") || context.visible === false || activeModule === "today" || !liveMarketController) return;
   const instant = currentInstant();
   const delay = Number.isFinite(delayOverride)
     ? Math.max(250, delayOverride)
@@ -778,7 +805,7 @@ function scheduleBackgroundMarketProbe(delayOverride = null) {
 
 async function runBackgroundMarketProbe() {
   if (
-    !bootstrap.isOpen() || !bootstrap.has("today") ||
+    !selectionRefresh.enabled || !bootstrap.isOpen() || !bootstrap.has("today") ||
     context.visible === false ||
     activeModule === "today" ||
     !liveMarketController ||
@@ -1014,7 +1041,7 @@ function renderDataCapabilityMatrix() {
       name: "全市场实时行情",
       detail: "涨跌分布、成交额、排行、异动",
       state: live?.sourceStatus?.breadth ? "ready" : "waiting",
-      source: "新浪财经 · 自动刷新",
+      source: selectionRefresh.enabled ? "新浪财经 · 自动刷新" : "盘面快照 · 手动刷新",
       freshness: live ? `${live.marketDate} ${String(live.asOf).slice(11, 16)}` : "等待首份快照",
     },
     {
@@ -1182,10 +1209,10 @@ function renderSelectionCockpit() {
   setSelectionCockpitStat(
     elements.selectionCockpitMarket,
     elements.selectionCockpitMarketNote,
-    marketReady ? market.marketDate : "读取中",
+    marketReady ? market.marketDate : selectionRefresh.enabled ? "读取中" : "暂无快照",
     marketReady
       ? `${market.session?.phase === "intraday" ? "盘中" : market.session?.previousClose ? "最近收盘" : "收盘"} · ${(market.breadth?.total ?? market.market?.breadth?.total ?? 0).toLocaleString("zh-CN")} 只`
-      : "等待市场快照",
+      : selectionRefresh.enabled ? "等待市场快照" : "可手动联网刷新",
     marketReady ? "ready" : "pending",
   );
   setSelectionCockpitStat(
@@ -1997,10 +2024,10 @@ function renderMarketInsightOverview(insights) {
   const overview = liveMarketSnapshot?.report ?? savedOverview;
   const factorNodes = [...document.querySelectorAll("[data-market-factor]")];
   if (!overview) {
-    elements.marketStatusBadge.textContent = "行情读取中";
+    elements.marketStatusBadge.textContent = "暂无行情快照";
     elements.marketStatusBadge.dataset.status = "unavailable";
     elements.marketDiagnosisLead.textContent =
-      "行情会在上方自动显示；需要解释和留档时，再运行这一项。";
+      "盘面按选股页设置刷新，需要解释和留档时可运行这一项。";
     for (const node of factorNodes) {
       node.textContent = "待获取";
       delete node.dataset.tone;
@@ -2110,6 +2137,8 @@ function renderMarketInsightOverview(insights) {
 }
 
 liveMarketController = createLiveMarketController({
+  autoRefresh: false,
+  onActivity: updateMarketRefreshButtons,
   hostCall,
   onHostEvent: typeof window.codeshellPanel?.on === "function"
     ? (event, listener) => window.codeshellPanel.on(event, listener)
@@ -2144,11 +2173,13 @@ liveMarketController = createLiveMarketController({
     renderSelectionCockpit();
     renderDataCapabilityMatrix();
     if (
+      selectionRefresh.enabled &&
       ["close", "previous-close"].includes(next?.session?.phase) &&
       next.session.provisional === false
     ) void (async () => {
+      const epoch = workspaceEpoch;
       await historyDataController?.autoFillThrough(next.marketDate, next.session.phase);
-      await historyDataController?.autoFillProjectDatasets(next.marketDate);
+      if (epoch === workspaceEpoch && selectionRefresh.enabled) await historyDataController?.autoFillProjectDatasets(next.marketDate);
     })();
   },
   elements: {
@@ -2222,6 +2253,8 @@ liveMarketController = createLiveMarketController({
 });
 
 aShareSelectionController = createAShareSelectionController({
+  autoRefresh: false,
+  onActivity: updateMarketRefreshButtons,
   hostCall,
   getContext: () => context,
   dataSources: () => dataSourcesController?.config ?? null,
@@ -2244,7 +2277,7 @@ aShareSelectionController = createAShareSelectionController({
     renderStrategyCatalog();
     renderMarketInsightOverview(marketInsightsController?.insights ?? []);
     renderDataCapabilityMatrix();
-    if (["close", "previous-close"].includes(next?.session?.phase) && next.session.provisional === false) {
+    if (selectionRefresh.enabled && ["close", "previous-close"].includes(next?.session?.phase) && next.session.provisional === false) {
       void historyDataController?.autoFillThrough(next.marketDate, next.session.phase);
     }
   },
@@ -2509,15 +2542,22 @@ elements.stockDetailClose.addEventListener("click", () => {
   stockStrategyController.setSnapshot(null);
 });
 
-elements.marketHomeRefresh.addEventListener("click", () => {
-  elements.marketHomeRefresh.disabled = true;
-  Promise.allSettled([
+function updateMarketRefreshButtons() {
+  const disabled = context.trusted !== true || !bootstrap.isOpen() || !backgroundWatchRestored ||
+    elements.selectionRefresh.disabled || elements.liveMarketRefresh.disabled;
+  elements.marketHomeRefresh.disabled = disabled;
+  elements.selectionRefreshOnce.disabled = disabled;
+}
+
+function refreshMarketAndSelection() {
+  if (elements.marketHomeRefresh.disabled || context.trusted !== true) return;
+  void Promise.allSettled([
     liveMarketController.load({ manual: true }),
     aShareSelectionController.refresh({ manual: true }),
-  ]).finally(() => {
-    elements.marketHomeRefresh.disabled = false;
-  });
-});
+  ]);
+}
+elements.marketHomeRefresh.addEventListener("click", refreshMarketAndSelection);
+elements.selectionRefreshOnce.addEventListener("click", refreshMarketAndSelection);
 
 marketInsightsController = createMarketInsightsController({
   hostCall,
@@ -4098,6 +4138,8 @@ async function ensureActiveModule() {
 }
 
 async function restoreWorkspaceState(workspaceIdentity, storageRoot, epoch) {
+  if (context.trusted) void selectionRefresh.restore();
+  else selectionRefresh.reset();
   const navigationRevision = moduleNavigationRevision;
   await restoreActiveModule(storageRoot, epoch, navigationRevision);
   if (epoch !== workspaceEpoch || (context.cwd ?? null) !== workspaceIdentity) return;
@@ -4575,6 +4617,7 @@ function updateContext(next) {
     liveMarketSnapshot = null;
     liveMarketController.reset();
     aShareSelectionController.reset();
+    selectionRefresh.reset();
     selectionSignalLabController.reset();
     aShareStockDetailController.reset();
     stockStrategyController.reset();
@@ -4607,6 +4650,10 @@ function updateContext(next) {
   }
   context = nextContext;
   contextInitialized = true;
+  if (!workspaceChanged && hadInitializedContext && context.trusted !== wasTrusted) {
+    if (context.trusted) void selectionRefresh.restore();
+    else selectionRefresh.reset();
+  }
   holdingsController?.setActive(bootstrap.isOpen() && ["holdings", "today"].includes(activeModule) && context.visible !== false);
   liveMarketController?.setActive(bootstrap.isOpen() && activeModule === "today" && context.visible !== false);
   syncSelectionActivity();
@@ -6157,6 +6204,7 @@ dataSourcesController = createDataSourcesController({
     if (epoch !== workspaceEpoch || !canApplySelectionSource(selectionState())) return { deferred: true };
     backgroundWatchRestored = true;
     syncSelectionActivity();
+    updateMarketRefreshButtons();
     return aShareSelectionController.refresh();
   },
   onHistory() { activateModule("research"); document.querySelector(".history-data-center")?.scrollIntoView({ block: "start" }); },

@@ -5533,6 +5533,39 @@ summary:focus-visible,
   gap: 12px;
 }
 
+.selection-refresh-settings {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  margin-top: 8px;
+  font-size: 12px;
+}
+
+.selection-refresh-settings label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  font-weight: 600;
+}
+
+#selection-auto-refresh {
+  width: 17px;
+  height: 17px;
+  margin: 0;
+  accent-color: var(--blue);
+}
+
+#selection-refresh-status {
+  flex-basis: 100%;
+  color: var(--muted);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+#selection-refresh-status[data-tone="warning"] { color: var(--amber); }
+
 .portfolio-service {
   min-width: 0;
   margin: 0 0 12px;
@@ -5575,6 +5608,7 @@ summary:focus-visible,
 
 @media (pointer: coarse) {
   .portfolio-service-controls :is(button, select),
+  .selection-refresh-settings :is(button, label),
   #market-network-notice button { min-height: 44px; }
 }
 

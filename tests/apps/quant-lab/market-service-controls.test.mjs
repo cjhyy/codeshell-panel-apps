@@ -12,7 +12,7 @@ const services = ["get", "read", "configure", "control", "attach", "detach", "se
   .map(method => "services." + method);
 const context = { availableMethods: services, capabilities: { services: { version: 1 } } };
 
-async function marketPage(t, { watchMode, width = 360, firstOpen = false, ledger = false, initial = {}, hangHistory = false } = {}) {
+async function marketPage(t, { watchMode, width = 360, firstOpen = false, ledger = false, initial = {}, hangHistory = false, hangSelection = false } = {}) {
   const browser = await chromium.launch();
   t.after(() => browser.close());
   const page = await browser.newPage({ viewport: { width, height: 820 }, hasTouch: true });
@@ -28,10 +28,11 @@ async function marketPage(t, { watchMode, width = 360, firstOpen = false, ledger
     if (!contentType) return route.abort();
     await route.fulfill({ body: await readFile(join(root, file)), contentType });
   });
-  await page.addInitScript(({ context, watchMode, firstOpen, ledger, initial, hangHistory }) => {
+  await page.addInitScript(({ context, watchMode, firstOpen, ledger, initial, hangHistory, hangSelection }) => {
     window.__quantLabTestHostCallLimits = { maxCalls: 10000, backgroundCalls: 10000, windowMs: 10 };
     window.__quantLabNow = "2026-10-28T02:00:00Z";
     const listeners = {};
+    const settings = new Map();
     const projects = {
       A: { desired: "off", desiredRevision: 4, configRevision: 0, phase: "stopped", ...initial },
       B: { desired: "always", desiredRevision: 2, configRevision: 0, phase: "paused" },
@@ -72,7 +73,11 @@ async function marketPage(t, { watchMode, width = 360, firstOpen = false, ledger
           if (window.watchMode === "fail") throw Error("OFFLINE");
           return { items: [{ id: "test", symbol: "DEMO", rule: { type: "price-above", price: 100 } }], watchlistMigrationVersion: 1 };
         }
-        if (method === "storage.get") return !firstOpen && params.key.startsWith("activeTab.") ? "holdings" : null;
+        if (method === "storage.set" && params.key.startsWith("selectionAutoRefresh.")) {
+          settings.set(params.key, structuredClone(params.value));
+          return {};
+        }
+        if (method === "storage.get") return !firstOpen && params.key.startsWith("activeTab.") ? "holdings" : settings.get(params.key) ?? null;
         if (method === "storage.getSnapshot") return { exists: false, value: null, revision: null };
         if (method === "workspace.list") return { entries: ledger && params.path === "portfolio"
           ? [{ kind: "file", path: "portfolio/transactions.json" }] : [] };
@@ -94,6 +99,8 @@ async function marketPage(t, { watchMode, width = 360, firstOpen = false, ledger
         }
         if (method === "filesystem.getKnownDirectory") return { handle: "temporary" };
         if (method === "process.spawn") {
+          if (hangSelection && ["build-market-pulse", "build-a-share-selection"].includes(params.entryHandle) &&
+            !params.args.includes("--read-local")) return { processId: project + params.entryHandle };
           if (hangHistory && params.entryHandle === "fetch-holding-quotes") return { processId: "pending-history" };
           throw Error("OFFLINE_FIXTURE");
         }
@@ -127,7 +134,7 @@ async function marketPage(t, { watchMode, width = 360, firstOpen = false, ledger
         return structuredClone(state);
       },
     };
-  }, { context, watchMode, firstOpen, ledger, initial, hangHistory });
+  }, { context, watchMode, firstOpen, ledger, initial, hangHistory, hangSelection });
   await page.goto("https://quant-service.test/index.html");
   if (!firstOpen) await page.locator(ledger ? "#portfolio-workspace" : "#portfolio-empty").waitFor();
   await page.waitForFunction(desired => document.querySelector("#portfolio-background-updates").value === desired,
@@ -178,6 +185,39 @@ test("first open distinguishes public market refresh from empty on-demand subscr
   await page.locator("#portfolio-empty").waitFor();
   assert.match(await page.locator("#portfolio-service-hint").innerText(), /暂无订阅/);
   assert.equal(await page.evaluate(() => window.calls.some(c => c.params.entryHandle === "fetch-holding-quotes")), false);
+  assert.deepEqual(errors, []);
+});
+
+test("an empty project can stop both automatic collections, retaining its choice across same-path projects and trust changes", async t => {
+  const { page, errors } = await marketPage(t, { firstOpen: true, width: 320, hangSelection: true });
+  const toggle = page.locator("#selection-auto-refresh");
+  const ready = () => page.waitForFunction(() => !document.querySelector("#selection-refresh-once").disabled &&
+    !document.querySelector("#selection-auto-refresh").disabled);
+  const pending = project => page.waitForFunction(project => window.calls.filter(c => c.project === project &&
+    c.method === "process.spawn" && ["build-market-pulse", "build-a-share-selection"].includes(c.params.entryHandle) &&
+    !c.params.args.includes("--read-local")).length === 2, project);
+  await pending("A");
+  assert.ok(await page.locator(".selection-refresh-settings").evaluate(el => el.scrollWidth <= el.clientWidth));
+  await toggle.uncheck();
+  await ready();
+  assert.match(await page.locator("#selection-status").innerText(), /暂无可用的本地选股快照/);
+  assert.deepEqual(await page.evaluate(() => window.calls.filter(c => c.method === "process.cancel")
+    .map(c => c.params.processId).sort()), ["Abuild-a-share-selection", "Abuild-market-pulse"]);
+  await page.evaluate(() => window.switchMarket("B"));
+  await pending("B");
+  assert.equal(await toggle.isChecked(), true);
+  await page.evaluate(() => window.switchMarket("A"));
+  await ready();
+  assert.equal(await toggle.isChecked(), false);
+  await page.evaluate(() => window.switchMarket("A", false));
+  assert.equal(await toggle.isDisabled(), true);
+  await page.evaluate(() => window.switchMarket("A"));
+  await ready();
+  assert.equal(await toggle.isChecked(), false);
+  assert.equal(await page.evaluate(() => window.calls.filter(c => c.project === "A" &&
+    c.method === "process.spawn" && ["build-market-pulse", "build-a-share-selection"].includes(c.params.entryHandle) &&
+    !c.params.args.includes("--read-local")).length), 2);
+  assert.equal(await page.evaluate(() => window.calls.some(c => c.method === "services.setDesired")), false);
   assert.deepEqual(errors, []);
 });
 

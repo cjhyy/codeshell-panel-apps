@@ -112,9 +112,15 @@
               <span class="eyebrow">A-SHARE SELECTION</span>
               <h1 id="module-today-title" tabindex="-1">A 股选股</h1>
               <p id="market-network-notice">
-                打开选股页会尝试联网刷新公开行情，空项目也一样。持仓和关注的报价单独设置。
+                本项目的盘面与选股联网设置不影响持仓报价。
                 <button class="ghost-button" type="button" data-module-link="holdings">持仓行情设置</button>
               </p>
+              <div class="selection-refresh-settings">
+                <label><input id="selection-auto-refresh" type="checkbox" disabled aria-describedby="selection-refresh-status">自动联网刷新</label>
+                <button id="selection-refresh-once" type="button" class="ghost-button" disabled>联网刷新一次</button>
+                <button id="selection-refresh-reload" type="button" class="ghost-button" hidden>重读设置</button>
+                <span id="selection-refresh-status" role="status">正在读取本项目设置…</span>
+              </div>
             </div>
             <button class="stock-page-entry" type="button" data-module-link="stock">
               <span>个股数据与诊断</span>
@@ -325,7 +331,7 @@
               </div>
             </header>
             <p id="selection-status" class="selection-status" role="status" aria-live="polite">
-              正在读取板块历史、成分股、复权行情、公告与新闻；首次运行可能需要确认本机只读程序。
+              正在读取本地选股快照，首次运行可能需要确认本机只读程序。
             </p>
             <p id="selection-scan-progress" class="selection-scan-progress" role="status" aria-live="polite" hidden></p>
             <section id="selection-scan-coverage" class="selection-scan-coverage" aria-label="本轮选股范围" hidden>
@@ -764,7 +770,7 @@
               <div id="market-insight-empty" class="market-insight-empty">
                 <div>
                   <b>看行情不需要先做诊断</b>
-                  <span>上方盘面会自动刷新；需要复盘时，再把一次解读保存到当前项目。</span>
+                  <span>盘面刷新方式由本项目的选股设置控制。需要复盘时，可保存一次盘面解读。</span>
                 </div>
                 <button type="button" data-market-command="market-overview">保存首份盘面解读</button>
               </div>
