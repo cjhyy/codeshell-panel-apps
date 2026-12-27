@@ -12,7 +12,7 @@ const services = ["get", "read", "configure", "control", "attach", "detach", "se
   .map(method => "services." + method);
 const context = { availableMethods: services, capabilities: { services: { version: 1 } } };
 
-async function marketPage(t, { watchMode, width = 360 } = {}) {
+async function marketPage(t, { watchMode, width = 360, firstOpen = false, ledger = false, initial = {}, hangHistory = false } = {}) {
   const browser = await chromium.launch();
   t.after(() => browser.close());
   const page = await browser.newPage({ viewport: { width, height: 820 }, hasTouch: true });
@@ -28,11 +28,12 @@ async function marketPage(t, { watchMode, width = 360 } = {}) {
     if (!contentType) return route.abort();
     await route.fulfill({ body: await readFile(join(root, file)), contentType });
   });
-  await page.addInitScript(({ context, watchMode }) => {
+  await page.addInitScript(({ context, watchMode, firstOpen, ledger, initial, hangHistory }) => {
     window.__quantLabTestHostCallLimits = { maxCalls: 10000, backgroundCalls: 10000, windowMs: 10 };
+    window.__quantLabNow = "2026-10-28T02:00:00Z";
     const listeners = {};
     const projects = {
-      A: { desired: "off", desiredRevision: 4, configRevision: 0, phase: "stopped" },
+      A: { desired: "off", desiredRevision: 4, configRevision: 0, phase: "stopped", ...initial },
       B: { desired: "always", desiredRevision: 2, configRevision: 0, phase: "paused" },
     };
     let project = "A", trusted = true, serviceAvailable = true, state = projects.A;
@@ -71,9 +72,32 @@ async function marketPage(t, { watchMode, width = 360 } = {}) {
           if (window.watchMode === "fail") throw Error("OFFLINE");
           return { items: [{ id: "test", symbol: "DEMO", rule: { type: "price-above", price: 100 } }], watchlistMigrationVersion: 1 };
         }
-        if (method === "storage.get") return params.key.startsWith("activeTab.") ? "holdings" : null;
+        if (method === "storage.get") return !firstOpen && params.key.startsWith("activeTab.") ? "holdings" : null;
         if (method === "storage.getSnapshot") return { exists: false, value: null, revision: null };
-        if (method === "workspace.list") return { entries: [] };
+        if (method === "workspace.list") return { entries: ledger && params.path === "portfolio"
+          ? [{ kind: "file", path: "portfolio/transactions.json" }] : [] };
+        if (method === "workspace.readText" && params.path === "portfolio/transactions.json") {
+          return { revision: "fixture", content: JSON.stringify({
+            format: "codeshell.portfolio-transactions", version: 1, baseCurrency: "CNY",
+            accounts: [{ id: "local", name: "虚构账户", broker: "fixture", currencies: ["CNY"] }],
+            instruments: [{ id: "demo", type: "stock", market: "cn", currency: "CNY", symbol: "SH600000", name: "虚构标的", aliases: [] }],
+            transactions: [{ id: "test", type: "buy", accountId: "local", instrumentId: "demo",
+              tradeDate: "2026-10-27", quantity: "1", price: "2", commission: "0", tax: "0", otherFees: "0", createdAt: "2026-10-27T04:00:00Z" }],
+          }) };
+        }
+        if (method === "process.find") return { available: true, handle: "offline-test" };
+        if (method === "process.resolveEntry") {
+          if (hangHistory === "setup" && params.name === "fetch-holding-quotes") {
+            await new Promise(resolve => { window.finishSetup = resolve; });
+          }
+          return { handle: params.name };
+        }
+        if (method === "filesystem.getKnownDirectory") return { handle: "temporary" };
+        if (method === "process.spawn") {
+          if (hangHistory && params.entryHandle === "fetch-holding-quotes") return { processId: "pending-history" };
+          throw Error("OFFLINE_FIXTURE");
+        }
+        if (method === "process.cancel") return {};
         if (method === "services.get" && window.offline) throw Error("SERVICE_UNAVAILABLE");
         if (method === "services.attach") {
           const attachment = { attachId: project, state: structuredClone(state) };
@@ -103,10 +127,11 @@ async function marketPage(t, { watchMode, width = 360 } = {}) {
         return structuredClone(state);
       },
     };
-  }, { context, watchMode });
+  }, { context, watchMode, firstOpen, ledger, initial, hangHistory });
   await page.goto("https://quant-service.test/index.html");
-  await page.locator("#portfolio-empty").waitFor();
-  await page.waitForFunction(() => document.querySelector("#portfolio-background-updates").value === "off");
+  if (!firstOpen) await page.locator(ledger ? "#portfolio-workspace" : "#portfolio-empty").waitFor();
+  await page.waitForFunction(desired => document.querySelector("#portfolio-background-updates").value === desired,
+    initial.desiredRevision === 0 ? "on-demand" : initial.desired ?? "off");
   return { page, errors };
 }
 
@@ -138,6 +163,95 @@ test("holdings without a ledger can inspect, choose and recover service modes wi
   assert.equal(calls.some(c => c.method === "process.spawn"), false);
   await page.locator("#portfolio-service-refresh").click();
   assert.deepEqual(await page.evaluate(n => window.calls.slice(n).map(c => c.method), calls.length), ["services.get"]);
+  assert.deepEqual(errors, []);
+});
+
+test("first open distinguishes public market refresh from empty on-demand subscriptions", async t => {
+  const { page, errors } = await marketPage(t, { firstOpen: true, width: 320, initial: { desiredRevision: 0 } });
+  await page.waitForFunction(() => window.calls.some(c => c.method === "process.spawn" &&
+    c.params.entryHandle === "build-market-pulse" && !c.params.args.includes("--read-local")));
+  assert.equal(await page.locator('[data-module-tab="today"]').getAttribute("aria-selected"), "true");
+  const notice = page.locator("#market-network-notice");
+  assert.match(await notice.innerText(), /联网/);
+  assert.ok(await notice.evaluate(el => el.scrollWidth <= el.clientWidth));
+  await notice.locator("button").click();
+  await page.locator("#portfolio-empty").waitFor();
+  assert.match(await page.locator("#portfolio-service-hint").innerText(), /暂无订阅/);
+  assert.equal(await page.evaluate(() => window.calls.some(c => c.params.entryHandle === "fetch-holding-quotes")), false);
+  assert.deepEqual(errors, []);
+});
+
+for (const initial of [{ desired: "off", phase: "stopped" }, { desired: "always", phase: "paused" }]) {
+  test(`restored ${initial.phase} holdings stay local until a manual history request`, async t => {
+    const { page, errors } = await marketPage(t, { ledger: true, initial });
+    const historyCalls = () => page.evaluate(() => window.calls.filter(c =>
+      c.method === "process.spawn" && c.params.entryHandle === "fetch-holding-quotes").length);
+    await page.waitForFunction(() => !document.querySelector("#portfolio-total-base").textContent.includes("计算中"));
+    await page.locator("#portfolio-service-refresh").click();
+    assert.equal(await historyCalls(), 0);
+    assert.equal(await page.evaluate(() => window.calls.some(c => ["services.control", "services.setDesired"].includes(c.method))), false);
+    const manual = page.locator("#portfolio-history-sync");
+    assert.match(await manual.innerText(), /联网/);
+    await manual.click();
+    await page.waitForFunction(() => window.calls.some(c => c.params.entryHandle === "fetch-holding-quotes"));
+    assert.equal(await historyCalls(), 1);
+    assert.equal(await page.locator("#portfolio-background-updates").inputValue(), initial.desired);
+    assert.deepEqual(errors, []);
+  });
+}
+
+test("pausing an active service cancels an automatic history job and preserves its mode", async t => {
+  const { page, errors } = await marketPage(t, {
+    ledger: true, initial: { desired: "on-demand", phase: "running" }, hangHistory: true,
+  });
+  await page.waitForFunction(() => window.calls.some(c => c.params.entryHandle === "fetch-holding-quotes"));
+  await page.locator("#portfolio-quote-stop").click();
+  assert.equal(await page.locator("#portfolio-service-state").innerText(), "已暂停");
+  assert.equal(await page.locator("#portfolio-background-updates").inputValue(), "on-demand");
+  assert.equal(await page.evaluate(() => window.calls.filter(c =>
+    c.method === "process.cancel" && c.params.processId === "pending-history").length), 1);
+  await page.locator("#portfolio-service-refresh").click();
+  assert.equal(await page.evaluate(() => window.calls.filter(c => c.params.entryHandle === "fetch-holding-quotes").length), 1);
+  await page.evaluate(() => {
+    window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+    window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+  });
+  await page.waitForFunction(() => document.querySelector("#portfolio-service-state").textContent === "已暂停");
+  assert.equal(await page.evaluate(() => window.calls.filter(c => c.params.entryHandle === "fetch-holding-quotes").length), 1);
+  await page.locator("#portfolio-quote-stop").click();
+  await page.waitForFunction(() => window.calls.filter(c => c.params.entryHandle === "fetch-holding-quotes").length === 2);
+  assert.deepEqual(await page.evaluate(() => window.calls.filter(c => c.method === "services.control").map(c => c.params.action)),
+    ["pause", "resume"]);
+  assert.deepEqual(errors, []);
+});
+
+test("a pause from another window cancels hidden holdings history without fetching a snapshot", async t => {
+  const { page, errors } = await marketPage(t, {
+    ledger: true, initial: { desired: "always", phase: "running" }, hangHistory: true,
+  });
+  await page.waitForFunction(() => window.calls.some(c => c.params.entryHandle === "fetch-holding-quotes"));
+  await page.locator('[data-module-tab="stock"]').click();
+  const checkpoint = await page.evaluate(() => {
+    const at = window.calls.length;
+    window.changePhase("paused");
+    return at;
+  });
+  await page.waitForFunction(() => window.calls.some(c => c.method === "process.cancel" && c.params.processId === "pending-history"));
+  assert.equal(await page.evaluate(n => window.calls.slice(n).some(c => c.method === "services.read"), checkpoint), false);
+  assert.deepEqual(errors, []);
+});
+
+test("turning off always-on quotes before a delayed history launch blocks the late process", async t => {
+  const { page, errors } = await marketPage(t, {
+    ledger: true, initial: { desired: "always", phase: "running" }, hangHistory: "setup",
+  });
+  await page.waitForFunction(() => !!window.finishSetup);
+  await page.locator("#portfolio-background-updates").selectOption("off");
+  await page.evaluate(() => window.finishSetup());
+  await page.waitForFunction(() => !document.querySelector("#portfolio-history-sync").disabled);
+  assert.equal(await page.locator("#portfolio-service-state").innerText(), "已停止");
+  assert.equal(await page.evaluate(() => window.calls.some(c => c.params.entryHandle === "fetch-holding-quotes")), false);
+  assert.equal(await page.evaluate(() => window.calls.some(c => c.method === "workspace.writeText")), false);
   assert.deepEqual(errors, []);
 });
 

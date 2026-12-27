@@ -1,9 +1,9 @@
 import { supportsMarketService } from "./market-service-client.mjs";
 
 const modes = {
-  off: "不再自动采集，保留最近一次行情。",
-  "on-demand": "面板连接时更新，关闭本项目的所有投资面板约 1 分钟后停止。",
-  always: "CodeShell 启动时自动恢复，关闭面板后继续使用上次同步的订阅。",
+  off: "保留最近一次行情，重新打开面板也保持关闭。",
+  "on-demand": "面板连接时联网更新，关闭本项目的所有投资面板约 1 分钟后停止。",
+  always: "CodeShell 启动时自动恢复联网更新，关闭面板后继续使用上次同步的订阅。",
 };
 
 const phases = {

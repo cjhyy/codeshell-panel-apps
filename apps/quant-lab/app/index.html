@@ -111,7 +111,10 @@
             <div>
               <span class="eyebrow">A-SHARE SELECTION</span>
               <h1 id="module-today-title" tabindex="-1">A 股选股</h1>
-              <p>系统每天发现主题与板块，你也可以长期关注自己的板块和个股；所有时机都附带公告、新闻、风险与失效条件。</p>
+              <p id="market-network-notice">
+                打开选股页会尝试联网刷新公开行情，空项目也一样。持仓和关注的报价单独设置。
+                <button class="ghost-button" type="button" data-module-link="holdings">持仓行情设置</button>
+              </p>
             </div>
             <button class="stock-page-entry" type="button" data-module-link="stock">
               <span>个股数据与诊断</span>
@@ -1184,7 +1187,7 @@
           <section class="portfolio-service" aria-label="持仓和自选行情后台服务">
             <div class="portfolio-service-controls">
               <label for="portfolio-background-updates">行情启动方式</label>
-              <select id="portfolio-background-updates" aria-describedby="portfolio-service-hint" disabled>
+              <select id="portfolio-background-updates" aria-describedby="portfolio-service-hint portfolio-service-scope" disabled>
                 <option value="" disabled>等待确认</option>
                 <option value="on-demand">打开面板时更新</option>
                 <option value="always">跟随 CodeShell 启动</option>
@@ -1195,6 +1198,7 @@
               <button id="portfolio-service-refresh" class="ghost-button" type="button" disabled>刷新状态</button>
             </div>
             <p id="portfolio-service-hint" aria-live="polite"></p>
+            <p id="portfolio-service-scope">暂停或关闭后，持仓和关注停止自动报价，持仓历史仅使用本地数据。选股、资讯和研究页仍可独立联网。</p>
           </section>
           <article id="portfolio-empty" class="stage-empty" hidden>
             <span class="stage-label">GET STARTED</span>
@@ -1255,7 +1259,7 @@
               </details>
               <footer class="performance-footer">
                 <span>按北京时间日终估值；收益率按资金进出调整后逐日复合。</span>
-                <button id="portfolio-history-sync" class="ghost-button" type="button">补齐历史行情</button>
+                <button id="portfolio-history-sync" class="ghost-button" type="button">联网补齐历史行情</button>
               </footer>
               <p id="portfolio-history-status" role="status"></p>
             </section>

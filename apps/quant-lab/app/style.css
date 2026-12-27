@@ -5565,7 +5565,8 @@ summary:focus-visible,
 #portfolio-service-state[data-tone="running"] { color: var(--green); }
 #portfolio-service-state[data-tone="warning"] { color: var(--amber); }
 
-#portfolio-service-hint {
+#portfolio-service-hint,
+#portfolio-service-scope {
   margin: 8px 0 0;
   overflow-wrap: anywhere;
   color: var(--muted);
@@ -5573,7 +5574,8 @@ summary:focus-visible,
 }
 
 @media (pointer: coarse) {
-  .portfolio-service-controls :is(button, select) { min-height: 44px; }
+  .portfolio-service-controls :is(button, select),
+  #market-network-notice button { min-height: 44px; }
 }
 
 .portfolio-summary,

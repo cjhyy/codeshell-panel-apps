@@ -1,4 +1,4 @@
-import { quoteDisplayValue } from "./market-service-client.mjs";
+import { quoteDisplayValue, supportsMarketService } from "./market-service-client.mjs";
 import { bindMarketServiceControls } from "./market-service-controls.mjs";
 import { quoteSubscription } from "../quote-round-core.mjs";
 import { patchHoldingsNode } from "./holdings-dom-patch.mjs";
@@ -643,7 +643,8 @@ export function createHoldingsController({
   let liveQuotes = new Map();
   let quoteState = {};
   let quotesActive = false;
-  let historyBusy = false;
+  let historyRun = null;
+  let automaticHistoryAllowed = false;
   let historyGeneration = 0;
   let historyAttempt = null;
   let rolloverInFlight = false;
@@ -663,6 +664,10 @@ export function createHoldingsController({
     now,
     onUpdate(quotes, state) {
       serviceControls.update(state);
+      const wasAllowed = automaticHistoryAllowed;
+      automaticHistoryAllowed = allowsAutomaticHistory(state);
+      if (!automaticHistoryAllowed) stopAutomaticHistory();
+      else if (!wasAllowed && !state.inspection) maybeSyncHistory();
       if (!ledger || !snapshot || !market) return;
       if (market.endingDate !== todayShanghai(now)) {
         if (!rolloverInFlight) {
@@ -1247,8 +1252,35 @@ export function createHoldingsController({
       .some((raw) => raw?.status === "available" && raw.meta.syncedAt.slice(0, 10) < todayShanghai(now));
   }
 
+  function allowsAutomaticHistory(state) {
+    const context = getContext();
+    if (context.trusted === false || state.blocked) return false;
+    if (supportsMarketService(context)) {
+      return ["always", "on-demand"].includes(state.desired) && state.phase === "running" &&
+        !state.failed && !state.subscriptionsPending;
+    }
+    // Legacy Hosts with shared quote storage must first confirm its pause
+    // marker. Older Hosts without that storage keep their existing behavior.
+    if (context.availableMethods?.includes("storage.getSnapshot")) return state.fallbackControl && state.phase === "active";
+    return context.availableMethods?.includes("process.resolveEntry") === true;
+  }
+
+  function stopAutomaticHistory() {
+    if (!historyRun?.automatic || historyRun.stopped) return;
+    historyRun.stopped = true;
+    historyAttempt = null;
+    historyRequest.cancel();
+    if (elements.historyStatus) elements.historyStatus.textContent = "自动补齐已停止，保留本地持仓历史。";
+  }
+
+  function maybeSyncHistory() {
+    if (automaticHistoryAllowed && elements.performance && quotesActive && detailsReady && needsHistory()) {
+      void syncHistory({ automatic: true });
+    }
+  }
+
   async function syncHistory({ automatic = false } = {}) {
-    if (historyBusy || !ledger || !ledger.transactions.length) return;
+    if (historyRun || !ledger || !ledger.transactions.length) return;
     const expectedEpoch = currentEpoch();
     const generation = historyGeneration;
     const fingerprint = snapshot?.transactionsFingerprint;
@@ -1256,7 +1288,8 @@ export function createHoldingsController({
     const attempt = `${expectedEpoch}:${fingerprint}:${to}`;
     if (automatic && historyAttempt === attempt) return;
     historyAttempt = attempt;
-    historyBusy = true;
+    const run = { automatic, stopped: false };
+    historyRun = run;
     if (elements.historySync) elements.historySync.disabled = true;
     const current = () => generation === historyGeneration && expectedEpoch === currentEpoch() && fingerprint === snapshot?.transactionsFingerprint;
     const items = [...ledger.instruments.map(({ symbol, market }) => ({ symbol, market })),
@@ -1266,21 +1299,24 @@ export function createHoldingsController({
     const failures = [];
     try {
       for (const [index, item] of items.entries()) {
-        if (!current()) return;
+        if (!current() || run.stopped) return;
         if (elements.historyStatus) elements.historyStatus.textContent = `补齐历史行情 ${index + 1}/${items.length} · ${item.symbol}`;
         try {
           const listing = await listRawDirectory(hostCall).catch(() => ({ entries: [] }));
+          if (!current() || run.stopped) return;
           if (listing.truncated) throw new Error("历史文件列表不完整");
           const csvPath = `${RAW_DIRECTORY}/${item.symbol}.csv`;
           const metaPath = `${RAW_DIRECTORY}/${item.symbol}.meta.json`;
           const read = async (path) => listing.entries.some((entry) => entry.path === path || `${RAW_DIRECTORY}/${entry.name}` === path)
             ? await hostCall("workspace.readText", { path }) : null;
           const oldCsv = await read(csvPath);
+          if (!current() || run.stopped) return;
           const oldMeta = await read(metaPath);
           if (!!oldCsv !== !!oldMeta) throw new Error("已有行情文件不完整，请先核对");
           const old = oldCsv ? validateRawPair(item.symbol, item.market, oldCsv.content, oldMeta.content) : null;
+          if (!current() || run.stopped) return;
           const output = await historyRequest.fetch({ mode: "history", symbols: [item.symbol], from, to });
-          if (!current()) return;
+          if (!current() || run.stopped) return;
           const result = output?.kind === "holding-history" ? output.results?.[0] : null;
           if (result?.status !== "synced" || result.symbol !== item.symbol) throw new Error(result?.error?.message ?? "未取得历史行情");
           const incoming = validateRawPair(item.symbol, item.market, result.csv, JSON.stringify(result.metadata));
@@ -1297,6 +1333,7 @@ export function createHoldingsController({
             return await hostCall("workspace.writeText", { path, content, expectedModifiedAt: existing?.modifiedAt ?? null,
               ...(existing?.revision ? { expectedRevision: existing.revision } : {}) });
           };
+          // Once local writes begin, finish or roll back the pair together.
           const writtenCsv = await write(csvPath, csv, oldCsv);
           try {
             await write(metaPath, meta, oldMeta);
@@ -1310,20 +1347,22 @@ export function createHoldingsController({
           validateRawPair(item.symbol, item.market, verifiedCsv.content, verifiedMeta.content);
           completed++;
         } catch (error) {
-          if (!current()) return;
+          if (!current() || run.stopped) return;
           failures.push(`${item.symbol}：${error.message}`);
         }
       }
-      if (current()) {
+      if (current() && !run.stopped) {
         if (completed) await rebuildView(expectedEpoch);
+        if (!current() || run.stopped) return;
         if (elements.historyStatus) elements.historyStatus.textContent = failures.length
           ? `已补齐 ${completed}/${items.length} 个标的；${failures.join("；")}`
           : `历史行情已补齐，共 ${completed} 个标的。`;
       }
     } finally {
       if (generation === historyGeneration && expectedEpoch === currentEpoch()) {
-        historyBusy = false;
+        historyRun = null;
         if (elements.historySync) elements.historySync.disabled = false;
+        if (run.stopped) maybeSyncHistory();
       }
     }
   }
@@ -1466,9 +1505,7 @@ export function createHoldingsController({
     computeRules();
     render();
     if (quotesActive) void quoteController.refresh();
-    if (elements.performance && quotesActive && needsHistory()) {
-      void syncHistory({ automatic: true });
-    }
+    maybeSyncHistory();
   }
 
   async function inspectHoldingsFingerprint(detailsCall, expectedEpoch, currentFingerprint) {
@@ -1799,7 +1836,8 @@ export function createHoldingsController({
     if (elements.dataNotice) elements.dataNotice.hidden = true;
     historyGeneration++;
     historyRequest.cancel();
-    historyBusy = false;
+    historyRun = null;
+    automaticHistoryAllowed = false;
     historyAttempt = null;
     if (elements.historySync) elements.historySync.disabled = false;
     if (elements.historyStatus) elements.historyStatus.textContent = "";
@@ -1830,7 +1868,11 @@ export function createHoldingsController({
     onPortfolioState({ hasPositions: false });
   }
 
-  globalThis.addEventListener?.("pagehide", () => quoteController.dispose?.());
+  globalThis.addEventListener?.("pagehide", () => {
+    automaticHistoryAllowed = false;
+    stopAutomaticHistory();
+    quoteController.dispose?.();
+  });
   globalThis.addEventListener?.("pageshow", (event) => {
     if (!event.persisted) return;
     serviceControls.reset();
@@ -1859,9 +1901,8 @@ export function createHoldingsController({
       quotesActive = value;
       quoteController.setActive(value);
       if (snapshot && value) { renderSummary(); renderHoldings(); if (detailsReady) renderPerformance(); else void ensureDetails(); }
-      if (value && elements.performance && needsHistory()) {
-        void syncHistory({ automatic: true });
-      }
+      if (!value) automaticHistoryAllowed = false;
+      else maybeSyncHistory();
     },
     subscriptionSymbols() {
       if (!ledger || !snapshot) return [];

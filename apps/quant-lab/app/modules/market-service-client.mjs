@@ -232,7 +232,7 @@ export function createSharedMarketController({ hostCall, getContext, onHostEvent
     try {
       return await readState(generation);
     } finally {
-      if (generation === token) publishStatus();
+      if (generation === token) publishStatus({ inspection: true });
     }
   }
   async function controlService(generation, method, params) {
@@ -394,12 +394,12 @@ export function createSharedMarketController({ hostCall, getContext, onHostEvent
   function listen(generation) {
     if (unsubscribe || !onHostEvent) return;
     unsubscribe = onHostEvent("services.changed", event => {
-      if (generation !== token || !active || event.name !== NAME || !service()) return;
+      if (generation !== token || event.name !== NAME || !service()) return;
       if (event.state) {
         const next = typeof event.state === "object" ? event.state : { ...serviceState, phase: event.state };
         if (acceptState(next)) publishStatus();
       }
-      if (!event.channel || event.channel === "quotes") void readService(generation).catch(() => {});
+      if (active && (!event.channel || event.channel === "quotes")) void readService(generation).catch(() => {});
     }) ?? (() => {});
   }
   function reset({ accessChanged = false } = {}) {
