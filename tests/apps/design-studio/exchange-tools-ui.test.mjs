@@ -428,8 +428,10 @@ async function assertRenderedImage(f) {
 }
 
 test("HTML save waits make the actual UI inert and a failed untouched import restores the prior canvas", async (t) => {
-  const f = await fixture(t),
-    pause = await startPausedHtmlImport(f);
+  const f = await fixture(t);
+  const filter = f.page.locator("#layer-filter");
+  await filter.fill("heading");
+  const pause = await startPausedHtmlImport(f);
   assert.equal(
     await f.page.evaluate(() => document.body.inert),
     true,
@@ -443,6 +445,8 @@ test("HTML save waits make the actual UI inert and a failed untouched import res
   const metadata = await f.metadata();
   assert.equal(metadata.name, "A original");
   assert.equal((await readNode(f.page, "heading")).text, "A original heading");
+  assert.equal(await filter.inputValue(), "heading");
+  assert.equal(await f.page.locator('#layers-list [data-id="heading"]').count(), 1);
   assert.equal(await f.page.evaluate(() => document.body.inert), false);
   assert.equal(f.files.get(`A:${designPath}`), initialDocument("A"));
   assert.deepEqual(f.errors, []);

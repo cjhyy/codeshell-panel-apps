@@ -584,6 +584,13 @@ textarea:focus-visible {
   padding: 5px;
 }
 
+@media (max-height: 500px) {
+  /* The page selector remains available above the layer list. */
+  .sidebar-pages-list {
+    display: none;
+  }
+}
+
 .sidebar-page {
   display: grid;
   grid-template-columns: 10px minmax(0, 1fr) auto;
@@ -1313,6 +1320,28 @@ kbd {
   margin-left: auto;
 }
 
+.layer-touch-step {
+  display: none;
+}
+
+@media (any-pointer: coarse) {
+  .sidebar-layers .layers-heading {
+    flex-wrap: wrap;
+    padding: 2px;
+  }
+
+  .sidebar-layers .layers-heading button {
+    min-width: 44px;
+    height: 44px;
+    padding: 0 3px;
+    font-size: 12px;
+  }
+
+  .layer-touch-step {
+    display: block;
+  }
+}
+
 .layer-row[draggable="true"] {
   cursor: grab;
   user-select: none;
@@ -1455,7 +1484,7 @@ kbd {
   gap: 4px;
   min-height: 30px;
   border-radius: 6px;
-  padding: 0 3px 0 calc(6px + var(--layer-depth, 0) * 12px);
+  padding: 0 3px 0 min(32%, calc(6px + var(--layer-depth, 0) * 12px));
   color: var(--muted);
 }
 

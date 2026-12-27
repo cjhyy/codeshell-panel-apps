@@ -278,6 +278,8 @@ const elements = {
   addColorToken: document.querySelector("#add-color-token"),
   layersList: document.querySelector("#layers-list"),
   locateLayer: document.querySelector("#locate-layer"),
+  moveLayerUp: document.querySelector("#move-layer-up"),
+  moveLayerDown: document.querySelector("#move-layer-down"),
   layerFilter: document.querySelector("#layer-filter"),
   duplicateLayer: document.querySelector("#duplicate-layer"),
   makeComponent: document.querySelector("#make-component"),
@@ -569,6 +571,9 @@ async function loadRendererPreference(expectedEpoch = workspaceEpoch) {
 
 function advanceDocumentEpoch() {
   documentAutosave.cancel();
+  collapsedLayerIds.clear();
+  layerFilter = elements.layerFilter.value = "";
+  elements.layersList.scrollTop = 0;
   unconfirmedSavePath = false;
   documentEpoch += 1;
   ownedFonts.invalidatePending();
@@ -2299,12 +2304,27 @@ function renderProperties() {
 }
 
 function focusLayerRow(id) {
-  requestAnimationFrame(() => {
-    const row = [...elements.layersList.querySelectorAll(".layer-row")].find(
-      (candidate) => candidate.dataset.id === id,
-    );
-    row?.focus();
-  });
+  // Render is synchronous. A deferred focus can steal the next key from search or the canvas.
+  const row = [...elements.layersList.children].find((candidate) => candidate.dataset.id === id);
+  if (!row) return;
+  const current = elements.layersList.querySelector('[tabindex="0"]');
+  if (current) current.tabIndex = -1;
+  row.tabIndex = 0;
+  row.focus({ preventScroll: true });
+  revealLayerRow(row);
+}
+
+function selectLayerRow(id, additive = false) {
+  if (additive) toggleSelection(id);
+  else selectOnly(id);
+  setActiveTool("select");
+  renderAll();
+  focusLayerRow(id);
+}
+
+function clearLayerSearch() {
+  layerFilter = elements.layerFilter.value = "";
+  renderLayers(true);
 }
 
 function toggleNodeVisibility(node) {
@@ -2339,6 +2359,16 @@ function renderLayers(reveal = selectedId !== lastLayerSelection) {
   elements.locateLayer.disabled = !selectedId;
   const normalizedFilter = layerFilter.trim().toLowerCase();
   const indexed = layerEntries(reveal ? selectedId : null);
+  const active = indexed.byId.get(selectedId);
+  const siblings = indexed.childrenByParent.get(active?.parentId || null) ?? [];
+  const canMove = active && selectedIds.size === 1 && !normalizedFilter &&
+    !isNodeEffectivelyLocked(active, design.nodes, indexed.byId);
+  const activeIndex = canMove ? siblings.indexOf(active) : -1;
+  for (const [button, step] of [[elements.moveLayerUp, -1], [elements.moveLayerDown, 1]]) {
+    const target = activeIndex >= 0 ? siblings[activeIndex + step] : null;
+    button.disabled = !target;
+    button.onclick = target ? () => placeLayer(active.id, target.id, step < 0) : null;
+  }
   let activeRow;
   const entries = indexed.entries.filter(({ node }) => {
     if (!normalizedFilter) return true;
@@ -2366,7 +2396,8 @@ function renderLayers(reveal = selectedId !== lastLayerSelection) {
     row.style.setProperty("--layer-depth", String(depth));
     row.tabIndex = node.id === rovingId ? 0 : -1;
 
-    const hasChildren = indexed.childrenByParent.has(node.id);
+    // A search lists independent matches, including descendants of folded parents.
+    const hasChildren = !normalizedFilter && indexed.childrenByParent.has(node.id);
     const disclosure = document.createElement("button");
     disclosure.className = "layer-disclosure";
     disclosure.type = "button";
@@ -2404,16 +2435,21 @@ function renderLayers(reveal = selectedId !== lastLayerSelection) {
     visibility.addEventListener("click", (event) => {
       event.stopPropagation();
       toggleNodeVisibility(node);
+      focusLayerRow(node.id);
     });
     row.append(disclosure, kind, title, visibility);
-    row.addEventListener("click", (event) => {
-      if (event.shiftKey) toggleSelection(node.id);
-      else selectOnly(node.id);
-      setActiveTool("select");
-      renderAll();
-    });
+    row.addEventListener("click", (event) => selectLayerRow(node.id, event.shiftKey));
     row.addEventListener("keydown", (event) => {
-      if (event.isComposing || event.metaKey || event.ctrlKey) return;
+      if (event.key === "Escape" && layerFilter && !event.isComposing) {
+        event.preventDefault();
+        clearLayerSearch();
+        focusLayerRow(node.id);
+        return;
+      }
+      if (event.isComposing || event.metaKey || event.ctrlKey) {
+        if (event.key.startsWith("Arrow")) event.preventDefault();
+        return;
+      }
       if (event.altKey && ["ArrowUp", "ArrowDown"].includes(event.key)) {
         event.preventDefault();
         if (!row.draggable) return;
@@ -2430,20 +2466,31 @@ function renderLayers(reveal = selectedId !== lastLayerSelection) {
         focusLayerRow(node.id);
         return;
       }
-      if (hasChildren && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
+      if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
         event.preventDefault();
-        if (event.key === "ArrowLeft") collapsedLayerIds.add(node.id);
+        if (normalizedFilter) return;
+        const left = event.key === "ArrowLeft";
+        const folded = collapsedLayerIds.has(node.id);
+        if (left && (!hasChildren || folded)) {
+          if (node.parentId) selectLayerRow(node.parentId);
+          return;
+        }
+        if (!left && !folded) {
+          const child = indexed.childrenByParent.get(node.id)?.[0];
+          if (child) selectLayerRow(child.id);
+          return;
+        }
+        if (left) collapsedLayerIds.add(node.id);
         else collapsedLayerIds.delete(node.id);
         renderLayers();
         focusLayerRow(node.id);
         return;
       }
+      // The pointer can return to the canvas while the last clicked layer keeps focus.
+      if (event.code === "Space" && elements.stage.matches(":hover")) return;
       if (event.key === "Enter" || event.key === " ") {
         event.preventDefault();
-        if (event.shiftKey) toggleSelection(node.id);
-        else selectOnly(node.id);
-        renderAll();
-        focusLayerRow(node.id);
+        selectLayerRow(node.id, event.shiftKey);
         return;
       }
       const rows = [...elements.layersList.querySelectorAll(".layer-row")];
@@ -2461,11 +2508,7 @@ function renderLayers(reveal = selectedId !== lastLayerSelection) {
       if (targetIndex < 0) return;
       event.preventDefault();
       if (targetIndex === index) return;
-      const targetId = rows[targetIndex].dataset.id;
-      selectOnly(targetId);
-      setActiveTool("select");
-      renderAll();
-      focusLayerRow(targetId);
+      selectLayerRow(rows[targetIndex].dataset.id);
     });
     elements.layersList.append(row);
   }
@@ -5274,6 +5317,8 @@ function captureImportRollback() {
     selectedId,
     selectedIds: new Set(selectedIds),
     collapsedLayerIds: new Set(collapsedLayerIds),
+    layerFilter,
+    layerScrollTop: elements.layersList.scrollTop,
     documentEpoch,
     designStateSequence,
     lastAgentTransaction,
@@ -5309,6 +5354,7 @@ function restoreImportRollback(before) {
   historyState = before.historyState;
   selectedId = before.selectedId;
   selectedIds = before.selectedIds;
+  layerFilter = elements.layerFilter.value = before.layerFilter;
   collapsedLayerIds.clear();
   for (const id of before.collapsedLayerIds) collapsedLayerIds.add(id);
   documentEpoch = before.documentEpoch;
@@ -5337,7 +5383,8 @@ function restoreImportRollback(before) {
   const fontsRestored = ownedFonts.restoreLease(before.fontLease);
   fontResourcesReady = fontsRestored && before.fontResourcesReady && !fontPageHidden;
   updateDirtyState();
-  renderAll();
+  renderAll({ revealLayer: false });
+  elements.layersList.scrollTop = before.layerScrollTop;
   if (dirty) {
     queueRecovery();
     documentAutosave.schedule();
@@ -5434,7 +5481,6 @@ async function performDesignWithHtmlImport(
   resourceDataUrls.clear();
   advanceDocumentEpoch();
   clearSelection();
-  collapsedLayerIds.clear();
   commitHistory();
   if (targetPath) elements.path.value = targetPath;
   onReplaced();
@@ -5867,7 +5913,6 @@ function newDocument({
   recoveryBaseDocument = clone(design);
   advanceDocumentEpoch();
   clearSelection();
-  collapsedLayerIds.clear();
   currentModifiedAt = null;
   currentRevision = null;
   warnedExternalVersion = null;
@@ -6951,10 +6996,20 @@ elements.layerFilter.addEventListener("input", () => {
   layerFilter = elements.layerFilter.value;
   renderLayers(!layerFilter.trim());
 });
-elements.locateLayer.addEventListener("click", () => {
-  layerFilter = elements.layerFilter.value = "";
-  renderLayers(true);
+elements.layerFilter.addEventListener("keydown", (event) => {
+  if (event.isComposing || event.ctrlKey || event.metaKey || event.altKey) return;
+  if (event.key === "Escape" && layerFilter) {
+    event.preventDefault();
+    clearLayerSearch();
+    return;
+  }
+  if (!["ArrowDown", "ArrowUp", "Enter"].includes(event.key)) return;
+  event.preventDefault();
+  const list = elements.layersList;
+  const row = event.key === "ArrowUp" ? list.lastElementChild : list.firstElementChild;
+  if (row?.dataset.id) selectLayerRow(row.dataset.id);
 });
+elements.locateLayer.addEventListener("click", clearLayerSearch);
 elements.layersList.addEventListener("dragstart", (event) => {
   const row = event.target.closest(".layer-row");
   if (!row?.draggable || interaction || workspaceLoading || agentMutationActive) {
@@ -7880,7 +7935,6 @@ function resetToRepoBlankDocument() {
   recoveryBaseDocument = clone(design);
   advanceDocumentEpoch();
   clearSelection();
-  collapsedLayerIds.clear();
   currentModifiedAt = null;
   currentRevision = null;
   currentSourcePath = null;

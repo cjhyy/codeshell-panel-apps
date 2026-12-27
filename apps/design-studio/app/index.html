@@ -221,6 +221,12 @@
               <button id="locate-layer" type="button" title="清除筛选并定位选中图层" disabled>
                 定位所选
               </button>
+              <button id="move-layer-up" class="layer-touch-step" type="button" aria-label="上移所选图层" disabled>
+                上移
+              </button>
+              <button id="move-layer-down" class="layer-touch-step" type="button" aria-label="下移所选图层" disabled>
+                下移
+              </button>
               <button
                 id="duplicate-layer"
                 type="button"
@@ -236,6 +242,8 @@
                 type="search"
                 placeholder="筛选名称、ID 或备注"
                 aria-label="筛选图层"
+                aria-controls="layers-list"
+                autocomplete="off"
               />
             </div>
             <div
@@ -1362,8 +1370,9 @@
         </div>
         <footer>
           <p>
-            双击文字可直接编辑；⌘/Ctrl + Enter 完成，Esc 取消。Shift
-            点击或框选可多选。图层列表中用方向键移动，按 V 切换显示。
+            双击文字可直接编辑，⌘/Ctrl + Enter 完成，Esc 取消。Shift 点击或框选可多选。
+            在图层列表中，↑ ↓ 选择，← → 浏览层级，V 切换显示。按 Alt + ↑ ↓ 调整同级顺序。
+            筛选时按 Esc 清除筛选，再调整顺序。
           </p>
           <button class="button" value="cancel" type="submit">完成</button>
         </footer>

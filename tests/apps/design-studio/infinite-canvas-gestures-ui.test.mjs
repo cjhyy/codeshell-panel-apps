@@ -258,7 +258,8 @@ test("space drag pans without moving the selection and a regular drag moves both
   const { page } = f;
   await select(f, "a");
   await layer(page, "b").click({modifiers:["Shift"]});
-  await keyboardFocus(f);
+  const hoverPoint = await canvasPoint(page, { x: 90, y: 80 });
+  await page.mouse.move(hoverPoint.x, hoverPoint.y);
   const before = await viewport(page);
   const drag = async () => {
     const p = await canvasPoint(page, { x: 90, y: 80 });
@@ -280,5 +281,20 @@ test("space drag pans without moving the selection and a regular drag moves both
   assert.ok(a.x > 40 && a.y > 40);
   near(b.x - a.x, 180);
   near(b.y - a.y, 0);
+  assert.deepEqual(f.errors, []);
+});
+
+test("deeply nested layer titles and visibility controls stay in the sidebar", async t => {
+  let root = shape("leaf", 100, 100, 90, 70, "#ef4444");
+  for (let depth = 0; depth < 16; depth++) {
+    root = board(`group-${depth}`, 40, 40, "#ffffff", [root]);
+  }
+  const f = await setup(t, [root]);
+  const leaf = layer(f.page, "leaf");
+  const list = f.page.locator("#layers-list");
+  assert.equal(await list.evaluate(el => el.scrollWidth <= el.clientWidth), true);
+  assert.ok((await leaf.locator(".layer-title").boundingBox()).width > 40);
+  await leaf.locator(".layer-visibility").click();
+  assert.equal(await leaf.getAttribute("data-hidden"), "true");
   assert.deepEqual(f.errors, []);
 });
