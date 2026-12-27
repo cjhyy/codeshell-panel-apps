@@ -38,10 +38,19 @@ async function readInput(path) {
       size += bytesRead;
     }
     if (size > 16 * 1024) throw invalid("input-file exceeds 16 KiB");
+    let text;
     try {
-      return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, size)));
+      text = new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, size));
     } catch {
-      throw invalid("input-file must contain UTF-8 JSON");
+      throw invalid("input-file must use UTF-8 encoding");
+    }
+    if (!text.trim()) throw invalid("input-file is empty. Supply a JSON object.");
+    try {
+      return JSON.parse(text);
+    } catch (error) {
+      // Parser messages can quote file contents. Only show a location when available.
+      const location = error.message.match(/\(line \d+ column \d+\)$/u)?.[0];
+      throw invalid("input-file has invalid JSON" + (location ? ` ${location}` : ""));
     }
   } finally {
     await handle.close();

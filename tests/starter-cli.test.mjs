@@ -239,6 +239,29 @@ test("counter errors identify the problem and a retry reads fresh input without 
   assert.equal(await readFile(path, "utf8"), '{"value":1}');
 });
 
+test("file errors distinguish empty input, encoding and JSON syntax without echoing data", async (t) => {
+  const { project, run } = await fixture(t);
+  const file = "counter data.json";
+  const path = join(project, file);
+  const args = ["counter", "--input-file", file];
+  for (const [data, message] of [
+    [" \n\t", /empty/],
+    [Buffer.from([0xfe, 0xff]), /UTF-8/],
+    ['{\n  "value": 5,\n}', /invalid JSON/],
+    ["PRIVATE_SENTINEL", /invalid JSON/],
+  ]) {
+    await writeFile(path, data);
+    const { status, ok, error } = await run(args);
+    assert.equal(status, 2);
+    assert.equal(ok, false);
+    assert.equal(error.code, "INVALID_ARGUMENT");
+    assert.match(error.message, message);
+    assert.doesNotMatch(error.message, /PRIVATE_SENTINEL/);
+  }
+  await writeFile(path, '\uFEFF{"value":5}');
+  assert.equal((await run(args)).result.value, 6);
+});
+
 test("invalid commands, duplicate options, malformed or oversized input fail as structured JSON", async (t) => {
   const { run, project } = await fixture(t);
   for (const args of [

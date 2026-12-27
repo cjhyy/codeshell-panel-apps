@@ -6,7 +6,7 @@
 
 1. 将整个 `starter` 文件夹复制到新目录，例如 `apps/demo-counter/`。保留隐藏目录 `.codeshell-panel/`。
 2. 将 `.codeshell-panel/panel.json` 里的 `id` 改为 `demo-counter`，更新版本和所需权限。
-   终端菜单显示 `title.default`，桌面优先显示 `title.en` 或 `title["zh-CN"]`。请同步改名，
+   终端菜单默认显示 `title.default`，桌面优先显示 `title.en` 或 `title["zh-CN"]`。请同步改名，
    或将整个标题字段替换为 `"title": { "default": "Demo Counter" }`，让各处共用同一名称。
 3. 在 `agent/skills/project-runtime/SKILL.md` 里将 `starter-panel` 换成同一个 ID，并更新功能说明。
 4. 在 `app/` 中修改界面与业务逻辑。保留 `app/tools/` 下的脚本即可继续使用模板 CLI。
@@ -50,7 +50,9 @@ MCP 或普通 Plugin manifest。完整格式和 Host API 见
 ## 常驻 CLI
 
 在项目目录的交互终端运行 `code-shell panel console`，输入序号或面板 ID（如 `demo-counter`），
-空行回车取消。菜单不接受显示名称。可信桌面项目中可复制工作区路径下方的命令，按 ID 直接打开。
+空行回车取消。面板菜单和启动页菜单都支持用 `/关键词` 筛选名称或 ID。例如中文标题为“团队计数器”时，
+输入 `/计数` 即可找到它。筛选后按原序号或 ID 选择，输入 `/` 恢复全部。
+可信桌面项目中可复制工作区路径下方的命令，按 ID 直接打开。
 也可以先列出面板，再将下面的 `demo-counter` 换成目标 ID。
 列表为空时，先确认当前目录，再到 **扩展 → Panel Apps** 检查项目绑定。
 
