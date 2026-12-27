@@ -33,8 +33,8 @@ async function readReadyGuests({ count, active }) {
   }
 }
 
-async function chooseFromPalette(win, query) {
-  await win.locator('[data-panel-action="new-tab"]').focus();
+async function chooseFromPalette(win, query, fromTerminal = false) {
+  if (!fromTerminal) await win.locator('[data-panel-action="new-tab"]').focus();
   await win.keyboard.press("Control+k");
   const palette = win.getByRole("dialog", { name: /命令面板|Command palette/i });
   const search = palette.getByRole("combobox");
@@ -125,12 +125,17 @@ async function verifyPanelTerminals(win, cwd, ids) {
     revisited.push(id);
   }
   const paletteReturns = [];
+  // Start in xterm, with the cursor inside an unfinished line. Passing Ctrl+K
+  // to readline would erase the suffix and prevent the final read-only reply.
+  await win.keyboard.type(":commands no-such-operation");
+  await win.keyboard.press("Home");
+  for (let i = 0; i < 4; i++) await win.keyboard.press("ArrowRight");
   for (const [index, id] of ids.entries()) {
-    await chooseFromPalette(win, "CLI " + id);
+    await chooseFromPalette(win, "CLI " + id, true);
     await readOutput(id + ">");
     assert.equal(await tabs.nth(index + 1).getAttribute("aria-selected"), "true");
-    await enter(":commands ops");
-    await readOutput('"commands":[');
+    await enter(index === ids.length - 1 ? "" : ":commands ops");
+    await readOutput(index === ids.length - 1 ? '"commands":[]' : '"commands":["ops"');
     assert.equal(await tabs.count(), ids.length + 1);
     paletteReturns.push(id);
   }
