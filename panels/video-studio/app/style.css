@@ -363,6 +363,9 @@ h3 {
 .new-project-risks li + li {
   margin-top: 4px;
 }
+#project-switch-details {
+  overflow-wrap: anywhere;
+}
 .rail-bottom > span {
   font:
     9px ui-monospace,
@@ -1927,10 +1930,13 @@ dialog .range-inputs {
 .project-json details p {
   margin-top: 6px;
 }
-.project-json [role="alert"] {
+[data-project-open-error] {
+  margin: 10px 0 0;
+  overflow-wrap: anywhere;
+  line-height: 1.6;
   color: #f1c28d;
 }
-.project-json [role="alert"]:empty {
+[data-project-open-error]:empty {
   display: none;
 }
 .project-json .dialog-actions {

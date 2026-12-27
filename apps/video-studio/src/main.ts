@@ -1925,6 +1925,14 @@ function renameProject(name: string): void {
   synchronizeLegacyView();
   render();
 }
+/** These inputs live outside the saved document, so even a successful archive loses them. */
+function projectDraftWarnings(): string[] {
+  const warnings: string[] = [];
+  if (aiPrompt.trim()) warnings.push("AI 制作输入框中的文字不会随工程归档，切换后会清空。");
+  if (narrationScriptDraft !== null && narrationScriptDraft !== (project.script ?? ""))
+    warnings.push("尚未保存的口播文稿不会随工程归档，请先保存文稿。");
+  return warnings;
+}
 /**
  * Work that a project switch would interrupt or leave unsaved, in plain words. Blocking work
  * makes the switch refuse outright; warnings only need the person's confirmation.
@@ -1936,9 +1944,7 @@ function newProjectRisks(): { blocking: string[]; warnings: string[] } {
   const saveState = editorSession?.getState().saveState;
   if (saveState === "failed" || saveState === "conflict")
     risks.push("当前工程还有未保存的修改，上次保存没有成功。");
-  if (aiPrompt.trim()) risks.push("AI 制作输入框中的文字不会随工程归档，新建后会清空。");
-  if (narrationScriptDraft !== null && narrationScriptDraft !== (project.script ?? ""))
-    risks.push("尚未保存的口播文稿不会随工程归档，请先保存文稿。");
+  risks.push(...projectDraftWarnings());
   if (taskStarting || (task && ["queued", "running", "cancelling"].includes(task.status)))
     risks.push("AI 任务正在进行，新建工程后会停止。");
   const auto = production.auto;
@@ -1967,6 +1973,41 @@ function openDialog(dialog: HTMLDialogElement, focus?: string): void {
   } else dialog.removeAttribute("aria-labelledby");
   dialog.showModal();
   if (focus) dialog.querySelector<HTMLElement>(focus)?.focus();
+}
+/** Keep the project list mounted so cancelling returns to the chosen row or file button. */
+async function confirmProjectOpen(name: string): Promise<boolean> {
+  const warnings = projectDraftWarnings();
+  if (!warnings.length) return true;
+  const dialog = document.createElement("dialog");
+  dialog.id = "project-switch-dialog";
+  dialog.setAttribute("aria-describedby", "project-switch-details");
+  dialog.innerHTML = html`<div class="dialog-heading"><h2>放弃草稿并切换工程？</h2></div>
+    <div id="project-switch-details">
+      <p class="section-description">将打开「<bdi>${esc(name)}</bdi>」</p>
+      <ul class="new-project-risks">
+        ${warnings.map((warning) => `<li>${esc(warning)}</li>`).join("")}
+      </ul>
+    </div>
+    <div class="dialog-actions">
+      <button type="button" class="quiet" value="cancel">取消</button>
+      <button type="button" class="primary" value="switch">仍然切换</button>
+    </div>`;
+  for (const choice of dialog.querySelectorAll("button"))
+    choice.addEventListener("click", () => dialog.close(choice.value));
+  document.body.append(dialog);
+  try {
+    openDialog(dialog, '[value="cancel"]');
+    await new Promise<void>((resolve) => dialog.addEventListener("close", () => resolve(), { once: true }));
+    return dialog.returnValue === "switch";
+  } finally {
+    dialog.remove();
+  }
+}
+function projectOpenError(trigger: HTMLElement | null, error: unknown): void {
+  const message = trigger?.closest("#plan-dialog[open]")?.querySelector("[data-project-open-error]");
+  if (!trigger?.isConnected || !message) return fail(error);
+  message.textContent = userFacingError(error);
+  trigger.focus();
 }
 /** Switch at once when nothing is at risk; otherwise ask inside the page first. */
 async function requestNewProject(): Promise<void> {
@@ -4111,10 +4152,10 @@ async function action(name: string, id?: string): Promise<void> {
                 .join("")
             : '<p class="muted">还没有最近工程。</p>'}
         </div>
+        <p data-project-open-error role="alert"></p>
         <section class="project-json" aria-label="工程 JSON">
           <p data-project-json-status role="status">${esc(saveText)}</p>
           <p>JSON 不含原素材。打开后可能需要重新连接原文件。</p>
-          <p data-project-file-error role="alert"></p>
           <div class="dialog-actions">
             ${editorSession ? button("download-current-project", "下载当前工程 JSON", "download") : ""}
             ${button("open-project", "打开工程 JSON", "folder", "primary")}
@@ -4127,9 +4168,19 @@ async function action(name: string, id?: string): Promise<void> {
         </section>`;
       refreshEditorSaveStatus();
       dialog.querySelectorAll<HTMLElement>("[data-project]").forEach((button) =>
-        button.addEventListener("click", () => {
+        button.addEventListener("click", async () => {
           const target = items.find((item) => item.id === button.dataset.project);
-          if (target) void replace(target).catch(fail);
+          if (!target) return;
+          // Selecting a recent project supersedes any JSON file still being read.
+          clearProjectPick();
+          const identity = editorSession?.getState().identity;
+          dialog.querySelector("[data-project-open-error]")!.textContent = "";
+          try {
+            if ((await confirmProjectOpen(target.name)) && dialog.open && button.isConnected)
+              await replace(target, identity);
+          } catch (error) {
+            projectOpenError(button, error);
+          }
         }),
       );
       openDialog(dialog);
@@ -5134,13 +5185,17 @@ $("#voice-reference-input").addEventListener("cancel", () => {
 // A background edit may finish while the native picker is still open, before change fires.
 const projectInput = $<HTMLInputElement>("#project-input");
 let projectPick: { identity?: SessionIdentity; trigger: HTMLButtonElement | null } | undefined;
+function clearProjectPick(): void {
+  projectInput.value = "";
+  projectPick = undefined;
+}
 projectInput.addEventListener("click", () => {
   const trigger = studio.querySelector<HTMLButtonElement>('#plan-dialog[open] [data-action="open-project"]');
   projectPick = { identity: editorSession?.getState().identity, trigger };
-  const message = trigger?.closest(".project-json")?.querySelector("[data-project-file-error]");
+  const message = trigger?.closest("#plan-dialog[open]")?.querySelector("[data-project-open-error]");
   if (message) message.textContent = "";
 });
-projectInput.addEventListener("cancel", () => { projectPick = undefined; });
+projectInput.addEventListener("cancel", clearProjectPick);
 projectInput.addEventListener("change", async () => {
   const pick = (projectPick ??= { identity: editorSession?.getState().identity, trigger: null });
   const current = () =>
@@ -5161,20 +5216,14 @@ projectInput.addEventListener("change", async () => {
     } catch {
       throw new Error("文件不是有效的工程 JSON，请重新选择文件。");
     }
-    readEditorDocument(next);
+    const target = readEditorDocument(next);
+    if (!(await confirmProjectOpen(target.name)) || !current()) return;
     await replace(next, pick.identity);
     toast(project.assets.length ? "工程已打开，缺失的原素材需要重新连接。" : "工程已打开");
   } catch (error) {
-    const message = pick.trigger?.closest("#plan-dialog[open]")?.querySelector("[data-project-file-error]");
-    if (message && current()) {
-      message.textContent = userFacingError(error);
-      pick.trigger?.focus();
-    } else if (projectPick === pick) fail(error);
+    if (projectPick === pick) projectOpenError(pick.trigger, error);
   } finally {
-    if (projectPick === pick) {
-      projectInput.value = "";
-      projectPick = undefined;
-    }
+    if (projectPick === pick) clearProjectPick();
   }
 });
 document.addEventListener("keydown", (event) => {

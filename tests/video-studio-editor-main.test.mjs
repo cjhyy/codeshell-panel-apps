@@ -1694,17 +1694,15 @@ test("CLI exchange preserves a desktop edit made while the JSON file chooser was
   assert.equal((await waitSaved(page)).name, initial.name);
 });
 
-test("CLI exchange ignores a pending read after closing and reopening the project dialog", async (t) => {
-  const page = await openPage(t);
-  const original = await saved(page);
-  await oldAction(page, "projects").click();
+async function holdProjectRead(page, original) {
   const picker = await chooseProjectJSON(page);
   await page.evaluate(() => {
     const text = File.prototype.text;
     File.prototype.text = async function () {
       File.prototype.text = text;
+      const content = await text.call(this);
       await new Promise((resolve) => { window.__finishProjectRead = resolve; });
-      return text.call(this);
+      return content;
     };
   });
   await picker.setFiles({
@@ -1713,6 +1711,13 @@ test("CLI exchange ignores a pending read after closing and reopening the projec
     buffer: Buffer.from(JSON.stringify({ ...original, name: "迟到的替换" })),
   });
   await page.waitForFunction(() => !!window.__finishProjectRead);
+}
+
+test("CLI exchange ignores a pending read after closing and reopening the project dialog", async (t) => {
+  const page = await openPage(t);
+  const original = await saved(page);
+  await oldAction(page, "projects").click();
+  await holdProjectRead(page, original);
   await page.keyboard.press("Escape");
   await oldAction(page, "projects").click();
   await page.evaluate(() => window.__finishProjectRead());
@@ -4116,6 +4121,88 @@ test("resident studio preserves the narration editor on return and offers to kee
   await dialog.getByRole("button", { name: "取消", exact: true }).click();
   assert.equal(await input.inputValue(), "继续编辑尚未保存的文稿");
   assert.deepEqual(await saved(page), original);
+});
+
+test("resident studio lets a keyboard user cancel opening a recent project without losing AI instructions", async (t) => {
+  const page = await openPage(t, {
+    seed: { ...seed, name: "很长的旧工程名".repeat(18) },
+    viewport: { width: 390, height: 760 },
+  });
+  const first = await saved(page);
+  await oldAction(page, "new").click();
+  await page.waitForFunction((id) => __mainHost.current().id !== id, first.id);
+  const current = await waitSaved(page);
+  await production(page);
+  const prompt = page.locator("#ai-prompt");
+  await prompt.fill("先保留原声，再调整开场");
+  await oldAction(page, "projects").click();
+  const recent = page.locator("#plan-dialog[open] .recent-project");
+  await holdProjectRead(page, current);
+  await recent.press("Enter");
+  const dialog = page.locator("#project-switch-dialog[open]");
+  assert.match(await dialog.innerText(), /AI.*不会.*归档/);
+  assert.equal(await dialog.locator("bdi").textContent(), first.name);
+  await page.evaluate(() => window.__finishProjectRead());
+  await cyclePanelVisibility(page, 3);
+  assert.equal(await dialog.count(), 1, "A late JSON read must not stack another confirmation");
+  assert.equal(await page.locator("#project-input").inputValue(), "");
+  assert.deepEqual(await saved(page), current);
+  assert.equal(await page.locator(":focus").innerText(), "取消");
+  await page.keyboard.press("Escape");
+  await dialog.waitFor({ state: "detached" });
+  assert.equal(await recent.evaluate((el) => el === document.activeElement), true);
+  await page.keyboard.press("Escape");
+  assert.equal(await prompt.inputValue(), "先保留原声，再调整开场");
+  assert.deepEqual(await saved(page), current);
+  await oldAction(page, "projects").click();
+  await recent.press("Enter");
+  await page.evaluate(() => __mainHost.fail(true));
+  await dialog.getByRole("button", { name: "仍然切换" }).click();
+  const error = page.locator('#plan-dialog [role="alert"]');
+  await error.waitFor();
+  assert.match(await error.innerText(), /保存失败/);
+  assert.equal(await recent.evaluate((el) => el === document.activeElement), true);
+  assert.equal(await prompt.inputValue(), "先保留原声，再调整开场");
+  assert.deepEqual(await saved(page), current);
+  await page.evaluate(() => __mainHost.fail(false));
+  await page.keyboard.press("Enter");
+  await dialog.getByRole("button", { name: "仍然切换" }).click();
+  await page.waitForFunction((id) => __mainHost.current().id === id, first.id);
+  assert.deepEqual(await waitSaved(page), first);
+});
+
+test("resident studio retains a narration draft until the user confirms a valid CLI handoff", async (t) => {
+  const { initial, file } = await cliExchangeProject();
+  const page = await openPage(t, {
+    seed: { ...narrationSeed("handoff-draft"), name: "本地口播工程".repeat(20) },
+    viewport: { width: 390, height: 760 },
+  });
+  const original = await saved(page);
+  await production(page);
+  const script = page.locator("#narration-script");
+  await script.fill("这版还在修改，请保留");
+  await oldAction(page, "projects").click();
+  await (await chooseProjectJSON(page)).setFiles({
+    name: "bad.json", mimeType: "application/json", buffer: Buffer.from("{"),
+  });
+  await page.locator('#plan-dialog [role="alert"]').waitFor();
+  await cyclePanelVisibility(page);
+  const open = oldAction(page, "open-project");
+  assert.equal(await open.evaluate((el) => el === document.activeElement), true);
+  await (await chooseProjectJSON(page)).setFiles(file);
+  const dialog = page.locator("#project-switch-dialog[open]");
+  assert.match(await dialog.innerText(), /尚未保存的口播文稿/);
+  assert.deepEqual(await saved(page), original);
+  await cyclePanelVisibility(page);
+  await page.keyboard.press("Enter");
+  await dialog.waitFor({ state: "detached" });
+  assert.equal(await open.evaluate((el) => el === document.activeElement), true);
+  assert.equal(await script.inputValue(), "这版还在修改，请保留");
+  assert.deepEqual(await saved(page), original);
+  await (await chooseProjectJSON(page)).setFiles(file);
+  await dialog.getByRole("button", { name: "仍然切换" }).click();
+  await page.waitForFunction((id) => __mainHost.current().id === id, initial.id);
+  assert.deepEqual(await waitSaved(page), JSON.parse(await readFile(file, "utf8")));
 });
 
 test("narrow studio keeps project controls visible before scrolling and opens CLI JSON above a long archive", async (t) => {
