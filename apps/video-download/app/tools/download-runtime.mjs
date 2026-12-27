@@ -88,7 +88,7 @@ function argumentsFor(argv) {
       !value ||
       value.startsWith("--")
     )
-      throw cliError("INVALID_ARGUMENT", `无效参数：${flag || ""}`);
+      throw cliError("INVALID_ARGUMENT", `第 ${i} 个参数无效、重复或缺少值，请运行 help 核对。`);
     options[name] = value;
   }
   if (["help", "ops"].includes(command)) {
@@ -1156,11 +1156,25 @@ function jobSummary(job) {
   };
 }
 
-async function listCommand(project, options, signal) {
+async function readTaskCommand(command, options, signal) {
   const suffix = options["id-suffix"]?.replace(/^#/u, "").toLowerCase();
   // Match within the store's bounded scan before applying the CLI's 100-row window.
   const limit = options.status || suffix ? 1000 : 100;
-  const result = await runTaskOperation({ action: "list", limit }, { project, signal });
+  const operation = command === "status"
+    ? { action: "status", id: options.job }
+    : { action: "list", limit };
+  let result;
+  try {
+    result = await runTaskOperation(operation, { project: options.project, signal });
+  } catch (error) {
+    // Native filesystem diagnostics include the entire private project path.
+    const failure = error.syscall
+      ? cliError(error.code, "任务记录读取失败，请核对项目、任务 ID 和文件权限后重试。")
+      : error;
+    if (options.job) failure.jobId = options.job;
+    throw failure;
+  }
+  if (command === "status") return options.summary ? jobSummary(result) : result;
   const matches = result.jobs.filter((job) =>
     (!options.status || job.status === options.status) && (!suffix || job.id.endsWith(suffix)),
   );
@@ -1211,6 +1225,8 @@ export async function main(
         note: "公共 CLI 与面板服务共享项目 .mimi-download-cli/任务和队列；Host账号任务与资源库仍由Host管理。后台进程仍需要运行设备保持在线。",
       },
     };
+  if (command === "jobs" || command === "status")
+    return { ok: true, result: await readTaskCommand(command, options, signal) };
   const project = await checkedDirectory(options.project);
   if (["pump", "resume"].includes(command)) options.restrictedOutput = options["allow-outside-project"] !== true;
   if (options["bin-dir"]) {
@@ -1273,7 +1289,6 @@ export async function main(
   } else if (["pump", "resume"].includes(command)) operation = { action: command };
   else if (command === "recover-slot") operation = { action: command, id: options.job,
     attempt: Number(options.attempt), token: options.token, confirmed: options.confirm === true };
-  else if (command === "jobs") return { ok: true, result: await listCommand(project, options, signal) };
   else
     operation = {
       action: command,
@@ -1290,5 +1305,5 @@ export async function main(
     options,
     background: options.background === true,
   });
-  return { ok: true, result: command === "status" && options.summary ? jobSummary(result) : result };
+  return { ok: true, result };
 }

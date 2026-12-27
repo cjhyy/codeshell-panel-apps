@@ -183,6 +183,69 @@ test("ops and read-only empty listing do not create project state; explicit proj
   assert.deepEqual(await readdir(f.project), []);
 });
 
+test("invalid read arguments report a position without echoing private input", async (t) => {
+  const f = await fixture(t);
+  const signed = "https://media.invalid/play?token=PRIVATE_MARKER";
+  for (const args of [
+    ["jobs", '{"unknown":"PRIVATE_MARKER"}'],
+    ["jobs", "--summary", "--PRIVATE_MARKER", "2"],
+    ["status", `--job=${signed}`],
+  ]) {
+    const { json, stdout, stderr } = await f.invoke([...args, "--project", f.project], { expected: 2 });
+    assert.equal(json.error.code, "INVALID_ARGUMENT");
+    assert.match(json.error.message, /第 [12] 个参数/);
+    assert.doesNotMatch(stdout + stderr, /PRIVATE_MARKER|media\.invalid|unknown/);
+  }
+  assert.deepEqual(await readdir(f.project), []);
+});
+
+test("unreadable CLI records keep a safe ID and warning, then recover on the next read", async (t) => {
+  const f = await fixture(t);
+  const project = join(f.root, "PRIVATE_MARKER-project");
+  const id = "12345678-1234-4567-8901-123456789abc";
+  const directory = join(project, ".mimi-download-cli", "jobs", id);
+  await mkdir(directory, { mode: 0o700, recursive: true });
+  const path = join(directory, "task.json");
+  const jobs = ["jobs", "--project", project, "--summary", "--status", "failed"];
+  const status = ["status", "--project", project, "--job", id];
+  const privateData = { PRIVATE_MARKER: "https://media.invalid/?token=PRIVATE_MARKER" };
+  const record = {
+    schemaVersion: 1, id, attempt: 3, status: "failed", source: "cli",
+    url: "https://example.invalid/video", request: { configuration: { format: "1080" } },
+    createdAt: 100, updatedAt: 200, outputDirectory: "/fixture/downloads",
+    error: { code: "NETWORK_ERROR", message: "Offline" }, files: [], ...privateData,
+  };
+  for (const damage of [
+    null, '{"unknown":PRIVATE_MARKER}', { archivedAt: "PRIVATE_MARKER" },
+    { request: "PRIVATE_MARKER" }, { files: [null] }, { title: privateData },
+    { progress: { message: privateData } }, { error: { code: privateData } },
+    { files: [{ path: privateData }] }, { request: { configuration: { format: privateData } } },
+  ]) {
+    const code = damage ? "INVALID_RECORD" : "ENOENT";
+    const text = typeof damage === "string" ? damage : JSON.stringify({ ...record, ...damage });
+    if (damage) await writeFile(path, text, { mode: 0o600 });
+    const { result } = await main(jobs);
+    assert.deepEqual(result.jobs, []);
+    assert.deepEqual(result.warnings, [{ id, code }]);
+    await assert.rejects(main(status), (error) => {
+      assert.equal(error.code, code);
+      assert.equal(error.jobId, id);
+      assert.doesNotMatch(error.message, /PRIVATE_MARKER|media\.invalid|unknown/);
+      return true;
+    });
+    if (damage) assert.equal(await readFile(path, "utf8"), text);
+    else assert.deepEqual(await readdir(directory), []);
+  }
+  await writeFile(path, JSON.stringify(record));
+  const { result } = await main(jobs);
+  assert.equal(result.warnings, undefined);
+  assert.equal(result.jobs[0].attempt, 3);
+  const { json, stdout } = await f.invoke(status, { expected: 1 });
+  assert.deepEqual(json.result.error, record.error);
+  assert.equal(json.result.url, record.url);
+  assert.doesNotMatch(stdout, /PRIVATE_MARKER|media\.invalid/);
+});
+
 test("jobs summary narrows duplicate names before truncation and omits private task fields", async (t) => {
   const f = await fixture(t);
   const store = await createCliStore(f.project, { create: true });
