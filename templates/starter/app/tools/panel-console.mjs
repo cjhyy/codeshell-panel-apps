@@ -106,13 +106,14 @@ async function identity(path) {
 
 // Completion and focused help share the installed CLI's public operation list.
 // Never execute a command (even with a help flag) to discover its parameters.
+const publicName = /^[a-z][a-z0-9._/-]*$/iu;
 function publicCommands({ result }, extra) {
   const prefix = Array.isArray(result) ? "run " : "";
   const operations = Array.isArray(result) ? result : (result.commands ?? result.operations ?? []);
   const commands = new Map(["ops", ...extra].map((command) => [command, { command }]));
   for (const operation of operations) {
     const name = typeof operation === "string" ? operation : operation.name;
-    if (typeof name !== "string" || !/^[a-z][a-z0-9._/-]*$/iu.test(name)) continue;
+    if (typeof name !== "string" || !publicName.test(name)) continue;
     const command = prefix + name;
     commands.set(command, {
       command,
@@ -121,6 +122,15 @@ function publicCommands({ result }, extra) {
       inputSchema: operation.inputSchema ?? result.inputSchemas?.[name],
       inputExample: result.inputExamples?.[name] ?? result.inputs?.[name],
     });
+  }
+  // Aliases can only describe a real, already listed operation. Never
+  // dispatch using help metadata or allow aliases to replace a command.
+  if (!prefix) {
+    for (const [alias, target] of Object.entries(result.aliases ?? {})) {
+      const detail = commands.get(target);
+      if (!publicName.test(alias) || commands.has(alias) || !detail || detail.aliasOf) continue;
+      commands.set(alias, { ...detail, command: alias, aliasOf: target });
+    }
   }
   return commands;
 }
@@ -155,7 +165,7 @@ export async function runConsole(name, invoke, { extra = [], example = ["ops"] }
     const launch = "node console.mjs [--project 项目目录]";
     const help = {
       usage:
-        ":commands 列出命令，:help 命令名 查看单个命令，ops 查看全部参数，:status 查看项目，" +
+        ":commands 列出命令，可加关键词筛选，:help 命令名 查看单个命令，ops 查看全部参数，:status 查看项目，" +
         (picker ? ":switch 切换面板，" : "") +
         ":quit 退出。含空格的参数可用单引号、双引号或 JSON 数组。",
       example,
@@ -242,9 +252,20 @@ export async function runConsole(name, invoke, { extra = [], example = ["ops"] }
           if (!detail)
             throw invalid("找不到这个命令。请从 :commands 中选择完整命令名，不要附加参数。");
           await write({ ok: true, result: detail });
-        } else if (text === ":commands")
-          await write({ ok: true, result: { commands: [...(await discover()).keys()] } });
-        else if (text) await write(await invoke(argumentsFor(text), project));
+        } else if (/^:commands(?:\s|$)/u.test(text)) {
+          const query = text.slice(":commands".length).trim().toLowerCase();
+          const matches = [];
+          for (const { command, description, aliasOf } of (await discover()).values()) {
+            if (
+              !query ||
+              [command, description, aliasOf].some(
+                (part) => typeof part === "string" && part.toLowerCase().includes(query),
+              )
+            )
+              matches.push(command);
+          }
+          await write({ ok: true, result: { commands: matches } });
+        } else if (text) await write(await invoke(argumentsFor(text), project));
       } catch (error) {
         await write(failure(error));
       } finally {

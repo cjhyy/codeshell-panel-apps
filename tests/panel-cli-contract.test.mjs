@@ -144,6 +144,8 @@ for (const [source, id, executable, skillId] of packages) {
         ":help _worker",
         ":help " + helpQueries[id] + " --project ..",
         ":commands",
+        ":commands " + helpQueries[id].toUpperCase(),
+        ":commands definitely-missing-operation",
         ":quit",
         "ops",
       ].join("\n"),
@@ -154,7 +156,7 @@ for (const [source, id, executable, skillId] of packages) {
       .trim()
       .split("\n")
       .map((line) => JSON.parse(line));
-    assert.equal(receipts.length, 15);
+    assert.equal(receipts.length, 17);
     assert.deepEqual(receipts[0], {
       ok: true,
       result: { panel: id, project: await realpath(project) },
@@ -198,6 +200,8 @@ for (const [source, id, executable, skillId] of packages) {
     for (const failure of receipts.slice(12, 14))
       assert.equal(failure.error.code, "INVALID_ARGUMENT");
     assert.deepEqual(receipts[14], receipts[7]);
+    assert.ok(receipts[15].result.commands.includes(helpQueries[id]));
+    assert.deepEqual(receipts[16], { ok: true, result: { commands: [] } });
     assert.ok(commands.every((name) => !name.startsWith("_")));
     assert.ok(commands.includes(example[0] === "run" ? example.slice(0, 2).join(" ") : example[0]));
     assert.equal(workflows[id][0], example.join(" "));
@@ -398,6 +402,33 @@ for (const replaced of ["project", "entry"]) {
     );
   });
 }
+
+test("the installed Quant console finds aliases and reports the same schema without reading holdings", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "console-aliases-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const consolePath = fileURLToPath(
+    new URL("../apps/quant-lab/app/tools/console.mjs", import.meta.url),
+  );
+  const run = execute(process.execPath, [consolePath], {
+    cwd: root,
+    env: { HOME: root, PATH: "" },
+    timeout: 10000,
+  });
+  run.child.stdin.end(
+    ":commands hold\n:help holdings\n:help portfolio\n:help portfolio/holdings\n:quit\n",
+  );
+  const [matches, alias, real, qualified] = (await run).stdout.trim().split("\n").map(JSON.parse);
+  assert.ok(matches.result.commands.includes("holdings"));
+  assert.ok(matches.result.commands.includes("portfolio/holdings"));
+  assert.ok(real.result.inputSchema);
+  for (const [entry, name] of [
+    [alias, "holdings"],
+    [qualified, "portfolio/holdings"],
+  ]) {
+    assert.deepEqual(entry.result, { ...real.result, command: name, aliasOf: "portfolio" });
+  }
+  assert.deepEqual(await readdir(root), []);
+});
 
 test("only an interactive host picker can switch panels and it receives no arguments", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "console-switch-"));
