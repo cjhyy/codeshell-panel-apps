@@ -668,6 +668,9 @@ export function createVoicePreparationUI(production: ProductionController, conte
     if (!target.id.startsWith("voice-prep-")) return false;
     if (!loaded || locked || !current() || busy || working()) return true;
     const field = target.id.slice("voice-prep-".length);
+    // Blur after composition and a cancelled IME edit need no extra write or invalidation.
+    if ((field === "transcript" && target.value === (selected()?.referenceText ?? "")) ||
+        (field === "sample" && target.value === sampleText())) return true;
     if (field === "confirmed") confirmed = (target as HTMLInputElement).checked;
     else if (field === "name") recipeName = target.value;
     else {

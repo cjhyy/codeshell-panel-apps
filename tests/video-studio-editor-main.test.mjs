@@ -4044,6 +4044,160 @@ test("hidden resident studio leaves focus alone until the first visible library 
   assert.equal(await page.locator("#asset-search:focus").count(), 1);
 });
 
+async function beginChineseInput(cdp, field, text) {
+  await field.evaluate((el) => {
+    el.focus();
+    el.select();
+  });
+  await cdp.send("Input.imeSetComposition", { text, selectionStart: text.length, selectionEnd: text.length });
+}
+
+test("resident studio preserves native Chinese composition across caption and voice draft refreshes", async (t) => {
+  const page = await openPage(t);
+  const cdp = await page.context().newCDPSession(page);
+  const before = await saved(page);
+  for (const [tab, selector] of [
+    ["transcript", '[aria-label="新字幕文字"]'],
+    ["transcript", '[aria-label="查找字幕文字"]'],
+    ["transcript", '[aria-label="字幕文字"]'],
+    ["voiceover", "#voiceover-text"],
+    ["ai", "#ai-prompt"],
+  ]) {
+    await production(page, tab);
+    const field = page.locator(selector);
+    await beginChineseInput(cdp, field, "zimu");
+    await cyclePanelVisibility(page, 2);
+    await cdp.send("Input.insertText", { text: "字幕" });
+    assert.equal(await field.inputValue(), "字幕", selector);
+    assert.equal(await field.evaluate((el) => el === document.activeElement), true);
+  }
+  assert.deepEqual(await saved(page), before);
+  await production(page, "transcript");
+  await page.getByRole("button", { name: "保存文字", exact: true }).click();
+  await page.waitForFunction(() => __mainHost.current().sequences[0].clips.some((clip) => clip.text === "字幕"));
+  assert.equal((await waitSaved(page)).revision, before.revision + 1);
+});
+
+test("resident studio saves only committed Chinese text to the voice preparation draft", async (t) => {
+  const page = await openPage(t, { voiceover: {} });
+  const cdp = await page.context().newCDPSession(page);
+  await production(page);
+  await page.locator("#voice-prep-model").selectOption("audio8-tts");
+  const key = "video-studio-voice-preparation-" + seed.id;
+  const writes = () => page.evaluate((key) => __mainHost.calls
+    .filter(({ method, args }) => method === "storage.set" && args.key === key)
+    .map(({ args }) => args.value.selection.sampleText), key);
+  await page.waitForFunction((key) => __mainHost.preference(key)?.selection, key);
+  const before = await writes();
+  const sample = page.locator("#voice-prep-sample");
+  await beginChineseInput(cdp, sample, "zhongwen");
+  await cyclePanelVisibility(page, 2);
+  assert.deepEqual(await writes(), before, "Do not store preedit text on input or resume");
+  await cdp.send("Input.insertText", { text: "中文" });
+  await sample.press("Tab");
+  await settle(page);
+  assert.deepEqual(await writes(), [...before, "中文"]);
+  assert.equal(await sample.inputValue(), "中文");
+
+  await sample.focus();
+  await sample.evaluate((el) => el.setSelectionRange(el.value.length, el.value.length));
+  await cdp.send("Input.imeSetComposition", { text: "quxiao", selectionStart: 6, selectionEnd: 6 });
+  await cyclePanelVisibility(page);
+  await cdp.send("Input.imeSetComposition", { text: "", selectionStart: 0, selectionEnd: 0 });
+  await settle(page);
+  assert.equal(await sample.inputValue(), "中文");
+  assert.deepEqual(await writes(), [...before, "中文"]);
+  await page.keyboard.insertText("完成");
+  await sample.press("Tab");
+  await settle(page);
+  assert.deepEqual(await writes(), [...before, "中文", "中文完成"]);
+  assert.deepEqual(await page.evaluate(() => __voiceHost.requests), []);
+});
+
+test("resident studio restores selected text when an IME replacement is cancelled", async (t) => {
+  const page = await openPage(t, { voiceover: {} });
+  const cdp = await page.context().newCDPSession(page);
+  for (const [tab, selector] of [
+    ["media", "#project-name"],
+    ["media", "#asset-search"],
+    ["transcript", '[aria-label="字幕文字"]'],
+    ["transcript", '[aria-label="查找字幕文字"]'],
+    ["voiceover", "#voiceover-text"],
+    ["voiceover", "#voice-prep-sample"],
+    ["ai", "#ai-prompt"],
+  ]) {
+    await production(page, tab);
+    if (selector === "#voice-prep-sample")
+      await page.locator("#voice-prep-model").selectOption("audio8-tts");
+    const field = page.locator(selector);
+    await field.fill("保留原稿。");
+    await field.evaluate((el) => el.setSelectionRange(2, 4, "backward"));
+    await cdp.send("Input.imeSetComposition", { text: "xin", selectionStart: 3, selectionEnd: 3 });
+    await cyclePanelVisibility(page);
+    await cdp.send("Input.imeSetComposition", { text: "", selectionStart: 0, selectionEnd: 0 });
+    await cyclePanelVisibility(page);
+    assert.deepEqual(await field.evaluate((el) => [
+      el.value, el.selectionStart, el.selectionEnd, el.selectionDirection,
+    ]), ["保留原稿。", 2, 4, "backward"], selector);
+    if (selector === "#voice-prep-sample") {
+      const samples = await page.evaluate((key) => __mainHost.calls
+        .filter(({ method, args }) => method === "storage.set" && args.key === key)
+        .map(({ args }) => args.value.selection.sampleText), "video-studio-voice-preparation-" + seed.id);
+      assert.equal(samples.at(-1), "保留原稿。");
+      assert.equal(samples.includes("保留。"), false);
+    }
+    await cdp.send("Input.imeSetComposition", { text: "xin", selectionStart: 3, selectionEnd: 3 });
+    await cdp.send("Input.insertText", { text: "新稿" });
+    assert.equal(await field.inputValue(), "保留新稿。", selector);
+  }
+  assert.deepEqual(await page.evaluate(() => __voiceHost.requests), []);
+});
+
+test("resident studio keeps IME candidate keys from saving a clip name before confirmation", async (t) => {
+  const page = await openPage(t);
+  const cdp = await page.context().newCDPSession(page);
+  await page.locator('[data-et-clip="picture"]').click();
+  const field = page.getByLabel("片段名称", { exact: true });
+  const before = await waitSaved(page);
+  await beginChineseInput(cdp, field, "pianduan");
+  await cyclePanelVisibility(page);
+  for (const key of ["Enter", "Escape"]) {
+    await field.dispatchEvent("keydown", { key, code: key, keyCode: 229, isComposing: false, bubbles: true });
+    assert.equal(await field.evaluate((el) => el === document.activeElement), true);
+    assert.deepEqual(await waitSaved(page), before);
+  }
+  await cdp.send("Input.imeSetComposition", { text: "", selectionStart: 0, selectionEnd: 0 });
+  assert.equal(await field.inputValue(), "示例画面");
+  await cdp.send("Input.imeSetComposition", { text: "pianduan", selectionStart: 8, selectionEnd: 8 });
+  await cdp.send("Input.insertText", { text: "片段" });
+  await field.press("Enter");
+  const after = await waitSaved(page);
+  assert.equal(after.revision, before.revision + 1);
+  assert.equal(after.sequences[0].clips.find((clip) => clip.id === "picture").label, "片段");
+});
+
+test("resident studio leaves IME keyCode 229 to the candidate window in media and caption searches", async (t) => {
+  const page = await openPage(t);
+  const cdp = await page.context().newCDPSession(page);
+  for (const [tab, selector, value, keys] of [
+    ["media", "#asset-search", "示例", ["Escape", "ArrowDown"]],
+    ["transcript", '[aria-label="查找字幕文字"]', "原始", ["Enter"]],
+  ]) {
+    await production(page, tab);
+    const field = page.locator(selector);
+    await beginChineseInput(cdp, field, value);
+    for (const key of keys) {
+      await field.dispatchEvent("keydown", { key, code: key, keyCode: 229, isComposing: false, bubbles: true });
+      await settle(page);
+      assert.equal(await field.inputValue(), value);
+      assert.equal(await field.evaluate((el) => el === document.activeElement), true);
+    }
+    await cdp.send("Input.insertText", { text: value });
+    await field.press(tab === "media" ? "ArrowDown" : "Enter");
+    await page.locator(tab === "media" ? '[data-asset="demo"]:focus' : '[aria-label="字幕文字"]:focus').waitFor();
+  }
+});
+
 test("resident studio preserves an unfinished rename and commits it once after repeated visibility changes", async (t) => {
   const page = await openPage(t);
   const name = page.locator("#project-name");

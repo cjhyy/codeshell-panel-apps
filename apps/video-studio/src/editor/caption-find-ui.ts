@@ -63,7 +63,7 @@ export class CaptionFindUI {
     this.single.addEventListener("click", () => this.preview(false));
     this.all.addEventListener("click", () => this.preview(true));
     this.query.addEventListener("keydown", (event) => {
-      if (event.key !== "Enter" || event.shiftKey || event.isComposing) return;
+      if (event.key !== "Enter" || event.shiftKey || event.isComposing || event.keyCode === 229) return;
       event.preventDefault();
       this.navigate(1);
     });

@@ -760,7 +760,7 @@ export class EditorInspector {
       });
     });
     input.addEventListener("keydown", (event) => {
-      if (event.isComposing || !["Enter", "Escape"].includes(event.key)) return;
+      if (event.isComposing || event.keyCode === 229 || !["Enter", "Escape"].includes(event.key)) return;
       event.preventDefault(); event.stopPropagation();
       if (event.key === "Escape") input.value = clip.label;
       input.blur();

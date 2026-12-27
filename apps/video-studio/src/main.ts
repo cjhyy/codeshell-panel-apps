@@ -2247,21 +2247,62 @@ function refreshAroundControls(
   }
 }
 
+const voiceDraftFields = "#voice-prep-transcript, #voice-prep-sample";
+const voiceEditorsSelector =
+  `#voiceover-text, #voiceover-reference-text, #voiceover-instructions, ${voiceDraftFields}`;
+const writingEditors = `#ai-prompt, #narration-script, ${voiceEditorsSelector}`;
+const draftCompositions = new WeakMap<Element, {
+  generation: number;
+  value: string;
+  start: number;
+  end: number;
+  direction: "forward" | "backward" | "none";
+}>();
+
+function composingVoiceDraft(field: Element): boolean {
+  return draftCompositions.has(field) && field.matches(voiceDraftFields);
+}
+
+function syncEditorAttributes(field: HTMLTextAreaElement, next: HTMLTextAreaElement): void {
+  for (const attribute of [...field.attributes])
+    if (!next.hasAttribute(attribute.name)) field.removeAttribute(attribute.name);
+  for (const attribute of [...next.attributes])
+    if (field.getAttribute(attribute.name) !== attribute.value)
+      field.setAttribute(attribute.name, attribute.value);
+}
+
 function refreshWritingPanel(container: Element, next: Element, active: Element | null): boolean {
+  // Reattaching even the same textarea cancels the browser's current IME composition.
+  const captions = container.querySelector(":scope > #caption-panel-host");
+  const nextCaptions = captions && next.querySelector(":scope > #caption-panel-host");
+  if (captions && nextCaptions) {
+    refreshAroundControls(container, next, [[captions, nextCaptions]]);
+    return true;
+  }
   if (!(active instanceof HTMLTextAreaElement) ||
-      !active.matches("#ai-prompt, #narration-script") || !container.contains(active)) return false;
+      !active.matches(writingEditors) ||
+      !container.contains(active)) return false;
   const replacement = next.querySelector<HTMLTextAreaElement>(`#${active.id}`);
   if (!replacement || replacement.disabled) return false;
-  const parent = active.parentElement!;
-  const nextParent = replacement.parentElement!;
-  if (parent !== container && (parent.parentElement !== container || nextParent.parentElement !== next))
-    return false;
-  if (active.value !== replacement.value && active.defaultValue !== replacement.value)
-    active.value = replacement.value;
-  active.defaultValue = replacement.value;
-  refreshAroundControls(parent, nextParent, [[active, replacement]]);
-  // The narration script lives inside its own section, beside the prompt.
-  if (parent !== container) refreshAroundControls(container, next, [[parent, nextParent]]);
+  // Voice drafts may be nested in a disclosure, section and label. Check the entire
+  // path before patching siblings so a real mode change still replaces the panel.
+  const branch: [Element, Element][] = [];
+  let live: Element = active, fresh: Element = replacement;
+  while (live !== container || fresh !== next) {
+    if (live === container || fresh === next || live.tagName !== fresh.tagName ||
+        live.id !== fresh.id || live.className !== fresh.className) return false;
+    branch.push([live, fresh]);
+    live = live.parentElement!;
+    fresh = fresh.parentElement!;
+  }
+  syncEditorAttributes(active, replacement);
+  if (!composingVoiceDraft(active)) {
+    if (active.value !== replacement.value && active.defaultValue !== replacement.value)
+      active.value = replacement.value;
+    active.defaultValue = replacement.value;
+  }
+  for (const [field, nextField] of branch)
+    refreshAroundControls(field.parentElement!, nextField.parentElement!, [[field, nextField]]);
   return true;
 }
 
@@ -2393,11 +2434,7 @@ function render(): void {
     : undefined;
   const voiceEditors =
     sameLibrary && tab === "voiceover"
-      ? [
-          ...studio.querySelectorAll<HTMLTextAreaElement>(
-            "#voiceover-text, #voiceover-reference-text, #voiceover-instructions, #voice-prep-transcript, #voice-prep-sample",
-          ),
-        ].map((element) => ({
+      ? [...studio.querySelectorAll<HTMLTextAreaElement>(voiceEditorsSelector)].map((element) => ({
           element,
           focused: element === document.activeElement,
           start: element.selectionStart,
@@ -2429,11 +2466,10 @@ function render(): void {
   // Values still come from the new view, including an explicitly loaded replacement or model change.
   for (const draft of voiceEditors) {
     const next = studio.querySelector<HTMLTextAreaElement>(`#${draft.element.id}`);
-    if (!next) continue;
-    for (const attribute of [...draft.element.attributes])
-      if (!next.hasAttribute(attribute.name)) draft.element.removeAttribute(attribute.name);
-    for (const attribute of [...next.attributes])
-      draft.element.setAttribute(attribute.name, attribute.value);
+    if (!next || next === draft.element) continue;
+    // A mode change can detach a field without a matching compositionend.
+    draftCompositions.delete(draft.element);
+    syncEditorAttributes(draft.element, next);
     draft.element.value = next.value;
     next.replaceWith(draft.element);
     if (draft.focused) {
@@ -4927,8 +4963,38 @@ studio.addEventListener("change", (event) => {
   refreshMediaLibrary();
 });
 
+studio.addEventListener("compositionstart", (event) => {
+  const field = event.target;
+  if (!(field instanceof HTMLTextAreaElement || field instanceof HTMLInputElement) ||
+      !field.matches(`#project-name, #asset-search, #caption-panel-host textarea, .ei-input, ${writingEditors}`)) return;
+  const { selectionStart: start, selectionEnd: end, selectionDirection } = field;
+  if (start === null || end === null) return;
+  draftCompositions.set(field, {
+    generation, value: field.value, start, end, direction: selectionDirection ?? "none",
+  });
+});
+studio.addEventListener("compositionend", (event) => {
+  const field = event.target;
+  if (!(field instanceof HTMLTextAreaElement || field instanceof HTMLInputElement)) return;
+  const draft = draftCompositions.get(field);
+  draftCompositions.delete(field);
+  if (!draft || draft.generation !== generation) return;
+  const { value, start, end, direction } = draft;
+  // Chromium deletes the selected range on IME cancellation. Only restore that
+  // exact deletion, then synchronize in-memory drafts and search results.
+  if (event.data === "" && start < end && field.value === value.slice(0, start) + value.slice(end)) {
+    field.setRangeText(value.slice(start, end), start, start, "select");
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+    field.setSelectionRange(start, end, direction);
+    return;
+  }
+  // Voice preparation persists immediately. Chromium's last input is still
+  // composing, so publish only the finished value here.
+  if (field.matches(voiceDraftFields)) voicePreparation.input(field);
+});
 studio.addEventListener("input", (event) => {
   const sourceScrub = event.target as HTMLInputElement;
+  if (composingVoiceDraft(sourceScrub)) return;
   if (sourceScrub.matches("[data-source-scrub]")) {
     void seekSource(Number(sourceScrub.value)).catch(fail);
     return;
@@ -4967,6 +5033,7 @@ studio.addEventListener("input", (event) => {
   }
 });
 studio.addEventListener("change", (event) => {
+  if (composingVoiceDraft(event.target as Element)) return;
   if (
     (tab === "roughcut" && roughcut.input(event.target as HTMLInputElement)) ||
     recording.input(event.target as HTMLInputElement) ||
@@ -5229,12 +5296,12 @@ projectInput.addEventListener("change", async () => {
 document.addEventListener("keydown", (event) => {
   // The Host can hide a resident panel before the browser updates visibility or focus.
   if (!panelVisible || document.hidden || mediaMenu.active || timelineMenu.active) return;
+  if (event.isComposing || event.keyCode === 229) return;
   if (
     event.target instanceof HTMLElement &&
     (event.key === "/" || event.target.matches("#asset-search, .asset-list [data-asset]")) &&
     showingMediaLibrary() &&
     !event.defaultPrevented &&
-    !event.isComposing &&
     !event.metaKey &&
     !event.ctrlKey &&
     !event.altKey &&
@@ -5305,7 +5372,7 @@ document.addEventListener("keydown", (event) => {
     return;
   }
   if (editorVisible && editorWorkspace && !sourcePreviewActive()) {
-    if (event.key === "?" && !event.metaKey && !event.ctrlKey && !event.altKey && !event.isComposing) {
+    if (event.key === "?" && !event.metaKey && !event.ctrlKey && !event.altKey) {
       event.preventDefault();
       if (!event.repeat) void action("timeline-shortcuts").catch(fail);
       return;
@@ -6054,7 +6121,7 @@ async function openEditorCaptions(sequenceId: string): Promise<void> {
   await production.refreshStatus();
   await syncEditorCaptionCapabilities();
 }
-/** Every library render rebuilds `.library-panel`; move the one persistent caption section back in. */
+/** Reuse the one persistent caption section, including after navigating back from another tab. */
 function mountCaptionPanel(): void {
   if (!editorCaptionsUI || !editorSession) return;
   const host = studio.querySelector<HTMLElement>("#caption-panel-host");
