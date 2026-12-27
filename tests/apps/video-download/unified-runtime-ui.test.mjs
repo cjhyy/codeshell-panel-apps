@@ -55,7 +55,14 @@ after(async () => {
 
 async function openPanel(
   t,
-  { width = 1100, height = 1000, denyNode = false, startupFault = null, waitForReady = true } = {},
+  {
+    width = 1100,
+    height = 1000,
+    denyNode = false,
+    startupFault = null,
+    waitForReady = true,
+    initiallyHidden = false,
+  } = {},
 ) {
   const context = await browser.newContext({ viewport: { width, height } });
   const page = await context.newPage();
@@ -78,7 +85,7 @@ async function openPanel(
     assert.deepEqual(errors, [], "The real panel must not throw or contact external services");
   });
   await page.addInitScript(
-    ({ chatId, hostId, videoUrl, denyNode, startupFault }) => {
+    ({ chatId, hostId, videoUrl, denyNode, startupFault, initiallyHidden }) => {
       const handlers = {},
         processes = new Map();
       let nextProcess = 0,
@@ -281,6 +288,7 @@ async function openPanel(
           await startupGate("context.get");
           return {
             apiVersion: 14,
+            ...(initiallyHidden ? { visible: false } : {}),
             cwd: "/fixture/project",
             host: "fixture",
             appId: "video-download",
@@ -496,7 +504,7 @@ async function openPanel(
         },
       };
     },
-    { chatId, hostId, videoUrl, denyNode, startupFault },
+    { chatId, hostId, videoUrl, denyNode, startupFault, initiallyHidden },
   );
   await page.goto(baseUrl);
   if (!waitForReady) return page;
@@ -530,6 +538,95 @@ const sharedCalls = (page, action) =>
   );
 const hostCalls = (page, method) =>
   page.evaluate((method) => window.__calls.filter((call) => call.method === method), method);
+
+async function openHiddenPanel(t, options = {}) {
+  const page = await openPanel(t, { initiallyHidden: true, waitForReady: false, ...options });
+  await page.waitForFunction(() => window.__calls.some(({ method }) => method === "tasks.queue.get"));
+  await page.waitForTimeout(350); // Longer than one accelerated automatic observation.
+  assert.deepEqual(await hostCalls(page, "process.spawn"), []);
+  return page;
+}
+
+test("a panel opened hidden defers native work until its first visible event", async (t) => {
+  const page = await openHiddenPanel(t);
+  await page.evaluate(() => {
+    window.__emit("context.changed", { visible: true });
+    window.__emit("context.changed", { visible: true });
+  });
+  await ready(page);
+  await page.waitForFunction(() => window.__environmentCalls.some((call) => call.includeLatest));
+  assert.equal((await sharedCalls(page, "list")).length, 1);
+  assert.equal(await page.evaluate(() => window.__environmentCalls.length), 2);
+  assert.deepEqual(await hostCalls(page, "tasks.start"), []);
+});
+
+test("concurrent hidden Chat reads share the first list without waiting for tool probes", async (t) => {
+  const page = await openHiddenPanel(t, {
+    startupFault: { method: "process.get", entry: "entry-download-environment" },
+  });
+  await page.evaluate(() => {
+    window.__addChatJob({ source: "cli", status: "pending" });
+    void Promise.all([
+      window.__tools.get_video_download_context(), window.__tools.get_video_download_context(),
+    ]).then((receipts) => { window.__receipts = receipts; });
+  });
+  await page.waitForFunction(() => window.__receipts && window.__startupWaiting);
+  for (const receipt of await page.evaluate(() => window.__receipts)) {
+    assert.equal(receipt.sharedObservation.ready, true);
+    assert.equal(receipt.queue[0].status, "pending");
+  }
+  await page.evaluate(() => window.__releaseStartup());
+  await ready(page);
+  await page.waitForTimeout(350);
+  assert.equal((await sharedCalls(page, "list")).length, 1);
+  assert.deepEqual(await hostCalls(page, "tasks.start"), []);
+  assert.deepEqual(await sharedCalls(page, "start"), []);
+});
+
+test("a trusted click can activate a preloaded page before the visible event arrives", async (t) => {
+  const page = await openHiddenPanel(t);
+  await page.locator("#tab-task").click();
+  await ready(page);
+  assert.equal((await sharedCalls(page, "list")).length, 1);
+  assert.deepEqual(await hostCalls(page, "tasks.start"), []);
+});
+
+test("a direct Chat cancellation can use a hidden panel before environment probes finish", async (t) => {
+  const page = await openHiddenPanel(t, {
+    startupFault: { method: "process.get", entry: "entry-download-environment" },
+  });
+  await page.evaluate((id) => {
+    window.__addChatJob({ source: "cli", attempt: 2 });
+    void window.__tools.cancel_video_download({ queueId: `cli:${id}` })
+      .then((receipt) => { window.__cancelled = receipt; });
+  }, chatId);
+  await page.waitForFunction(() => window.__cancelled && window.__startupWaiting);
+  assert.equal(await page.evaluate(() => window.__cancelled.cancelRequested), true);
+  assert.equal((await sharedCalls(page, "list")).length, 1);
+  assert.deepEqual(await sharedCalls(page, "cancel"), [{ action: "cancel", id: chatId, expectedAttempt: 2 }]);
+  await page.evaluate(() => window.__releaseStartup());
+  await ready(page);
+  assert.deepEqual(await hostCalls(page, "tasks.start"), []);
+});
+
+test("a hidden first-use refresh forces the initial probe only once", async (t) => {
+  const page = await openHiddenPanel(t);
+  const receipt = await page.evaluate(() => window.__tools.refresh_video_download_dependencies());
+  assert.equal(receipt.ready, true);
+  const local = await page.evaluate(() => window.__environmentCalls.filter((input) => !input.includeLatest));
+  assert.deepEqual(local.map((call) => call.action), ["refresh"]);
+  assert.equal((await sharedCalls(page, "list")).length, 1);
+});
+
+test("closing before first display discards the deferred native startup", async (t) => {
+  const page = await openHiddenPanel(t);
+  await page.evaluate(() => {
+    window.dispatchEvent(new Event("pagehide"));
+    window.__emit("context.changed", { visible: true });
+  });
+  await page.waitForTimeout(350);
+  assert.deepEqual(await hostCalls(page, "process.spawn"), []);
+});
 
 test("mobile startup names pending Host, task and record reads without claiming missing tools", async (t) => {
   for (const [method, label] of [

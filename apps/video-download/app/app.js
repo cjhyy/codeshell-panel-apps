@@ -197,6 +197,17 @@ let dependencyErrorActive = false;
 let initializationPromise;
 let initializationPending = false;
 let initializationFailed = false;
+// A preloaded, hidden page can restore its project without asking to run Node.
+// Queue reads must not wait for a slow environment probe on first use.
+let requestFirstUse, finishFirstList, forceInitialProbe = false;
+const firstUse = new Promise((resolve) => {
+  requestFirstUse = resolve;
+});
+const firstList = new Promise((resolve) => {
+  finishFirstList = resolve;
+});
+const hiddenStartup = () =>
+  initializationPending && (!context.apiVersion || context.visible === false);
 let environmentProgress = null;
 let environmentCheckError = "";
 // Set only from the structured EXECUTION_NOT_CONFIRMED code: tools unverified, not missing.
@@ -2459,6 +2470,7 @@ function currentConfiguration() {
 }
 
 function closeProjectRuntime() {
+  requestFirstUse();
   downloadService?.destroy();
   environmentClient?.destroy();
   libraryReady = false;
@@ -2498,6 +2510,7 @@ function updateSessionContext(next) {
   const wasVisible = context.visible !== false;
   context = { ...context, ...(next || {}) };
   const visible = context.visible !== false;
+  if (next?.visible === true) requestFirstUse();
   downloadService?.setVisible(visible);
   if (visible !== wasVisible) updateDurableTimer(visible);
   updateActionAvailability();
@@ -6900,7 +6913,15 @@ async function refreshRuntimeDependencies({ force = false, initialization = fals
 
 function registerAgentTools() {
   if (!panel?.registerTool) return;
-  panel.registerTool("inspect_video", inspectVideoForAgent);
+  const onUse = (handler, listOnly = false) => async (...args) => {
+    if (hiddenStartup()) {
+      requestFirstUse();
+      await (listOnly ? firstList : initializationPromise);
+      projectBinding?.assertCurrent();
+    }
+    return handler(...args);
+  };
+  panel.registerTool("inspect_video", onUse(inspectVideoForAgent));
   panel.registerTool("get_video_download_context", async (args = {}) => {
     if (
       !args ||
@@ -6914,7 +6935,11 @@ function registerAgentTools() {
     }
     // A Chat read wakes idle observation or refreshes a hidden panel. Neither
     // path may replay work or bypass an execution refusal.
-    if (
+    if (hiddenStartup()) {
+      requestFirstUse();
+      await firstList;
+      projectBinding?.assertCurrent();
+    } else if (
       libraryReady &&
       !initializationPending &&
       context.availableMethods?.includes("process.resolveEntry") &&
@@ -6931,9 +6956,14 @@ function registerAgentTools() {
       throw new Error("refresh_video_download_dependencies 不接受参数");
     }
     if (directSetupRunning) return { ready: false, error: "正在安装或更新依赖，请等待复检。" };
+    if (hiddenStartup() && !dependencyRefreshPending) {
+      forceInitialProbe = true;
+      requestFirstUse();
+      return (await initializationPromise) || { ready: false, error: environmentCheckError };
+    }
     return refreshRuntimeDependencies({ force: true });
   });
-  panel.registerTool("update_video_download_dependencies", async (args = {}) => {
+  panel.registerTool("update_video_download_dependencies", onUse(async (args = {}) => {
     if (!args || typeof args !== "object" || Array.isArray(args) || Object.keys(args).length) {
       throw new Error("update_video_download_dependencies 不接受参数");
     }
@@ -6941,14 +6971,14 @@ function registerAgentTools() {
     if (setupProcessBusy()) return { status: "busy", pollAfterMs: 1000 };
     void requestDirectSetup({ resumeQueue: false });
     return directSetupReceipt;
-  });
-  panel.registerTool("apply_video_download_config", async (args = {}) => applyConfiguration(args));
-  panel.registerTool("start_video_download", async () => startDownloadForAgent());
-  panel.registerTool("cancel_video_download", async (args) => cancelDownloadForAgent(args));
-  panel.registerTool("find_videos", async (args = {}) => {
+  }));
+  panel.registerTool("apply_video_download_config", onUse((args = {}) => applyConfiguration(args)));
+  panel.registerTool("start_video_download", onUse(startDownloadForAgent));
+  panel.registerTool("cancel_video_download", onUse(cancelDownloadForAgent, true));
+  panel.registerTool("find_videos", onUse(async (args = {}) => {
     activateTab("search");
     return videoSearch.startFromChat(args);
-  });
+  }));
   panel.registerTool("get_video_search_results", async () => {
     await videoSearch.ready;
     const state = videoSearch.getState();
@@ -6977,6 +7007,8 @@ function registerAgentTools() {
 function initializeRuntime() {
   if (initializationPromise) return initializationPromise;
   initializationPromise = initializeRuntimeOnce().finally(() => {
+    finishFirstList();
+    forceInitialProbe = false;
     initializationPending = false;
     initializationPromise = null;
     updateActionAvailability();
@@ -7007,6 +7039,7 @@ async function initializeRuntimeOnce() {
     updateActionAvailability();
     return;
   }
+  let initialProbe;
   try {
     setEnvironmentProgress("host", "正在连接宿主…");
     const initialContext = await getInitialPanelContext();
@@ -7117,6 +7150,10 @@ async function initializeRuntimeOnce() {
       if (projectBinding?.invalidated) return;
       updateDurableTimer();
     }
+    if (context.visible === false) {
+      await firstUse;
+      if (projectBinding?.invalidated) return;
+    }
     if (context.availableMethods?.includes("process.resolveEntry")) {
       try {
         setEnvironmentProgress("service", "正在准备下载任务查询…");
@@ -7131,7 +7168,8 @@ async function initializeRuntimeOnce() {
         renderServiceConfirmationNotice();
       }
     }
-    await refreshRuntimeDependencies({ initialization: true });
+    finishFirstList();
+    initialProbe = await refreshRuntimeDependencies({ initialization: true, force: forceInitialProbe });
     await refreshCookieAccounts();
   } catch (error) {
     if (projectBinding?.invalidated) return;
@@ -7145,6 +7183,7 @@ async function initializeRuntimeOnce() {
   }
   searchScopeReadyResolve();
   updateDownloadAvailability();
+  return initialProbe;
 }
 
 elements.urlInput.addEventListener("input", () => {
@@ -7682,7 +7721,10 @@ const videoSearch = mountVideoSearch({
 
 if (panel) {
   const wakeTaskPolling = (event) => {
-    if (event.isTrusted) void downloadService.wake();
+    if (event.isTrusted) {
+      requestFirstUse();
+      void downloadService.wake();
+    }
   };
   // Let the chosen action run before refreshing. A pointer-down refresh
   // could replace a history button before its corresponding click.

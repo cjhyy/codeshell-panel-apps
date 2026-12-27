@@ -51,6 +51,11 @@ take up to twenty seconds to appear in an idle panel under normal conditions.
 A click, keystroke, Chat context request or manual refresh wakes the observer.
 Partial lists, warnings and failed reads keep the regular cadence.
 
+If CodeShell preloads a hidden panel, project records load without starting a
+Node helper. Task discovery and environment checks wait for the first display,
+user interaction or Chat request that needs them. Chat can read or cancel a task
+as soon as its first queue snapshot is available, even during a slow tool check.
+
 When the Host hides the panel, periodic shared worker queries stop. Chat can
 still request a current snapshot on demand. Showing the panel refreshes the
 list without starting downloads. Refused execution stays paused until a manual
