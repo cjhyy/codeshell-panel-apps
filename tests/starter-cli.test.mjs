@@ -73,6 +73,23 @@ test("copied Starter package discovers operations and reads local context withou
   assert.deepEqual(manifest.agent.skills, ["agent/skills/project-runtime/SKILL.md"]);
 });
 
+test("counter help supplies a runnable file example matching the copied README", async (t) => {
+  const { run, packageRoot, project } = await fixture(t);
+  const { result } = await run(["ops"]);
+  const { description } = result.operations.find((op) => op.name === "counter");
+  const file = "counter data.json";
+  const command = `counter --input-file "${file}"`;
+  assert.ok(description.includes(command));
+  const input = JSON.stringify(result.inputExamples.counter);
+  const readme = await readFile(join(packageRoot, "README.md"), "utf8");
+  assert.ok(readme.includes(command) && readme.includes(input));
+  await writeFile(join(project, file), input);
+  const { status, ...receipt } = await run(["counter", "--input-file", file]);
+  assert.equal(status, 0);
+  assert.deepEqual(receipt, { ok: true, result: { value: 9 } });
+  assert.ok(readme.includes(JSON.stringify(receipt)));
+});
+
 test("a renamed CLI prints its own entry name in usage", async (t) => {
   const { run, packageRoot } = await fixture(t);
   const cli = join(packageRoot, "app/tools/demo-counter.mjs");

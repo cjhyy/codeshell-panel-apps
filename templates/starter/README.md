@@ -68,7 +68,8 @@ code-shell panel console demo-counter
 
 ## 单次 CLI
 
-在项目目录准备 UTF-8 文件 `counter data.json`，内容为 `{"value":5,"amount":4}`。
+在项目目录准备 UTF-8 文件 `counter data.json`，大小不超过 16 KiB。
+写入 `{"value":5,"amount":4}`，与常驻控制台 `:help counter` 中的 `inputExample` 一致。
 从该目录依次运行以下命令，最后一条应返回 `{"ok":true,"result":{"value":9}}`。
 
 ```sh

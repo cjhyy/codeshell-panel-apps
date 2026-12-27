@@ -6,12 +6,13 @@ import { pathToFileURL } from "node:url";
 import { incrementCount } from "../counter.mjs";
 
 const invalid = (message) => Object.assign(new Error(message), { code: "INVALID_ARGUMENT" });
+const counterUsage = 'counter --input-file "counter data.json"';
 const operations = [
   { name: "context", readOnly: true, description: "Read the selected local project directory." },
   {
     name: "counter",
     readOnly: true,
-    description: "Evaluate the same counter operation used by the panel. No state is saved.",
+    description: `Add amount to value without saving state. Run ${counterUsage} with UTF-8 JSON up to 16 KiB.`,
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -23,6 +24,7 @@ const operations = [
     },
   },
 ];
+const catalog = { operations, inputExamples: { counter: { value: 5, amount: 4 } } };
 
 async function readInput(path) {
   const handle = await open(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
@@ -51,13 +53,13 @@ const standalone = entry && pathToFileURL(entry).href === import.meta.url;
 // The console imports main and fixes its project at startup.
 const usage = [
   standalone ? `${basename(entry)} ops | context [--project dir]` : ":help | ops | context",
-  "counter --input-file request.json",
+  counterUsage,
 ].join(" | ");
 
 export async function main(argv, { cwd = process.cwd() } = {}) {
   const [command, ...args] = argv;
   if (!args.length && ["help", "-h", "--help"].includes(command))
-    return { ok: true, result: { usage, operations } };
+    return { ok: true, result: { usage, ...catalog } };
   if (!["ops", "context", "counter"].includes(command)) throw invalid(`Usage: ${usage}`);
   const allowed =
     command === "context" ? ["--project"] : command === "counter" ? ["--input-file"] : [];
@@ -69,7 +71,7 @@ export async function main(argv, { cwd = process.cwd() } = {}) {
       throw invalid(`Invalid option: ${name ?? ""}`);
     options[name] = value;
   }
-  if (command === "ops") return { ok: true, result: { operations } };
+  if (command === "ops") return { ok: true, result: catalog };
   if (command === "context") {
     const root = await realpath(resolve(cwd, options["--project"] || "."));
     if (!(await stat(root)).isDirectory()) throw invalid("project must be a directory");
