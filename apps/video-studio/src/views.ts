@@ -180,6 +180,20 @@ export function createViews(state: ViewState) {
     // The unified workbench reads its pages as tabs in the top bar, like a single app's
     // sections; the browser-only legacy view keeps them in its own column.
     const topNavigation = Boolean(state.unifiedWorkspace);
+    const openProjects = html`<button
+      type="button"
+      class="icon-button open-projects"
+      data-action="projects"
+      title="最近工程 / 打开工程"
+      aria-label="最近工程 / 打开工程"
+      aria-haspopup="dialog"
+    >${icon("folder", 15)}<span>打开工程</span></button>`;
+    const newProject = html`<button
+      type="button"
+      data-action="new"
+      class="rail-item rail-new"
+      title="新建工程：先保存并归档当前工程，再打开一个空白工程"
+    >${icon("plus", topNavigation ? 15 : 20)}<span>新建工程</span></button>`;
     const navigation = html`<nav class="rail${topNavigation ? " rail-top" : ""}" aria-label="工作台导航">
           ${railTabs
             .map(
@@ -187,16 +201,7 @@ export function createViews(state: ViewState) {
                 `<button data-tab="${id}" class="rail-item ${tab === id ? "active" : ""}" aria-pressed="${tab === id}"${topNavigation ? ` title="${label}"` : ""}>${icon(glyph, topNavigation ? 15 : 22)}<span>${label}</span></button>`,
             )
             .join("")}
-          <div class="rail-bottom">
-            <button
-              type="button"
-              data-action="new"
-              class="rail-item rail-new"
-              title="新建工程：先保存并归档当前工程，再打开一个空白工程"
-            >
-              ${icon("plus", topNavigation ? 15 : 20)}<span>新建工程</span></button
-            ><span>v${panelVersion}</span>
-          </div>
+          ${topNavigation ? "" : `<div class="rail-bottom">${newProject}<span>v${panelVersion}</span></div>`}
         </nav>`;
     return html`<header class="topbar">
         <div class="brand">
@@ -211,15 +216,12 @@ export function createViews(state: ViewState) {
             maxlength="160"
           />
         </div>
-        ${topNavigation ? navigation : ""}
+        ${topNavigation ? openProjects + newProject + navigation : ""}
         <div class="header-actions">
           <span class="save-indicator"
             ><i></i><span id="save-state" title="${esc(projectError)}">${saveText}</span></span
-          >${state.persistentStorage ? tool("versions", "工程历史版本", "history") : ""}${tool(
-            "projects",
-            "最近工程 / 打开工程",
-            "folder",
-          )}${tool("save-project", "下载工程 JSON", "download")}${button(
+          >${state.persistentStorage ? tool("versions", "工程历史版本", "history") : ""}
+          ${topNavigation ? "" : openProjects}${tool("save-project", "下载工程 JSON", "download")}${button(
             "export",
             "导出视频",
             "upload",

@@ -4097,7 +4097,7 @@ async function action(name: string, id?: string): Promise<void> {
       const items = await editorStorage.listArchived();
       const dialog = $<HTMLDialogElement>("#plan-dialog");
       dialog.innerHTML = html`<div class="dialog-heading">
-          <h2>最近工程</h2>
+          <h2>最近工程 ${items.length ? `<span class="count-badge" aria-hidden="true">${items.length}</span>` : ""}</h2>
           ${tool("close-dialog", "关闭", "close")}
         </div>
         <p class="section-description">切换前先保存并归档当前工程。归档失败时会保留当前工程。</p>
@@ -4113,17 +4113,17 @@ async function action(name: string, id?: string): Promise<void> {
         </div>
         <section class="project-json" aria-label="工程 JSON">
           <p data-project-json-status role="status">${esc(saveText)}</p>
-          <details>
-            <summary>与 CLI 交换工程</summary>
-            <p>面板和 CLI 分开保存。用 CLI 的 <code>export</code> 导出 JSON，在这里打开。</p>
-            <p>要替换 CLI 工程，先下载当前工程，用 <code>inspect</code> 核对目标。执行 <code>import</code> 时，<code>expectedRevision</code> 取自 <code>result.revision</code>，<code>documentFile</code> 填下载的文件路径。</p>
-          </details>
           <p>JSON 不含原素材。打开后可能需要重新连接原文件。</p>
           <p data-project-file-error role="alert"></p>
           <div class="dialog-actions">
             ${editorSession ? button("download-current-project", "下载当前工程 JSON", "download") : ""}
             ${button("open-project", "打开工程 JSON", "folder", "primary")}
           </div>
+          <details>
+            <summary>与 CLI 交换工程</summary>
+            <p>面板和 CLI 分开保存。用 CLI 的 <code>export</code> 导出 JSON，在这里打开。</p>
+            <p>要替换 CLI 工程，先下载当前工程，用 <code>inspect</code> 核对目标。执行 <code>import</code> 时，<code>expectedRevision</code> 取自 <code>result.revision</code>，<code>documentFile</code> 填下载的文件路径。</p>
+          </details>
         </section>`;
       refreshEditorSaveStatus();
       dialog.querySelectorAll<HTMLElement>("[data-project]").forEach((button) =>

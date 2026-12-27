@@ -1941,6 +1941,25 @@ dialog .range-inputs {
 .project-json .dialog-actions button {
   min-height: 38px;
 }
+@media (max-width: 620px), (max-height: 700px) {
+  #plan-dialog:has(.project-json) {
+    padding: 16px;
+  }
+  #plan-dialog:has(.project-json) .dialog-heading {
+    margin-bottom: 8px;
+  }
+  #plan-dialog:has(.project-json) .recent-projects {
+    max-height: clamp(92px, 25dvh, 210px);
+  }
+  #plan-dialog:has(.project-json) .recent-project {
+    flex: none;
+  }
+  .project-json {
+    gap: 8px;
+    margin-top: 12px;
+    padding-top: 12px;
+  }
+}
 .upgrade-backup {
   display: grid;
   gap: 6px;

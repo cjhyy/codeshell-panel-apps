@@ -4118,6 +4118,64 @@ test("resident studio preserves the narration editor on return and offers to kee
   assert.deepEqual(await saved(page), original);
 });
 
+test("narrow studio keeps project controls visible before scrolling and opens CLI JSON above a long archive", async (t) => {
+  const { file, initial } = await cliExchangeProject();
+  const page = await openPage(t, {
+    viewport: { width: 320, height: 640 },
+    records: { "video-studio-current": null },
+    fullNativeAccess: true,
+  });
+  const name = page.locator("#project-name");
+  const open = oldAction(page, "projects");
+  const create = oldAction(page, "new");
+  // Playwright normally scrolls before a click, masking an off-screen shortcut.
+  const inView = (control) => control.evaluate((el) => {
+    const box = el.getBoundingClientRect();
+    return box.width > 0 && box.height > 0 && box.left >= 0 && box.right <= innerWidth &&
+      box.top >= 0 && box.bottom <= innerHeight &&
+      el.contains(document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2));
+  });
+  for (const width of [320, 360, 390, 420]) {
+    await page.setViewportSize({ width, height: 640 });
+    await settle(page);
+    for (const control of [name, open, create, page.locator("#save-state"), oldAction(page, "export")])
+      assert.ok(await inView(control), `${width}px: ${control} should be reachable immediately`);
+    assert.equal(await open.innerText(), "打开工程");
+    assert.equal((await create.innerText()).trim(), "新建工程");
+  }
+  await page.setViewportSize({ width: 320, height: 640 });
+  const first = await saved(page);
+  for (let i = 1; i <= 5; i++) {
+    const current = await saved(page);
+    await name.fill(`本地工程 ${i} · 编辑中的长标题和片尾管理`);
+    await name.press("Tab");
+    assert.equal(await open.evaluate((el) => document.activeElement === el), true);
+    await page.keyboard.press("Tab");
+    assert.equal(await create.evaluate((el) => document.activeElement === el), true);
+    await page.keyboard.press("Enter");
+    await page.waitForFunction((id) => __mainHost.current().id !== id, current.id);
+    await waitSaved(page);
+  }
+  await open.click();
+  const recent = page.locator("#plan-dialog[open] .recent-projects");
+  assert.equal(await page.locator("#plan-dialog[open] h2 .count-badge").innerText(), "5");
+  assert.equal(await recent.locator("[data-project]").count(), 5);
+  assert.ok(await recent.evaluate((el) => el.scrollHeight > el.clientHeight));
+  await recent.getByRole("button", { name: /本地工程 1/ }).click();
+  await page.waitForFunction((id) => __mainHost.current().id === id, first.id);
+  assert.match((await waitSaved(page)).name, /本地工程 1/);
+  await open.click();
+  const dialog = page.locator("#plan-dialog[open]");
+  assert.ok(await inView(dialog.locator("summary")));
+  await dialog.locator("summary").press("Enter");
+  for (const command of ["download-current-project", "open-project"])
+    assert.ok(await inView(oldAction(page, command)));
+  await (await chooseProjectJSON(page)).setFiles(file);
+  await page.waitForFunction((id) => __mainHost.current().id === id, initial.id);
+  assert.deepEqual(await waitSaved(page), JSON.parse(await readFile(file, "utf8")));
+  assert.ok(await inView(open));
+});
+
 test("resident studio exposes import directly for an empty 390px project on open and on return", async (t) => {
   const page = await openPage(t, {
     viewport: { width: 390, height: 844 },
