@@ -11,6 +11,7 @@ import {
   analyzeDataset,
   evaluateWatchItem,
   fingerprintBars,
+  isSafeProjectPath,
   parameterSweep,
   parseOhlcvCsv,
   runBacktest,
@@ -220,22 +221,10 @@ function validate(value, schema, path = "input", depth = 0) {
 }
 
 function projectPath(value) {
-  if (
-    typeof value !== "string" ||
-    !value ||
-    value.length > 512 ||
-    isAbsolute(value) ||
-    /[\\:\u0000-\u001f\u007f]/u.test(value) ||
-    value
-      .split("/")
-      .some(
-        (part) =>
-          !part || part === "." || part === ".." || part.startsWith(".") || part === "node_modules",
-      )
-  )
+  if (!isSafeProjectPath(value))
     throw failure(
       "INVALID_PATH",
-      "Data paths must be project-relative files without hidden, parent or symlink components",
+      "Use a project-relative file without hidden, parent, reserved, node_modules or symlink components",
     );
   return value;
 }
@@ -571,6 +560,7 @@ export async function main(argv = process.argv.slice(2), { readStdin = true } = 
       throw failure("INVALID_PATH", "The selected project directory is unavailable");
     }
     text = await readProjectFile(root, inputFile, INPUT_BYTES);
+    if (!text.trim()) throw failure("INVALID_INPUT", "--input-file must contain a JSON object");
   } else {
     const chunks = [];
     let bytes = 0;

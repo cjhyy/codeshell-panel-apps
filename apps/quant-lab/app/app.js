@@ -634,6 +634,7 @@ let chartMode = "equity";
 let context = { busy: false, trusted: false };
 let toastTimer;
 let workspaceEpoch = 0;
+let pendingCsvLoad = null;
 let contextInitialized = false;
 let initialContextPending = true;
 let resolveInitialIdentity;
@@ -1764,7 +1765,7 @@ function mockHostCall(method, params = {}) {
   }
   if (method === "workspace.readText") {
     const content = localStorage.getItem(`${prefix}file:${params.path}`);
-    if (content == null) return Promise.reject(new Error("预览环境中没有这个 CSV 文件"));
+    if (content == null) return Promise.reject(Object.assign(new Error("预览环境中没有这个文件"), { code: "ENOENT" }));
     const modifiedAt = Number(localStorage.getItem(`${prefix}mtime:${params.path}`)) || Date.now();
     return Promise.resolve({
       path: params.path,
@@ -2586,8 +2587,7 @@ historyDataController = createHistoryDataController({
   },
   async onLoadDataset(path) {
     elements.dataPath.value = path;
-    await loadCsv();
-    scrollToElement(document.querySelector(".desk-header"), "start");
+    if (await loadCsv()) scrollToElement(document.querySelector(".desk-header"), "start");
   },
   elements: {
     form: elements.historySyncForm,
@@ -3123,18 +3123,20 @@ function run({ persist = true } = {}) {
 }
 
 async function loadCsv() {
-  const operationWorkspaceEpoch = workspaceEpoch;
+  if (context.trusted !== true) return notify("请先信任当前工作区，再载入项目数据", "error");
   const path = elements.dataPath.value.trim();
   if (!isSafeCsvPath(path)) {
     return notify("请输入安全的 repo 相对 CSV 路径", "error");
   }
+  const request = { path, epoch: workspaceEpoch };
+  pendingCsvLoad = request;
+  const current = () => pendingCsvLoad === request && request.epoch === workspaceEpoch;
   elements.loadData.disabled = true;
   setRunState("载入中");
   try {
     const file = await hostCall("workspace.readText", { path });
-    if (operationWorkspaceEpoch !== workspaceEpoch) return;
+    if (!current()) return;
     const loadedBars = parseOhlcvCsv(file.content);
-    const loadedResult = runBacktest(loadedBars, currentConfiguration());
     const baseName = path
       .split("/")
       .pop()
@@ -3144,8 +3146,9 @@ async function loadCsv() {
     let sidecar;
     try { sidecar = await hostCall("workspace.readText", { path: path.replace(/\.csv$/i, ".meta.json") }); }
     catch (error) { if (error.code !== "ENOENT" && error.code !== "FILE_NOT_FOUND" && !/\bENOENT\b|no such file|file not found/i.test(String(error.message))) throw error; }
+    if (!current()) return;
     if (sidecar) meta = parseResearchMetadata(sidecar.content, loadedBars);
-    if (operationWorkspaceEpoch !== workspaceEpoch) return;
+    const loadedResult = runBacktest(loadedBars, currentConfiguration());
     bars = loadedBars;
     invalidateValidation();
     dataset = {
@@ -3160,12 +3163,14 @@ async function loadCsv() {
     setRunState("已完成");
     void saveUiState();
     notify(`已载入 ${bars.length} 根 K 线`);
+    return true;
   } catch (error) {
-    if (operationWorkspaceEpoch !== workspaceEpoch) return;
+    if (!current()) return;
     setRunState("失败", "error");
     notify(error instanceof Error ? error.message : "数据加载失败", "error");
   } finally {
-    if (operationWorkspaceEpoch === workspaceEpoch) {
+    if (current()) {
+      pendingCsvLoad = null;
       elements.loadData.disabled = context.trusted !== true;
     }
   }
@@ -3648,9 +3653,7 @@ async function loadSavedStrategy(pathInput) {
       run();
     } else {
       elements.dataPath.value = saved.dataset;
-      await loadCsv();
-      if (operationWorkspaceEpoch !== workspaceEpoch) return;
-      if (dataset.path !== saved.dataset) throw new Error("方案数据未能载入");
+      if (!await loadCsv() || operationWorkspaceEpoch !== workspaceEpoch) return;
     }
     const changed = fingerprintBars(bars) !== saved.sampleFingerprint;
     notify(changed
@@ -4624,7 +4627,11 @@ function updateContext(next) {
     Boolean(socialRadarController?.state.pending);
   const taskActionsUnavailable =
     Boolean(context.busy) || workspaceUnavailable || isolatedResearchPending;
-  elements.loadData.disabled = workspaceUnavailable;
+  if (pendingCsvLoad && (workspaceChanged || workspaceUnavailable)) {
+    pendingCsvLoad = null;
+    setRunState("已取消载入");
+  }
+  elements.loadData.disabled = workspaceUnavailable || Boolean(pendingCsvLoad);
   elements.saveStrategy.disabled = workspaceUnavailable;
   elements.saveReport.disabled = workspaceUnavailable;
   elements.exportBacktest.disabled = workspaceUnavailable;
@@ -4684,6 +4691,12 @@ function updateContext(next) {
 
 elements.runBacktest.addEventListener("click", run);
 elements.loadData.addEventListener("click", () => void loadCsv());
+elements.dataPath.addEventListener("input", () => {
+  if (!pendingCsvLoad || elements.dataPath.value.trim() === pendingCsvLoad.path) return;
+  pendingCsvLoad = null;
+  elements.loadData.disabled = context.trusted !== true;
+  setRunState("已取消载入");
+});
 elements.researchDemoChoose.addEventListener("click", () => {
   elements.historyProjectExport.open = true;
   window.setTimeout(() => {

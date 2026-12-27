@@ -292,6 +292,51 @@ test("holdings read the authoritative ledger and notes resolve links only with s
   );
 });
 
+test("explicit project selects both request and data without reading or changing another working directory", async t => {
+  const f = await fixture(t);
+  const { name } = await f.csv(275);
+  const cwd = join(f.root, "second project");
+  for (const [project, label] of [[f.project, "selected"], [cwd, "decoy"]]) {
+    await mkdir(join(project, "portfolio"), { recursive: true });
+    await writeFile(join(project, "request.json"), JSON.stringify({ csv: label === "selected" ? name : "decoy.csv" }));
+    const notes = createEmptyNotes("2026-10-01T00:00:00Z");
+    notes.entries.push(createNote({ title: label, body: "虚构记录", tags: [], links: [] }, { id: "note-test", now: notes.updatedAt }));
+    await writeFile(join(project, "portfolio/journal.json"), serializeNotes(notes));
+  }
+  await mkdir(join(cwd, "data"));
+  await writeFile(join(cwd, name), "invalid decoy");
+  const before = await snapshot(f.root);
+  const options = { cwd, args: ["--project", f.project] };
+  const dataset = f.invoke("dataset", undefined, { cwd, args: [...options.args, "--input-file", "request.json"] }).result;
+  assert.equal(dataset.bars, 275);
+  assert.deepEqual(f.invoke("backtest", { csv: name, configuration }, options).result.dataset, dataset);
+  assert.ok(f.invoke("presets", {}, options).result.presets.some(item => item.id === "trend-sma"));
+  assert.equal(f.invoke("notes", undefined, options).result.document.entries[0].title, "selected");
+  assert.equal(f.invoke("notes", undefined, { cwd }).result.document.entries[0].title, "decoy");
+  assert.deepEqual(await snapshot(f.root), before);
+});
+
+test("an explicit empty request cannot silently select default notes", async t => {
+  const f = await fixture(t);
+  await mkdir(join(f.project, "portfolio"));
+  await writeFile(join(f.project, "portfolio/journal.json"), serializeNotes(createEmptyNotes("2026-10-01T00:00:00Z")));
+  await writeFile(join(f.project, "request.json"), " \n");
+  assert.equal(f.invoke("notes", undefined, {
+    expected: 2, args: ["--input-file", "request.json"],
+  }).error.code, "INVALID_INPUT");
+});
+
+test("project paths use the same portable filename rules as the panel", async t => {
+  const f = await fixture(t);
+  for (const csv of ["NODE_MODULES/data.csv", "data/AUX.csv", "trailing./test.csv", "trailing /test.csv"]) {
+    assert.equal(f.invoke("dataset", { csv }, { expected: 2 }).error.code, "INVALID_PATH", csv);
+  }
+  assert.equal(f.invoke("notes", { path: "nul.json" }, { expected: 2 }).error.code, "INVALID_PATH");
+  assert.equal(f.invoke("presets", undefined, {
+    args: ["--input-file", "Node_Modules/request.json"], expected: 2,
+  }).error.code, "INVALID_PATH");
+});
+
 test("JSON and path rejection remains structured, bounded, and free of writes", async (t) => {
   const f = await fixture(t);
   const { name } = await f.csv();

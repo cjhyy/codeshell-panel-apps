@@ -12,7 +12,7 @@ import {
   historySourceLabel,
   validateHistoryDataSourceDefinition,
 } from "../market-data-sources.mjs";
-import { fingerprintBars, parseOhlcvCsv } from "../engine.mjs";
+import { fingerprintBars, isSafeCsvPath, isSafeProjectPath, parseOhlcvCsv } from "../engine.mjs";
 
 const DATA_DIRECTORY = "data/market";
 const META_SUFFIX = ".meta.json";
@@ -687,6 +687,16 @@ export function parseHistoryDatasetMeta(text, path, csvPaths = new Set()) {
   });
 }
 
+function verifyHistoryCsv(csv, meta) {
+  const bars = parseOhlcvCsv(csv);
+  if (
+    bars.length !== meta.bars ||
+    bars[0]?.date !== meta.from ||
+    bars.at(-1)?.date !== meta.to ||
+    fingerprintBars(bars) !== meta.fingerprint
+  ) throw new Error("单股回测数据正文与元数据校验不一致，请先备份并检查 CSV 及其元数据");
+}
+
 export function parseHistorySyncBundle(value, input) {
   const request = normalizeHistoryRequest(input);
   if (typeof value === "string") {
@@ -722,13 +732,7 @@ export function parseHistorySyncBundle(value, input) {
     meta.adjust !== request.adjust ||
     (request.source !== AUTO_DATA_SOURCE_ID && meta.source !== request.source)
   ) throw new Error("单股回测数据与请求口径不一致");
-  const bars = parseOhlcvCsv(value.csv);
-  if (
-    bars.length !== meta.bars ||
-    bars[0]?.date !== meta.from ||
-    bars.at(-1)?.date !== meta.to ||
-    fingerprintBars(bars) !== meta.fingerprint
-  ) throw new Error("单股回测数据正文与元数据校验不一致");
+  verifyHistoryCsv(value.csv, meta);
   return Object.freeze({
     request,
     csv: value.csv,
@@ -760,6 +764,9 @@ export function createHistoryDataController(options) {
   const onHistorySummary = options.onHistorySummary ?? (() => undefined);
   const monotonicNow = options.monotonicNow ?? (() => performance.now());
   let datasets = [];
+  // Local files are loaded on demand only. They must never join managed sync.
+  let localCsvPaths = [];
+  let listingTruncated = false;
   let skippedDatasets = 0;
   let loading = false;
   let sourcePreferences = { cn: AUTO_DATA_SOURCE_ID, us: AUTO_DATA_SOURCE_ID };
@@ -1725,9 +1732,13 @@ export function createHistoryDataController(options) {
   }
 
   function render() {
-    elements.count.textContent = `${datasets.length} 份单股回测数据`;
+    elements.count.textContent = `${datasets.length} 份单股回测数据` +
+      (localCsvPaths.length ? ` · ${localCsvPaths.length} 份本地 CSV 待校验` : "");
     elements.list.replaceChildren();
-    if (datasets.length === 0) {
+    if (listingTruncated) {
+      elements.list.append(textElement("p", "仅显示部分目录。可在「高级：载入项目 CSV」中输入完整的项目相对路径。", "history-dataset-warning"));
+    }
+    if (!datasets.length && !localCsvPaths.length && !listingTruncated) {
       elements.list.append(
         textElement(
           "p",
@@ -1835,6 +1846,23 @@ export function createHistoryDataController(options) {
       card.append(heading, facts, footer);
       elements.list.append(card);
     }
+    for (const path of localCsvPaths) {
+      const card = document.createElement("article");
+      card.className = "history-dataset-card";
+      const heading = document.createElement("header");
+      const identity = textElement("div", "", "history-dataset-identity");
+      identity.append(textElement("b", path.slice(DATA_DIRECTORY.length + 1)), textElement("span", "本地 CSV · 来源和复权口径待确认"));
+      identity.title = path;
+      heading.append(identity);
+      const footer = document.createElement("footer");
+      const loadButton = textElement("button", "校验并载入");
+      loadButton.type = "button";
+      loadButton.dataset.historyLoad = path;
+      loadButton.setAttribute("aria-label", `校验并载入 ${path}`);
+      footer.append(loadButton);
+      card.append(heading, footer);
+      elements.list.append(card);
+    }
   }
 
   async function load() {
@@ -1869,24 +1897,23 @@ export function createHistoryDataController(options) {
           sessionPhase: historySummary.sessionPhase,
         });
       }
-      const directory = await hostCall("workspace.list", { path: DATA_DIRECTORY });
-      if (epoch !== currentEpoch()) return;
-      const entries = Array.isArray(directory?.entries) ? directory.entries : [];
-      const csvPaths = new Set(
-        entries
-          .filter((entry) => entry?.kind === "file" && String(entry.path).endsWith(".csv"))
-          .map((entry) => String(entry.path)),
-      );
-      const metaPaths = entries
-        .filter((entry) => entry?.kind === "file" && String(entry.path).endsWith(META_SUFFIX))
-        .map((entry) => String(entry.path))
-        .sort();
+      const directory = await epochCall(epoch, "workspace.list", { path: DATA_DIRECTORY });
+      if (!Array.isArray(directory?.entries)) throw new Error("历史数据目录读取失败");
+      const paths = directory.entries
+        .filter(entry => entry?.kind === "file" && isSafeProjectPath(entry.path) &&
+          entry.path.startsWith(`${DATA_DIRECTORY}/`) && entry.path.split("/").length === 3)
+        .map(entry => entry.path);
+      const csvPaths = new Set(paths.filter(isSafeCsvPath));
+      const metaPaths = paths.filter(path => path.endsWith(META_SUFFIX)).sort();
+      // A malformed, unrelated or differently cased sidecar must not make
+      // its CSV appear to be an independent file without provenance.
+      const paired = new Set(paths.filter(path => path.toLowerCase().endsWith(META_SUFFIX))
+        .map(path => path.slice(0, -META_SUFFIX.length).toLowerCase()));
       const next = [];
       let skipped = 0;
       for (const path of metaPaths) {
         try {
-          const file = await hostCall("workspace.readText", { path });
-          if (epoch !== currentEpoch()) return;
+          const file = await epochCall(epoch, "workspace.readText", { path });
           let candidate;
           try {
             candidate = JSON.parse(file.content);
@@ -1900,9 +1927,12 @@ export function createHistoryDataController(options) {
           if (candidate?.format !== "codeshell.quant-dataset") continue;
           next.push(parseHistoryDatasetMeta(file.content, path, csvPaths));
         } catch {
+          if (epoch !== currentEpoch()) return;
           skipped += 1;
         }
       }
+      listingTruncated = directory.truncated === true;
+      localCsvPaths = [...csvPaths].filter(path => !paired.has(path.slice(0, -4).toLowerCase())).sort();
       skippedDatasets = skipped;
       datasets = next.sort((left, right) =>
         `${left.market}:${left.symbol}`.localeCompare(`${right.market}:${right.symbol}`),
@@ -1911,6 +1941,8 @@ export function createHistoryDataController(options) {
     } catch (error) {
       if (epoch !== currentEpoch()) return;
       datasets = [];
+      localCsvPaths = [];
+      listingTruncated = false;
       skippedDatasets = 0;
       render();
       setState(error instanceof Error ? error.message : "历史数据目录读取失败", "error");
@@ -1933,19 +1965,34 @@ export function createHistoryDataController(options) {
 
   async function existingDatasetFiles(request, epoch) {
     const listing = await epochCall(epoch, "workspace.list", { path: DATA_DIRECTORY });
-    const entries = Array.isArray(listing?.entries) ? listing.entries : [];
+    if (!Array.isArray(listing?.entries)) {
+      throw new Error("项目数据目录不完整，无法确认已有文件，已停止导出");
+    }
+    const entries = listing.entries;
     const metaPath = request.csvPath.replace(/\.csv$/u, META_SUFFIX);
     const csvEntry = entries.find((entry) => entry?.kind === "file" && entry.path === request.csvPath) ?? null;
     const metaEntry = entries.find((entry) => entry?.kind === "file" && entry.path === metaPath) ?? null;
+    if (listing.truncated && (!csvEntry || !metaEntry)) {
+      throw new Error("项目数据目录不完整，无法确认已有文件，已停止导出");
+    }
     if (Boolean(csvEntry) !== Boolean(metaEntry)) {
       throw new Error("现有单股数据不完整；请先检查 CSV 与元数据文件，再重新导出");
     }
-    if (!csvEntry) return { csv: null, meta: null, parsed: null };
+    if (!csvEntry) {
+      const reserved = new Set([request.csvPath.toLowerCase(), metaPath.toLowerCase()]);
+      if (entries.some(entry => reserved.has(String(entry?.path).toLowerCase()))) {
+        throw new Error("已有同名文件或目录，请先检查大小写，已停止导出");
+      }
+      return { csv: null, meta: null, parsed: null };
+    }
     const [csv, meta] = await Promise.all([
       epochCall(epoch, "workspace.readText", { path: request.csvPath }),
       epochCall(epoch, "workspace.readText", { path: metaPath }),
     ]);
     const parsed = parseHistoryDatasetMeta(meta.content, metaPath, new Set([request.csvPath]));
+    // The user may have edited the local CSV since the last successful sync.
+    // Revision checks alone only protect edits after this snapshot.
+    verifyHistoryCsv(csv.content, parsed);
     if (parsed.adjust !== request.adjust) {
       throw new Error(`${request.symbol} 已使用 ${parsed.adjust} 口径；为避免污染回测，不会覆盖为 ${request.adjust}`);
     }
@@ -2237,6 +2284,8 @@ export function createHistoryDataController(options) {
       sourcePreferences = { cn: AUTO_DATA_SOURCE_ID, us: AUTO_DATA_SOURCE_ID };
       sourcePreferencesLoaded = false;
       datasets = [];
+      localCsvPaths = [];
+      listingTruncated = false;
       skippedDatasets = 0;
       automaticFillAttempts.clear();
       automaticProjectFillAttempts.clear();

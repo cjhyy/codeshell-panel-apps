@@ -22,8 +22,8 @@ Skill 找到同一入口。先运行 `node <包目录>/app/tools/quant-lab.mjs o
 输入 JSON schema，再用 `--project <项目目录> --input-file <项目内请求.json>`
 或 stdin 提交一个请求。
 
-命令为 `dataset`、`backtest`、`parameter-sweep`、`walk-forward`、`watch`、
-`portfolio`、`notes`；`analyze` / `dataset/analyze` 与 `holdings` /
+只读研究命令有 `presets`、`research`、`dataset`、`backtest`、`parameter-sweep`、
+`walk-forward`、`watch`、`portfolio`、`notes`。`analyze` / `dataset/analyze` 与 `holdings` /
 `portfolio/holdings` 分别为别名。`dataset` 接受 `{"csv":"data/prices.csv"}`；
 `portfolio` 和 `notes` 接受 `{}`，分别读取 `portfolio/transactions.json` 与
 `portfolio/journal.json`。详细研究配置见包内
@@ -32,8 +32,42 @@ Skill 找到同一入口。先运行 `node <包目录>/app/tools/quant-lab.mjs o
 stdout 始终为单个 JSON 结果，成功退出码 0，参数／数据拒绝退出码 2，包或运行
 失败退出码 1。请求最多 64 KiB，CSV／账本最多 16 MiB，CSV 最多 100,000 行；
 参数工作量与输出也有上限。数据路径只接受项目内相对路径，拒绝越界、隐藏路径
-和符号链接。CLI 只读、不联网、不启动后台任务；持仓没有附加最新行情时保持估值
-不可用，也不写入面板私有存储。行情、新闻与选股采集继续使用现有独立工具入口。
+和符号链接，也拒绝 `node_modules`、保留设备名和末尾带点或空格的路径段。
+上述命令不联网、不启动后台任务，也不写入面板私有存储。另有 `observe` 命令，会在
+项目的 `observations/` 下保存观察计划和执行记录。行情、新闻与选股采集使用独立工具。
+
+### 在终端和面板中检查同一份本地数据
+
+指定与面板相同的项目根目录。省略 `--project` 时，CLI 使用终端当前目录。
+`--input-file` 和其中的 `csv`、`path`、`ledger` 都相对于项目根目录解析。
+请求文件需要包含一个 JSON 对象。读取默认笔记可传 `{}` 或直接运行 `notes`。
+
+以下示例使用项目内已有的虚构样本 `data/market/SAMPLE.csv`，列名为
+`date,open,high,low,close,volume`。先把两个变量改为本机路径。
+
+```sh
+tool="/选中包/app/tools/quant-lab.mjs"
+project="/本地研究项目"
+node "$tool" presets
+printf '%s\n' '{"csv":"data/market/SAMPLE.csv"}' | node "$tool" dataset --project "$project"
+node "$tool" backtest --project "$project" <<'JSON'
+{
+  "csv": "data/market/SAMPLE.csv",
+  "configuration": {
+    "strategy": {"type": "sma-cross", "fast": 20, "slow": 50},
+    "initialCapital": 100000, "feeBps": 5, "slippageBps": 2, "stopLossPct": 8
+  }
+}
+JSON
+node "$tool" notes --project "$project"
+```
+
+进入「研究」→「可选：单股独立回测」查看 `data/market/` 下的文件。独立 CSV
+只列出文件名，点击「校验并载入」后读取正文，来源和复权口径保持未知，不会自动补齐。
+添加或修改文件后，点「刷新目录」再载入。其他目录可用「高级：载入项目 CSV」。
+面板载入前保留演示数据，载入后可核对文件名、条数与日期区间。桌面宿主读取上限为
+480 KiB，较大的 CSV 可用 CLI 检查。已有元数据的文件若与正文不一致，更新会停止，
+请先备份并核对两份文件。没有 `portfolio/journal.json` 时，`notes` 会返回文件缺失。
 
 ## 待发布：手机研究与执行绑定保护
 
