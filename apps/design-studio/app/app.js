@@ -456,6 +456,10 @@ let recoveryIssue = "";
 let recoveryStoredValue = null;
 const detachedRecoveryDrafts = new Map();
 let externalSyncTimer = null;
+const FIRST_SYNC_DELAY = 2_000;
+const MAX_SYNC_DELAY = 8_000;
+let externalSyncDelay = FIRST_SYNC_DELAY;
+let deferredFieldSync = false;
 let workspaceInfo = null;
 const collapsedLayerIds = new Set();
 const resourceDataUrls = new Map();
@@ -558,7 +562,7 @@ function chooseRenderer(next, {persist = true} = {}) {
     void selectedRenderer().suspend("renderer-inactive");
     rendererMode = next;
     elements.gpuCanvas.hidden = true; elements.browserSurface.hidden = true;
-    void selectedRenderer().resume();
+    if (panelVisible()) void selectedRenderer().resume();
   }
   elements.rendererMode.value = next;
   syncGpuRenderer();
@@ -606,9 +610,17 @@ function rendererResources() {
   return resources;
 }
 
+function panelVisible() {
+  return context.visible !== false && !document.hidden && !fontPageHidden;
+}
+
 function syncGpuRenderer() {
   const interactive = viewportGesture;
   viewportGesture = false;
+  if (!panelVisible()) {
+    if (selectedRenderer().state().reason !== "panel-hidden") void selectedRenderer().suspend("panel-hidden");
+    return;
+  }
   const bounds = elements.stage.getBoundingClientRect();
   elements.stageWrap.dataset.grid = String(showGrid);
   const renderDesign = inlineTextEdit && rendererMode === "gpu"
@@ -1410,9 +1422,9 @@ function recoverySnapshot(workspaceRoot) {
   const hasSourceBaseline =
     typeof currentSourcePath === "string" && safeDesignPath(currentSourcePath);
   const savesToNewPath = hasSourceBaseline && recoveryPath !== currentSourcePath;
-  // When a standalone source disappears, its path no longer supplies a replay base.
+  // A missing or externally replaced source cannot supply the old replay base.
   const detachedBase = hasSourceBaseline && !savesToNewPath &&
-    ["missing", "unreadable"].includes(warnedExternalVersion) &&
+    warnedExternalVersion &&
     currentPersistenceMode === "single" && currentSourceContent
       ? JSON.parse(currentSourceContent) : null;
   const currentState = captureDesignOperationState(design);
@@ -1843,6 +1855,7 @@ function renderScene() {
 }
 
 function renderSceneOverlays() {
+  if (!panelVisible()) return;
   renderWorkspaceBackground();
   const bounds = elements.stage.getBoundingClientRect();
   const viewDesign = interactionDesign();
@@ -2665,7 +2678,7 @@ function updateAuditStatus() {
 }
 
 function renderAuditStatus() {
-  if (auditStatusTimer !== undefined) return;
+  if (!panelVisible() || auditStatusTimer !== undefined) return;
   auditStatusTimer = window.setTimeout(() => {
     auditStatusTimer = undefined;
     updateAuditStatus();
@@ -3742,9 +3755,14 @@ let pendingBrowserFit = null;
 function fitDesignWhenReady(kind) {
   if (pendingBrowserFit?.frame) cancelAnimationFrame(pendingBrowserFit.frame);
   pendingBrowserFit = null;
+  if (!panelVisible()) {
+    pendingBrowserFit = { kind };
+    return null;
+  }
   if (rendererMode !== "browser") return design;
   if (browserRenderer.geometry()) return interactionDesign();
   const pending = {
+    kind,
     workspaceEpoch, documentEpoch, pageId: design.activePageId,
     preferenceGeneration: rendererPreferenceGeneration,
     pan: { ...pan }, zoom, selected: [...selectedIds].sort().join("\n"),
@@ -4313,6 +4331,7 @@ async function performSaveDocument(request) {
         setRepoLinkState("Repo · 已保存", "linked");
       }
       if (request.sourcePath !== path) {
+        scheduleExternalSync({ reset: true });
         await rememberOpenedDesign(path, operationWorkspaceEpoch).catch(() => undefined);
         checkSaveScope();
       }
@@ -4500,6 +4519,7 @@ async function openDocument(path, { discardChanges = false, onOpened = () => {},
     assertOpenedDocument();
     await rememberOpenedDesign(path, operationWorkspaceEpoch).catch(() => undefined);
     assertOpenedDocument();
+    scheduleExternalSync({ reset: true });
     notify(`已打开 ${path}`);
     void refreshRepoFilesPanel();
     return true;
@@ -4525,7 +4545,7 @@ async function openDocument(path, { discardChanges = false, onOpened = () => {},
 }
 
 async function checkExternalChange({ force = false } = {}) {
-  const busy = () => workspaceLoading || agentMutationActive || importPublicationDepth > 0 ||
+  const busy = () => !panelVisible() || context.trusted !== true || workspaceLoading || agentMutationActive || importPublicationDepth > 0 ||
     saveInFlight?.workspaceEpoch === workspaceEpoch || saveAsDialog.open ||
     Boolean(fileSwitchPending || interaction || inlineTextEdit);
   if (
@@ -4538,7 +4558,9 @@ async function checkExternalChange({ force = false } = {}) {
   }
   const operationWorkspaceEpoch = workspaceEpoch;
   const operationDocumentEpoch = documentEpoch;
-  const operationStateRevision = currentDesignStateRevision();
+  const sequence = designStateSequence;
+  const liveRevision = liveRenderRevision;
+  const wasDirty = dirty;
   const sourcePath = currentSourcePath;
   const sourceRevision = currentSourceRevision;
   const sourceModifiedAt = currentSourceModifiedAt;
@@ -4547,10 +4569,11 @@ async function checkExternalChange({ force = false } = {}) {
   const request = {};
   checkingExternalChange = request;
   lastExternalCheckAt = now;
-  const stillCurrent = () => !busy() && operationWorkspaceEpoch === workspaceEpoch &&
+  const stillCurrent = () => checkingExternalChange === request && !busy() && operationWorkspaceEpoch === workspaceEpoch &&
     operationDocumentEpoch === documentEpoch && currentSourcePath === sourcePath &&
     currentSourceRevision === sourceRevision && currentSourceModifiedAt === sourceModifiedAt &&
-    currentDesignStateRevision() === operationStateRevision;
+    elements.path.value.trim() === sourcePath && designStateSequence === sequence &&
+    liveRenderRevision === liveRevision && dirty === wasDirty;
   try {
     const disk = await hostCall("workspace.readText", { path: sourcePath });
     if (!stillCurrent()) return false;
@@ -4559,6 +4582,7 @@ async function checkExternalChange({ force = false } = {}) {
         ? sourceRevision !== disk.revision
         : sourceModifiedAt != null && Math.abs(sourceModifiedAt - disk.modifiedAt) > 0.001;
     if (!changed) {
+      externalSyncDelay = Math.min(externalSyncDelay * 2, MAX_SYNC_DELAY);
       const hadExternalWarning = Boolean(warnedExternalVersion);
       warnedExternalVersion = null;
       if (hadExternalWarning) {
@@ -4568,18 +4592,48 @@ async function checkExternalChange({ force = false } = {}) {
       return false;
     }
     const externalVersion = disk.revision ?? `mtime:${disk.modifiedAt}`;
+    const alreadyWarned = warnedExternalVersion === externalVersion;
+    externalSyncDelay = alreadyWarned
+      ? Math.min(externalSyncDelay * 2, MAX_SYNC_DELAY) : FIRST_SYNC_DELAY;
     if (!dirty) {
-      let before = null, appliedDocumentEpoch = null, appliedStateRevision = null;
+      // Editing during a slow resource read must remain based on the visible
+      // document and cannot be autosaved over the unseen external revision.
+      warnedExternalVersion = externalVersion;
+      // Color values and other change-only controls may be ahead of the model.
+      // Leave the field intact and read a fresh version after focus leaves it.
+      const deferForField = () => {
+        if (!document.activeElement?.matches("input, textarea, [contenteditable=true]")) return false;
+        deferredFieldSync = true;
+        setSaveState("外部变更 · 完成输入后核对", "error");
+        return true;
+      };
+      if (deferForField()) return true;
+      let before = null;
       try {
+        // Only a changed principal needs a full design fingerprint across async reads.
+        const operationStateRevision = currentDesignStateRevision();
         const resolved = await resolveWorkspaceDesignSource(disk, operationWorkspaceEpoch);
         const nextDesign = resolved.pageCache
           ? resolved.document
           : normalizeDocument(resolved.document ?? JSON.parse(resolved.source));
-        if (!stillCurrent()) return false;
+        if (!stillCurrent() || deferForField()) return false;
+        // Prepare the incoming cache and faces without mutating the active
+        // canvas, selection, undo history or write guards. Publish synchronously.
+        const resources = await Promise.all([...referencedDesignResourceIds(nextDesign)]
+          .map(id => resolved.resourceCache.load(id)));
+        if (!stillCurrent() || deferForField()) return false;
+        const operation = ownedFonts.begin();
+        const prepared = await ownedFonts.prepare(operation, resources, {
+          roles: designFontResourceRoles(allDesignNodes(nextDesign), nextDesign.resources ?? []),
+        });
+        if (!stillCurrent() || currentDesignStateRevision() !== operationStateRevision || deferForField()) return false;
         before = captureImportRollback();
+        ownedFonts.commit(operation, prepared);
         cancelInteraction();
         design = nextDesign;
         advanceDocumentEpoch();
+        layerFilter = elements.layerFilter.value = before.layerFilter;
+        for (const id of before.collapsedLayerIds) collapsedLayerIds.add(id);
         clearSelection();
         currentModifiedAt = disk.modifiedAt;
         currentRevision = disk.revision;
@@ -4590,41 +4644,43 @@ async function checkExternalChange({ force = false } = {}) {
         currentPageCache = resolved.pageCache ?? null;
         currentResourceCache = resolved.resourceCache ?? null;
         resourceDataUrls.clear();
+        for (const resource of resources) resourceDataUrls.set(resource.descriptor.id, resource.dataUrl);
+        fontResourcesReady = true;
         recoveryBaseDocument = null;
         currentPersistenceMode = resolved.mode;
         warnedExternalVersion = null;
         savedSnapshot = serializeEditorState();
         resetHistory();
         updateDirtyState();
-        appliedDocumentEpoch = documentEpoch;
-        appliedStateRevision = currentDesignStateRevision();
-        await loadReferencedDesignResources();
-        if (operationWorkspaceEpoch !== workspaceEpoch || appliedDocumentEpoch !== documentEpoch ||
-          currentSourcePath !== sourcePath) return false;
-        renderAll();
+        renderAll({ revealLayer: false });
+        elements.layersList.scrollTop = before.layerScrollTop;
         setRepoLinkState("Repo 已同步", "linked");
-        notify(`已同步 Agent 对 ${sourcePath} 的修改`);
+        notify(`已同步 ${sourcePath} 的外部修改`);
         return true;
       } catch (error) {
         if (before) {
-          if (workspaceEpoch !== operationWorkspaceEpoch || appliedDocumentEpoch !== documentEpoch ||
-            appliedStateRevision !== currentDesignStateRevision() || designPublicationSequence !== before.publicationSequence)
-            return false;
+          if (workspaceEpoch !== operationWorkspaceEpoch || designPublicationSequence !== before.publicationSequence) return false;
           restoreImportRollback(before);
         } else if (!stillCurrent()) return false;
         warnedExternalVersion = externalVersion;
-        setSaveState("Repo 文件无效", "error");
-        notify(error instanceof Error ? error.message : "Repo 中的设计文件无效", "error");
+        setSaveState("外部文件无效 · 已保留画布", "error");
+        // A CLI may still be writing the principal or its referenced parts.
+        // Retry the read without repeatedly interrupting the editor.
+        if (!alreadyWarned) {
+          const detail = error instanceof SyntaxError ? "设计文件不是完整的 JSON。" : error?.message ?? "";
+          notify(`无法同步 ${sourcePath}，已保留当前画布。${detail}`, "error");
+        }
         return true;
       }
     }
-    if (warnedExternalVersion === externalVersion) return true;
+    if (alreadyWarned) return true;
     warnedExternalVersion = externalVersion;
     setSaveState(dirty ? "外部变更 · 本地有修改" : "源文件已在外部变更", "error");
     notify("源文件和本地画布都已变化。请从文件列表重新打开，或改名保存副本。", "error");
     return true;
   } catch (error) {
     if (!stillCurrent()) return false;
+    externalSyncDelay = Math.min(externalSyncDelay * 2, MAX_SYNC_DELAY);
     const warning = isMissingDesignSidecar(error) ? "missing" : "unreadable";
     if (warnedExternalVersion === warning) return true;
     warnedExternalVersion = warning;
@@ -7603,9 +7659,40 @@ window.addEventListener("blur", () => {
 });
 window.addEventListener("resize", () => scheduleViewportRender(true));
 new ResizeObserver(() => scheduleViewportRender(true)).observe(elements.stageWrap);
+function pausePanelWork() {
+  if (pendingBrowserFit?.frame) cancelAnimationFrame(pendingBrowserFit.frame);
+  if (auditStatusTimer !== undefined) window.clearTimeout(auditStatusTimer);
+  auditStatusTimer = undefined;
+  scheduleExternalSync({ reset: true });
+}
+
+function refreshPanelVisibility() {
+  if (!panelVisible()) {
+    pausePanelWork();
+    syncGpuRenderer();
+    return;
+  }
+  // Refresh only the drawing surface. Rebuilding inspector controls would
+  // discard uncommitted field values and their caret or selection.
+  renderViewport();
+  if (pendingBrowserFit) {
+    if (pendingBrowserFit.kind === "selection") fitSelection();
+    else fitCanvas();
+  }
+  renderAuditStatus();
+  scheduleExternalSync({ reset: true, immediate: true });
+}
+
+document.addEventListener("visibilitychange", refreshPanelVisibility);
+document.addEventListener("focusout", () => {
+  if (!deferredFieldSync) return;
+  deferredFieldSync = false;
+  scheduleExternalSync({ immediate: true });
+});
 window.addEventListener("pagehide", (event) => {
   fontPageLifecycle += 1;
   fontPageHidden = true;
+  pausePanelWork();
   fontPageRestorable = event.persisted === true;
   fontResourcesReady = false;
   try { ownedFonts.suspend(); }
@@ -7630,10 +7717,7 @@ window.addEventListener("pageshow", (event) => {
       await loadReferencedDesignResources();
       if (fontPageHidden || lifecycle !== fontPageLifecycle || expectedWorkspaceEpoch !== workspaceEpoch || expectedDocumentEpoch !== documentEpoch) return;
       liveRenderRevision += 1;
-      // Only the chosen renderer resumes; the other remains inactive.
-      await selectedRenderer().resume();
-      if (fontPageHidden || lifecycle !== fontPageLifecycle || expectedWorkspaceEpoch !== workspaceEpoch || expectedDocumentEpoch !== documentEpoch) return;
-      renderAll();
+      refreshPanelVisibility();
     } catch (error) {
       if (!fontPageHidden && lifecycle === fontPageLifecycle && expectedWorkspaceEpoch === workspaceEpoch && expectedDocumentEpoch === documentEpoch)
         notify(error instanceof Error ? error.message : "页面恢复时字体加载失败，请重新打开设计", "error");
@@ -7643,8 +7727,6 @@ window.addEventListener("pageshow", (event) => {
 window.addEventListener("focus", () => void checkExternalChange());
 window.addEventListener("beforeunload", (event) => {
   finishInlineTextEdit();
-  if (externalSyncTimer) window.clearInterval(externalSyncTimer);
-  if (auditStatusTimer !== undefined) window.clearTimeout(auditStatusTimer);
   if (!dirty) return;
   clearTimeout(recoveryTimer);
   const workspaceRoot = context.cwd ?? null;
@@ -7654,7 +7736,8 @@ window.addEventListener("beforeunload", (event) => {
 });
 
 function updateContext(next) {
-  const wasVisible = context.visible === true;
+  const wasVisible = context.visible !== false;
+  const wasTrusted = context.trusted === true;
   const previousWorkspaceRoot = typeof context.cwd === "string" ? context.cwd : null;
   const nextContext =
     next && typeof next === "object" && !Array.isArray(next)
@@ -7718,7 +7801,11 @@ function updateContext(next) {
     chooseRenderer("gpu", {persist:false});
     void loadRendererPreference(workspaceEpoch);
   }
-  syncGpuRenderer();
+  if (wasVisible !== (context.visible !== false)) refreshPanelVisibility();
+  else {
+    syncGpuRenderer();
+    if (wasTrusted !== (context.trusted === true)) scheduleExternalSync({ reset: true, immediate: true });
+  }
   contextInitialized = true;
   reviewCommentsUI?.update();
   prototypeUI?.update();
@@ -7768,7 +7855,6 @@ function updateContext(next) {
     });
     void workspaceTransition;
   }
-  if (!wasVisible && context.visible === true) void checkExternalChange();
   if (wasVisible && context.visible === false && dirty) {
     clearTimeout(recoveryTimer);
     const workspaceRoot = context.cwd ?? null;
@@ -8041,6 +8127,7 @@ function resetToRepoBlankDocument() {
 function setWorkspaceLoading(loading) {
   if (loading) cancelInteraction();
   workspaceLoading = loading;
+  scheduleExternalSync({ reset: true });
   syncGpuRenderer();
   document.querySelector(".topbar").inert = loading;
   elements.workspace.inert = loading;
@@ -8177,13 +8264,25 @@ document.querySelector("#recovery-reload").addEventListener("click", async () =>
   if (expectedEpoch === workspaceEpoch) renderRecoveryStatus();
 });
 
-function startExternalSync() {
-  if (externalSyncTimer) window.clearInterval(externalSyncTimer);
-  externalSyncTimer = window.setInterval(() => {
-    if (context.trusted === true && context.visible !== false) {
-      void checkExternalChange();
+function scheduleExternalSync({ reset = false, immediate = false } = {}) {
+  if (externalSyncTimer !== null) window.clearTimeout(externalSyncTimer);
+  externalSyncTimer = null;
+  if (reset) {
+    checkingExternalChange = null;
+    deferredFieldSync = false;
+    externalSyncDelay = FIRST_SYNC_DELAY;
+    lastExternalCheckAt = 0;
+  }
+  if (!panelVisible() || workspaceLoading || !currentSourcePath || context.trusted !== true) return;
+  const timer = window.setTimeout(async () => {
+    try {
+      await checkExternalChange({ force: immediate });
+    } finally {
+      // A hidden, replaced or freshly resumed workspace owns the next timer.
+      if (externalSyncTimer === timer) scheduleExternalSync();
     }
-  }, 2_000);
+  }, immediate ? 0 : externalSyncDelay);
+  externalSyncTimer = timer;
 }
 
 function designLayerIndex() {
@@ -10539,7 +10638,6 @@ async function initialize() {
     notify(error instanceof Error ? error.message : "无法读取 Repo 设计文件", "error");
   }
   await refreshRepoFilesPanel({ force: true });
-  startExternalSync();
 }
 
 portableBackupUI = mountPortableBackup({

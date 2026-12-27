@@ -7,6 +7,170 @@ import { createDesignResourcePersistencePlan } from "../../../apps/design-studio
 
 const savedName = (f, path = initialPath, scope = "/project/A") => JSON.parse(f.files.get(`${scope}:${path}`)).name;
 
+const panelReads = f => f.calls.filter(call => call.method === "workspace.readText" && call.path === initialPath).length;
+const repaint = page => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+
+test("resident panel keeps GPU assets and file polling idle until the hidden panel first becomes visible", { timeout: 15000 }, async t => {
+  const f = await fixture(t, { gpu: true, visible: false });
+  const { page } = f;
+  const assets = () => page.evaluate(() => performance.getEntriesByType("resource")
+    .filter(entry => /canvaskit-renderer[.]mjs|canvaskit[.]wasm/u.test(entry.name)).map(entry => entry.name));
+  await repaint(page);
+  const originalReads = panelReads(f);
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await repaint(page);
+  assert.deepEqual(await assets(), []);
+  assert.equal(panelReads(f), originalReads);
+  f.files.set(`/project/A:${initialPath}`, source("CLI while hidden"));
+  await page.evaluate(() => window.showPanel(true));
+  await page.waitForFunction(() => document.querySelector("#stage-wrap").dataset.gpuActive === "true" &&
+    document.querySelector("#prop-document-name").value === "CLI while hidden");
+  assert.ok((await assets()).length > 0);
+  assert.deepEqual(f.errors, []);
+});
+
+test("resident panel backs off unchanged reads and avoids serializing the document on every heartbeat", { timeout: 12000 }, async t => {
+  const f = await fixture(t, { clock: true });
+  const { page } = f;
+  await page.waitForFunction(() => document.querySelector("#repo-files-list .file-row"));
+  await page.clock.pauseAt(new Date("2026-01-01T00:00:05Z"));
+  await page.evaluate(() => {
+    window.fullSnapshots = 0;
+    const stringify = JSON.stringify;
+    JSON.stringify = (...args) => {
+      if (args[0]?.canvas && Array.isArray(args[0].pages?.[0]?.nodes)) window.fullSnapshots++;
+      return stringify(...args);
+    };
+  });
+  const count = panelReads(f);
+  for (let tick = 0; tick < 30; tick++) {
+    await page.clock.fastForward(2000);
+    // Let any asynchronous host read and its continuation settle before moving time forward.
+    await page.evaluate(() => window.codeshellPanel.call("workspace.info", {}));
+  }
+  const reads = panelReads(f) - count;
+  const snapshots = await page.evaluate(() => window.fullSnapshots);
+  t.diagnostic(`one simulated idle minute: ${reads} reads, ${snapshots} whole-document serializations`);
+  assert.ok(reads >= 5 && reads <= 10);
+  assert.equal(snapshots, 0);
+  await page.evaluate(() => window.showPanel(false));
+  const hiddenCount = panelReads(f);
+  await page.clock.fastForward(60_000);
+  await page.evaluate(() => window.codeshellPanel.call("workspace.info", {}));
+  assert.equal(panelReads(f), hiddenCount);
+  await page.evaluate(() => window.showPanel(true));
+  await page.clock.fastForward(10);
+  await page.evaluate(() => window.codeshellPanel.call("workspace.info", {}));
+  f.files.set(`/project/A:${initialPath}`, source("Changed by CLI"));
+  await page.clock.fastForward(8500);
+  await page.clock.resume();
+  await page.waitForFunction(() => document.querySelector("#prop-document-name").value === "Changed by CLI",
+    undefined, { timeout: 1200 });
+  assert.deepEqual(f.errors, []);
+});
+
+test("resident panel discards background read receipts and immediately checks the latest CLI version on return", { timeout: 10000 }, async t => {
+  const f = await fixture(t);
+  const { page } = f;
+  const hold = f.pauseCall("workspace.readText", ({ path }) => path === initialPath);
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await hold.entered;
+  await page.evaluate(() => window.showPanel(false));
+  f.files.set(`/project/A:${initialPath}`, source("Stale CLI result"));
+  hold.release();
+  await repaint(page);
+  const name = page.locator("#prop-document-name");
+  assert.equal(await name.inputValue(), "First");
+  f.files.set(`/project/A:${initialPath}`, source("Latest CLI result"));
+  await page.evaluate(() => window.showPanel(true));
+  await page.waitForFunction(() => document.querySelector("#prop-document-name").value === "Latest CLI result",
+    undefined, { timeout: 1200 });
+  assert.deepEqual(f.errors, []);
+});
+
+test("resident panel preserves an incomplete inspector field when restored from the page cache", { timeout: 10000 }, async t => {
+  const f = await fixture(t);
+  const { page } = f;
+  const color = page.locator("#prop-canvas-background");
+  await color.fill("#12");
+  await page.evaluate(() => {
+    window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+    window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+  });
+  await repaint(page);
+  assert.equal(await color.inputValue(), "#12");
+  assert.equal(await color.evaluate(input => input === document.activeElement && input.selectionStart === 3), true);
+  await color.pressSequentially("3456");
+  await color.press("Tab");
+  await page.keyboard.press("Control+s");
+  await page.waitForFunction(() => document.querySelector("#save-state").textContent === "已保存");
+  assert.equal(JSON.parse(f.files.get(`/project/A:${initialPath}`)).canvas.background, "#123456");
+  assert.deepEqual(f.errors, []);
+});
+
+test("resident panel does not clobber an inspector draft or a conflicting CLI write when refocused", { timeout: 10000 }, async t => {
+  const f = await fixture(t, { clock: true });
+  const { page } = f;
+  const color = page.locator("#prop-canvas-background");
+  await color.fill("#12");
+  const external = source("CLI changed the name");
+  f.files.set(`/project/A:${initialPath}`, external);
+  await page.evaluate(() => { window.showPanel(false); window.showPanel(true); });
+  await repaint(page);
+  assert.equal(await color.inputValue(), "#12");
+  await color.pressSequentially("3456");
+  await color.press("Tab");
+  await page.waitForFunction(() => document.querySelector("#save-state").textContent.includes("外部变更"),
+    undefined, { timeout: 3000 });
+  await page.clock.fastForward(1200);
+  await page.evaluate(() => window.codeshellPanel.call("workspace.info", {}));
+  assert.equal(await color.inputValue(), "#123456");
+  assert.equal(f.files.get(`/project/A:${initialPath}`), external);
+  assert.equal(f.calls.filter(call => call.method === "workspace.writeText" && call.path === initialPath).length, 0);
+  await page.locator(".brand").click();
+  await page.keyboard.press("Control+z");
+  assert.equal(await color.inputValue(), "#ffffff");
+  assert.deepEqual(f.errors, []);
+});
+
+test("resident panel recognizes external edits after the user cancels closing an unsaved window", { timeout: 10000 }, async t => {
+  const f = await fixture(t, { clock: true });
+  const { page } = f;
+  await f.rename("Local before leaving");
+  const prevented = await page.evaluate(() => !window.dispatchEvent(new Event("beforeunload", { cancelable: true })));
+  assert.equal(prevented, true);
+  await page.keyboard.press("Control+s");
+  await page.waitForFunction(() => document.querySelector("#save-state").textContent === "已保存");
+  assert.equal(savedName(f), "Local before leaving");
+  await page.locator(".brand").click();
+  f.files.set(`/project/A:${initialPath}`, source("CLI after staying"));
+  await page.clock.fastForward(8500);
+  await page.waitForFunction(() => document.querySelector("#prop-document-name").value === "CLI after staying",
+    undefined, { timeout: 1200 });
+  assert.deepEqual(f.errors, []);
+});
+
+test("resident panel keeps the current design on incomplete CLI output and recovers after a corrected write", { timeout: 10000 }, async t => {
+  const f = await fixture(t, { clock: true });
+  const { page } = f;
+  f.files.set(`/project/A:${initialPath}`, '{"format":');
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await page.waitForFunction(() => document.querySelector("#save-state").dataset.kind === "error");
+  const message = await page.locator("#toast").textContent();
+  assert.ok(message.includes(initialPath) && message.includes("已保留"), message);
+  assert.equal(await page.locator("#prop-document-name").inputValue(), "First");
+  await page.clock.fastForward(8500);
+  await page.evaluate(() => window.codeshellPanel.call("workspace.info", {}));
+  assert.equal(await page.locator("#toast").isVisible(), false, "an unchanged error must not keep reopening notifications");
+  f.files.set(`/project/A:${initialPath}`, source("CLI finished"));
+  await page.clock.fastForward(8500);
+  await page.waitForFunction(() => document.querySelector("#prop-document-name").value === "CLI finished",
+    undefined, { timeout: 1200 });
+  assert.equal(await page.locator("#save-state").textContent(), "已保存");
+  assert.equal(f.calls.some(call => call.method === "workspace.writeText" && call.path === initialPath), false);
+  assert.deepEqual(f.errors, []);
+});
+
 test("missing source warns, preserves a replayable local draft and keeps a replacement file intact", { timeout: 12000 }, async t => {
   const f = await fixture(t);
   const { page } = f;
@@ -206,8 +370,7 @@ async function latestRecovery(f, name) {
   }
 }
 
-test("finishing a resource load never deletes edits made while opening the file", { timeout: 12000 }, async t => {
-  const f = await fixture(t);
+async function pauseIncomingImage(f, path) {
   const resource = await createDesignResourcePersistencePlan({
     id: "open-asset", kind: "image", mime: "image/png",
     base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
@@ -220,9 +383,65 @@ test("finishing a resource load never deletes edits made while opening the file"
     fill: "#000000", stroke: "transparent", visible: true, locked: false,
     imageRef: resource.descriptor.id, objectFit: "contain" }];
   const original = serializeDesignDocument(normalizeDesignDocument(document));
-  f.files.set(`/project/A:${secondPath}`, original);
+  f.files.set(`/project/A:${path}`, original);
   for (const part of resource.parts) f.files.set(`/project/A:${part.path}`, part.content);
   const hold = f.pauseCall("workspace.readText", params => params.path === resource.parts[0].path);
+  return { original, hold };
+}
+
+test("resident panel cannot save local typing against an unseen CLI revision while an incoming image loads", { timeout: 12000 }, async t => {
+  const f = await fixture(t, { clock: true });
+  const { hold, original } = await pauseIncomingImage(f, initialPath);
+  const { page } = f;
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await hold.entered;
+  await f.rename("User changed the current design");
+  hold.release();
+  await repaint(page);
+  await page.clock.fastForward(1500);
+  await page.evaluate(() => window.codeshellPanel.call("workspace.info", {}));
+  await repaint(page);
+  assert.equal(savedName(f), "Second with resource", "the CLI file must not receive an edit from the previous revision");
+  assert.equal(f.files.get(`/project/A:${initialPath}`), original);
+  assert.equal(await page.locator("#prop-document-name").inputValue(), "User changed the current design");
+  assert.equal(await page.locator('.layer-row[data-id="asset-node"]').count(), 0);
+  assert.equal(f.calls.some(call => call.method === "workspace.writeText" && call.path === initialPath), false);
+  assert.ok([...f.records.values()].some(value => value?.record && value.baseDocument?.name === "First"));
+  page.removeAllListeners("dialog");
+  page.on("dialog", dialog => dialog.type() === "beforeunload" ? dialog.accept() : dialog.dismiss());
+  await page.reload({ timeout: 3500 });
+  await page.waitForFunction(() => !document.querySelector(".workspace").inert);
+  assert.equal(await page.locator("#prop-document-name").inputValue(), "User changed the current design");
+  assert.equal(await page.locator('.layer-row[data-id="asset-node"]').count(), 0);
+  assert.equal(f.files.get(`/project/A:${initialPath}`), original);
+  await page.locator(".brand").click();
+  await page.keyboard.press("Control+z");
+  assert.equal(await page.locator("#prop-document-name").inputValue(), "First");
+  assert.deepEqual(f.errors, []);
+});
+
+test("resident panel defers a slow image refresh until the inspector field has been released", { timeout: 12000 }, async t => {
+  const f = await fixture(t);
+  const { hold } = await pauseIncomingImage(f, initialPath);
+  const { page } = f;
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await hold.entered;
+  const color = page.locator("#prop-canvas-background");
+  await color.fill("#12");
+  hold.release();
+  await page.waitForFunction(() => document.querySelector("#save-state").textContent.includes("外部变更") ||
+    document.querySelector('[data-id="asset-node"]'));
+  assert.equal(await color.inputValue(), "#12");
+  assert.equal(await page.locator("#prop-document-name").inputValue(), "First");
+  await page.locator(".brand").click();
+  await page.waitForFunction(() => document.querySelector('.layer-row[data-id="asset-node"]'));
+  assert.equal(await page.locator("#prop-document-name").inputValue(), "Second with resource");
+  assert.deepEqual(f.errors, []);
+});
+
+test("finishing a resource load never deletes edits made while opening the file", { timeout: 12000 }, async t => {
+  const f = await fixture(t);
+  const { hold, original } = await pauseIncomingImage(f, secondPath);
   await f.switchFile(secondPath); await hold.entered; await f.page.keyboard.press("Escape");
   f.denyWrites(); await f.rename("Newer edit while resources load");
   await f.page.waitForFunction(() => /自动保存失败/u.test(document.querySelector("#save-state").textContent), undefined, { timeout: 3000 });
