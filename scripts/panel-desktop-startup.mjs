@@ -47,13 +47,29 @@ async function chooseFromPalette(win, query, fromTerminal = false) {
 // Drive the actual dock, keyboard and xterm output. No direct PTY calls or
 // injected shell commands. Only built-in read-only console controls are used.
 async function verifyPanelTerminals(win, cwd, ids) {
-  await win.locator('[data-panel-action="new-tab"]').click();
-  await win.locator('[data-panel-launcher-kind="terminal"]').click();
   const dock = win.locator('[data-panel-active="true"][data-panel-id="terminal"]');
   const menu = dock.getByRole("button", { name: /^(面板 CLI|Panel CLI)$/ });
   const tabs = dock.getByRole("tab");
   const restart = dock.getByRole("button", { name: /重新打开 ·|Reopen ·/ });
   const project = await realpath(cwd);
+  // Enter the picker without a terminal already open. Merely inspecting or
+  // cancelling the menu must not grant any of the six packages a process.
+  await chooseFromPalette(win, "Panel CLI");
+  const picker = win.getByRole("menu");
+  await picker.getByText(project, { exact: true }).waitFor({ timeout: 5_000 });
+  const rows = picker.getByRole("menuitem");
+  assert.equal(await rows.count(), ids.length);
+  for (const id of ids) assert.equal(await rows.filter({ hasText: id + " ·" }).count(), 1);
+  await win.keyboard.press("End");
+  await win.waitForFunction(
+    () => [...document.querySelectorAll('[role="menu"] [role="menuitem"]')].at(-1) === document.activeElement,
+    undefined,
+    { timeout: 5_000 },
+  );
+  await win.keyboard.press("Escape");
+  await picker.waitFor({ state: "hidden", timeout: 5_000 });
+  assert.equal(await tabs.count(), 1);
+  console.log("PASS keyboard opens and cancels the six-panel CLI menu before the first launch");
   const readOutput = (text) =>
     win.waitForFunction(
       (expected) => {
@@ -98,7 +114,12 @@ async function verifyPanelTerminals(win, cwd, ids) {
   };
   const launched = [];
   for (const id of ids) {
-    await menu.click();
+    if (!launched.length) {
+      await win.locator('[data-panel-action="new-tab"]').click();
+      await win.locator("[data-panel-launcher-consoles]").click();
+    } else {
+      await menu.click();
+    }
     const item = win.getByRole("menuitem", { name: new RegExp(id + " ·") });
     await item.click({ timeout: 10_000 });
     await status(id);
