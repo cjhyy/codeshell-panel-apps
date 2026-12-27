@@ -2096,6 +2096,120 @@ test("same-name CLI tasks with the same suffix stay distinct after an external a
   assert.equal(await page.locator("#clear-history").isDisabled(), true);
 });
 
+for (const [buttonId, action, gesture] of [
+  ["clear-history", "archive", "reopen"],
+  ["history-check", "check", "reopen"],
+  ["shared-start-pending", "start", "reopen"],
+  ["clear-history", "archive", "pointer"],
+  ["shared-start-pending", "start", "pointer"],
+  ["clear-history", "archive", "attempt"],
+]) test(`filtered ${action} requires a new gesture after the targets change (${gesture})`, async (t) => {
+  const page = await openPanel(t, { width: 390, height: 760 });
+  const tab = action === "start" ? "task" : "history";
+  const original = {
+    source: "cli", title: "Same",
+    ...(tab === "task" ? { status: "pending" } : {
+      status: "completed", finishedAt: 300,
+      files: [{ path: "/fixture/project/downloads/test.mp4", bytes: 123, status: "present" }],
+    }),
+  };
+  await page.evaluate((job) => window.__addChatJob(job), original);
+  await page.locator("#tab-" + tab).click();
+  await page.locator(tab === "task" ? ".task-overview-item" : ".history-item").waitFor();
+  const search = page.locator("#" + tab + "-search");
+  await search.fill("Same");
+  const button = page.locator("#" + buttonId);
+  if (gesture === "pointer") {
+    await button.hover();
+    await page.mouse.down();
+  } else await button.focus();
+  await page.evaluate(({ original, gesture, chatId, hostId }) => {
+    if (gesture !== "pointer") window.__emit("context.changed", { visible: false });
+    if (gesture === "attempt") window.__jobs[chatId].attempt++;
+    else {
+      window.__jobs[chatId].archivedAt = 500;
+      window.__jobs[hostId] = window.__chatJob({ ...original, id: hostId });
+    }
+    if (gesture !== "pointer") window.__emit("context.changed", { visible: true });
+  }, { original, gesture, chatId, hostId });
+  if (gesture === "attempt") {
+    await page.waitForFunction(() => document.querySelector(".history-item .shared-identity")?.textContent.includes("第 2 次"));
+  } else {
+    await page.locator(`[data-${tab}-id="cli:${hostId}"]`).first().waitFor();
+  }
+  if (gesture === "pointer") await page.mouse.up();
+  else await page.keyboard.press("Enter");
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.deepEqual(await sharedCalls(page, action), []);
+  assert.equal(await search.evaluate((node) => node === document.activeElement), true);
+  await button.click();
+  await page.waitForFunction((action) => window.__serviceCalls.some((call) => call.action === action), action);
+  assert.deepEqual(await sharedCalls(page, action), [{
+    action, id: gesture === "attempt" ? chatId : hostId, expectedAttempt: gesture === "attempt" ? 2 : 1,
+  }]);
+});
+
+test("an unrelated new task leaves the focused filtered batch ready for Enter", async (t) => {
+  const page = await openPanel(t, { width: 390 });
+  await page.evaluate(() => window.__addChatJob({ source: "cli", status: "pending", title: "Match" }));
+  await page.locator("#tab-task").click();
+  await page.locator(".task-overview-item").waitFor();
+  await page.locator("#task-search").fill("Match");
+  const start = page.locator("#shared-start-pending");
+  await start.focus();
+  await page.evaluate(({ chatId, hostId }) => {
+    window.__emit("context.changed", { visible: false });
+    window.__jobs[chatId].updatedAt++;
+    window.__jobs[hostId] = window.__chatJob({ id: hostId, source: "cli", status: "pending", title: "Other" });
+    window.__emit("context.changed", { visible: true });
+  }, { chatId, hostId });
+  await page.waitForFunction(() => document.querySelector("#task-overview-count").textContent === "1 / 2 项");
+  assert.equal(await start.evaluate((button) => button === document.activeElement), true);
+  await page.keyboard.press("Enter");
+  await page.waitForFunction(() => window.__serviceCalls.some((call) => call.action === "queue"));
+  assert.deepEqual(await sharedCalls(page, "start"), [{ action: "start", id: chatId, expectedAttempt: 1 }]);
+});
+
+test("a pointer press on start cannot become a cancellation after an external start", async (t) => {
+  const page = await openPanel(t, { width: 390 });
+  await page.evaluate(() => window.__addChatJob({ source: "cli", status: "pending" }));
+  await page.locator("#tab-task").click();
+  await page.locator('[data-task-action="start"]').hover();
+  await page.mouse.down();
+  await page.evaluate(() => window.__addChatJob({ source: "cli", status: "queued" }));
+  await page.locator('[data-task-action="cancel"]').waitFor();
+  await page.mouse.up();
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.deepEqual(await sharedCalls(page, "cancel"), []);
+  await page.locator('[data-task-action="cancel"]').click();
+  await page.waitForFunction(() => window.__serviceCalls.some((call) => call.action === "cancel"));
+  assert.deepEqual(await sharedCalls(page, "cancel"), [{ action: "cancel", id: chatId, expectedAttempt: 1 }]);
+});
+
+test("a focused pause button cannot resume a queue paused externally while hidden", async (t) => {
+  const page = await openPanel(t);
+  await page.evaluate(() => window.__addChatJob({ source: "cli", status: "queued" }));
+  await page.locator("#tab-task").click();
+  const toggle = page.locator("#shared-queue-toggle");
+  await toggle.waitFor();
+  await toggle.focus();
+  assert.equal(await toggle.evaluate((node) => node === document.activeElement), true);
+  await page.evaluate(() => {
+    window.__emit("context.changed", { visible: false });
+    Object.assign(window.__queue, { paused: true, revision: 1 });
+    window.__emit("context.changed", { visible: true });
+  });
+  await page.waitForFunction(() => document.querySelector("#shared-queue-toggle").textContent === "恢复队列");
+  await page.keyboard.press("Enter");
+  assert.equal(await page.locator("#queue-section:focus").count(), 1);
+  assert.deepEqual(await sharedCalls(page, "configure"), []);
+  await toggle.press("Enter");
+  await page.waitForFunction(() => window.__serviceCalls.some((call) => call.action === "configure"));
+  assert.deepEqual(await sharedCalls(page, "configure"), [{
+    action: "configure", expectedRevision: 1, paused: false, maxConcurrent: 2,
+  }]);
+});
+
 test("an external start cannot turn Enter on a focused start button into a cancellation", async (t) => {
   const page = await openPanel(t, { width: 320, height: 660 });
   await page.evaluate(() => window.__addChatJob({ source: "cli", status: "pending" }));
@@ -2212,6 +2326,46 @@ test("reopening follows the selected CLI ID into history and retry reveals that 
   assert.match(await page.locator("#task-identity").innerText(), /第 4 次/);
   assert.equal(await page.locator("#task-guidance").isHidden(), true);
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+});
+
+test("hidden startup never substitutes a same-title task for an externally archived selection", async (t) => {
+  const page = await openHiddenPanel(t, { width: 390 });
+  const show = async () => {
+    await page.waitForFunction(() => window.__calls.some(({ method }) => method === "tasks.queue.get"));
+    assert.deepEqual(await hostCalls(page, "process.spawn"), []);
+    await page.evaluate(() => window.__emit("context.changed", { visible: true }));
+    await ready(page);
+  };
+  await page.evaluate(() => window.__addChatJob({ title: "Same", source: "cli", status: "pending" }));
+  await show();
+  await page.locator("#tab-task").click();
+  await page.locator(".task-overview-open").click();
+  await page.evaluate((id) => {
+    window.__emit("context.changed", { visible: false });
+    window.__jobs[id] = window.__chatJob({ id, title: "Same", source: "cli" });
+    window.__addChatJob({ title: "Same", source: "cli", status: "pending", archivedAt: 400 });
+  }, hostId);
+  await page.reload();
+  await show();
+  assert.equal(await page.locator("#task-card").isHidden(), true);
+  assert.equal(await page.locator('.task-overview-open[aria-pressed="true"]').count(), 0);
+  assert.match(await page.locator("#shared-service-status").innerText(), new RegExp(chatId));
+  assert.deepEqual(await page.evaluate(() => window.__serviceCalls.filter((c) => c.action !== "list")), []);
+  await page.locator(".task-overview-open").click();
+  assert.equal(await page.locator("#task-identity code").innerText(), hostId);
+
+  // A confirmed local archive removes that saved choice instead of warning on every startup.
+  await page.evaluate((id) => Object.assign(window.__jobs[id], { status: "failed", finishedAt: 500 }), hostId);
+  await page.locator("#tab-history").click();
+  await page.locator(".history-item").waitFor();
+  await page.locator("#clear-history").click();
+  await page.locator(".empty-history").waitFor();
+  assert.deepEqual(await sharedCalls(page, "archive"), [{ action: "archive", id: hostId, expectedAttempt: 1 }]);
+  await page.locator("#tab-task").click();
+  await page.reload();
+  await show();
+  assert.doesNotMatch(await page.locator("#shared-service-status").innerText(), /未找到所选任务/);
+  assert.equal(await page.locator("#task-overview-empty").isVisible(), true);
 });
 
 test("reopening on an incomplete list never substitutes a same-title task for the missing ID", async (t) => {

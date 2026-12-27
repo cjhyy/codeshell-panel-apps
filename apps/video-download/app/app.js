@@ -454,19 +454,18 @@ const downloadService = panel
           ? active.find((job) => job.queueId === selectedId) ||
             allHistory().find((job) => job.queueId === selectedId)
           : null;
-        if (
-          selectedId &&
-          !selected &&
-          (currentJob?.backend === "cli" || (!currentJob && sharedListIncomplete()))
-        ) {
-          // An incomplete list cannot prove that this worker was archived.
+        if (selectedId && !selected && (!currentJob || currentJob.backend === "cli")) {
+          // Keep a missing selection visible by ID, even on a complete startup list.
           previousSharedTaskId = selectedId;
           currentJob = null;
           elements.taskLog.textContent = "";
         }
         if (currentJob && currentJob.backend !== "cli") selected = null;
-        if (result?.archivedAt && previousSharedTaskId === `cli:${result.id}`)
+        if (result?.archivedAt && previousSharedTaskId === `cli:${result.id}`) {
+          // Only a confirmed archive by this panel clears its saved choice.
+          if (storedSharedTaskId() === previousSharedTaskId) saveSharedTaskId(null);
           previousSharedTaskId = null;
+        }
         if (!currentJob && !previousSharedTaskId && !selected)
           selected = active.find((job) => job.running) || active[0];
         if (selected) {
@@ -547,6 +546,7 @@ async function refreshSharedQueue() {
 }
 let startingSharedBatch = false;
 let sharedQueuePending = false;
+let displayedQueuePaused;
 function showSharedQueueFeedback(message) {
   if (projectBinding?.invalidated) return;
   const feedback = document.querySelector("#shared-queue-feedback");
@@ -566,11 +566,13 @@ function renderSharedQueue() {
   if (queue) {
     const unavailable = sharedQueuePending || !sharedServiceUsable();
     document.querySelector("#shared-concurrency").disabled = unavailable;
-    document.querySelector("#shared-queue-toggle").disabled = unavailable;
+    const toggle = document.querySelector("#shared-queue-toggle");
+    if (displayedQueuePaused !== undefined && displayedQueuePaused !== queue.paused)
+      releaseChangedAction(toggle, document.querySelector("#queue-section"));
+    displayedQueuePaused = queue.paused;
+    toggle.disabled = unavailable;
     document.querySelector("#shared-concurrency").value = String(queue.maxConcurrent);
-    document.querySelector("#shared-queue-toggle").textContent = queue.paused
-      ? "恢复队列"
-      : "暂停队列";
+    toggle.textContent = queue.paused ? "恢复队列" : "暂停队列";
     document.querySelector("#shared-queue-pump").disabled = unavailable || queue.paused;
     document.querySelector("#shared-queue-state").textContent = !sharedServiceUsable()
       ? "上次同步的队列 · 刷新成功后可继续操作"
@@ -631,6 +633,16 @@ function storedSharedTaskId() {
     return /^cli:[a-f0-9-]{36}$/i.test(id) ? id : null;
   } catch {
     return null;
+  }
+}
+
+function saveSharedTaskId(id) {
+  try {
+    const key = sharedSelectionKey();
+    if (key && id) localStorage.setItem(key, id);
+    else if (key) localStorage.removeItem(key);
+  } catch {
+    // Task selection is optional; a sandbox may deny browser storage.
   }
 }
 
@@ -2519,11 +2531,43 @@ function updateDurableTimer(refreshNow = false) {
 // Only discard the interrupted gestures. Chat requests and admitted jobs remain independent.
 const pressedKeys = new Set();
 let interruptedPointer = false;
+let pressedButton = null;
 let panelComposition = null;
 function interruptPanelInput() {
   pressedKeys.clear();
   panelComposition = null;
+  pressedButton = null;
   interruptedPointer = true;
+}
+
+function releaseChangedAction(button, fallback) {
+  // Moving focus stops Enter, but Chromium can still click the same DOM button on release.
+  if (pressedButton === button) interruptedPointer = true;
+  if (document.activeElement === button) fallback?.focus({ preventScroll: true });
+}
+
+function watchBatchAction(button, entries, fallback) {
+  let targets;
+  const capture = () => {
+    targets = new Map(entries().map((item) => [item.queueId, item.attempt ?? 0]));
+  };
+  button.addEventListener("focus", capture);
+  button.addEventListener("pointerdown", capture);
+  return (next) => {
+    if (!targets) return;
+    if (document.activeElement !== button && pressedButton !== button) {
+      targets = null;
+      return;
+    }
+    // A filter can still match the same count after another client replaced a task.
+    // Reordering and progress alone must leave the keyboard target in place.
+    if (
+      targets.size === next.length &&
+      next.every((item) => targets.get(item.queueId) === (item.attempt ?? 0))
+    ) return;
+    targets = null;
+    releaseChangedAction(button, fallback);
+  };
 }
 
 function updateSessionContext(next) {
@@ -3030,7 +3074,7 @@ function syncSharedIdentities(records) {
   const anchor = row.querySelector(".task-overview-open, .queue-open, .history-row-heading, #task-identity");
   row.querySelector(".history-menu")?.removeAttribute("open");
   if (anchor?.id === "task-identity") anchor.tabIndex = -1;
-  anchor?.focus({ preventScroll: true });
+  releaseChangedAction(active, anchor);
 }
 
 function sharedTaskSuffix(item) {
@@ -3685,13 +3729,7 @@ function selectDownloadTask(job) {
       "与聊天、终端自动同步 · 关闭面板仍继续下载。" + sharedListNotice;
   previousSharedTaskId = null;
   restoreSharedSelection = false;
-  try {
-    const key = sharedSelectionKey();
-    if (key && job.backend === "cli") localStorage.setItem(key, job.queueId);
-    else if (key) localStorage.removeItem(key);
-  } catch {
-    // Task selection is optional; a sandbox may deny browser storage.
-  }
+  saveSharedTaskId(job.backend === "cli" ? job.queueId : null);
   currentJob = job;
   lastDownloadDirectory = job.directory;
   updateTask(
@@ -3845,6 +3883,11 @@ const taskStates = {
 };
 
 const isSharedPending = (job) => job.backend === "cli" && job.status === "pending";
+const reconcilePendingStart = watchBatchAction(
+  document.querySelector("#shared-start-pending"),
+  () => filteredTasks(allTasks()).filter(isSharedPending),
+  taskSearch,
+);
 const taskFilterActive = () => Boolean(taskStates[taskFilter.value] || taskSearch.value.trim());
 function filteredTasks(tasks) {
   if (!taskFilterActive()) return tasks;
@@ -3856,7 +3899,9 @@ function filteredTasks(tasks) {
 function updatePendingStart(tasks, matches = filteredTasks(tasks)) {
   if (!sharedServiceReady || projectBinding?.invalidated) return;
   const button = document.querySelector("#shared-start-pending");
-  const count = matches.filter(isSharedPending).length;
+  const pending = matches.filter(isSharedPending);
+  reconcilePendingStart(pending);
+  const count = pending.length;
   button.hidden = !tasks.some(isSharedPending);
   button.disabled = !sharedServiceUsable() || !count || startingSharedBatch || sharedQueuePending;
   button.textContent = !taskFilterActive()
@@ -4611,8 +4656,15 @@ function historyIcon(name) {
 }
 
 let historyBulkAction = null;
+const historySearch = document.querySelector("#history-search");
+const reconcileHistoryClear = watchBatchAction(elements.clearHistory, filteredHistory, historySearch);
+const reconcileHistoryCheck = watchBatchAction(
+  document.querySelector("#history-check"),
+  filteredHistory,
+  historySearch,
+);
 function filteredHistory(records = allHistory()) {
-  const matches = downloadSearch(document.querySelector("#history-search").value);
+  const matches = downloadSearch(historySearch.value);
   const filter = document.querySelector("#history-filter").value;
   return records.filter(
     (item) =>
@@ -4650,8 +4702,10 @@ function renderHistory() {
   updateTabIndicators();
   const records = allHistory();
   const entries = filteredHistory(records);
+  reconcileHistoryClear(entries);
+  reconcileHistoryCheck(entries);
   const filtering = Boolean(
-    document.querySelector("#history-search").value.trim() ||
+    historySearch.value.trim() ||
     document.querySelector("#history-filter").value !== "all",
   );
   document.querySelector("#history-filter-info").hidden = !filtering;
@@ -7860,8 +7914,12 @@ if (panel) {
     setTimeout(() => { interruptedSpace = null; }, 0);
   }, true);
   // A fresh pointer press can precede the Host's visible event on a preloaded view.
-  window.addEventListener("pointerdown", () => { interruptedPointer = false; }, true);
+  window.addEventListener("pointerdown", (event) => {
+    pressedButton = event.target.closest?.("button");
+    interruptedPointer = false;
+  }, true);
   window.addEventListener("click", (event) => {
+    pressedButton = null;
     if (event.detail > 0 ? interruptedPointer : background() || event.target === interruptedSpace)
       discard(event);
   }, true);
