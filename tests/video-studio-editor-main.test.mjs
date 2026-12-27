@@ -4052,6 +4052,21 @@ async function beginChineseInput(cdp, field, text) {
   await cdp.send("Input.imeSetComposition", { text, selectionStart: text.length, selectionEnd: text.length });
 }
 
+test("resident studio keeps the caption page's asset switch focused and usable after resume", async (t) => {
+  const page = await openPage(t);
+  await production(page, "transcript");
+  const draft = page.getByLabel("新字幕文字", { exact: true });
+  await draft.fill("切到素材前的草稿");
+  const assets = page.locator('[data-library-view="assets"]');
+  await assets.focus();
+  await cyclePanelVisibility(page, 2);
+  assert.equal(await assets.evaluate((node) => document.activeElement === node), true);
+  await page.keyboard.press("Enter");
+  await page.locator('[data-asset="demo"]').waitFor({ state: "visible" });
+  await page.locator('[data-library-view="feature"]').click();
+  assert.equal(await draft.inputValue(), "切到素材前的草稿");
+});
+
 test("resident studio preserves native Chinese composition across caption and voice draft refreshes", async (t) => {
   const page = await openPage(t);
   const cdp = await page.context().newCDPSession(page);

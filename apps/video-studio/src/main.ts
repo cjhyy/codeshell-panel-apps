@@ -2272,13 +2272,10 @@ function syncEditorAttributes(field: HTMLTextAreaElement, next: HTMLTextAreaElem
 }
 
 function refreshWritingPanel(container: Element, next: Element, active: Element | null): boolean {
-  // Reattaching even the same textarea cancels the browser's current IME composition.
-  const captions = container.querySelector(":scope > #caption-panel-host");
-  const nextCaptions = captions && next.querySelector(":scope > #caption-panel-host");
-  if (captions && nextCaptions) {
-    refreshAroundControls(container, next, [[captions, nextCaptions]]);
-    return true;
-  }
+  // mountCaptionPanel refreshes the rows. Keep both the host and its static
+  // library switch connected so native IME composition and keyboard focus survive.
+  if (container.querySelector(":scope > #caption-panel-host") &&
+      next.querySelector(":scope > #caption-panel-host")) return true;
   if (!(active instanceof HTMLTextAreaElement) ||
       !active.matches(writingEditors) ||
       !container.contains(active)) return false;
