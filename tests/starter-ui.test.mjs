@@ -367,6 +367,68 @@ test("standalone preview remains available without the Host bridge", async (t) =
 
 const focusId = (page) => page.evaluate(() => document.activeElement.id);
 
+test("hidden panels ignore shortcuts and Space releases across a tab switch", async (t) => {
+  const page = await fixture(t);
+  const show = (visible) =>
+    page.evaluate((visible) => {
+      window.__listeners["context.changed"]({ visible, cwd: "/current", trusted: true });
+    }, visible);
+  const count = page.locator("#count");
+  await show(true);
+  await page.locator("#increment").click();
+  await page.locator("#reset").focus();
+  await page.keyboard.down("Space");
+  await show(false);
+  await page.keyboard.up("Space");
+  assert.equal(await count.innerText(), "1 次点击");
+  for (const key of ["ArrowUp", "0", "Enter"]) {
+    await page.keyboard.press(key);
+    assert.equal(await count.innerText(), "1 次点击");
+  }
+  await page.keyboard.down("Space");
+  await show(true);
+  await page.keyboard.up("Space");
+  await page.keyboard.down("Space");
+  await show(false);
+  await show(true);
+  await page.keyboard.up("Space");
+  assert.equal(await focusId(page), "reset");
+  assert.equal(await count.innerText(), "1 次点击");
+  await page.keyboard.press("ArrowUp");
+  assert.equal(await count.innerText(), "2 次点击");
+});
+
+test("a hidden retry cannot supersede a newer project or start another read", async (t) => {
+  const page = await fixture(t, "pending", 320);
+  await page.evaluate(() => window.__listeners["context.changed"]({ cwd: "/project".repeat(20) }));
+  await page.locator("#retry").focus();
+  await page.keyboard.down("Space");
+  await page.evaluate(() => {
+    window.__listeners["context.changed"]({ cwd: "/project".repeat(20), visible: false });
+    window.__initialContext({ cwd: "/stale", visible: true, trusted: true });
+  });
+  await page.keyboard.up("Space");
+  await page.evaluate(() => document.querySelector("#toggle-path").click());
+  assert.equal(await focusId(page), "retry");
+  assert.equal(await page.locator("#toggle-path").getAttribute("aria-expanded"), "false");
+  await page.evaluate(() => {
+    const notify = window.__listeners["context.changed"];
+    const current = { host: "desktop", appId: "team-counter", trusted: true };
+    for (let i = 0; i < 10; i++) {
+      notify({ ...current, cwd: "/background", visible: false });
+      notify({ ...current, cwd: "/project-" + i, visible: true });
+    }
+  });
+  assert.equal(await page.evaluate(() => window.__subscriptions), 1);
+  assert.equal(await page.evaluate(() => window.__requests.length), 1);
+  assert.equal(await focusId(page), "context-title");
+  assert.equal(await page.locator("#workspace").innerText(), "/project-9");
+  assert.equal(
+    await page.locator("#terminal code").innerText(),
+    "code-shell panel console team-counter",
+  );
+});
+
 test("keyboard retry retains a useful focus point without grabbing focus on later events", async (t) => {
   const page = await fixture(t, "failure");
   await page.keyboard.press("Tab");

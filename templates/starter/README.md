@@ -37,6 +37,7 @@ MCP 或普通 Plugin manifest。完整格式和 Host API 见
 模板先订阅项目变化，再读取当前工作区。连接失败或响应较慢时可点 **重新连接**。
 只读或未绑定时，在 CodeShell 中确认项目和信任状态，再点 **刷新工作区** 重新读取。
 此操作仅查询状态，不会授予权限或重置本页计数。
+切换标签时，隐藏的面板继续接收工作区变化，不响应按钮和快捷键。切回后可直接继续操作。
 页面从浏览器缓存恢复后会重新订阅并读取，迟到的旧响应不会覆盖新项目。
 路径显示不全时可点 **展开路径** 查看和选取全文。
 
@@ -73,6 +74,8 @@ code-shell panel console demo-counter
 
 想在当前目录直接输入 `code-shell` 就进入面板，可在交互终端运行 `code-shell panel startup --choose`，
 输入序号或面板 ID 保存，输入 `0` 恢复普通聊天。也可用 `code-shell panel startup demo-counter` 直接指定。
+想每次启动时再选，可运行 `code-shell panel startup --menu`。之后直接输入 `code-shell` 时，
+可在菜单中选择面板，也可按回车进入聊天。
 用 `code-shell panel startup` 查看状态，`code-shell repl` 临时进入聊天，`code-shell panel startup --off` 关闭。
 
 旧版 CodeShell CLI 若不支持 `panel` 命令，可用 `node -- "<package>/app/tools/console.mjs" --project .`。

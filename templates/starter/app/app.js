@@ -13,6 +13,35 @@ const increment = document.querySelector("#increment");
 const reset = document.querySelector("#reset");
 
 let clicks = 0;
+let panelVisible = true;
+let spaceButton;
+let restoreContextFocus = false;
+const acceptsInput = () => panelVisible && !document.hidden;
+
+function updateInput() {
+  if (!acceptsInput()) spaceButton = null;
+  else if (restoreContextFocus) {
+    restoreContextFocus = false;
+    if (document.hasFocus() && document.activeElement === document.body)
+      contextTitle.focus({ preventScroll: true });
+  }
+}
+document.addEventListener("visibilitychange", updateInput);
+
+function onButton(button, action) {
+  // Space activates on release, which can land on either side of a tab switch.
+  button.addEventListener("keydown", (event) => {
+    if (event.key === " " && !event.repeat) spaceButton = acceptsInput() ? button : null;
+  });
+  button.addEventListener("keyup", (event) => {
+    if (event.key !== " ") return;
+    if (spaceButton !== button) event.preventDefault();
+    spaceButton = null;
+  });
+  button.addEventListener("click", (event) => {
+    if (acceptsInput()) action(event);
+  });
+}
 
 function updateCount(value) {
   clicks = value;
@@ -20,8 +49,8 @@ function updateCount(value) {
   reset.disabled = clicks === 0;
 }
 
-increment.addEventListener("click", () => updateCount(incrementCount(clicks)));
-reset.addEventListener("click", () => {
+onButton(increment, () => updateCount(incrementCount(clicks)));
+onButton(reset, () => {
   updateCount(0);
   increment.focus();
 });
@@ -29,6 +58,7 @@ reset.addEventListener("click", () => {
 // Keep shortcuts local to the two buttons so typing in a new control stays native.
 document.querySelector(".actions").addEventListener("keydown", (event) => {
   if (
+    !acceptsInput() ||
     (event.target !== increment && event.target !== reset) ||
     event.target !== document.activeElement ||
     event.target.isContentEditable ||
@@ -50,7 +80,10 @@ document.querySelector(".actions").addEventListener("keydown", (event) => {
 
 function showContextButton(button, visible) {
   if (button.hidden === !visible) return;
-  if (!visible && document.activeElement === button) contextTitle.focus({ preventScroll: true });
+  if (!visible && document.activeElement === button) {
+    if (acceptsInput()) contextTitle.focus({ preventScroll: true });
+    else restoreContextFocus = true;
+  }
   button.hidden = !visible;
 }
 
@@ -67,7 +100,7 @@ function updatePath(expanded) {
   );
 }
 
-togglePath.addEventListener("click", (event) => {
+onButton(togglePath, (event) => {
   const expanded = !workspace.classList.contains("expanded");
   updatePath(expanded);
   if (expanded && event.detail === 0) workspace.focus();
@@ -98,6 +131,8 @@ function showWorkspace(text, label, { path = "", trusted = false, action = "", a
 }
 
 function renderContext(context) {
+  panelVisible = context?.visible !== false;
+  updateInput();
   const path = typeof context?.cwd === "string" ? context.cwd : "";
   const trusted = Boolean(path) && context?.trusted === true;
   // Use only a validated desktop ID. Workspace paths are not shell arguments.
@@ -121,6 +156,8 @@ let unsubscribe;
 let slowTimer;
 
 function disconnect() {
+  panelVisible = false;
+  spaceButton = null;
   generation++;
   clearTimeout(slowTimer);
   pathObserver.disconnect();
@@ -130,6 +167,7 @@ function disconnect() {
 
 async function connect() {
   disconnect();
+  panelVisible = true;
   const bridge = window.codeshellPanel;
   if (!bridge) {
     showWorkspace("浏览器预览", "未连接 CodeShell");
@@ -162,7 +200,7 @@ async function connect() {
   }
 }
 
-retry.addEventListener("click", connect);
+onButton(retry, connect);
 window.addEventListener("pagehide", disconnect);
 window.addEventListener("pageshow", (event) => {
   if (event.persisted) void connect();
