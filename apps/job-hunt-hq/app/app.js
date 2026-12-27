@@ -15513,6 +15513,14 @@ function registerAgentTools(ready) {
   });
 }
 
+function bindPanelKeydown(target, handler) {
+  target.addEventListener("keydown", event => {
+    // A forwarded shortcut can arrive after focus moved to the host or the page was suspended.
+    if (pageSuspended || document.hidden || !document.hasFocus()) return;
+    handler(event);
+  });
+}
+
 function bindEvents() {
   document.querySelector("#skip-to-active-view").addEventListener("click", focusActiveViewHeading);
   window.addEventListener("resize", revealActiveNavigation);
@@ -15719,7 +15727,7 @@ function bindEvents() {
     renderInsights();
   });
 
-  elements.jobSearchQuery.addEventListener("keydown", event => {
+  bindPanelKeydown(elements.jobSearchQuery, event => {
     if (event.key !== "Enter" || event.isComposing || !jobSearchId) return;
     const job = state.jobs.find(item => item.id === jobSearchId);
     if (job) openJobInPool(job);
@@ -16166,7 +16174,7 @@ function bindEvents() {
     }
     renderPanelInterviewStage();
   });
-  elements.panelInterviewAnswer.addEventListener("keydown", (event) => {
+  bindPanelKeydown(elements.panelInterviewAnswer, (event) => {
     if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
       event.preventDefault();
       event.stopPropagation();
@@ -16827,7 +16835,7 @@ function bindEvents() {
     });
   });
   elements.resumeVersionSearch.addEventListener("input", renderVersions);
-  elements.resumeVersionSearch.addEventListener("keydown", event => {
+  bindPanelKeydown(elements.resumeVersionSearch, event => {
     if (event.key !== "Enter" || event.isComposing || !elements.resumeVersionSearch.value.trim()) return;
     const target = elements.resumeVersionList.querySelector(".resume-version-card, [role=status]");
     if (target?.matches(".resume-version-card")) target.focus({ preventScroll: true });
@@ -16967,7 +16975,7 @@ function bindEvents() {
     notify(`已更新为「${APPLICATION_STAGE_LABELS[result.job.status]}」并保存时间线`);
   });
 
-  document.addEventListener("keydown", (event) => {
+  bindPanelKeydown(document, (event) => {
     if (trapPanelInterviewFocus(event)) return;
     if (
       !elements.sessionBridge.hidden &&

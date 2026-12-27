@@ -216,7 +216,13 @@ async function fixture(t, options = {}) {
       interviewDraft: { answer: 'foreign-draft', updatedAt: '2099-01-01T00:00:00Z' },
     }));
   }, browserOptions);
-  await page.goto(url);
+  if (options.embedded) {
+    await page.route(url + "/fixture-host", route => route.fulfill({
+      contentType: "text/html",
+      body: '<input id="host-input"><iframe name="panel" width="1180" height="630" src="/"></iframe>',
+    }));
+    await page.goto(url + "/fixture-host");
+  } else await page.goto(url);
   return page;
 }
 const ready = page => page.waitForFunction(() => !document.querySelector('.app-shell').inert && document.querySelector('#draft-storage-status').textContent !== '正在连接草稿存储…');
@@ -2619,6 +2625,116 @@ test("idle task polling does not replay a failed PDF receipt until a manual retr
   assert.equal(await page.evaluate(() => window.__fixture.calls.some(c => c.method === "tasks.retry")), false);
 });
 
+test("resident panel ignores forwarded saves outside focus, while hidden and in the page cache", async t => {
+  const host = await fixture(t, { scoped: true, lifecycle: true, embedded: true });
+  const panel = host.frame({ name: "panel" });
+  await ready(panel);
+  await panel.locator('.side-nav [data-view-target="materials"]').click();
+  await panel.locator("#edit-candidate-profile").click();
+  await panel.locator("#profile-role").fill("模拟岗位");
+  const name = panel.locator("#profile-name");
+  await name.fill("未提交的草稿");
+  await name.evaluate(input => input.setSelectionRange(1, 4, "backward"));
+  const forwardedSave = () => name.evaluate(input => input.dispatchEvent(new KeyboardEvent("keydown", {
+    key: "s", ctrlKey: true, cancelable: true, bubbles: true,
+  })));
+  const writes = () => panel.evaluate(() => window.__fixture.calls.filter(c => c.method === "workspace.writeText").length);
+  await host.locator("#host-input").focus();
+  assert.equal(await panel.evaluate(() => document.hasFocus()), false);
+  assert.equal(await forwardedSave(), true, "a blurred panel must not consume the host's shortcut");
+  assert.equal(await host.locator("#host-input:focus").count(), 1);
+  await name.focus();
+  await panel.evaluate(() => window.__fixture.hide(true));
+  assert.equal(await forwardedSave(), true);
+  await panel.evaluate(() => {
+    window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+    window.__fixture.hide(false);
+  });
+  assert.equal(await forwardedSave(), true);
+  await panel.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true })));
+  assert.equal(await writes(), 0);
+  assert.deepEqual(await name.evaluate(input => [input.value, input.selectionStart, input.selectionEnd,
+    input.selectionDirection, document.activeElement === input]), ["未提交的草稿", 1, 4, "backward", true]);
+
+  // An explicit save already started in the foreground must finish even if the panel then hides.
+  await panel.evaluate(() => { window.__fixture.hold = "workspace.writeText"; });
+  await name.press("Control+s");
+  await panel.waitForFunction(() => Boolean(window.__fixture.release), undefined, { timeout: 2500 });
+  await panel.evaluate(() => { window.__fixture.hide(true); window.__fixture.hold = null; window.__fixture.release(); });
+  await panel.waitForFunction(() => window.__fixture.projects.a.files["job-hunt-panel.json"].profile.name === "未提交的草稿",
+    undefined, { timeout: 2500 });
+  assert.equal(await writes(), 1);
+});
+
+test("resident ID lookups and a CLI refresh leave focus in the host input", async t => {
+  const host = await fixture(t, { scoped: true, lifecycle: true, embedded: true });
+  const panel = host.frame({ name: "panel" });
+  await ready(panel);
+  const outside = host.locator("#host-input");
+  const checkEnter = async (selector, id) => {
+    const search = panel.locator(selector);
+    await search.fill(id);
+    await outside.focus();
+    await search.dispatchEvent("keydown", { key: "Enter" });
+    assert.equal(await host.locator("#host-input:focus").count(), 1);
+  };
+  await panel.locator('.side-nav [data-view-target="resumes"]').click();
+  await panel.locator('[data-resume-workspace="versions"]').click();
+  await checkEnter("#resume-version-search", "resume-a");
+  await panel.evaluate(() => {
+    const host = window.__fixture;
+    host.hide(true);
+    const root = host.projects.a.files["job-hunt-panel.json"];
+    root.profile.name = "CLI 更新";
+    root.jobs = [{ id: "job-example", title: "合成岗位", company: "示例", status: "saved" }];
+    host.hide(false);
+  });
+  await panel.waitForFunction(() => document.querySelector("#profile-name").value === "CLI 更新", undefined, { timeout: 2500 });
+  assert.equal(await host.locator("#host-input:focus").count(), 1);
+  await panel.locator('.side-nav [data-view-target="dashboard"]').click();
+  await checkEnter("#job-search-query", "job-example");
+});
+
+test("resident panel leaves instructions and interview answers unsubmitted until the panel is visible again", async t => {
+  const page = await fixture(t, { scoped: true, lifecycle: true, audioTasks: true });
+  await ready(page);
+  await page.locator("#open-session-bridge").click();
+  const instruction = page.locator("#session-instruction");
+  await instruction.fill("待修改的提示词");
+  await page.evaluate(() => {
+    const host = window.__fixture;
+    host.sendClicks = 0;
+    document.querySelector("#send-session-instruction").addEventListener("click", event => {
+      event.stopImmediatePropagation();
+      host.sendClicks++;
+    }, { capture: true });
+    host.hide(true);
+  });
+  await instruction.dispatchEvent("keydown", { key: "Enter", metaKey: true });
+  await instruction.dispatchEvent("keydown", { key: "Escape" });
+  assert.equal(await page.evaluate(() => window.__fixture.sendClicks), 0);
+  assert.equal(await instruction.isVisible(), true);
+  await page.evaluate(() => window.__fixture.hide(false));
+  await instruction.press("Meta+Enter");
+  assert.equal(await page.evaluate(() => window.__fixture.sendClicks), 1);
+  await instruction.press("Escape");
+  await page.locator('.side-nav [data-view-target="interviews"]').click();
+  await page.locator("#quick-practice-interview-question").click();
+  const answer = page.locator("#panel-interview-answer");
+  await answer.fill("这是未完成的模拟回答");
+  await page.evaluate(() => window.__fixture.hide(true));
+  assert.equal(await answer.evaluate(input => input.dispatchEvent(new KeyboardEvent("keydown", {
+    key: "Enter", ctrlKey: true, cancelable: true, bubbles: true,
+  }))), true);
+  await page.evaluate(() => window.__fixture.hide(false));
+  assert.equal(await page.evaluate(() => window.__fixture.calls.some(c =>
+    ["workspace.writeText", "tasks.start", "agent.submitPrompt"].includes(c.method))), false);
+  assert.equal(await answer.inputValue(), "这是未完成的模拟回答");
+  await answer.press("Control+Enter");
+  await page.waitForFunction(() => window.__fixture.projects.a.files["job-hunt-panel.json"].questionBank[0]
+    .practiceAttempts?.length === 1, undefined, { timeout: 2500 });
+});
+
 test("resident panel restarts one watcher after a cached page returns, without losing the current editor", async t => {
   const page = await applicationFixture(t, "saved", { lifecycle: true, audioTasks: true });
   const counts = () => page.evaluate(() => [window.__fixture.listenerCount(), window.__fixture.watchCount()]);
@@ -2631,6 +2747,7 @@ test("resident panel restarts one watcher after a cached page returns, without l
   await page.locator('.side-nav [data-view-target="dashboard"]').click();
   await page.locator(".application-disclosure summary").click();
   await page.locator("#application-note").fill("返回后继续填写");
+  await page.locator("#application-note").evaluate(input => input.setSelectionRange(1, 4, "backward"));
   await page.evaluate(() => {
     window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
     window.__fixture.projects.a.files["job-hunt-panel.json"].profile.name = "CLI cached change";
@@ -2650,7 +2767,8 @@ test("resident panel restarts one watcher after a cached page returns, without l
   });
   await page.waitForFunction(() => document.querySelector("#profile-name").value === "Update after restore",
     undefined, { timeout: 2500 });
-  assert.equal(await page.locator("#application-note").inputValue(), "返回后继续填写");
+  assert.deepEqual(await page.locator("#application-note").evaluate(input => [input.value, input.selectionStart,
+    input.selectionEnd, input.selectionDirection, document.activeElement === input]), ["返回后继续填写", 1, 4, "backward", true]);
   assert.equal(await page.evaluate(() => window.__fixture.calls.some(c =>
     ["workspace.writeText", "tasks.start", "resources.recordAudio"].includes(c.method))), false);
 });
