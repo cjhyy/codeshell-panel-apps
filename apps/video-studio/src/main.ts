@@ -357,7 +357,12 @@ let mediaCheckboxActivation: {
   input: HTMLInputElement; scope: string; click: MouseEvent; timer: number;
 } | undefined;
 let mediaMenuGeneration = -1;
-let pendingMediaDeletion: { project: Project; generation: number; ids: string[] } | undefined;
+let pendingMediaDeletion: {
+  identity: SessionIdentity;
+  generation: number;
+  ids: string[];
+  sources: string;
+} | undefined;
 const mediaMenu = createMediaLibraryMenu({
   items: (id) => {
     const asset = project.assets.find((item) => item.id === id)!;
@@ -486,7 +491,6 @@ const processedTasks = new Set<string>();
 let playback: AbortController | null = null;
 let exporting: AbortController | null = null;
 let mediaImporting = false;
-let reconnectAssetId = "";
 let projectSwitching = false;
 let aiApplying = false;
 let productionBooted = false;
@@ -2981,12 +2985,27 @@ function hiddenMediaCount(ids: string[]): number {
   const visible = new Set(mediaSelectionScope().ids);
   return ids.filter((id) => !visible.has(id)).length;
 }
+/** Local IDs can survive a source replacement. Include file metadata for unbound browser assets. */
+function mediaTargetKey(doc: EditorDocument, ids: string[]): string {
+  const assets = new Map(doc.assets.map((asset) => [asset.id, asset]));
+  return JSON.stringify(ids.map((id) => {
+    const asset = assets.get(id);
+    return asset && [editorSourceKey(asset), asset.name, asset.metadata?.sourcePath,
+      asset.metadata?.size, asset.metadata?.lastModified];
+  }));
+}
 function showMediaDeletion(ids: string[]): void {
   if (!editorSession) throw new Error("工程尚未恢复");
-  const { usage } = planEditorAssetRemoval(editorSession.read(), ids);
+  const doc = editorSession.read();
+  const { usage } = planEditorAssetRemoval(doc, ids);
   const hidden = hiddenMediaCount(ids);
   stop();
-  pendingMediaDeletion = { project, generation, ids };
+  pendingMediaDeletion = {
+    identity: editorSession.getState().identity,
+    generation,
+    ids,
+    sources: mediaTargetKey(doc, ids),
+  };
   const dialog = $<HTMLDialogElement>("#media-delete-dialog");
   dialog.innerHTML = html`<div class="dialog-heading">
       <h2 id="media-delete-heading">删除 ${ids.length} 份素材？</h2>
@@ -4077,7 +4096,18 @@ async function action(name: string, id?: string): Promise<void> {
       const pending = pendingMediaDeletion;
       if (!pending || pending.generation !== generation)
         throw new Error("工程已变化，请重新选择要删除的素材");
-      if (pending.project !== project) {
+      const identity = editorSession?.getState().identity;
+      if (!sameIdentity(pending.identity, identity)) {
+        if (!editorSession || !sameIdentity(pending.identity, identity, false) ||
+            pending.sources !== mediaTargetKey(editorSession.read(), pending.ids)) {
+          pendingMediaDeletion = undefined;
+          for (const id of pending.ids) selectedMedia.delete(id);
+          mediaSelectionAnchor = undefined;
+          $<HTMLDialogElement>("#media-delete-dialog").close();
+          render();
+          toast("所选素材已变化，未执行删除。请重新选择要删除的素材");
+          break;
+        }
         showMediaDeletion(pending.ids);
         toast("工程已更新，请确认当前删除范围");
         break;
@@ -4114,7 +4144,6 @@ async function action(name: string, id?: string): Promise<void> {
     case "import":
       assertEditorEditable();
       folderImport.assertImportReady();
-      reconnectAssetId = "";
       if (folderImport.importMode === "reference") {
         await importReferencedMedia();
         break;
@@ -4130,7 +4159,7 @@ async function action(name: string, id?: string): Promise<void> {
           render();
           toast("素材正在持久导入并预处理，关闭面板后任务仍会继续");
         }
-      } else $("#media-input").click();
+      } else chooseMediaFiles();
       break;
     case "reconnect-media":
       assertEditable();
@@ -4150,8 +4179,7 @@ async function action(name: string, id?: string): Promise<void> {
         toast("已重新连接原文件，保留段和成片剪辑仍在");
         break;
       }
-      reconnectAssetId = id;
-      $("#media-input").click();
+      chooseMediaFiles(id);
       break;
     case "demo":
       await replace(createNarratedDemoProject());
@@ -5197,15 +5225,34 @@ studio.addEventListener("drop", (event) => {
   }
 });
 
+// A picker lives outside the studio shell and can outlast an open document.
+// Keep its origin until change/cancel so an old reconnect cannot become a fresh import.
+let mediaPick: { identity: SessionIdentity; reconnectId?: string; source?: string } | undefined;
+function chooseMediaFiles(reconnectId?: string): void {
+  if (!editorSession) throw new Error("工程尚未恢复");
+  mediaPick = {
+    identity: editorSession.getState().identity,
+    reconnectId,
+    source: reconnectId ? mediaTargetKey(editorSession.read(), [reconnectId]) : undefined,
+  };
+  $("#media-input").click();
+}
 $("#media-input").addEventListener("change", (event) => {
   const input = event.target as HTMLInputElement;
-  const reconnectId = reconnectAssetId;
-  reconnectAssetId = "";
-  void importMedia([...(input.files || [])], reconnectId || undefined).catch(fail);
+  const pick = mediaPick;
+  mediaPick = undefined;
+  const files = [...(input.files || [])];
   input.value = "";
+  if (!files.length) return;
+  if (pick && (!editorSession || !sameIdentity(pick.identity, editorSession.getState().identity, false) ||
+      (pick.reconnectId && pick.source !== mediaTargetKey(editorSession.read(), [pick.reconnectId])))) {
+    toast("选择文件期间工程或素材已变化，请在当前工程重新选择素材");
+    return;
+  }
+  void importMedia(files, pick?.reconnectId).catch(fail);
 });
 $("#media-input").addEventListener("cancel", () => {
-  reconnectAssetId = "";
+  mediaPick = undefined;
 });
 $("#folder-input").addEventListener("change", (event) => {
   const input = event.target as HTMLInputElement;
@@ -6704,7 +6751,7 @@ function mountEditorWorkspace(): void {
         folderImport.assertImportReady();
         editorImportUI.choose();
       }
-      else $("#media-input").click();
+      else chooseMediaFiles();
     },
     openProject: () => {
       $("#project-input").click();

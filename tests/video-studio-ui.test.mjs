@@ -613,6 +613,57 @@ test("malformed portable project never replaces the current editable project", a
   await page.close();
 });
 
+test("late reconnect and import pickers never supply bytes to a replacement reusing both IDs", async () => {
+  const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
+  try {
+    await page.goto(url);
+    await enterLegacyProduction(page);
+    await saved(page);
+    const file = {
+      name: "图标.png", mimeType: "image/png",
+      buffer: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a7m8AAAAASUVORK5CYII=", "base64"),
+    };
+    const open = async (name, lastModified) => {
+      const project = {
+        schemaVersion: 1, id: "reused-project", name, revision: 7, width: 640, height: 360,
+        fps: 30, timelineMode: "free", clips: [], captions: [],
+        assets: [{ id: "logo", name: file.name, kind: "image", durationFrames: 150, width: 1,
+          height: 1, size: file.buffer.length, lastModified, mimeType: file.mimeType }],
+      };
+      await page.locator("#project-input").setInputFiles({
+        name: "project.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify(project)),
+      });
+      await page.waitForFunction((name) =>
+        document.querySelector("#project-name")?.value === name && !document.querySelector("#project-input").value, name);
+      await saved(page);
+    };
+    const choose = async (action) => {
+      const chooser = page.waitForEvent("filechooser");
+      await page.locator(`[data-action="${action}"]:visible`).first().click();
+      return chooser;
+    };
+    await open("第一份工程", 10);
+    const toast = page.locator("#toast");
+    for (const [action, name] of [["reconnect-media", "第二份工程"], ["import", "第三份工程"]]) {
+      const previous = await choose(action);
+      await open(name, 42);
+      const replacement = await readSavedEditorDocument(page);
+      await previous.setFiles(file);
+      await toast.filter({ hasText: /重新选择素材|已导入/ }).waitFor();
+      assert.match(await toast.textContent(), /重新选择素材/);
+      assert.deepEqual(await readSavedEditorDocument(page), replacement);
+    }
+    await page.reload();
+    await enterLegacyProduction(page);
+    await saved(page);
+    await (await choose("reconnect-media")).setFiles(file);
+    await toast.filter({ hasText: "重连 1 个素材" }).waitFor();
+    await page.locator('[data-asset="logo"]:not(.missing)').waitFor();
+  } finally {
+    await page.close();
+  }
+});
+
 test("import is undoable and original media automatically reconnects after reopening", async () => {
   const directory = await mkdtemp(resolve(tmpdir(), "video-studio-ui-"));
   const fixture = resolve(directory, "still.png");

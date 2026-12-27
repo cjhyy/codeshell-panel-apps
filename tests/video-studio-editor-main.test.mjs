@@ -4052,6 +4052,57 @@ async function beginChineseInput(cdp, field, text) {
   await cdp.send("Input.imeSetComposition", { text, selectionStart: text.length, selectionEnd: text.length });
 }
 
+test("resident studio retires a pending deletion when new source bytes reuse an asset ID", async (t) => {
+  const page = await openPage(t);
+  const card = page.locator('[data-asset="demo"]');
+  const dialog = page.locator("#media-delete-dialog[open]");
+  const confirm = dialog.locator('[data-action="confirm-delete-media"]');
+  const review = async () => {
+    await card.focus();
+    await page.keyboard.press("Delete");
+    await dialog.waitFor({ state: "visible" });
+  };
+  await review();
+  await page.evaluate(async () => {
+    const session = __mainReadAudit.session();
+    session.dispatch([{ type: "asset.update", assetId: "demo", patch: { fingerprint: "b".repeat(64) } }],
+      session.getState().identity, "更换源素材内容");
+    await session.flush();
+  });
+  await cyclePanelVisibility(page);
+  const replaced = await waitSaved(page);
+  await confirm.click();
+  assert.equal(await dialog.count(), 0, "Reviewing the old asset must not arm deletion of the new one");
+  assert.equal(await card.locator("[data-select-media]").isChecked(), false);
+  assert.deepEqual(await saved(page), replaced);
+
+  // Restoring the same IDs, source and revision is still a different open document.
+  await review();
+  await page.evaluate(async () => {
+    const session = __mainReadAudit.session();
+    await session.replace({ ...session.read(), name: "另一个版本" });
+  });
+  await cyclePanelVisibility(page);
+  const restored = await waitSaved(page);
+  await confirm.click();
+  assert.equal(await dialog.count(), 0);
+  assert.deepEqual(await saved(page), restored);
+
+  // An unrelated edit still lets the user review the updated scope and confirm it.
+  await review();
+  await page.evaluate(async () => {
+    const session = __mainReadAudit.session();
+    session.dispatch([{ type: "project.rename", name: "改名" }], session.getState().identity, "改工程名");
+    await session.flush();
+  });
+  await confirm.click();
+  assert.equal(await dialog.count(), 1);
+  assert.equal((await saved(page)).assets.length, 1);
+  await confirm.click();
+  await dialog.waitFor({ state: "hidden" });
+  assert.equal((await waitSaved(page)).assets.length, 0);
+});
+
 test("resident studio keeps the caption page's asset switch focused and usable after resume", async (t) => {
   const page = await openPage(t);
   await production(page, "transcript");
