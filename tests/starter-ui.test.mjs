@@ -555,6 +555,44 @@ test("shortcut keys ignore typing, modifier chords, IME, repeats and prior handl
   assert.equal(await page.locator("#count").textContent(), "1 次点击");
 });
 
+test("IME confirmation keys do not click a button after focus leaves an editor", async (t) => {
+  const page = await fixture(t);
+  await page.evaluate(() => window.__initialContext({ cwd: "/team", trusted: false }));
+  await page.locator("#increment").click();
+  await page.evaluate(() => document.body.appendChild(document.createElement("input")).focus());
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send("Input.imeSetComposition", { text: "中文", selectionStart: 2, selectionEnd: 2 });
+  // Use browser events to exercise native button activation.
+  const confirm = async (code, down, up, releaseKey) => {
+    const space = code === "Space";
+    await cdp.send("Input.dispatchKeyEvent", {
+      type: "keyDown",
+      code,
+      key: space ? " " : "Process",
+      text: space ? " " : "\r",
+      windowsVirtualKeyCode: down,
+    });
+    await cdp.send("Input.dispatchKeyEvent", {
+      type: "keyUp",
+      code,
+      key: releaseKey ?? (space ? " " : "Enter"),
+      windowsVirtualKeyCode: up,
+    });
+  };
+  await page.locator("#reset").focus();
+  await confirm("Enter", 229, 13);
+  assert.equal(await page.locator("#count").innerText(), "1 次点击");
+  await page.locator("#retry").focus();
+  await confirm("Space", 229, 32);
+  await confirm("Space", 32, 229);
+  await confirm("Space", 32, 229, "Process");
+  await page.keyboard.up("Space");
+  assert.equal(await page.evaluate(() => window.__requests.length), 1);
+  assert.equal(await focusId(page), "retry");
+  await page.keyboard.press("Space");
+  assert.equal(await page.evaluate(() => window.__requests.length), 2);
+});
+
 test("repeated page restores keep one subscription and one action per keystroke", async (t) => {
   const page = await fixture(t);
   for (let i = 0; i < 3; ++i) {

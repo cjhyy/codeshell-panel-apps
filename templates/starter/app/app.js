@@ -17,6 +17,7 @@ let panelVisible = true;
 let spaceButton;
 let restoreContextFocus = false;
 const acceptsInput = () => panelVisible && !document.hidden;
+const isImeKey = (event) => event.isComposing || event.keyCode === 229;
 
 function updateInput() {
   if (!acceptsInput()) spaceButton = null;
@@ -31,11 +32,20 @@ document.addEventListener("visibilitychange", updateInput);
 function onButton(button, action) {
   // Space activates on release, which can land on either side of a tab switch.
   button.addEventListener("keydown", (event) => {
+    if (event.target !== button || button.isContentEditable) return;
+    // A candidate confirmation may arrive as "Process" after focus leaves an editor.
+    if (isImeKey(event)) {
+      spaceButton = null;
+      if (event.key === "Enter" || event.code === "Enter" || event.code === "NumpadEnter")
+        event.preventDefault();
+      return;
+    }
     if (event.key === " " && !event.repeat) spaceButton = acceptsInput() ? button : null;
   });
   button.addEventListener("keyup", (event) => {
-    if (event.key !== " ") return;
-    if (spaceButton !== button) event.preventDefault();
+    if (event.target !== button || button.isContentEditable) return;
+    if (event.key !== " " && event.code !== "Space") return;
+    if (spaceButton !== button || isImeKey(event)) event.preventDefault();
     spaceButton = null;
   });
   button.addEventListener("click", (event) => {
@@ -64,8 +74,7 @@ document.querySelector(".actions").addEventListener("keydown", (event) => {
     event.target.isContentEditable ||
     event.defaultPrevented ||
     event.repeat ||
-    event.isComposing ||
-    event.keyCode === 229 ||
+    isImeKey(event) ||
     event.metaKey ||
     event.ctrlKey ||
     event.altKey ||
