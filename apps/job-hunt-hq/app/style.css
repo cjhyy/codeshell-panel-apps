@@ -1966,9 +1966,14 @@ summary:focus-visible {
   font-size: 17px;
 }
 
+#view-dashboard {
+  min-width: 0;
+}
+
 .workbench {
   display: grid;
   min-height: 620px;
+  height: max(620px, calc(100vh - var(--topbar-height) - 46px));
   grid-template-columns: minmax(280px, 0.8fr) minmax(420px, 1.2fr);
   margin-top: 14px;
   border: 1px solid var(--line);
@@ -2231,6 +2236,7 @@ summary:focus-visible {
 .job-card {
   position: relative;
   width: 100%;
+  overflow-wrap: anywhere;
   margin-bottom: 0;
   border: 1px solid transparent;
   border-radius: 8px;
@@ -2366,6 +2372,21 @@ summary:focus-visible {
   background: #f7f9fc;
 }
 
+.job-match-estimate {
+  flex: none;
+  border-radius: 6px;
+  padding: 5px 7px;
+  color: var(--muted);
+  background: #e8edf3;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+#job-back-to-list {
+  display: none;
+}
+
 .job-detail-empty {
   display: grid;
   max-width: 330px;
@@ -2411,6 +2432,7 @@ summary:focus-visible {
 
 .job-detail-hero {
   padding: 23px 24px 20px;
+  overflow-wrap: anywhere;
   border-bottom: 1px solid var(--line);
   background: radial-gradient(circle at 100% 0%, rgb(53 109 243 / 7%), transparent 42%), #f7f9fc;
 }
@@ -2564,6 +2586,7 @@ summary:focus-visible {
 
 .job-detail-actions {
   display: flex;
+  flex-wrap: wrap;
   min-height: 58px;
   align-items: center;
   justify-content: space-between;
@@ -4085,19 +4108,6 @@ summary:focus-visible {
   font-family: "SFMono-Regular", Consolas, monospace;
   font-size: 10px;
   line-height: 1.75;
-}
-
-.score-ring {
-  display: grid;
-  width: 35px;
-  height: 35px;
-  flex: none;
-  place-items: center;
-  border: 1px solid #4c4c47;
-  border-radius: 50%;
-  color: var(--accent);
-  font-size: 9px;
-  font-weight: 850;
 }
 
 .insight-panel {
@@ -8856,7 +8866,7 @@ body.panel-interview-focus-active .toast {
   }
 
   .workbench {
-    grid-template-columns: minmax(225px, 0.8fr) minmax(400px, 1.45fr);
+    grid-template-columns: minmax(225px, 0.8fr) minmax(0, 1.45fr);
   }
 
   .workflow-builder-grid {
@@ -9219,6 +9229,7 @@ body.panel-interview-focus-active .toast {
   .workbench {
     display: block;
     min-height: 0;
+    height: auto;
     border: 0;
     overflow: visible;
     background: transparent;
@@ -9240,6 +9251,60 @@ body.panel-interview-focus-active .toast {
 
   .job-reader-panel {
     min-height: 680px;
+    scroll-margin-top: calc(var(--topbar-height) + 58px);
+  }
+
+  .job-reader-header {
+    gap: 6px;
+    padding: 8px 10px;
+  }
+
+  .job-reader-header > div > small {
+    font-size: 10px;
+  }
+
+  #job-back-to-list {
+    display: inline-flex;
+    min-height: 44px;
+    flex-shrink: 0;
+    font-size: 12px;
+  }
+
+  .job-search-field input,
+  .job-pool-toolbar select {
+    min-height: 40px;
+    font-size: 13px;
+  }
+
+  .opportunities-panel .filter-pill,
+  .opportunities-panel .source-filter {
+    min-height: 36px;
+    font-size: 12px;
+  }
+
+  .job-list {
+    max-height: 60vh;
+  }
+
+  .job-company,
+  .job-card .match-pill,
+  .job-card-meta,
+  #job-detail-company,
+  #job-detail-meta {
+    font-size: 12px;
+  }
+
+  .job-card h3,
+  .job-detail-description {
+    font-size: 14px;
+  }
+
+  .job-card-bottom span,
+  .job-detail-badges span,
+  .job-detail-company-row .status-badge,
+  .job-detail-section-heading > span,
+  .job-detail-triage .direct-action-note {
+    font-size: 10px;
   }
 
   .job-detail-actions {
@@ -9266,6 +9331,9 @@ body.panel-interview-focus-active .toast {
 
   .job-detail-actions .button {
     justify-content: center;
+    min-height: 44px;
+    padding: 0 5px;
+    font-size: 12px;
   }
 
   .job-detail-hero,
@@ -10466,6 +10534,11 @@ body.panel-interview-focus-active .toast {
 }
 
 @media (max-width: 520px) {
+  .job-detail-secondary-actions {
+    grid-auto-flow: row;
+    grid-template-columns: 1fr 1fr;
+  }
+
   .brand-copy {
     display: none;
   }

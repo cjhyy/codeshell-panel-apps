@@ -1685,3 +1685,114 @@ test("job pool combines search terms, distinguishes filtered results and keeps p
   assert.match((await jobs.allInnerTexts()).join(" "), /Beta/iu);
   assert.equal(await page.evaluate(() => window.__fixture.calls.filter(call => call.method === "workspace.writeText").length), 0);
 });
+
+async function jobNavigationFixture(t, width = 1280) {
+  const jd = "岗位职责：负责示例功能，改善日常使用体验。任职要求：熟悉协作与测试。".repeat(18);
+  const jobs = Array.from({ length: 22 }, (_, index) => ({
+    id: "job-" + index,
+    company: "Company " + index,
+    title: "岗位 " + index,
+    location: index === 21 ? "深圳" : "杭州",
+    status: index === 21 ? "applied" : "saved",
+    source: index === 21 ? "BOSS直聘" : "猎头",
+    description: jd + index,
+  }));
+  const snapshot = {
+    schemaVersion: 2, updatedAt: "2026-01-01T00:00:00Z", careerLibraryMigrationVersion: 1,
+    jobs, versions: [], profile: { name: "Example" },
+    jdIntakeItems: [{ id: "inbox-item", originalName: "example.txt", status: "imported", jobIds: ["job-21"] }],
+  };
+  const page = await fixture(t, { scoped: true, projectSnapshots: { a: snapshot } });
+  await page.setViewportSize({ width, height: 800 });
+  await ready(page);
+  await page.locator('.side-nav [data-view-target="dashboard"]').click();
+  return page;
+}
+
+test("research return reveals the chosen job instead of replacing it with a matching neighbour", async t => {
+  const page = await jobNavigationFixture(t);
+  const search = page.locator("#job-search-query");
+  await search.fill("杭州");
+  await page.locator("#job-status-filter").selectOption("saved");
+  await page.locator('#view-dashboard [data-view-target="research"]').click();
+  await page.locator("#research-job-select").selectOption("job-21");
+  await page.locator("#research-go-job-pool").click();
+  assert.equal(await page.locator("#job-detail-title").textContent(), "岗位 21");
+  assert.equal(await page.locator("#job-list .job-card.active").getAttribute("data-job-id"), "job-21");
+  assert.equal(await search.inputValue(), "");
+  assert.equal(await page.locator("#job-status-filter").inputValue(), "active");
+  await page.waitForFunction(() => {
+    const list = document.querySelector("#job-list");
+    const active = list.querySelector(".job-card.active").getBoundingClientRect();
+    const bounds = list.getBoundingClientRect();
+    return list.scrollTop > 0 && active.top >= bounds.top - 1 && active.bottom <= bounds.bottom + 1;
+  }, undefined, { timeout: 1800 });
+
+  await search.fill("深圳");
+  await page.locator("#job-source-filter").selectOption("boss");
+  await page.locator("#job-detail-content").evaluate(reader => { reader.scrollTop = reader.scrollHeight; });
+  await page.locator('#view-dashboard [data-view-target="research"]').click();
+  await page.locator('#view-research [data-view-target="dashboard"]').click();
+  assert.equal(await page.locator("#job-list .job-card.active").getAttribute("data-job-id"), "job-21");
+  assert.equal(await page.locator("#job-detail-content").evaluate(reader => reader.scrollTop), 0);
+  assert.equal(await search.inputValue(), "深圳");
+  assert.equal(await page.locator("#job-source-filter").inputValue(), "boss");
+});
+
+test("intake deep links relax only incompatible filters, even when they currently hide every card", async t => {
+  const page = await jobNavigationFixture(t);
+  await page.locator("#job-sort").selectOption("company");
+  await page.locator("#job-search-query").fill("Company");
+  await page.locator("#job-status-filter").selectOption("saved");
+  await page.locator("#job-source-filter").selectOption("recruiter");
+  await page.locator('[data-job-filter="90"]').click();
+  assert.equal(await page.locator("#job-list .job-card").count(), 0);
+  await page.locator('#view-dashboard [data-view-target="job-inbox"]').click();
+  await page.locator('[data-open-intake-job-id="job-21"]').click();
+  assert.equal(await page.locator("#job-detail-title").textContent(), "岗位 21");
+  assert.equal(await page.locator("#job-list .job-card.active").count(), 1);
+  assert.equal(await page.locator("#job-list .job-card.active").getAttribute("data-job-id"), "job-21");
+  assert.equal(await page.locator("#job-search-query").inputValue(), "Company");
+  assert.equal(await page.locator("#job-source-filter").inputValue(), "all");
+  assert.equal(await page.locator("#job-sort").inputValue(), "company");
+  assert.equal(await page.locator('[data-job-filter="90"]').getAttribute("aria-pressed"), "false");
+  assert.equal(await page.evaluate(() => window.__fixture.calls.filter(c => c.method === "workspace.writeText").length), 0);
+});
+
+test("desktop job cards keep keyboard focus and each new description starts at the top", async t => {
+  const page = await jobNavigationFixture(t, 821);
+  const reader = page.locator("#job-detail-content");
+  assert.ok(await reader.evaluate(element => {
+    element.scrollTop = element.scrollHeight;
+    return element.scrollTop;
+  }) > 0);
+  const card = page.locator('#job-list [data-job-id="job-15"]');
+  await card.press("Enter");
+  assert.equal(await page.locator("#job-detail-title").textContent(), "岗位 15");
+  assert.equal(await reader.evaluate(element => element.scrollTop), 0);
+  assert.equal(await card.evaluate(element => element === document.activeElement), true);
+  assert.equal(await page.locator(".workbench").evaluate(box => box.scrollWidth <= box.clientWidth), true);
+  assert.equal(await page.locator("#job-back-to-list").isVisible(), false);
+});
+
+test("narrow job pool opens details and returns focus to the selected card without losing search", async t => {
+  const page = await jobNavigationFixture(t, 320);
+  await page.locator("#job-search-query").fill("Company");
+  const card = page.locator('#job-list [data-job-id="job-15"]');
+  await card.click();
+  assert.equal(await page.locator("#job-detail-title").textContent(), "岗位 15");
+  await page.waitForFunction(() => document.activeElement.id === "job-detail-title", undefined, { timeout: 1300 });
+  const heading = await page.locator("#job-detail-title").boundingBox();
+  assert.ok(heading.y > 105 && heading.y < 700, JSON.stringify(heading));
+  assert.equal(await page.locator(".job-reader-header").evaluate(header => {
+    const score = header.querySelector("#match-score");
+    return header.scrollWidth <= header.clientWidth && score.scrollHeight <= score.clientHeight;
+  }), true);
+  await page.locator("#job-back-to-list").click();
+  await page.waitForFunction(() => document.activeElement.dataset.jobId === "job-15", undefined, { timeout: 1300 });
+  assert.equal(await page.locator("#job-search-query").inputValue(), "Company");
+  const active = await card.boundingBox();
+  assert.ok(active.y > 105 && active.y + active.height <= 800, JSON.stringify(active));
+  assert.equal(await page.locator(".job-detail-secondary-actions").evaluate(actions =>
+    actions.scrollWidth <= actions.clientWidth), true);
+});

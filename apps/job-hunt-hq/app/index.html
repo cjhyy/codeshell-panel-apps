@@ -696,7 +696,10 @@
                   <h2>岗位详情</h2>
                   <small id="job-detail-header-state">从左侧选择一个岗位</small>
                 </div>
-                <span id="match-score" class="score-ring">--</span>
+                <button type="button" id="job-back-to-list" class="button button-quiet" hidden>
+                  返回列表
+                </button>
+                <span id="match-score" class="job-match-estimate">--</span>
               </header>
 
               <div id="job-detail-empty" class="job-detail-empty">
@@ -711,7 +714,7 @@
                     <span id="job-detail-company">公司待选择</span>
                     <span id="job-detail-status" class="status-badge">待筛选</span>
                   </div>
-                  <h1 id="job-detail-title">岗位待选择</h1>
+                  <h1 id="job-detail-title" tabindex="-1">岗位待选择</h1>
                   <p id="job-detail-meta">地点、薪资与来源</p>
                   <div id="job-detail-badges" class="job-detail-badges"></div>
                 </section>

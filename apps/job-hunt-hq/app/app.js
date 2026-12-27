@@ -1028,6 +1028,7 @@ const elements = {
   jobDetailCompany: document.querySelector("#job-detail-company"),
   jobDetailStatus: document.querySelector("#job-detail-status"),
   jobDetailTitle: document.querySelector("#job-detail-title"),
+  jobBackToList: document.querySelector("#job-back-to-list"),
   jobDetailMeta: document.querySelector("#job-detail-meta"),
   jobDetailBadges: document.querySelector("#job-detail-badges"),
   jobDetailLength: document.querySelector("#job-detail-length"),
@@ -3426,9 +3427,10 @@ function openTraceArtifact(kind, id) {
     state.activeView = "interviews";
     state.interviewWorkspaceMode = "practice";
   } else if (kind === "job") {
-    if (!state.jobs.some((item) => item.id === id)) return;
-    state.selectedJobId = id;
-    state.activeView = "dashboard";
+    const job = state.jobs.find((item) => item.id === id);
+    if (!job) return;
+    closeSessionBridge();
+    return openJobInPool(job);
   } else if (kind === "research") {
     const report = state.jobResearch.find((item) => item.id === id);
     if (!report) return;
@@ -4555,23 +4557,33 @@ function renderSourceFilter() {
   elements.jobSourceFilter.value = state.jobSourceFilter;
 }
 
+function jobSearchTerms() {
+  return jobSearchQuery.toLocaleLowerCase().split(/\s+/u).filter(Boolean);
+}
+
+function jobMatchesQuery(job, terms) {
+  if (!terms.length) return true;
+  const text = [job.company, job.title, job.location, job.salary, job.source, job.description]
+    .join(" ")
+    .toLocaleLowerCase();
+  return terms.every((term) => text.includes(term));
+}
+
+function jobMatchesSource(job) {
+  return state.jobSourceFilter === "all" ||
+    normalizeSourceId(job.sourceId, job.source) === state.jobSourceFilter;
+}
+
+function jobMatchesScore(job) {
+  return state.jobFilter !== "90" || calculateMatch(job) >= 90;
+}
+
 function jobsForCurrentFilter() {
-  const terms = jobSearchQuery.toLocaleLowerCase().split(/\s+/u).filter(Boolean);
-  const jobs = state.jobs.filter((job) => {
-    if (!applicationStatusMatchesFilter(job.status, state.statusFilter)) return false;
-    if (state.jobFilter === "90" && calculateMatch(job) < 90) return false;
-    if (
-      state.jobSourceFilter !== "all" &&
-      normalizeSourceId(job.sourceId, job.source) !== state.jobSourceFilter
-    ) {
-      return false;
-    }
-    if (!terms.length) return true;
-    const text = [job.company, job.title, job.location, job.salary, job.source, job.description]
-      .join(" ")
-      .toLocaleLowerCase();
-    return terms.every((term) => text.includes(term));
-  });
+  const terms = jobSearchTerms();
+  const jobs = state.jobs.filter((job) =>
+    applicationStatusMatchesFilter(job.status, state.statusFilter) &&
+    jobMatchesScore(job) && jobMatchesSource(job) && jobMatchesQuery(job, terms),
+  );
   const time = (job, fields) => {
     for (const field of fields) {
       const value = Date.parse(String(job[field] || ""));
@@ -4602,6 +4614,36 @@ function alignSelectedJobToCurrentFilter() {
   if (!visibleJobs.some((job) => job.id === state.selectedJobId)) {
     state.selectedJobId = visibleJobs[0]?.id || "";
   }
+}
+
+function revealJobSelection({ fromList = false } = {}) {
+  const card = elements.jobList.querySelector(".job-card.active");
+  if (!card) return;
+  const narrow = window.matchMedia("(max-width: 820px)").matches;
+  card.scrollIntoView({ block: "nearest" });
+  if (fromList && !narrow) {
+    card.focus({ preventScroll: true });
+    return;
+  }
+  elements.jobDetailContent.scrollTop = 0;
+  elements.jobDetailTitle.focus({ preventScroll: true });
+  elements.jobDetailTitle.closest(".job-reader-panel").scrollIntoView({ block: "start" });
+}
+
+// An explicit job link must not silently select the first job in the old search.
+function openJobInPool(job, fallbackStage = "all") {
+  if (!applicationStatusMatchesFilter(job.status, state.statusFilter)) {
+    state.statusFilter = applicationStatusMatchesFilter(job.status, fallbackStage)
+      ? fallbackStage : "all";
+  }
+  if (!jobMatchesSource(job)) state.jobSourceFilter = "all";
+  if (!jobMatchesScore(job)) state.jobFilter = "all";
+  if (!jobMatchesQuery(job, jobSearchTerms())) jobSearchQuery = elements.jobSearchQuery.value = "";
+  state.selectedJobId = job.id;
+  state.activeView = "dashboard";
+  persist();
+  renderAll();
+  revealJobSelection();
 }
 
 function makeTextElement(tag, className, text) {
@@ -5952,6 +5994,11 @@ function renderApplicationTracker(job) {
 }
 
 function renderJobPoolDetail(job) {
+  if (elements.jobDetailContent.dataset.readerJobId !== (job?.id || "")) {
+    elements.jobDetailContent.dataset.readerJobId = job?.id || "";
+    elements.jobDetailContent.scrollTop = 0;
+  }
+  elements.jobBackToList.hidden = !job;
   elements.jobDetailEmpty.hidden = Boolean(job);
   elements.jobDetailContent.hidden = !job;
   elements.jobDetailTriage.hidden = !job || job.status !== "inbox";
@@ -12567,10 +12614,8 @@ async function resetJobHuntWorkspace() {
   }
 }
 
-function showDashboardSection(target, statusFilter = "") {
+function showDashboardSection(target) {
   state.activeView = "dashboard";
-  if (statusFilter) state.statusFilter = statusFilter;
-  if (statusFilter) alignSelectedJobToCurrentFilter();
   persist();
   renderAll();
   requestAnimationFrame(() => target?.scrollIntoView({ behavior: "smooth", block: "start" }));
@@ -12649,8 +12694,7 @@ function runDashboardAction(action, jobId = "") {
         ["applied", "screening", "interviewing", "offer"].includes(job.status),
       );
     if (!followupJob) return notify("还没有需要跟进的岗位");
-    state.selectedJobId = followupJob.id;
-    return showDashboardSection(document.querySelector(".job-reader-panel"), "active");
+    return openJobInPool(followupJob, "active");
   }
   return undefined;
 }
@@ -15288,6 +15332,10 @@ function bindEvents() {
       if (button.dataset.viewTarget !== "interviews") {
         stopPanelAudioRecording({ discard: true });
       }
+      if (button.dataset.viewTarget === "dashboard" && state.activeView === "research") {
+        const job = selectedJob();
+        if (job) return openJobInPool(job, "active");
+      }
       state.activeView = button.dataset.viewTarget;
       persist();
       renderAll();
@@ -15423,6 +15471,13 @@ function bindEvents() {
     resumeManualEditRevisionStarted = false;
     persist();
     renderAll();
+    revealJobSelection({ fromList: true });
+  });
+
+  elements.jobBackToList.addEventListener("click", () => {
+    const target = elements.jobList.querySelector(".job-card.active") || elements.jobSearchQuery;
+    target.focus({ preventScroll: true });
+    target.scrollIntoView({ block: "center" });
   });
 
   elements.jobLeadList.addEventListener("click", (event) => {
@@ -15528,12 +15583,7 @@ function bindEvents() {
     if (openJob) {
       const job = state.jobs.find((item) => item.id === openJob.dataset.openIntakeJobId);
       if (!job) return notify("关联岗位已经不在岗位池中", "error");
-      state.selectedJobId = job.id;
-      state.activeView = "dashboard";
-      state.statusFilter = "all";
-      persist();
-      renderAll();
-      return;
+      return openJobInPool(job);
     }
     const process = event.target.closest("[data-process-intake-id]");
     if (process) void processJdIntakeItems([process.dataset.processIntakeId]);
@@ -15579,9 +15629,9 @@ function bindEvents() {
   });
   elements.researchGoJobPool.addEventListener("click", () => {
     const job = selectedJob();
+    if (job) return openJobInPool(job, job.status === "inbox" ? "inbox" : "active");
     state.activeView = "dashboard";
-    state.statusFilter =
-      job?.status === "inbox" || !workflowEligibleJobs().length ? "inbox" : "active";
+    state.statusFilter = workflowEligibleJobs().length ? "active" : "inbox";
     alignSelectedJobToCurrentFilter();
     persist();
     renderAll();
