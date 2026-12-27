@@ -399,7 +399,8 @@ seeds a synthetic conversation through the Host fixture, and reloads the
 renderer. The report records each guest's visibility and whether its manifest
 allows session context. It verifies command palette selection and opens all
 six installed consoles alongside the original shell. It checks the project
-with `:status`, exits each console with `:quit`, and reopens one in place.
+with `:status`, switches back to each live tab to request `:help ops`, exits
+each console with `:quit`, and reopens one in place.
 Only local control commands run in those PTYs. The test checks for duplicate
 guests or conversations and changes to the terminal default, then runs the
 normal process cleanup checks. Use a new report filename for each run.

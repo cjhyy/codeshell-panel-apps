@@ -56,13 +56,27 @@ async function verifyPanelTerminals(win, cwd, ids) {
       { timeout: 15_000 },
     );
   const enter = async (command) => {
-    await win.waitForFunction(
-      () =>
-        document.activeElement?.classList.contains("xterm-helper-textarea") &&
-        !document.activeElement.closest("[hidden]"),
-      undefined,
-      { timeout: 5_000 },
-    );
+    try {
+      await win.waitForFunction(
+        () =>
+          document.activeElement?.classList.contains("xterm-helper-textarea") &&
+          !!document.activeElement.closest(
+            '[data-panel-active="true"][data-panel-id="terminal"]',
+          ) &&
+          !document.activeElement.closest("[hidden]"),
+        undefined,
+        { timeout: 5_000 },
+      );
+    } catch (cause) {
+      const location = await win.evaluate(() => ({
+        kind: document.activeElement?.tagName,
+        role: document.activeElement?.getAttribute("role"),
+        hidden: Boolean(document.activeElement?.closest("[hidden]")),
+        terminals: document.querySelectorAll(".xterm").length,
+        openMenus: document.querySelectorAll('[role="menu"]').length,
+      }));
+      throw new Error("Panel terminal lost keyboard focus: " + JSON.stringify(location), { cause });
+    }
     await win.keyboard.type(command);
     await win.keyboard.press("Enter");
   };
@@ -85,6 +99,20 @@ async function verifyPanelTerminals(win, cwd, ids) {
     );
   }
   assert.equal(await restart.count(), 0);
+  // Revisit every live PTY from the menu, including those outside the visible
+  // tab strip. A new read-only response proves the input reached that tab.
+  const revisited = [];
+  for (const [index, id] of ids.entries()) {
+    await menu.click();
+    const item = win.getByRole("menuitem", { name: new RegExp("(标签|Tab) " + (index + 2) + "$") });
+    await item.click({ timeout: 10_000 });
+    await readOutput(id + ">");
+    assert.equal(await tabs.nth(index + 1).getAttribute("aria-selected"), "true");
+    await enter(":help ops");
+    await readOutput('"command":"ops"');
+    assert.equal(await tabs.count(), ids.length + 1);
+    revisited.push(id);
+  }
   for (let index = ids.length - 1; index >= 0; index--) {
     const tab = tabs.nth(index + 1);
     await tab.click();
@@ -96,13 +124,13 @@ async function verifyPanelTerminals(win, cwd, ids) {
   // The first console can be explicitly reopened without adding another tab.
   await restart.click();
   await restart.waitFor({ state: "hidden", timeout: 10_000 });
-  await enter(":commands");
+  await enter(":commands ops");
   await readOutput('"commands":[');
   assert.equal(await tabs.count(), ids.length + 1);
   await enter(":quit");
   await restart.waitFor({ timeout: 10_000 });
   console.log("PASS six concurrent panel terminals, project status, exit and explicit reopen");
-  return { launched, reopened: ids[0] };
+  return { launched, revisited, reopened: ids[0] };
 }
 
 /** Run once after the six exact package restores, under the same network,
