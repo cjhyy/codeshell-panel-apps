@@ -211,6 +211,34 @@ test("counter CLI reuses panel behavior, handles spaces and symbolic executable 
   assert.equal(response.result.value, incrementCount(8, 3));
 });
 
+test("counter errors identify the problem and a retry reads fresh input without writing", async (t) => {
+  const { project } = await fixture(t);
+  const file = "counter data.json";
+  const path = join(project, file);
+  const calculate = () => main(["counter", "--input-file", file], { cwd: project });
+  const limit = Number.MAX_SAFE_INTEGER;
+  for (const [input, message] of [
+    [{}, /value is required/],
+    [{ value: -1 }, /value must be/],
+    [{ value: 1, amount: -1 }, /amount must be/],
+    [{ value: limit }, /value \+ amount.*9007199254740991/],
+  ]) {
+    await writeFile(path, JSON.stringify(input));
+    await assert.rejects(calculate, { code: "INVALID_ARGUMENT", message });
+    assert.equal(await readFile(path, "utf8"), JSON.stringify(input));
+  }
+  const { operations } = (await main(["ops"])).result;
+  const { properties } = operations.find((op) => op.name === "counter").inputSchema;
+  assert.equal(properties.value.maximum, limit);
+  assert.equal(properties.amount.maximum, limit);
+  await writeFile(path, JSON.stringify({ value: limit, amount: 0 }));
+  assert.equal((await calculate()).result.value, limit);
+  await writeFile(path, '{"value":1}');
+  assert.equal((await calculate()).result.value, 2);
+  assert.equal((await calculate()).result.value, 2);
+  assert.equal(await readFile(path, "utf8"), '{"value":1}');
+});
+
 test("invalid commands, duplicate options, malformed or oversized input fail as structured JSON", async (t) => {
   const { run, project } = await fixture(t);
   for (const args of [

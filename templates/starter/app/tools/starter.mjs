@@ -12,14 +12,14 @@ const operations = [
   {
     name: "counter",
     readOnly: true,
-    description: `Add amount to value without saving state. Run ${counterUsage} with UTF-8 JSON up to 16 KiB.`,
+    description: `Add amount to value without saving state. The sum must not exceed ${Number.MAX_SAFE_INTEGER}. Run ${counterUsage} with UTF-8 JSON up to 16 KiB.`,
     inputSchema: {
       type: "object",
       additionalProperties: false,
       required: ["value"],
       properties: {
-        value: { type: "integer", minimum: 0 },
-        amount: { type: "integer", minimum: 0, default: 1 },
+        value: { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER },
+        amount: { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER, default: 1 },
       },
     },
   },

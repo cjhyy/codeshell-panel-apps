@@ -268,7 +268,7 @@ test("alternating CLI and read-only GUI operations never write or merge counters
   }
   assert.equal(await readFile(join(project, "request.json"), "utf8"), request);
   assert.deepEqual(await readdir(project), ["request.json"]);
-  assert.match(await page.locator("#count-title").textContent(), /本页计数/);
+  assert.match(await page.locator("#count-title").innerText(), /本页计数.*独立于 CLI/);
 });
 
 test("slow reads offer manual retry without polling, replay or stale project disclosure", async (t) => {
