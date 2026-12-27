@@ -51,14 +51,15 @@ its supported commands and data-sharing boundary.
 已有本地对话时，按 ⌘K 或 Ctrl+K 可以按名称或 ID 打开面板。点击「＋ → 启动设置」配置自动打开和终端启动页。
 
 在项目目录运行 `code-shell panel console`，按序号或 ID 选择一个面板，连续操作当前项目。
-可用 `code-shell panel startup <面板 ID>` 设置当前目录的默认启动页，`code-shell panel startup --off` 关闭。
+可用 `code-shell panel startup --choose` 从菜单设置当前目录的默认启动页，`code-shell panel startup --off` 关闭。
 也可以点击「复制常驻 CLI 命令」，或直接指定已安装并经确认的包目录。
 
 ```sh
 node -- "<selected-package>/app/tools/console.mjs" --project "<current-project>"
 ```
 
-输入 `:commands` 速览命令，`:help counter` 查看单个命令的参数，`ops` 查看完整参数，`:status` 核对项目，`:quit` 退出。
+输入 `:commands` 速览命令，`:help` 查看用法，`ops` 查看完整参数，`:status` 核对项目，`:quit` 退出。
+在 Starter 中输入 `:help counter` 可单独查看计数命令的参数。
 交互终端支持 Tab 补全和上下键查找本次输入。
 普通参数按空白分隔，文件名含空格时用引号包住，例如 `counter --input-file "counter data.json"`。
 也可以用 JSON 字符串数组，例如
