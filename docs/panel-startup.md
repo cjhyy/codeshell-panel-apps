@@ -118,7 +118,9 @@ code-shell panel console starter-panel
 
 需要脚本读取状态时，可以运行 `code-shell panel startup --json`。只有 `ready` 会在交互启动时打开面板。
 `off` 表示未开启，`needs-review` 表示目录或安装版本已变化，`unavailable` 表示当前无法使用该面板，
-`invalid` 表示本机设置无法读取。可用 `--off` 关闭，或核对后重新选择。
+`invalid` 表示本机设置无法读取。此时启动会跳过面板，查看状态不会改写文件。
+如果设置内容损坏，可在「终端启动页」点「恢复普通聊天」，或运行 `code-shell panel startup --off`，
+再核对安装包并重新选择。其他窗口刚保存过设置时，请先刷新。若仍无法读取，请检查本机设置目录的所有者和权限。
 
 ### 直接运行已安装的包
 
