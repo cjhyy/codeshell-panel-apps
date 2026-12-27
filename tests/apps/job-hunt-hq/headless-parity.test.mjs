@@ -227,6 +227,84 @@ test("a second-page CLI ID selects only its job or resume on a narrow panel and 
   assert.equal(host.calls.some(c => c.method === "workspace.writeText" || c.method === "agent.submitPrompt"), false);
 });
 
+async function filteredJobPanel(t) {
+  const project = await tempProject(t);
+  const data = { schemaVersion: 2, careerLibraryMigrationVersion: 1, selectedJobId: "job-0",
+    jobs: [0, 1].map(i => ({
+      id: "job-" + i, company: "北岸", title: "Frontend " + i, status: "applied",
+      description: "岗位职责：优化客户端体验。任职要求：有跨团队协作经验。".repeat(12),
+    })),
+  };
+  await writeFile(join(project, snapshotPath), JSON.stringify(data));
+  const { page, host } = await panel(t, project);
+  await page.setViewportSize({ width: 320, height: 680 });
+  const go = view => page.locator(`.side-nav [data-view-target="${view}"]`).click();
+  const search = page.locator("#job-search-query");
+  const checkResults = async (query, ids) => {
+    const args = ["run", "get_job_search_context", "--summary", "--search", query];
+    assert.deepEqual((await cli(args, { cwd: project })).json.result.jobs.items.map(job => job.id), ids);
+    assert.equal(await search.inputValue(), query);
+    assert.deepEqual(await page.locator("#job-list .job-card").evaluateAll(cards => cards.map(c => c.dataset.jobId)), ids);
+    assert.deepEqual(await page.locator("#job-list .job-card.active").evaluateAll(cards => cards.map(c => c.dataset.jobId)), ids.slice(0, 1));
+    assert.equal(await page.locator("#job-detail-content").getAttribute("data-reader-job-id"), ids[0] || "");
+  };
+  await go("dashboard");
+  return { project, data, page, host, go, search, checkResults };
+}
+
+test("CLI keyword results still match the actionable job after off-page edits and removal", async t => {
+  const { project, data, page, host, go, search, checkResults } = await filteredJobPanel(t);
+  const query = "北岸 FRONTEND 0";
+  await search.fill(query);
+  await checkResults(query, ["job-0"]);
+  const refreshWhileAway = async name => {
+    await go("resumes");
+    data.profile = { name };
+    await writeFile(join(project, snapshotPath), JSON.stringify(data));
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await page.waitForFunction(name => document.querySelector("#profile-name").value === name, name, { timeout: 3000 });
+    await go("dashboard");
+  };
+  data.jobs[0].title = "平台开发";
+  data.jobs[1].title = "Frontend 0";
+  await refreshWhileAway("模拟更新");
+  await checkResults(query, ["job-1"]);
+  data.jobs.pop();
+  await refreshWhileAway("模拟删除");
+  await checkResults(query, []);
+  assert.equal(await page.locator("#job-detail-content").isVisible(), false);
+  assert.equal(await page.locator("#update-application").isDisabled(), true);
+  assert.equal(await page.locator("#delete-job").isDisabled(), true);
+  assert.equal(host.calls.some(c => c.method === "workspace.writeText" || c.method === "agent.submitPrompt"), false);
+});
+
+test("CLI stage keywords keep the original application draft on failure and advance the list only on success", async t => {
+  const { page, host, search, checkResults } = await filteredJobPanel(t);
+  const query = "北岸 FRONTEND 已投递";
+  await search.fill(query);
+  await checkResults(query, ["job-0", "job-1"]);
+  await page.locator(".application-disclosure summary").click();
+  const note = page.locator("#application-note");
+  await note.fill("只属于第一条的合成备注");
+  await page.locator("#application-stage").selectOption("interviewing");
+  const save = page.locator("#update-application");
+  host.failWrites = true;
+  await save.click();
+  await page.waitForFunction(() => !document.querySelector("#update-application").disabled, undefined, { timeout: 3000 });
+  await checkResults(query, ["job-0", "job-1"]);
+  assert.equal(await note.inputValue(), "只属于第一条的合成备注");
+  host.failWrites = false;
+  await save.click();
+  await page.waitForFunction(() => !document.querySelector("#update-application").disabled, undefined, { timeout: 3000 });
+  await checkResults(query, ["job-1"]);
+  assert.equal(await note.inputValue(), "");
+  for (const keyword of ["面试中", "interviewing"]) {
+    await search.fill(keyword);
+    await checkResults(keyword, ["job-0"]);
+  }
+  assert.match(await page.locator("#application-history").textContent(), /只属于第一条的合成备注/);
+});
+
 test("CLI updates reload a clean Panel and preserve a dirty Panel through conflict", async t => {
   const project = await tempProject(t);
   await cli(["init", "--project", project]);

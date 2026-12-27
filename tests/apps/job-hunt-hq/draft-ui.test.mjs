@@ -1843,12 +1843,14 @@ test("job pool combines search terms, distinguishes filtered results and keeps p
   assert.equal(await page.locator("#job-sort").inputValue(), "company");
   assert.equal(await reset.isVisible(), false);
   assert.equal(await search.evaluate(input => input === document.activeElement), true);
-  await search.fill("Acme");
+  await search.fill("Acme 感兴趣");
+  assert.equal(await jobs.getAttribute("data-job-id"), "first");
   await page.evaluate(() => window.__fixture.switch("b"));
   await ready(page);
   assert.equal(await search.inputValue(), "");
   assert.equal(await jobs.count(), 2);
   assert.match((await jobs.allInnerTexts()).join(" "), /Beta/iu);
+  assert.equal(await page.locator("#job-detail-company").textContent(), "Beta");
   assert.equal(await page.evaluate(() => window.__fixture.calls.filter(call => call.method === "workspace.writeText").length), 0);
 });
 
@@ -2249,6 +2251,32 @@ test("application edits survive job filtering and failed saves until explicitly 
   await page.locator("#job-search-query").fill("second");
   assert.equal(await note.inputValue(), "岗位二的独立备注");
   assert.equal(await page.evaluate(() => JSON.stringify(window.__fixture.projects).includes("岗位二的独立备注")), false);
+});
+
+test("a pending application stage save keeps the filtered selection through sorting and navigation", async t => {
+  const page = await applicationFixture(t, "applied");
+  await page.locator("#job-search-query").fill("已投递");
+  await page.locator(".application-disclosure summary").click();
+  const note = page.locator("#application-note");
+  await note.fill("仅第一条的未保存备注");
+  await page.locator("#application-stage").selectOption("interviewing");
+  await page.evaluate(() => { window.__fixture.hold = "workspace.writeText"; });
+  await page.locator("#update-application").click();
+  await page.waitForFunction(() => Boolean(window.__fixture.release), undefined, { timeout: 2500 });
+  await page.locator("#job-sort").selectOption("company");
+  assert.equal(await page.locator("#job-list .job-card.active").getAttribute("data-job-id"), "first");
+  for (const view of ["resumes", "dashboard"]) await page.locator(`.side-nav [data-view-target="${view}"]`).click();
+  assert.equal(await page.locator("#job-detail-id").textContent(), "first");
+  assert.equal(await note.inputValue(), "仅第一条的未保存备注");
+  await page.evaluate(() => {
+    const host = window.__fixture;
+    host.hold = null;
+    host.failWrites = true;
+    host.release();
+  });
+  await page.waitForFunction(() => !document.querySelector("#update-application").disabled, undefined, { timeout: 2500 });
+  assert.equal(await page.locator("#job-detail-id").textContent(), "first");
+  assert.equal(await note.inputValue(), "仅第一条的未保存备注");
 });
 
 test("application edits keep untouched fields current and are discarded on request or project switch", async t => {

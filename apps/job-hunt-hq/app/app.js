@@ -1572,7 +1572,7 @@ let panelAudioProbeInFlight = null;
 let panelMicrophoneStatus = { checked: false, checking: false, granted: false, message: "" };
 let interviewFollowUpSavePending = false;
 let activeResumeVariantEditId = "";
-let applicationProgressSavePending = false;
+let pendingApplicationSave = null;
 // Application forms stay in memory, scoped to job objects rather than reusable IDs.
 const applicationEdits = new WeakMap();
 const applicationInputs = {
@@ -2329,8 +2329,13 @@ function uid(prefix) {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
 }
 
+function displayedJobs() {
+  // Keep a stage search on the original row while the optimistic update is being written.
+  return pendingApplicationSave?.next === state.jobs ? pendingApplicationSave.previous : state.jobs;
+}
+
 function selectedJob() {
-  return state.jobs.find((job) => job.id === state.selectedJobId) ?? null;
+  return displayedJobs().find((job) => job.id === state.selectedJobId) ?? null;
 }
 
 function resumeRecords() {
@@ -4761,7 +4766,8 @@ function jobSearchTerms() {
 function jobMatchesQuery(job, terms) {
   if (jobSearchId) return job.id === jobSearchId;
   if (!terms.length) return true;
-  const text = [job.company, job.title, job.location, job.salary, job.source, job.description]
+  const text = [job.company, job.title, job.status, APPLICATION_STAGE_LABELS[job.status],
+    job.location, job.salary, job.source, job.description]
     .join(" ")
     .toLocaleLowerCase();
   return terms.every((term) => text.includes(term));
@@ -4778,7 +4784,7 @@ function jobMatchesScore(job) {
 
 function jobsForCurrentFilter() {
   const terms = jobSearchTerms();
-  const jobs = state.jobs.filter((job) =>
+  const jobs = displayedJobs().filter((job) =>
     applicationStatusMatchesFilter(job.status, state.statusFilter) &&
     jobMatchesScore(job) && jobMatchesSource(job) && jobMatchesQuery(job, terms),
   );
@@ -4807,8 +4813,7 @@ function jobsForCurrentFilter() {
   });
 }
 
-function alignSelectedJobToCurrentFilter() {
-  const visibleJobs = jobsForCurrentFilter();
+function alignSelectedJobToCurrentFilter(visibleJobs = jobsForCurrentFilter()) {
   if (!visibleJobs.some((job) => job.id === state.selectedJobId)) {
     state.selectedJobId = visibleJobs[0]?.id || "";
   }
@@ -4927,6 +4932,9 @@ function renderJobs() {
   const previousScrollTop = elements.jobList.scrollTop;
   renderSourceFilter();
   const jobs = jobsForCurrentFilter();
+  // A CLI refresh on another page can leave a nonmatching selection in the project.
+  // Derive the reader and its actions from the same rows as the visible list.
+  if (state.activeView === "dashboard") alignSelectedJobToCurrentFilter(jobs);
   const panelCopy = {
     inbox: ["待筛选收件箱", `${jobs.length} 个岗位等待判断，不会自动准备`],
     active: ["关注岗位", `${jobs.length} 个岗位可以加入本次准备任务`],
@@ -6154,7 +6162,7 @@ function carryApplicationEdits(next) {
 }
 
 function renderApplicationDraftStatus(job) {
-  const editing = applicationEdits.has(job) && !applicationProgressSavePending;
+  const editing = applicationEdits.has(job) && !pendingApplicationSave;
   elements.applicationDraft.hidden = !editing;
   elements.applicationStageUpdated.textContent = editing ? "有未保存修改"
     : job?.statusUpdatedAt ? formatDate(job.statusUpdatedAt) : "尚未更新";
@@ -6162,7 +6170,7 @@ function renderApplicationDraftStatus(job) {
 
 function rememberApplicationEdit() {
   const job = selectedJob();
-  if (!job || applicationProgressSavePending) return;
+  if (!job || pendingApplicationSave) return;
   const saved = savedApplicationFields(normalizeJobApplication(job));
   const changes = {};
   for (const [key, input] of Object.entries(applicationInputs)) {
@@ -6205,10 +6213,10 @@ function renderApplicationTracker(job) {
   const fields = { ...savedApplicationFields(normalized), ...applicationEdits.get(job) };
   for (const [key, input] of Object.entries(applicationInputs)) {
     input.value = fields[key];
-    input.disabled = applicationProgressSavePending;
+    input.disabled = Boolean(pendingApplicationSave);
   }
-  elements.updateApplication.disabled = applicationProgressSavePending;
-  elements.updateApplication.textContent = applicationProgressSavePending
+  elements.updateApplication.disabled = Boolean(pendingApplicationSave);
+  elements.updateApplication.textContent = pendingApplicationSave
     ? "正在保存投递进度…"
     : "保存投递进度";
   if (!normalized.application.history.length) {
@@ -11599,14 +11607,14 @@ function renderResearch() {
 function renderAll() {
   careerLibraryUI?.render();
   document.querySelector("#career-nav-count").textContent = state.careerEpisodes?.length || 0;
-  if (elements.sessionBridge.hidden) sessionBridgeContext = currentSessionTarget();
   renderView();
+  renderJobs();
+  if (elements.sessionBridge.hidden) sessionBridgeContext = currentSessionTarget();
   renderToday();
   renderDataWorkspace();
   renderWorkflowBuilder();
   renderCounts();
   renderStats();
-  renderJobs();
   renderResume();
   renderInsights();
   renderMaterials();
@@ -15708,9 +15716,8 @@ function bindEvents() {
         if (job) return openJobInPool(job, "active");
       }
       state.activeView = button.dataset.viewTarget;
-      if (state.activeView === "dashboard" && jobSearchId) alignSelectedJobToCurrentFilter();
-      persist();
       renderAll();
+      persist();
       focusActiveViewHeading();
     });
   });
@@ -16994,7 +17001,7 @@ function bindEvents() {
   }
   elements.discardApplicationDraft.addEventListener("click", () => {
     const job = selectedJob();
-    if (!job || applicationProgressSavePending) return;
+    if (!job || pendingApplicationSave) return;
     applicationEdits.delete(job);
     renderApplicationTracker(job);
     elements.applicationNote.focus();
@@ -17003,8 +17010,7 @@ function bindEvents() {
     if (projectContext.snapshotConflict) return notify("投递输入已保留，请先核对外部更新", "error");
     const scope = currentProject();
     const job = selectedJob();
-    if (!job || applicationProgressSavePending) return;
-    const previousApplicationState = { jobs: state.jobs, statusFilter: state.statusFilter };
+    if (!job || pendingApplicationSave) return;
     const result = updateApplicationProgress(
       job,
       {
@@ -17020,28 +17026,28 @@ function bindEvents() {
       },
     );
     if (!result.changed) return notify("投递阶段和下一步没有变化");
-    applicationProgressSavePending = true;
-    // Retain the original job and its unsaved form until the optimistic change is durable.
+    const previousApplicationState = { jobs: state.jobs, statusFilter: state.statusFilter };
     const pendingJobs = state.jobs.map(item => item === job ? result.job : item);
+    pendingApplicationSave = { previous: state.jobs, next: pendingJobs };
     state.jobs = pendingJobs;
-    if (!applicationStatusMatchesFilter(result.job.status, state.statusFilter)) state.statusFilter = "all";
-    persist();
-    renderAll();
+    renderApplicationTracker(job);
     const projectSaved = await writeProjectSnapshot();
     if (!scope.active()) return;
-    applicationProgressSavePending = false;
+    pendingApplicationSave = null;
     if (!projectSaved) {
       if (state.jobs === pendingJobs) state.jobs = previousApplicationState.jobs;
-      if (selectedJob() === job && state.statusFilter === "all") {
-        state.statusFilter = previousApplicationState.statusFilter;
-      }
       persist();
       renderAll();
       renderMaterials();
       return notify("投递进度没有写入项目，请检查当前岗位后重试", "error");
     }
     applicationEdits.delete(job);
+    if (selectedJob() === result.job && state.statusFilter === previousApplicationState.statusFilter &&
+        !applicationStatusMatchesFilter(result.job.status, state.statusFilter)) {
+      state.statusFilter = "all";
+    }
     renderAll();
+    persist();
     renderMaterials();
     notify(`已更新为「${APPLICATION_STAGE_LABELS[result.job.status]}」并保存时间线`);
   });
@@ -17103,7 +17109,7 @@ function bindEvents() {
   });
   window.addEventListener("beforeunload", (event) => {
     if (candidateProfileSavePending || candidateProfileHasUnsavedChanges() ||
-        applicationProgressSavePending || state.jobs.some(job => applicationEdits.has(job))) {
+        pendingApplicationSave || state.jobs.some(job => applicationEdits.has(job))) {
       event.preventDefault();
       event.returnValue = "";
     }
@@ -17135,7 +17141,7 @@ async function activateProject(next, { restoreBrowserDrafts = true, keepSnapshot
   }
   closeResumeDirectories();
   projectEpoch++;
-  applicationProgressSavePending = false;
+  pendingApplicationSave = null;
   pendingDeleteJobId = "";
   jdIntakeSubmissionPending = false;
   elements.submitJdIntake.textContent = "保存来源并识别";
