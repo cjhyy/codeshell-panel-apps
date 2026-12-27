@@ -47,8 +47,12 @@ its supported commands and data-sharing boundary.
 
 ### 常驻 CLI 和启动偏好
 
-在新版 CodeShell 桌面端的「扩展 → 面板」中，选中已绑定的项目，点击「复制常驻 CLI 命令」。
-在自己的终端运行这条命令即可连续操作同一项目。也可以直接指定已安装并经确认的包目录。
+在支持面板控制台的 CodeShell 中，先在「扩展 → Panel Apps」将面板绑定到项目。
+已有本地对话时，按 ⌘K 或 Ctrl+K 可以按名称或 ID 打开面板。点击「＋ → 启动设置」配置自动打开和终端启动页。
+
+在项目目录运行 `code-shell panel console`，按序号或 ID 选择一个面板，连续操作当前项目。
+可用 `code-shell panel startup <面板 ID>` 设置当前目录的默认启动页，`code-shell panel startup --off` 关闭。
+也可以点击「复制常驻 CLI 命令」，或直接指定已安装并经确认的包目录。
 
 ```sh
 node -- "<selected-package>/app/tools/console.mjs" --project "<current-project>"
