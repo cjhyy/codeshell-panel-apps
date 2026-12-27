@@ -4246,6 +4246,34 @@ summary:focus-visible {
   background: linear-gradient(145deg, rgb(116 150 255 / 4%), transparent 55%);
 }
 
+.application-disclosure > summary strong,
+.application-tracker .button {
+  font-size: 13px;
+}
+
+.application-disclosure > summary small,
+.application-disclosure > summary b {
+  font-size: 11px;
+}
+
+.application-tracker .button {
+  min-height: 40px;
+}
+
+#application-draft {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  justify-content: space-between;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+#application-draft button {
+  flex: none;
+  font-size: 12px;
+}
+
 .application-fields {
   display: grid;
   gap: 7px;
@@ -4254,23 +4282,23 @@ summary:focus-visible {
 .application-fields label {
   display: grid;
   gap: 4px;
-  color: var(--faint);
-  font-size: 7px;
+  color: var(--muted);
+  font-size: 12px;
 }
 
 .application-fields input,
 .application-fields select,
 .application-fields textarea {
   width: 100%;
-  min-height: 32px;
+  min-height: 38px;
   resize: vertical;
-  border: 1px solid #30302e;
+  border: 1px solid #cbd5e1;
   border-radius: 6px;
   padding: 7px 8px;
   color: #344054;
   background: #ffffff;
   font: inherit;
-  font-size: 8px;
+  font-size: 13px;
 }
 
 .application-fields textarea {
@@ -4290,11 +4318,12 @@ summary:focus-visible {
   gap: 6px;
   border-top: 1px solid #e3e9f0;
   padding-top: 9px;
+  overflow-wrap: anywhere;
 }
 
 .application-history-empty {
-  color: var(--faint);
-  font-size: 7.5px;
+  color: var(--muted);
+  font-size: 12px;
   line-height: 1.5;
 }
 
@@ -4327,20 +4356,20 @@ summary:focus-visible {
 }
 
 .application-history header strong {
-  color: #c7cac3;
-  font-size: 7.5px;
+  color: var(--text);
+  font-size: 12px;
 }
 
 .application-history header span,
 .application-history small {
-  color: var(--faint);
-  font-size: 6.8px;
+  color: var(--muted);
+  font-size: 11px;
 }
 
 .application-history p {
   margin: 0;
-  color: #9da19a;
-  font-size: 7.5px;
+  color: var(--text);
+  font-size: 13px;
   line-height: 1.5;
 }
 

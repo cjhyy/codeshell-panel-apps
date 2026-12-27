@@ -1913,3 +1913,73 @@ for (const committed of [false, true]) {
       window.__fixture.calls.filter(c => c.id === "b" && c.method === "workspace.writeText").length), 0);
   });
 }
+
+test("application edits survive job filtering and failed saves until explicitly saved", async t => {
+  const page = await applicationFixture(t);
+  await page.locator(".application-disclosure summary").click();
+  const note = page.locator("#application-note");
+  const action = page.locator("#application-next-action");
+  const date = page.locator("#application-next-action-at");
+  const stage = page.locator("#application-stage");
+  const save = page.locator("#update-application");
+  await stage.selectOption("applied");
+  await action.fill("跟进岗位一");
+  await date.fill("2027-01-15");
+  await note.fill("仅在当前页面保留的备注");
+  assert.equal(await page.locator("#application-draft").isVisible(), true);
+  await page.locator("#job-search-query").fill("second");
+  assert.equal(await note.inputValue(), "");
+  assert.equal(await page.locator("#application-draft").isVisible(), false);
+  await note.fill("岗位二的独立备注");
+  await page.locator("#job-search-query").fill("first");
+  assert.equal(await note.inputValue(), "仅在当前页面保留的备注");
+  assert.equal(await stage.inputValue(), "applied");
+  assert.equal(await date.inputValue(), "2027-01-15");
+  assert.equal(await action.inputValue(), "跟进岗位一");
+  assert.equal(await page.evaluate(() => window.__fixture.calls.filter(c => c.method === "workspace.writeText").length), 0);
+  await page.evaluate(() => { window.__fixture.failWrites = true; });
+  await save.click();
+  await page.waitForFunction(() => !document.querySelector("#update-application").disabled);
+  assert.equal(await note.inputValue(), "仅在当前页面保留的备注");
+  assert.equal(await page.locator("#job-detail-status").textContent(), "感兴趣");
+  await page.evaluate(() => { window.__fixture.failWrites = false; });
+  await save.click();
+  await page.waitForFunction(() => !document.querySelector("#update-application").disabled);
+  assert.equal(await note.inputValue(), "");
+  assert.equal(await page.locator("#job-detail-status").textContent(), "已投递");
+  assert.match(await page.locator("#application-history").textContent(), /仅在当前页面保留的备注/u);
+  assert.equal(await page.locator("#application-draft").isVisible(), false);
+  await page.locator("#job-search-query").fill("second");
+  assert.equal(await note.inputValue(), "岗位二的独立备注");
+  assert.equal(await page.evaluate(() => JSON.stringify(window.__fixture.projects).includes("岗位二的独立备注")), false);
+});
+
+test("application edits keep untouched fields current and are discarded on request or project switch", async t => {
+  const page = await applicationFixture(t);
+  await page.setViewportSize({ width: 320, height: 800 });
+  await page.locator(".application-disclosure summary").click();
+  const note = page.locator("#application-note");
+  const draft = page.locator("#application-draft");
+  await note.fill("本页未保存的备注");
+  await page.evaluate(() => window.__fixture.tools.update_application_progress({
+    job_id: "first", status: "interviewing", next_action: "准备面试",
+  }));
+  assert.equal(await note.inputValue(), "本页未保存的备注");
+  assert.equal(await page.locator("#application-stage").inputValue(), "interviewing");
+  assert.equal(await page.locator("#application-next-action").inputValue(), "准备面试");
+  assert.equal(await page.locator("#job-detail-content").evaluate(box => box.scrollWidth <= box.clientWidth), true);
+  await page.locator("#discard-application-draft").click();
+  assert.equal(await note.inputValue(), "");
+  assert.equal(await note.evaluate(input => document.activeElement === input), true);
+  assert.equal(await draft.isVisible(), false);
+  await note.fill("本页未保存的备注");
+  for (const id of ["b", "a"]) {
+    await page.evaluate(id => window.__fixture.switch(id), id);
+    await ready(page);
+    await page.locator('.side-nav [data-view-target="dashboard"]').click();
+    assert.equal(await note.inputValue(), "");
+    assert.equal(await draft.isVisible(), false);
+  }
+  assert.equal(await page.evaluate(() =>
+    JSON.stringify([window.__fixture.projects, window.__fixture.calls, localStorage]).includes("本页未保存的备注")), false);
+});
