@@ -1,17 +1,31 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { cp, mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { createWriteStream } from "node:fs";
+import {
+  cp,
+  mkdtemp,
+  mkdir,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
 import test from "node:test";
+import yazl from "yazl";
+import { listFiles } from "../scripts/panel-projects.mjs";
 import { incrementCount } from "../templates/starter/app/counter.mjs";
 
 const execute = promisify(execFile);
 async function fixture(t) {
   const root = await mkdtemp(join(tmpdir(), "starter-cli-"));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const packageRoot = join(root, "installed");
+  const packageRoot = join(root, "monorepo #1", "apps", "计数器 %20");
   await cp(new URL("../templates/starter", import.meta.url), packageRoot, { recursive: true });
   const project = join(root, "项目 with spaces");
   await mkdir(project);
@@ -21,7 +35,7 @@ async function fixture(t) {
     packageRoot,
     async run(args, entry = join(packageRoot, "app/tools/starter.mjs")) {
       try {
-        const { stdout, stderr } = await execute(process.execPath, [entry, ...args], {
+        const { stdout, stderr } = await execute(process.execPath, ["--", entry, ...args], {
           cwd: project,
           env: { HOME: root, PATH: "" },
           timeout: 5000,
@@ -56,6 +70,97 @@ test("copied Starter package discovers operations and reads local context withou
   );
   assert.equal(manifest.schemaVersion, 2);
   assert.deepEqual(manifest.agent.skills, ["agent/skills/project-runtime/SKILL.md"]);
+});
+
+test("a renamed CLI prints its own entry name in usage", async (t) => {
+  const { run, packageRoot } = await fixture(t);
+  const cli = join(packageRoot, "app/tools/demo-counter.mjs");
+  await rename(join(packageRoot, "app/tools/starter.mjs"), cli);
+  const usage = await run([], cli);
+  assert.equal(usage.status, 2);
+  assert.match(usage.error.message, /^Usage: demo-counter\.mjs ops /u);
+  assert.equal((await run(["ops"], cli)).ok, true);
+});
+
+test("renamed ZIPs run the selected package's own counter after an upgrade", async (t) => {
+  const { root, run, project, packageRoot } = await fixture(t);
+  const id = "demo-counter";
+  const paths = [];
+  for (const version of ["1.0.0", "1.1.0"]) {
+    const path = join(root, `打包 #${version}.zip`);
+    const zip = new yazl.ZipFile();
+    for (const file of await listFiles(packageRoot)) {
+      let bytes = await readFile(join(packageRoot, file));
+      if (file === ".codeshell-panel/panel.json")
+        bytes = Buffer.from(JSON.stringify({ ...JSON.parse(bytes), id, version }));
+      if (file === "agent/skills/project-runtime/SKILL.md")
+        bytes = Buffer.from(bytes.toString().replaceAll("starter-panel", id));
+      // A distinct result exposes accidental fallback to the newest package.
+      if (file === "app/counter.mjs" && version === "1.1.0")
+        bytes = Buffer.from("export function incrementCount(a, b) { return a + b + 100; }");
+      zip.addBuffer(bytes, file);
+    }
+    const done = pipeline(zip.outputStream, createWriteStream(path));
+    zip.end();
+    await done;
+    paths.push(path);
+  }
+  await rm(packageRoot, { recursive: true });
+
+  // Only the installer needs Core. Its catalog, package snapshots and temp files
+  // live in the child process's private home, separate from the CLI's project.
+  const home = join(root, "private home #2");
+  await mkdir(home);
+  const install = `
+    const core = await import(process.argv[1]);
+    const apps = [];
+    for (const path of process.argv.slice(2)) {
+      const source = { kind: "zip", path };
+      const { reviewToken } = await core.previewLocalPanelApp(source);
+      apps.push(await core.installReviewedLocalPanelApp(
+        source, reviewToken, new Date().toISOString(), { overwrite: true }
+      ));
+    }
+    const snapshots = [];
+    for (const app of apps) {
+      const { id, installPath } = await core.resolvePanelAppPackage(app.id, app.packageDigest);
+      snapshots.push({ id, installPath });
+    }
+    console.log(JSON.stringify(snapshots));
+  `;
+  const { stdout } = await execute(
+    process.execPath,
+    [
+      "--input-type=module",
+      "--eval",
+      install,
+      import.meta.resolve("@cjhyy/code-shell-core"),
+      ...paths,
+    ],
+    {
+      cwd: root,
+      env: { HOME: home, USERPROFILE: home, TMPDIR: home, TEMP: home, TMP: home, PATH: "" },
+      timeout: 15000,
+    },
+  );
+  for (const path of paths) await rm(path);
+  const [first, second] = JSON.parse(stdout);
+  await writeFile(join(project, "counter data.json"), '{"value":5,"amount":4}');
+  for (const [selected, expected] of [
+    [first, 9],
+    [second, 109],
+  ]) {
+    assert.equal(selected.id, id);
+    const cli = join(selected.installPath, "app/tools/starter.mjs");
+    assert.equal(
+      (await run(["context", "--project", "."], cli)).result.root,
+      await realpath(project),
+    );
+    assert.equal(
+      (await run(["counter", "--input-file", "counter data.json"], cli)).result.value,
+      expected,
+    );
+  }
 });
 
 test("counter CLI reuses panel behavior, handles spaces and symbolic executable aliases", async (t) => {

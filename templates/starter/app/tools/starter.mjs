@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 import { constants } from "node:fs";
 import { open, realpath, stat } from "node:fs/promises";
-import { resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { basename, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { incrementCount } from "../counter.mjs";
 
 const invalid = (message) => Object.assign(new Error(message), { code: "INVALID_ARGUMENT" });
@@ -50,7 +50,7 @@ export async function main(argv, { cwd = process.cwd() } = {}) {
   const [command, ...args] = argv;
   if (!["ops", "context", "counter"].includes(command))
     throw invalid(
-      "Usage: starter.mjs ops | context [--project dir] | counter --input-file request.json",
+      `Usage: ${basename(fileURLToPath(import.meta.url))} ops | context [--project dir] | counter --input-file request.json`,
     );
   const allowed =
     command === "context" ? ["--project"] : command === "counter" ? ["--input-file"] : [];

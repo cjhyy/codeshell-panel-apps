@@ -4,23 +4,29 @@
 
 ## 创建自己的面板
 
-1. 复制整个 `starter` 文件夹。
-2. 修改 `.codeshell-panel/panel.json` 中的 `id`、`title`、`version` 和权限。
-3. 在 `app/` 中维护 HTML、JavaScript、CSS 和静态资源。
-4. 打开 CodeShell 的 **扩展 → Panel Apps → 选择源码文件夹**，选择复制后的目录。
-5. 审查权限并安装。安装后，从右侧面板的 `+` 菜单打开它。
+1. 将整个 `starter` 文件夹复制到新目录，例如 `apps/demo-counter/`。保留隐藏目录 `.codeshell-panel/`。
+2. 将 `.codeshell-panel/panel.json` 里的 `id` 改为 `demo-counter`，更新标题、版本和所需权限。
+3. 在 `agent/skills/project-runtime/SKILL.md` 里将 `starter-panel` 换成同一个 ID，并更新功能说明。
+4. 在 `app/` 中修改界面与业务逻辑。保留 `app/tools/` 下的脚本即可继续使用模板 CLI。
+5. 在 CodeShell 的 **扩展 → Panel Apps → 选择源码文件夹** 中选择 `apps/demo-counter/`，审查并安装。
+   从右侧面板的 `+` 菜单打开它。支持 **启动时自动打开面板** 的版本可按项目开启此项。
+
+这个模板无需构建。制作 ZIP 时，将 `.codeshell-panel/`、`app/`、`agent/` 和 `README.md`
+放在压缩包根目录。只打包 `app/` 会丢失清单和 Runtime Skill。
 
 也可以将目录推送到公开 GitHub 仓库，然后使用 **从 GitHub**。如果 Panel App
-位于 monorepo 中，同时填写分支/标签和面板子目录；CodeShell 会先临时拉取，
+位于 monorepo 中，同时填写分支/标签和面板子目录。CodeShell 会先临时拉取，
 再显示同一套权限及文件审查。
 
 开发过程中继续修改原始文件夹。需要加载新版本时，回到 Panel Apps 管理页，
-在应用卡片上点击 **从源码更新**，审查变更后应用；不需要再次选择目录。
+在应用卡片上点击 **从源码更新**，审查变更后应用。
 
-Schema v2 可以在 `agent.skills` 声明只读的 `agent/skills/<id>/SKILL.md`；
+Schema v2 可以在 `agent.skills` 声明只读的 `agent/skills/<id>/SKILL.md`。
 模板已经声明 Runtime Skill。Panel App 包不能包含 Agents、Commands、Hooks、
 MCP 或普通 Plugin manifest。完整格式和 Host API 见
 [CodeShell Panel App 文档](https://github.com/cjhyy/codeshell/blob/main/docs/panel-apps.md)。
+
+## 试用面板
 
 模板先订阅项目变化，再读取当前工作区。连接失败或响应较慢时可点 **重新连接**。
 页面从浏览器缓存恢复后会重新订阅并读取，迟到的旧响应不会覆盖新项目。
@@ -32,17 +38,42 @@ MCP 或普通 Plugin manifest。完整格式和 Host API 见
 用 Tab 切到计数按钮后，按 ↑ 加一，按 0 重置。快捷键只在这两个按钮获得焦点时有效。
 用键盘展开长路径后，可以按方向键滚动查看。按 Tab 回到 **收起路径** 按钮。
 
-## CLI 示例
+## 常驻 CLI
 
-不打开面板也可以运行安装包里的 Node CLI：
+在目标项目目录运行以下命令。将 `demo-counter` 换成列表中当前项目绑定的面板 ID。
 
 ```sh
-node /path/to/package/app/tools/starter.mjs ops
-node /path/to/package/app/tools/starter.mjs context --project /path/to/project
-node /path/to/package/app/tools/starter.mjs counter --input-file request.json
+code-shell panel list
+code-shell panel console demo-counter
 ```
 
-`request.json` 示例：`{"value":0,"amount":2}`。CLI 与按钮复用 `app/counter.mjs`，
-输出单行 JSON，失败时返回非零退出码。计数不持久化，也不会同步到已打开的面板。
-复制模板后，同时更新 manifest ID 和 Runtime Skill 中的 ID、入口及领域操作。
-后续添加数据写入时，应定义项目文件协议、原子写与并发冲突处理；不要猜测 Host 私有路径。
+若 CodeShell CLI 尚不支持 `panel` 命令，可直接运行当前项目所选安装包的入口。
+将 `<package>` 换成该包的绝对路径。
+
+```sh
+node -- "<package>/app/tools/console.mjs" --project .
+```
+
+输入 `:status` 核对面板 ID 和项目路径，输入 `:commands` 列出命令，输入 `context` 试运行。
+按 Tab 可补全命令。每行只输一条，含空格的参数用 JSON 数组传入。
+切换项目或更新安装包时，先输入 `:quit`，再从目标项目重新启动。
+
+## 单次 CLI
+
+在项目目录准备 UTF-8 文件 `counter data.json`，内容为 `{"value":5,"amount":4}`。
+从该目录依次运行以下命令，最后一条应返回 `{"ok":true,"result":{"value":9}}`。
+
+```sh
+node -- "<package>/app/tools/starter.mjs" ops
+node -- "<package>/app/tools/starter.mjs" context --project .
+node -- "<package>/app/tools/starter.mjs" counter --input-file "counter data.json"
+```
+
+在常驻 CLI 里可用 `["counter","--input-file","counter data.json"]` 计算同一请求。
+两种 CLI 与按钮复用 `app/counter.mjs`。计数不持久化，也不会同步到已打开的面板。
+单次 CLI 输出一行 JSON，失败时返回非零退出码。
+
+更改面板 ID 时可以保留 `starter.mjs` 文件名。若也重命名脚本，请同步更新
+`app/tools/console.mjs` 中的导入和 Runtime Skill 中的入口。始终从项目所选包内解析脚本，
+不要从其他版本或源码目录补找缺失文件。
+后续添加数据写入时，应定义项目文件协议、原子写与并发冲突处理。
