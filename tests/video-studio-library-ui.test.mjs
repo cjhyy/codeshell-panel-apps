@@ -1596,12 +1596,13 @@ test("slash focuses library search on narrow screens and Escape respects active 
   } finally { await page.close(); }
 });
 
-async function openLibraryDocument(page, project) {
+async function openLibraryDocument(page, project, beforeSwitch) {
   await page.locator("#project-input").setInputFiles({
     name: "synthetic-project.json",
     mimeType: "application/json",
     buffer: Buffer.from(JSON.stringify(project)),
   });
+  if (beforeSwitch) await beforeSwitch();
   await page.waitForFunction(
     (name) => __libraryTools.read_video_project().project.name === name &&
       document.querySelector("#project-input").value === "",
@@ -1688,7 +1689,14 @@ test("library resume isolates drafts and scroll when the replacement uses the sa
       return element.scrollTop;
     });
     assert.ok(before > 0);
-    await openLibraryDocument(page, project);
+    await openLibraryDocument(page, project, async () => {
+      const dialog = page.locator("#project-switch-dialog[open]");
+      assert.match(await dialog.innerText(), /AI 制作输入框/);
+      assert.notEqual((await state(page)).project.name, project.name);
+      assert.equal(await dialog.getByRole("button", { name: "取消" })
+        .evaluate((button) => button === document.activeElement), true);
+      await dialog.getByRole("button", { name: "仍然切换" }).click();
+    });
     assert.equal(await panel.evaluate((element) => element.scrollTop), 0);
     assert.equal(await trim.inputValue(), committed);
     assert.equal(await trim.evaluate((el) => el === document.activeElement), false);
