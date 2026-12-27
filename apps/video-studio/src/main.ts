@@ -63,6 +63,8 @@ import { createVoiceLibraryBridge, type VoiceLibraryProgress } from "./voice-lib
 import { createFolderImport } from "./folder-import";
 import { planEditorAssetRemoval } from "./editor/asset-removal";
 import {
+  defaultMediaLibraryPreferences,
+  handleMediaNavigation,
   readMediaLibraryPreferences,
   saveMediaLibraryPreferences,
   visibleMedia,
@@ -348,7 +350,7 @@ let sourceAssetId = "";
 let sourceFrame = 0;
 let mediaPreview = false;
 const selectedMedia = new Set<string>();
-const mediaPreferences = readMediaLibraryPreferences();
+const mediaPreferences = { ...defaultMediaLibraryPreferences };
 let mediaSelectionAnchor: { id: string; scope: string } | undefined;
 let mediaCheckboxActivation: {
   input: HTMLInputElement; scope: string; click: MouseEvent; timer: number;
@@ -2087,7 +2089,11 @@ async function replace(next: unknown, expectedIdentity?: SessionIdentity): Promi
     sourceAssetId = "";
     mediaPreview = false;
     selectedMedia.clear();
+    mediaSelectionAnchor = undefined;
     search = "";
+    mediaPreferences.filter = "all";
+    saveMediaLibraryPreferences(mediaPreferences, project.id);
+    aiPrompt = "";
     pendingMediaDeletion = undefined;
     sourceFrame = 0;
     await roughCutAI.reset();
@@ -2239,6 +2245,7 @@ function render(): void {
   );
   const draftKey = JSON.stringify([
     project.id,
+    generation,
     selected,
     inspected?.assetId,
     inspected?.inFrame,
@@ -2254,7 +2261,8 @@ function render(): void {
       : [];
   const scroll = $("#timeline-scroll")?.scrollLeft || 0;
   const sameLibrary =
-    renderedProjectId === project.id && Boolean(studio.querySelector(`[data-tab="${tab}"].active`));
+    renderedProjectId === project.id && renderedGeneration === generation &&
+    Boolean(studio.querySelector(`[data-tab="${tab}"].active`));
   const libraryScroll = sameLibrary ? $(".library-panel")?.scrollTop || 0 : 0;
   const workflowOpen =
     sameLibrary && Boolean(document.querySelector<HTMLDetailsElement>(".workflow-summary")?.open);
@@ -2434,6 +2442,7 @@ function rememberMediaAssetFocus(): (() => void) | undefined {
   ].find((selector) => active.matches(selector));
   return () => {
     if (!showingMediaLibrary() || project.id !== projectId || generation !== ownGeneration) return;
+    if (document.activeElement && document.activeElement !== document.body) return;
     const next = studio.querySelector<HTMLElement>(
       `.library-panel .asset-card[data-asset="${CSS.escape(assetId)}"]`,
     );
@@ -2486,11 +2495,12 @@ function refreshMediaLibrary(): void {
   observeVisibleThumbnails();
 }
 
-/** Keep the native search editor connected while presentation and results refresh. */
+/** Keep the native search editor and any open filter/sort menu connected during refresh. */
 function renderMediaLibrary(container: HTMLElement, markup: string): void {
   const find = container.querySelector<HTMLElement>(".library-find"),
+    toolbar = container.querySelector<HTMLElement>(".media-library-toolbar"),
     input = find?.querySelector<HTMLInputElement>("#asset-search");
-  if (!find || !input || renderedProjectId !== project.id || renderedGeneration !== generation ||
+  if (!find || !input || !toolbar || renderedProjectId !== project.id || renderedGeneration !== generation ||
     !showingMediaLibrary()) {
     container.innerHTML = markup;
     return;
@@ -2498,8 +2508,9 @@ function renderMediaLibrary(container: HTMLElement, markup: string): void {
   const next = document.createElement("div");
   next.innerHTML = markup;
   const nextFind = next.querySelector<HTMLElement>(".library-find"),
+    nextToolbar = next.querySelector<HTMLElement>(".media-library-toolbar"),
     nextInput = nextFind?.querySelector<HTMLInputElement>("#asset-search");
-  if (!nextFind || !nextInput) {
+  if (!nextFind || !nextInput || !nextToolbar) {
     container.innerHTML = markup;
     return;
   }
@@ -2513,13 +2524,18 @@ function renderMediaLibrary(container: HTMLElement, markup: string): void {
     );
     if (replacement) button.setAttribute("aria-pressed", replacement.getAttribute("aria-pressed")!);
   }
-  // Replace siblings around this live island; detaching/reinserting an input can lose native IME.
-  for (const child of [...container.childNodes]) if (child !== find) child.remove();
-  let beforeFind = true;
+  for (const selector of ["[data-media-filter]", "[data-media-sort]"]) {
+    const control = toolbar.querySelector<HTMLSelectElement>(selector);
+    const replacement = nextToolbar.querySelector<HTMLSelectElement>(selector);
+    if (control && replacement && control.value !== replacement.value) control.value = replacement.value;
+  }
+  // Detaching an active control can lose native IME composition or a pending menu selection.
+  for (const child of [...container.childNodes]) if (child !== find && child !== toolbar) child.remove();
+  let anchor: ChildNode | null = find;
   for (const child of [...next.childNodes]) {
-    if (child === nextFind) { beforeFind = false; continue; }
-    if (beforeFind) container.insertBefore(child, find);
-    else container.append(child);
+    if (child === nextFind) anchor = toolbar;
+    else if (child === nextToolbar) anchor = null;
+    else container.insertBefore(child, anchor);
   }
 }
 
@@ -3889,7 +3905,7 @@ async function action(name: string, id?: string): Promise<void> {
     case "media-view":
       if (!["large", "small", "list"].includes(id ?? "")) return;
       mediaPreferences.view = id as typeof mediaPreferences.view;
-      saveMediaLibraryPreferences(mediaPreferences);
+      saveMediaLibraryPreferences(mediaPreferences, project.id);
       mediaMenu.close();
       refreshMediaLibrary();
       break;
@@ -3934,7 +3950,7 @@ async function action(name: string, id?: string): Promise<void> {
     case "clear-media-filter":
       search = "";
       mediaPreferences.filter = "all";
-      saveMediaLibraryPreferences(mediaPreferences);
+      saveMediaLibraryPreferences(mediaPreferences, project.id);
       refreshMediaLibrary();
       studio.querySelector<HTMLInputElement>("#asset-search")?.focus();
       break;
@@ -4780,7 +4796,7 @@ studio.addEventListener("change", (event) => {
   )
     mediaPreferences.sort = target.value as typeof mediaPreferences.sort;
   else return;
-  saveMediaLibraryPreferences(mediaPreferences);
+  saveMediaLibraryPreferences(mediaPreferences, project.id);
   mediaMenu.close();
   refreshMediaLibrary();
 });
@@ -5064,7 +5080,8 @@ $("#project-input").addEventListener("change", async (event) => {
 document.addEventListener("keydown", (event) => {
   if (mediaMenu.active || timelineMenu.active) return;
   if (
-    (event.key === "/" || event.key === "Escape") &&
+    event.target instanceof HTMLElement &&
+    (event.key === "/" || event.target.matches("#asset-search, .asset-list [data-asset]")) &&
     showingMediaLibrary() &&
     !event.defaultPrevented &&
     !event.isComposing &&
@@ -5072,10 +5089,10 @@ document.addEventListener("keydown", (event) => {
     !event.ctrlKey &&
     !event.altKey &&
     !event.shiftKey &&
-    !document.querySelector("dialog[open]") &&
-    event.target instanceof HTMLElement
+    !document.querySelector("dialog[open]")
   ) {
     const searchInput = studio.querySelector<HTMLInputElement>("#asset-search");
+    if (searchInput && handleMediaNavigation(event, searchInput)) return;
     if (
       event.key === "/" &&
       searchInput &&
@@ -6644,6 +6661,7 @@ async function boot(): Promise<void> {
       { initialDocument: migrateLegacyProject(createProject()) },
     );
     synchronizeLegacyView();
+    Object.assign(mediaPreferences, readMediaLibraryPreferences(project));
     if ((restored.data as { schemaVersion?: number } | null)?.schemaVersion === 1) {
       const narrated = pristineLegacyDemo(restored.data);
       if (narrated) await saveProject(narrated, "示例工程加入内置旁白");

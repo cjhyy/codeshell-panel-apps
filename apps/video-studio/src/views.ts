@@ -571,9 +571,9 @@ ${esc(aiPrompt)}</textarea
             maxlength="240"
             value="${esc(search)}"
             placeholder="搜索素材"
-            title="按 / 搜索名称、路径或类型，多个关键词用空格分隔"
+            title="按 / 搜索名称、路径或类型，多个关键词用空格分隔，按 ↓ 浏览结果"
             aria-label="搜索素材"
-            aria-keyshortcuts="/ Escape"
+            aria-keyshortcuts="/ Escape ArrowDown"
         /></label>
         <div class="media-view-switch" role="group" aria-label="素材视图">
           ${(
@@ -660,7 +660,8 @@ ${esc(aiPrompt)}</textarea
               data-asset="${esc(asset.id)}"
               data-preview-asset="${esc(asset.id)}"
               tabindex="0"
-              title="点击预览 · 右键管理"
+              title="点击或回车预览 · 方向键浏览 · 空格勾选 · Esc 返回搜索 · 右键管理"
+              aria-keyshortcuts="ArrowUp ArrowDown ArrowLeft ArrowRight Home End PageUp PageDown Enter Space Escape"
               aria-label="素材 ${esc(asset.name)}"
             >
               <button

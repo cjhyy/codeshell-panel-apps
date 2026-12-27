@@ -1595,3 +1595,195 @@ test("slash focuses library search on narrow screens and Escape respects active 
     assert.equal(await page.locator(".library-panel").evaluate(el => el.scrollWidth <= el.clientWidth), true);
   } finally { await page.close(); }
 });
+
+async function openLibraryDocument(page, project) {
+  await page.locator("#project-input").setInputFiles({
+    name: "synthetic-project.json",
+    mimeType: "application/json",
+    buffer: Buffer.from(JSON.stringify(project)),
+  });
+  await page.waitForFunction(
+    (name) => __libraryTools.read_video_project().project.name === name &&
+      document.querySelector("#project-input").value === "",
+    project.name,
+    { timeout: 10000 },
+  );
+  await saved(page);
+}
+
+test("library resume restores matching type preferences without hiding a replacement project", { timeout: 60_000 }, async () => {
+  const page = await mixedPage();
+  try {
+    const filter = page.locator("[data-media-filter]");
+    await page.locator('[data-action="media-view"][data-id="list"]').click();
+    await page.locator("[data-media-sort]").selectOption("name");
+    await filter.selectOption("image");
+    await page.reload();
+    await ready(page);
+    assert.equal(await filter.inputValue(), "image");
+    assert.equal((await visibleIds(page)).length, 1);
+    await page.locator("[data-select-media]").check();
+    await page.locator("#asset-search").fill("no result");
+    const project = (await state(page)).project;
+    project.id = "replacement-project";
+    project.name = "Fresh library";
+    await openLibraryDocument(page, project);
+    assert.equal(await filter.inputValue(), "all");
+    assert.equal(await page.locator("#asset-search").inputValue(), "");
+    assert.equal(await page.locator(".media-selection-bar").count(), 0);
+    assert.equal((await visibleIds(page)).length, project.assets.length);
+    await page.reload();
+    await ready(page);
+    assert.equal(await filter.inputValue(), "all");
+    assert.equal(await page.locator("[data-media-sort]").inputValue(), "name");
+    assert.equal(await page.locator(".asset-list").getAttribute("data-view"), "list");
+  } finally { await page.close(); }
+});
+
+test("library resume ignores another project's saved type and a filter that no longer matches", { timeout: 60_000 }, async () => {
+  const page = await mixedPage();
+  try {
+    const filter = page.locator("[data-media-filter]");
+    await filter.selectOption("image");
+    const key = "video-studio-media-library-view-v1";
+    await page.evaluate((key) => {
+      const prefs = JSON.parse(localStorage.getItem(key));
+      localStorage.setItem(key, JSON.stringify({ ...prefs, filterProjectId: "not-current" }));
+    }, key);
+    await page.reload();
+    await ready(page);
+    assert.equal(await filter.inputValue(), "all");
+    await filter.selectOption("video");
+    const current = (await state(page)).project;
+    current.assets = current.assets.filter((asset) => asset.kind !== "video");
+    current.name = "No playable originals";
+    await openLibraryDocument(page, current);
+    await filter.selectOption("video");
+    assert.deepEqual(await visibleIds(page), []);
+    await page.reload();
+    await ready(page);
+    assert.equal(await filter.inputValue(), "all");
+    assert.equal((await visibleIds(page)).length, current.assets.length);
+  } finally { await page.close(); }
+});
+
+test("library resume isolates drafts and scroll when the replacement uses the same id", { timeout: 60_000 }, async () => {
+  const page = await mixedPage();
+  try {
+    const project = (await state(page)).project;
+    project.name = "Updated file with the same id";
+    await page.locator('.rail [data-tab="ai"]').click();
+    await page.locator("#ai-prompt").fill("previous document only");
+    await page.locator(`[data-clip="${project.clips[0].id}"]`).click();
+    const trim = page.locator("#trim-out");
+    const committed = await trim.inputValue();
+    assert.notEqual(committed, "3");
+    await trim.fill("3");
+    await page.evaluate(() => __libraryPressAudit.render());
+    assert.equal(await trim.inputValue(), "3", "ordinary refresh keeps the pending edit");
+    await page.locator('.rail [data-tab="media"]').click();
+    const panel = page.locator(".library-panel");
+    const before = await panel.evaluate((element) => {
+      element.scrollTop = element.scrollHeight;
+      return element.scrollTop;
+    });
+    assert.ok(before > 0);
+    await openLibraryDocument(page, project);
+    assert.equal(await panel.evaluate((element) => element.scrollTop), 0);
+    assert.equal(await trim.inputValue(), committed);
+    assert.equal(await trim.evaluate((el) => el === document.activeElement), false);
+    await page.locator('.rail [data-tab="ai"]').click();
+    assert.equal(await page.locator("#ai-prompt").inputValue(), "");
+  } finally { await page.close(); }
+});
+
+test("library keyboard filter and sorting keep focus and the active menu through a refresh", { timeout: 60_000 }, async () => {
+  const page = await mixedPage();
+  try {
+    const before = await canonical(page);
+    for (const selector of ["[data-media-filter]", "[data-media-sort]"]) {
+      const control = page.locator(selector);
+      await control.focus();
+      await page.keyboard.press("Enter");
+      await page.keyboard.press("ArrowDown");
+      const previous = await control.elementHandle();
+      await page.evaluate(() => __libraryPressAudit.render());
+      assert.equal(await previous.evaluate((el) => el.isConnected && document.activeElement === el), true);
+      await page.keyboard.press("Enter");
+      assert.equal(await control.inputValue(), selector === "[data-media-filter]" ? "video" : "name");
+      assert.equal(await control.evaluate((el) => document.activeElement === el), true);
+      assert.equal(await page.locator(".panel-select-menu").count(), 0);
+    }
+    assert.deepEqual(await canonical(page), before);
+  } finally { await page.close(); }
+});
+
+test("library keyboard reaches long filtered results at 390px without seeking or editing the timeline", { timeout: 60_000 }, async () => {
+  const page = await mixedPage();
+  try {
+    const project = (await state(page)).project;
+    project.name = "Browse a long library";
+    project.assets.push(...Array.from({ length: 36 }, (_, index) => ({
+      id: `still-${index}`, name: `Frame ${index}.png`, kind: "image",
+      durationFrames: 60, width: 96, height: 54,
+    })));
+    await openLibraryDocument(page, project);
+    await page.goto(url);
+    await ready(page);
+    await page.setViewportSize({ width: 390, height: 844 });
+    const original = await canonical(page);
+    const originalFrame = (await state(page)).playheadFrame;
+    await page.locator('[data-action="media-view"][data-id="list"]').click();
+    const search = page.locator("#asset-search");
+    await search.fill("frame");
+    const ids = await visibleIds(page);
+    assert.equal(ids.length, 36);
+    const focused = () => page.evaluate(() => document.activeElement?.dataset.asset);
+    await search.dispatchEvent("keydown", { key: "ArrowDown", isComposing: true, bubbles: true });
+    assert.equal(await search.evaluate((el) => el === document.activeElement), true);
+    await page.keyboard.press("ArrowDown");
+    assert.equal(await focused(), ids[0]);
+    await page.keyboard.press("PageDown");
+    assert.ok(ids.indexOf(await focused()) > 1);
+    await page.keyboard.press("PageUp");
+    assert.equal(await focused(), ids[0]);
+    await page.keyboard.press("End");
+    assert.equal(await focused(), ids.at(-1));
+    await page.keyboard.press("Space");
+    assert.equal(await focused(), ids.at(-1));
+    assert.equal(await page.locator("[data-select-media]:checked").getAttribute("data-select-media"), ids.at(-1));
+    assert.ok(await page.locator(".library-panel").evaluate((el) => {
+      const box = el.getBoundingClientRect(), focused = document.activeElement.getBoundingClientRect();
+      return el.scrollTop > 0 && focused.top >= box.top - 1 && focused.bottom <= box.bottom + 1;
+    }));
+    await page.evaluate(() => __libraryPressAudit.render());
+    assert.equal(await focused(), ids.at(-1));
+    await page.keyboard.press("ArrowLeft");
+    assert.equal(await focused(), ids.at(-2));
+    await page.keyboard.press("ArrowRight");
+    assert.equal(await focused(), ids.at(-1));
+    await page.keyboard.press("ArrowUp");
+    assert.equal(await focused(), ids.at(-2));
+    await page.keyboard.press("Home");
+    assert.equal(await focused(), ids[0]);
+    await page.keyboard.press("Escape");
+    assert.equal(await search.evaluate(input => input === document.activeElement), true);
+    assert.equal(await search.inputValue(), "frame");
+    assert.equal((await state(page)).playheadFrame, originalFrame);
+    assert.deepEqual(await canonical(page), original);
+    await page.locator('[data-action="media-view"][data-id="small"]').click();
+    await search.press("ArrowDown");
+    const columns = await page.locator(".asset-list").evaluate((el) =>
+      [...el.children].filter(card => card.offsetTop === el.firstElementChild.offsetTop).length);
+    assert.ok(columns > 1);
+    await page.keyboard.press("ArrowRight");
+    assert.equal(await focused(), ids[1]);
+    await page.keyboard.press("ArrowDown");
+    assert.equal(await focused(), ids[1 + columns]);
+    await page.keyboard.press("Enter");
+    assert.equal(await page.locator(".workspace.editor-source-mode").count(), 1);
+    assert.equal(await page.locator(".workspace").getAttribute("data-narrow-panel"), "viewer");
+    assert.equal((await state(page)).playheadFrame, originalFrame);
+    assert.deepEqual(await canonical(page), original);
+  } finally { await page.close(); }
+});
