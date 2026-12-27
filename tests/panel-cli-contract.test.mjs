@@ -273,6 +273,10 @@ test("command search finds compact reads by option in published examples and sch
     ["job-hunt-hq", "--summary", ["run get_job_search_context"]],
     ["quant-lab", "--summary", ["notes"]],
     ["video-download", "--summary", ["jobs", "status"]],
+    ["design-studio", "设计   --FILTER", ["run list"]],
+    ["job-hunt-hq", "已投递 --summary", ["run get_job_search_context"]],
+    ["quant-lab", "--summary notes", ["notes"]],
+    ["video-download", "归档  --id-suffix", ["jobs"]],
   ]) {
     const entry = fileURLToPath(new URL(`../apps/${id}/app/tools/console.mjs`, import.meta.url));
     const run = execute(process.execPath, [entry], {
@@ -280,10 +284,12 @@ test("command search finds compact reads by option in published examples and sch
       env: { HOME: root, PATH: "" },
       timeout: 10000,
     });
-    run.child.stdin.end(":commands " + query + "\n:quit\n");
+    run.child.stdin.end(":commands " + query + "\n:commands " + query + " no-such-term\n:quit\n");
     const { stdout, stderr } = await run;
     assert.equal(stderr, "");
-    const { commands } = JSON.parse(stdout).result;
+    const [response, missing] = stdout.trim().split("\n").map(JSON.parse);
+    assert.deepEqual(missing.result.commands, []);
+    const { commands } = response.result;
     for (const name of expected) assert.ok(commands.includes(name), id + " " + name);
     assert.deepEqual(await readdir(root), [], id + " command search wrote to the project");
   }

@@ -171,6 +171,8 @@ node -- "<selected-package>/app/tools/console.mjs" --project .
 进入后输入 `:status` 确认项目，`:help` 或 `--help` 查看当前控制台用法。`:commands` 只列出命令名，`ops` 返回完整操作和输入结构。
 用 `:commands 关键词` 在命令名、别名、参数说明和示例里筛选。例如在投资工作台输入 `:commands hold`，
 再输入 `:help holdings` 查看对应的 `portfolio` 参数。查找不会读取持仓或执行命令。
+可以用空格组合多个关键词，每个词都需要在同一个命令的名称、说明或示例里出现。
+例如在设计工作台输入 `:commands 设计 --filter`，在下载面板输入 `:commands 归档 --id-suffix`。
 输入 `:help` 加空格和完整命令名，可单独查看面板提供的说明、参数或示例。比如在设计工作台输入
 `:help run brief`，在 Starter 输入 `:help counter`。查帮助不会执行该操作。部分命令只提供名称，更多用法见面板文档。
 在交互式终端可用 Tab 补全命令名，↑ 和 ↓ 查找本次输入。历史记录仅在当前进程内存中保留最多 32 条。

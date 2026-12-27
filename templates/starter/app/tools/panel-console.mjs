@@ -194,7 +194,7 @@ export async function runConsole(name, invoke, { extra = [], example = ["ops"] }
     const launch = "node console.mjs [--project 项目目录]";
     const help = {
       usage:
-        ":commands 列出命令，可加关键词筛选，:help 命令名 查看单个命令，ops 查看全部参数，:status 查看项目，" +
+        ":commands 列出命令，可加空格分隔的关键词筛选，:help 命令名 查看单个命令，ops 查看全部参数，:status 查看项目，" +
         (tty ? ":format pretty 分行显示，:format compact 恢复单行，" : "") +
         (picker ? ":switch 切换面板，" : "") +
         ":quit 退出。含空格的参数可用单引号、双引号或 JSON 数组。",
@@ -291,20 +291,20 @@ export async function runConsole(name, invoke, { extra = [], example = ["ops"] }
             throw invalid("找不到这个命令。请从 :commands 中选择完整命令名，不要附加参数。");
           await write({ ok: true, result: detail });
         } else if (/^:commands(?:\s|$)/u.test(text)) {
-          const query = text.slice(":commands".length).trim().toLowerCase();
+          const terms = [...new Set(text.slice(":commands".length).toLowerCase().match(/\S+/gu))];
           const matches = [];
           for (const { command, description, aliasOf, inputSchema, inputExample } of (
             await discover()
           ).values()) {
-            if (
-              !query ||
-              [command, description, aliasOf, inputSchema?.description].some(
-                (part) => typeof part === "string" && part.toLowerCase().includes(query),
-              ) ||
-              (inputExample !== undefined &&
-                JSON.stringify(inputExample).toLowerCase().includes(query))
-            )
-              matches.push(command);
+            // Each term must be present on this same command. A translated
+            // description and a flag in its example can satisfy separate terms.
+            if (terms.length) {
+              const fields = [command, description, aliasOf, inputSchema?.description];
+              if (inputExample !== undefined) fields.push(JSON.stringify(inputExample));
+              const text = fields.filter((part) => typeof part === "string").join("\n").toLowerCase();
+              if (!terms.every((term) => text.includes(term))) continue;
+            }
+            matches.push(command);
           }
           await write({ ok: true, result: { commands: matches } });
         } else if (text) await write(await invoke(argumentsFor(text), project));
