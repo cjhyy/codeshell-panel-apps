@@ -583,6 +583,65 @@ test("only an interactive host picker can switch panels and it receives no argum
   }
 });
 
+test("terminal formatting is local, preserves controls and never changes piped JSON lines", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "console-format-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const entry = join(root, "entry.mjs");
+  const adapter = new URL("../shared/panel-console.mjs", import.meta.url).href;
+  const reply = { ok: true, result: { rows: [{ title: "测试\n标题\u202e\u009b" }] } };
+  await writeFile(
+    entry,
+    [
+      "import { runConsole } from " + JSON.stringify(adapter) + ";",
+      "for (const key of process.env.TERM_FDS.split(',')) if (key) Object.defineProperty(process[key],'isTTY',{value:true});",
+      "process.stdin.setRawMode = () => {};",
+      "await runConsole('fixture', async ([command]) => {",
+      "  if (command === 'ops') return {result:{commands:['read']}};",
+      "  if (command === 'read') return " + JSON.stringify(reply) + ";",
+      "  if (command === 'large') return {ok:true, data:'x'.repeat(140 * 1024)};",
+      "  throw Error('unexpected dispatch');",
+      "});",
+    ].join("\n"),
+  );
+  const run = (fds, input) => {
+    const task = execute(process.execPath, [entry], {
+      cwd: root,
+      env: { HOME: root, PATH: "", TERM_FDS: fds },
+      timeout: 10000,
+    });
+    task.child.stdin.end(input);
+    return task;
+  };
+  const tty = "stdin,stdout,stderr";
+  const { stdout, stderr } = await run(
+    tty,
+    ":format\n:format pretty\nread\n:format PRIVATE_MARKER\nlarge\n:format\n:format compact\nread\n:quit\n",
+  );
+  assert.match(stderr, /:format pretty/);
+  assert.doesNotMatch(stdout, /PRIVATE_MARKER|unexpected dispatch|[\u009b\u202e]/u);
+  const rows = stdout.trim().split(/\n(?=\{)/u);
+  assert.equal(rows.length, 8);
+  const values = rows.map(JSON.parse);
+  assert.equal(values[0].result.format, "compact");
+  assert.equal(values[1].result.format, "pretty");
+  assert.match(rows[2], /\n  "result": \{\n    "rows": \[/u);
+  assert.deepEqual(values[2], reply);
+  assert.equal(values[3].error.code, "INVALID_ARGUMENT");
+  assert.equal(values[4].data.length, 140 * 1024);
+  assert.ok(!rows[4].includes("\n"));
+  assert.equal(values[5].result.format, "pretty");
+  assert.equal(values[6].result.format, "compact");
+  assert.ok(!rows[7].includes("\n"));
+  assert.deepEqual(values[7], reply);
+  for (const fds of ["", "stdin,stderr", "stdout,stderr", "stdin,stdout"]) {
+    const output = await run(fds, ":format pretty\nread\n:quit\n");
+    const records = output.stdout.trim().split("\n").map(JSON.parse);
+    assert.equal(records.length, 2);
+    assert.equal(records[0].error.code, "INVALID_ARGUMENT");
+    assert.deepEqual(records[1], reply);
+  }
+});
+
 test("Ctrl+C cancels pasted terminal commands before a queued line can dispatch", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "console-interrupt-"));
   t.after(() => rm(root, { recursive: true, force: true }));

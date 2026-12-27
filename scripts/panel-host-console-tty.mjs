@@ -72,6 +72,18 @@ export async function verifyPanelPicker({ host, entry, project, ids, status }) {
       assert.ok(!initial.includes(":switch"));
       send(id + "\r");
       await expect(id + "> ");
+      send(":format pre\t");
+      await expect(":format pretty");
+      send("\r");
+      await expect('"format": "pretty"');
+      await expect(id + "> ");
+      send(":status\r");
+      await expect('"panel": "' + id + '"');
+      await expect('"project": ' + JSON.stringify(project));
+      await expect(id + "> ");
+      send(":format compact\r");
+      await expect('{"ok":true,"result":{"format":"compact"}}');
+      await expect(id + "> ");
       send(":status\r");
       await expect(JSON.stringify({ ok: true, result: { panel: id, project } }));
       send(":quit\r");
@@ -85,7 +97,7 @@ export async function verifyPanelPicker({ host, entry, project, ids, status }) {
     }, code);
   }
   assert.deepEqual(status(), { project, state: "menu" });
-  console.log("PASS on-demand startup menu, independent launches, Ctrl+C and EOF");
+  console.log("PASS on-demand startup menu, per-terminal formatting, Ctrl+C and EOF");
   await session(["panel", "startup", "--off"], zh, async (_send, expect) => {
     await expect("已恢复普通聊天");
   });

@@ -10,19 +10,26 @@ const invalid = (message) => Object.assign(new Error(message), { code: "INVALID_
 
 // JSON already escapes C0. Escape C1, line and direction controls too so
 // paths and task titles stay inert in a terminal and round-trip with JSON.parse.
-function displayJson(value) {
-  return JSON.stringify(value).replace(
+function displayJson(value, spaces) {
+  return JSON.stringify(value, null, spaces).replace(
     /[\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/gu,
     (character) => "\\u" + character.charCodeAt(0).toString(16).padStart(4, "0"),
   );
 }
 
-async function write(receipt) {
-  const text = displayJson(receipt);
-  if (Buffer.byteLength(text) > outputLimit)
+async function writeReceipt(receipt, pretty) {
+  let text = displayJson(receipt);
+  const bytes = Buffer.byteLength(text);
+  if (bytes > outputLimit)
     throw Object.assign(new Error("结果过大，请先核对实际执行状态并缩小查询范围。"), {
       code: "OUTPUT_TOO_LARGE",
     });
+  // Reformat the inert snapshot, never a second read of an operation result.
+  // A large receipt must still reach the terminal without doubling its size.
+  if (pretty && bytes <= 128 * 1024) {
+    const formatted = displayJson(JSON.parse(text), 2);
+    if (Buffer.byteLength(formatted) <= outputLimit) text = formatted;
+  }
   if (!process.stdout.write(text + "\n")) await once(process.stdout, "drain");
 }
 
@@ -165,6 +172,8 @@ async function* terminalLines(terminal) {
 
 export async function runConsole(name, invoke, { extra = [], example = ["ops"] } = {}) {
   let terminal;
+  let pretty = false;
+  const write = (receipt) => writeReceipt(receipt, pretty);
   let stopped = false;
   const stop = (signal) => {
     stopped = true;
@@ -173,14 +182,15 @@ export async function runConsole(name, invoke, { extra = [], example = ["ops"] }
   try {
     const args = process.argv.slice(2);
     const interactive = process.stdin.isTTY && process.stderr.isTTY;
-    const picker =
-      interactive && process.stdout.isTTY && process.env.CODESHELL_PANEL_PICKER === "fd3-v1";
+    const tty = interactive && process.stdout.isTTY;
+    const picker = tty && process.env.CODESHELL_PANEL_PICKER === "fd3-v1";
     // Do not pass the host's foreground terminal capability to nested CLIs.
     delete process.env.CODESHELL_PANEL_PICKER;
     const launch = "node console.mjs [--project 项目目录]";
     const help = {
       usage:
         ":commands 列出命令，可加关键词筛选，:help 命令名 查看单个命令，ops 查看全部参数，:status 查看项目，" +
+        (tty ? ":format pretty 分行显示，:format compact 恢复单行，" : "") +
         (picker ? ":switch 切换面板，" : "") +
         ":quit 退出。含空格的参数可用单引号、双引号或 JSON 数组。",
       example,
@@ -203,6 +213,7 @@ export async function runConsole(name, invoke, { extra = [], example = ["ops"] }
       const names = [...(await discover()).keys()];
       const choices = [...names, ":commands", ":status", ":help", ":quit"];
       if (picker) choices.push(":switch");
+      if (tty) choices.push(":format pretty", ":format compact");
       const lookups = names.map((command) => ":help " + command);
       process.stderr.write(
         name +
@@ -259,7 +270,14 @@ export async function runConsole(name, invoke, { extra = [], example = ["ops"] }
           writeSync(3, "?");
           break;
         }
-        if (text === ":status") await write({ ok: true, result: { panel: name, project } });
+        if (/^:format(?:\s|$)/u.test(text)) {
+          if (!tty) throw invalid("只有交互终端可以切换显示格式。");
+          const mode = text.slice(7).trim();
+          if (mode && mode !== "pretty" && mode !== "compact")
+            throw invalid("请输入 :format pretty 或 :format compact。");
+          if (mode) pretty = mode === "pretty";
+          await write({ ok: true, result: { format: pretty ? "pretty" : "compact" } });
+        } else if (text === ":status") await write({ ok: true, result: { panel: name, project } });
         else if ([":help", "-h", "--help"].includes(text)) await write({ ok: true, result: help });
         else if (/^:help\s/u.test(text)) {
           const command = text.slice(5).trim().replace(/\s+/gu, " ");
