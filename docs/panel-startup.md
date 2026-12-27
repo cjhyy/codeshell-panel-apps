@@ -23,7 +23,7 @@
 不会替用户新建或运行会话。云端会话、未绑定或禁用的面板不会触发恢复。
 原有会话仍会恢复上次保留的标签。想下次不再看到某个面板，请关闭自动打开并关掉该标签。
 
-同时打开多个面板时，在「启动设置」中点一颗星，选择「启动时优先显示」的面板。
+同时打开多个面板时，在「＋」列表中点开关旁的星标，或在「启动设置」中选择「启动时优先显示」。
 每个项目最多选一个。再点一次星标或关闭它的自动打开即可取消优先显示。
 已有活动标签会继续保持选中。星标不会改变终端启动页或后台服务。
 
@@ -129,5 +129,5 @@ node -- "<selected-package>/app/tools/console.mjs" --project .
 | [Job Hunt HQ](../apps/job-hunt-hq/README.md) | 编辑履历来源时，其他记录可独立同步。相同字段发生冲突时，重新读取并核对项目值和草稿，再决定保存。 |
 | [Quant Lab](../apps/quant-lab/README.md) | 多个窗口同时改动选股刷新设置时，请重读设置后再选择。 |
 | [Video Download](../apps/video-download/README.md) | 用 `jobs` 核对任务 ID 和轮次。取消、核查或归档时可附加 `--expected-attempt 2`，将 2 换成看到的轮次。若轮次已变，重新查看后再操作。 |
-| [Video Studio](../apps/video-studio/README.md) | 桌面与 CLI 工程独立保存。用明确的 JSON 导出和导入步骤交接，导入前先保存当前编辑。 |
+| [Video Studio](../apps/video-studio/README.md) | 桌面与 CLI 工程独立保存。遇到「版本冲突」时，先点「备份本窗口」，再重新打开面板。下载的工程 JSON 不含原素材，独立窗口关闭时可能没有提示。 |
 | [Starter](../templates/starter/README.md) | 示例计数器只在当前界面生效，CLI 计算不会改动其他窗口。 |
