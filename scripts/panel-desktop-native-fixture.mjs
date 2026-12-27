@@ -56,8 +56,10 @@ import { syncBuiltinESMExports } from "node:module";
 const log = value => appendFileSync(${JSON.stringify(receiptFile)}, JSON.stringify({ at: Date.now(), pid: process.pid, ppid: process.ppid, ...value }) + "\\n", { mode: 0o600 });
 const entry = process.argv[1];
 const entrySha256 = entry ? createHash("sha256").update(readFileSync(entry)).digest("hex") : null;
-log({ event: "entry-start", entry, entrySha256, nodeOptionsPresent: process.env.NODE_OPTIONS !== undefined });
-process.once("exit", code => log({ event: "entry-exit", entry, code }));
+const terminal = entry?.endsWith("/app/tools/console.mjs") && process.stdin.isTTY && process.stdout.isTTY && process.stderr.isTTY;
+log({ event: terminal ? "terminal-start" : "entry-start", entry, entrySha256, nodeOptionsPresent: process.env.NODE_OPTIONS !== undefined,
+  ...(terminal ? { cwd: process.cwd(), args: process.argv.slice(2) } : {}) });
+process.once("exit", code => log({ event: terminal ? "terminal-exit" : "entry-exit", entry, code }));
 const emit = process.stdin.emit;
 let input = "";
 process.stdin.emit = function (event, ...args) {

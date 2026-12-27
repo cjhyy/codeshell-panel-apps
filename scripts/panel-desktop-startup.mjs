@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { realpath } from "node:fs/promises";
 
 // Evaluated in the isolated workbench. Keep only the fields needed to
 // identify the six guests and check their grants, not their project data.
@@ -30,6 +31,78 @@ async function readReadyGuests({ count, active }) {
     // WebContents and its preload bind asynchronously on the first render.
     return false;
   }
+}
+
+// Drive the actual dock, keyboard and xterm output. No direct PTY calls or
+// injected shell commands. Only built-in read-only console controls are used.
+async function verifyPanelTerminals(win, cwd, ids) {
+  await win.locator('[data-panel-action="new-tab"]').click();
+  await win.locator('[data-panel-launcher-kind="terminal"]').click();
+  const dock = win.locator('[data-panel-active="true"][data-panel-id="terminal"]');
+  const menu = dock.getByRole("button", { name: /^(面板 CLI|Panel CLI)$/ });
+  const tabs = dock.getByRole("tab");
+  const restart = dock.getByRole("button", { name: /重新打开 ·|Reopen ·/ });
+  const project = await realpath(cwd);
+  const readOutput = (text) =>
+    win.waitForFunction(
+      (expected) => {
+        // xterm wraps the JSON across visual rows and substitutes nonbreaking spaces.
+        const rows = document.querySelector(
+          '[data-panel-active="true"][data-panel-id="terminal"] [role="tabpanel"]:not([hidden]) .xterm-rows',
+        );
+        return rows?.textContent.replace(/\u00a0/g, " ").includes(expected);
+      },
+      text,
+      { timeout: 15_000 },
+    );
+  const enter = async (command) => {
+    await win.waitForFunction(
+      () =>
+        document.activeElement?.classList.contains("xterm-helper-textarea") &&
+        !document.activeElement.closest("[hidden]"),
+      undefined,
+      { timeout: 5_000 },
+    );
+    await win.keyboard.type(command);
+    await win.keyboard.press("Enter");
+  };
+  const status = async (id) => {
+    await readOutput(id + ">");
+    await enter(":status");
+    await readOutput(JSON.stringify({ ok: true, result: { panel: id, project } }));
+  };
+  const launched = [];
+  for (const id of ids) {
+    await menu.click();
+    const item = win.getByRole("menuitem", { name: new RegExp(id + " ·") });
+    await item.click({ timeout: 10_000 });
+    await status(id);
+    launched.push(id);
+    assert.equal(
+      await tabs.count(),
+      launched.length + 1,
+      "Keep each console and the original shell",
+    );
+  }
+  assert.equal(await restart.count(), 0);
+  for (let index = ids.length - 1; index >= 0; index--) {
+    const tab = tabs.nth(index + 1);
+    await tab.click();
+    assert.equal(await tab.getAttribute("aria-selected"), "true");
+    await readOutput(ids[index] + ">");
+    await enter(":quit");
+    await restart.waitFor({ timeout: 10_000 });
+  }
+  // The first console can be explicitly reopened without adding another tab.
+  await restart.click();
+  await restart.waitFor({ state: "hidden", timeout: 10_000 });
+  await enter(":commands");
+  await readOutput('"commands":[');
+  assert.equal(await tabs.count(), ids.length + 1);
+  await enter(":quit");
+  await restart.waitFor({ timeout: 10_000 });
+  console.log("PASS six concurrent panel terminals, project status, exit and explicit reopen");
+  return { launched, reopened: ids[0] };
 }
 
 /** Run once after the six exact package restores, under the same network,
@@ -121,8 +194,10 @@ export async function verifyLauncherStartup({ win, cwd, cases, ipc, harness }) {
     await palette.waitFor({ state: "hidden" });
     await verify(id);
   }
+  const terminals = await verifyPanelTerminals(win, cwd, wanted);
+  await verify(null);
   assert.equal(await countSessions(), before + 1);
   assert.equal((await ipc("panelConsolePreference", cwd)).selection, null);
   console.log("PASS six restored guests, visibility, session grants and command palette focus");
-  return { first, guests, selections, reloadMs };
+  return { first, guests, selections, reloadMs, terminals };
 }

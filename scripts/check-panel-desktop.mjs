@@ -12,6 +12,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { PNG } from "pngjs";
 import { cleanupPanelDesktopFixture, closeOwnedPanelElectron } from "./panel-desktop-cleanup.mjs";
 import { verifyLauncherStartup } from "./panel-desktop-startup.mjs";
+import { verifyPanelTerminalExits } from "./panel-desktop-terminal-evidence.mjs";
 import { preparePanelDesktopNativeFixture, waitForPanelDesktopIdle } from "./panel-desktop-native-fixture.mjs";
 import { prepareManagedNodeNetworkFixture } from "./panel-desktop-managed-node-fixture.mjs";
 import { installPanelDesktopBoundaries, prepareNativeEntryParentObservation, verifyNativeEntryExit } from "./panel-desktop-native-parent.mjs";
@@ -748,13 +749,15 @@ app.on("session-created", session => {
     console.log(`PASS ${id}: real Electron install/load/IPC, project isolation, rejected update, digest update and restore`);
     await fixture.assertWorker(app, { requireWorker: false });
   }
-  let launcherStartup;
+  let launcherStartup, terminalOwners;
   if (checkLauncherStartup) {
     stage = "six installed panels: startup and command palette";
     launcherStartup = await verifyLauncherStartup({
       win, cwd: projects[0], cases, ipc,
       harness: await hostModule("packages/desktop/scripts/electron-harness.mjs"),
     });
+    terminalOwners = await app.evaluate(({ app }) => app.getAppMetrics()
+      .filter(metric => metric.name === "CodeShell Desktop Host").map(metric => metric.pid));
   }
   assert.deepEqual(rendererErrors, []);
   const guardReceipts = (await readFile(guardLog, "utf8")).trim().split("\n").map(JSON.parse);
@@ -798,6 +801,14 @@ app.on("session-created", session => {
       if (value.frame.t === "member") assert.notEqual(value.frame.pid, launch.pid);
     }
   }
+  stage = "panel terminal packages, process ownership and OS exits";
+  const terminalExits = await verifyPanelTerminalExits({
+    receipts: nativeReceipts, terminals: launcherStartup?.terminals, projectsRoot: nativeNamespace,
+    project: projects[0], ownerPids: terminalOwners,
+    sources: cases.map(({ packagePath, manifest }) => ({ id: manifest.id, path: join(repository, packagePath),
+      digest: results.find(value => value.id === manifest.id).originalDigest })),
+  });
+  if (launcherStartup) launcherStartup.terminals.exits = terminalExits;
   stage = "final NativeEntry parent-close and OS-exit verification";
   const nativeExitEvidence = [];
   for (const started of nativeReceipts.filter(value => value.event === "entry-start")) {
