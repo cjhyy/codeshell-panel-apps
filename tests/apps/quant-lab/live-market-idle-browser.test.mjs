@@ -5,7 +5,7 @@ import { chromium } from "playwright";
 
 const root = new URL("../../../apps/quant-lab/app/", import.meta.url);
 
-async function withOfflinePanel(check) {
+async function withOfflinePanel(check, { automatic = false, cache = null } = {}) {
   const browser = await chromium.launch({ headless: true });
   try {
     const context = await browser.newContext({ offline: true, serviceWorkers: "block" });
@@ -22,10 +22,11 @@ async function withOfflinePanel(check) {
         path.endsWith(".css") ? "text/css" : "text/javascript";
       return route.fulfill({ body: await readFile(new URL(path, root)), contentType });
     });
-    await context.addInitScript(() => {
+    await context.addInitScript(({ automatic, cache }) => {
       const host = { cwd: "/fixture/idle", trusted: true, visible: true,
         availableMethods: ["storage.get", "workspace.list"] };
       const calls = [], intents = [], listeners = new Set(), intervals = new Map();
+      const events = new EventTarget();
       let id = 0;
       window.__quantLabNow = "2026-10-28T02:00:00.000Z";
       window.setInterval = (tick, ms) => {
@@ -39,16 +40,32 @@ async function withOfflinePanel(check) {
         getContext: async () => ({ ...host }),
         on(name, handler) {
           if (name === "context.changed") listeners.add(handler);
-          return () => listeners.delete(handler);
+          const receive = event => handler(event.detail);
+          if (cache) events.addEventListener(name, receive);
+          return () => { listeners.delete(handler); events.removeEventListener(name, receive); };
         },
         async call(method, params) {
+          // Only simulate the read-local protocol, entirely in memory.
+          if (cache && method === "process.spawn" && params.entryHandle === "fixture-cache" &&
+              params.args.includes("--read-local")) {
+            calls.push("fixture-cache");
+            const processId = "fixture-cache";
+            events.dispatchEvent(new CustomEvent("process.output", {
+              detail: { processId, stream: "stdout", text: JSON.stringify(cache) },
+            }));
+            events.dispatchEvent(new CustomEvent("process.exit", { detail: { processId, code: 0 } }));
+            return { processId };
+          }
           calls.push(method);
           if (method === "storage.get") return params.key.startsWith("selectionAutoRefresh.")
-            ? { format: "quant.selection-refresh/1", enabled: false } : null;
+            ? { format: "quant.selection-refresh/1", enabled: automatic } : null;
           // Count attempted saves without persisting a value, even in memory.
           if (method === "storage.set") { intents.push(params.key.split(".")[0]); return null; }
           if (method === "workspace.list") return { entries: [] };
-          if (method === "process.find") return { available: false };
+          if (method === "process.find") return cache ? { available: true, handle: "fake" } : { available: false };
+          if (cache && method === "filesystem.getKnownDirectory") return { handle: "fake" };
+          if (cache && method === "process.resolveEntry" && params.name === "build-market-pulse")
+            return { handle: "fixture-cache" };
           throw Error(`Blocked fixture method: ${method}`);
         },
       };
@@ -65,15 +82,24 @@ async function withOfflinePanel(check) {
           for (const handler of listeners) handler({ ...host });
         },
       };
-    });
+      if (automatic) {
+        const observer = new MutationObserver(records => {
+          if (!records.some(({ target }) => target.id === "live-market-board" && target.getAttribute("aria-busy") === "true")) return;
+          window.idle.pending = document.querySelector("#selection-cockpit-market").textContent;
+          observer.disconnect();
+        });
+        observer.observe(document, { subtree: true, attributes: true, attributeFilter: ["aria-busy"] });
+      }
+    }, { automatic, cache });
     const page = await context.newPage();
     page.on("pageerror", error => unexpected.push(error.message));
     await page.goto("https://quant-idle.test/index.html");
-    const ready = () => page.waitForFunction(() =>
-      document.querySelector("#live-market-countdown").textContent === "自动刷新已关闭" &&
+    const ready = () => page.waitForFunction(automatic =>
+      (automatic ? document.querySelector("#live-market-board").dataset.state === "error" :
+        document.querySelector("#live-market-countdown").textContent === "自动刷新已关闭") &&
       !document.querySelector("#selection-auto-refresh").disabled &&
       document.querySelector("#live-market-board").getAttribute("aria-busy") === "false",
-      null, { timeout: 6000 });
+      automatic, { timeout: 6000 });
     await ready();
     await check(page, ready);
     assert.deepEqual(await page.evaluate(() => window.idle.calls.filter(method =>
@@ -85,9 +111,65 @@ async function withOfflinePanel(check) {
   }
 }
 
+test("offline launch distinguishes a failed refresh from a pending or existing snapshot", () =>
+  withOfflinePanel(async (page, ready) => {
+    const failed = async () => {
+      assert.equal(await page.textContent("#selection-cockpit-market"), "刷新失败");
+      assert.match(await page.textContent("#selection-cockpit-market-note"), /暂无快照.*市场看板/u);
+      assert.equal(await page.textContent("#live-market-badge"), "刷新失败");
+      assert.equal(await page.textContent("#live-market-delta"), "暂无快照");
+      assert.equal(await page.textContent("#live-market-age"), "暂无行情时点");
+      assert.match(await page.textContent("#live-market-status"), /Node\.js 或 Bun/u);
+    };
+    assert.equal(await page.evaluate(() => window.idle.pending), "读取中");
+    await failed();
+    await page.evaluate(() => window.idle.showHost(false));
+    await page.evaluate(() => window.idle.showHost(true));
+    await ready();
+    await failed();
+  }, { automatic: true }));
+
+function intradayCache(marketDate) {
+  const times = { marketDate, asOf: marketDate + "T10:00:00+08:00", generatedAt: marketDate + "T10:01:00+08:00" };
+  return {
+    schemaVersion: 1, kind: "live-market-snapshot", ...times,
+    session: { phase: "intraday", provisional: true },
+    report: { schemaVersion: 1, kind: "market-overview", ...times, title: "模拟盘中", summary: "合成数据。" },
+    breadth: { total: 100, up: 40, down: 40, flat: 20, limitUp: 0, limitDown: 0, aboveFive: 0, belowFive: 0,
+      amount: 10, medianChange: 0, netBreadth: 0 },
+    indexes: [], sectors: [], rankings: { gainers: [], losers: [], active: [] }, attention: [],
+    dragonTiger: { entries: [] }, headlines: [], elapsedMs: 1,
+  };
+}
+
+test("offline launch preserves an older intraday cache without calling it the last close", async () => {
+  for (const date of ["2026-10-27", "2026-10-28"]) {
+    await withOfflinePanel(async (page, ready) => {
+      const check = async () => {
+        assert.equal(await page.textContent("#selection-cockpit-market"), date);
+        assert.match(await page.textContent("#selection-cockpit-market-note"), /本地盘中快照/u);
+        assert.equal(await page.textContent("#market-home-session"), `盘中快照 · ${date} 10:00:00`);
+        assert.match(await page.textContent("#live-market-age"), /盘中快照.*未确认收盘/u);
+        assert.equal(await page.evaluate(() => window.idle.calls.filter(c => c === "fixture-cache").length), 1);
+      };
+      await check();
+      await page.evaluate(() => {
+        window.idle.showHost(false);
+        window.__quantLabNow = "2026-10-29T02:00:00.000Z";
+        window.idle.showHost(true);
+      });
+      await ready();
+      await check();
+      assert.equal(await page.textContent("#live-market-title"), "A 股盘中快照");
+    }, { cache: intradayCache(date) });
+  }
+});
+
 test("market clock preserves idle text selection and pauses while hidden", t =>
   withOfflinePanel(async (page, ready) => {
     const realtime = page.locator("#live-market-realtime");
+    assert.equal(await page.textContent("#selection-cockpit-market"), "暂无快照");
+    assert.equal(await page.textContent("#live-market-delta"), "暂无快照");
     assert.equal(await realtime.isVisible(), false);
     const hiddenTimers = await page.evaluate(() => window.idle.intervals.size);
     await page.click('button[data-home-section="market"]');

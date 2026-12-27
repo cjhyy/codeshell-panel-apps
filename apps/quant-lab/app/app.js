@@ -669,6 +669,8 @@ let dataSourcesController = null;
 let historyDataController = null;
 let liveMarketController = null;
 let liveMarketSnapshot = null;
+let marketReadState = "idle";
+let liveMarketFromCache = false;
 let aShareSelectionController = null;
 let aShareSelectionSnapshot = null;
 let selectionSignalLabController = null;
@@ -1190,6 +1192,23 @@ function selectionCockpitCounts(snapshot) {
   };
 }
 
+function renderCockpitMarket() {
+  const market = liveMarketSnapshot ?? aShareSelectionSnapshot;
+  const show = (value, note, state) => setSelectionCockpitStat(
+    elements.selectionCockpitMarket, elements.selectionCockpitMarketNote, value, note, state);
+  if (marketReadState === "failed")
+    return show(market?.marketDate ?? "刷新失败", market ? "刷新失败 · 保留已有快照" : "暂无快照 · 详见市场看板", "warning");
+  if (!market) {
+    if (marketReadState === "loading") return show("读取中", "等待市场快照", "pending");
+    return show("暂无快照", context.trusted ? "可手动联网刷新" : "请先信任项目", "pending");
+  }
+  const phase = market.session?.phase === "intraday" ? "盘中" : "收盘";
+  const source = !liveMarketSnapshot ? "选股快照" : liveMarketFromCache ? `本地${phase}快照`
+    : market.session?.previousClose ? "最近收盘" : phase;
+  const count = market.breadth?.total ?? market.market?.breadth?.total ?? 0;
+  show(market.marketDate, `${source} · ${count.toLocaleString("zh-CN")} 只`, liveMarketFromCache || !liveMarketSnapshot ? "warning" : "ready");
+}
+
 function renderSelectionCockpit() {
   if (!elements.selectionCockpit) return;
   const history = historyLibrarySummary;
@@ -1236,15 +1255,7 @@ function renderSelectionCockpit() {
       ? historyCoverage.current ? "ready" : "warning"
       : "pending",
   );
-  setSelectionCockpitStat(
-    elements.selectionCockpitMarket,
-    elements.selectionCockpitMarketNote,
-    marketReady ? market.marketDate : selectionRefresh.enabled ? "读取中" : "暂无快照",
-    marketReady
-      ? `${market.session?.phase === "intraday" ? "盘中" : market.session?.previousClose ? "最近收盘" : "收盘"} · ${(market.breadth?.total ?? market.market?.breadth?.total ?? 0).toLocaleString("zh-CN")} 只`
-      : selectionRefresh.enabled ? "等待市场快照" : "可手动联网刷新",
-    marketReady ? "ready" : "pending",
-  );
+  renderCockpitMarket();
   setSelectionCockpitStat(
     elements.selectionCockpitCandidates,
     elements.selectionCockpitCandidatesNote,
@@ -2169,7 +2180,14 @@ liveMarketController = createLiveMarketController({
   autoRefresh: false,
   realtimeVisible: elements.todayPanel.dataset.homeSection === "market",
   automaticAllowed: automaticSelectionAllowed,
-  onActivity: updateMarketRefreshButtons,
+  onActivity(state) {
+    updateMarketRefreshButtons();
+    // Refresh preferences describe intent. A failed read may never publish a snapshot.
+    if (marketReadState !== state) {
+      marketReadState = state;
+      renderCockpitMarket();
+    }
+  },
   hostCall,
   onHostEvent: typeof window.codeshellPanel?.on === "function"
     ? (event, listener) => window.codeshellPanel.on(event, listener)
@@ -2190,6 +2208,7 @@ liveMarketController = createLiveMarketController({
   },
   onUpdate(next, meta = {}) {
     liveMarketSnapshot = next;
+    liveMarketFromCache = meta.source === "cache";
     if (next && meta.source === "network") {
       marketNetworkProbeGeneration += 1;
       const instant = currentInstant();

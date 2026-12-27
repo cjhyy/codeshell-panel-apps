@@ -481,7 +481,8 @@ function snapshotDelta(previous, next) {
 }
 
 function deltaLabel(change) {
-  if (!change || change.first) return "首份快照";
+  if (!change) return "暂无快照";
+  if (change.first) return "首份快照";
   const parts = [];
   if (change.indexes.size) parts.push(`指数 ${change.indexes.size}`);
   if (change.sectors.size) parts.push(`板块 ${change.sectors.size}`);
@@ -490,8 +491,14 @@ function deltaLabel(change) {
   return parts.length ? parts.join(" · ") : "本轮无结构变化";
 }
 
+// A calendar rollover cannot turn an unfinished intraday sample into a close.
+function marketDisplayPhase(snapshot, instant) {
+  const phase = displayedAShareSessionPhase(snapshot, instant);
+  return phase === "previous-close" && snapshot?.session.provisional ? "close-pending" : phase;
+}
+
 function freshnessLabel(snapshot, instant, displayPhase) {
-  if (!snapshot) return "等待首份快照";
+  if (!snapshot) return "暂无行情时点";
   if (displayPhase === "settling") return "收盘结算中 · 保留最后盘中数据";
   if (displayPhase === "close-pending") return "等待完整收盘 · 保留最后盘中数据";
   if (snapshot.session.phase !== "intraday") {
@@ -609,7 +616,7 @@ export function createLiveMarketController({
   function renderRealtime() {
     if (!elements.realtime) return;
     const instant = now();
-    const displayPhase = displayedAShareSessionPhase(snapshot, instant);
+    const displayPhase = marketDisplayPhase(snapshot, instant);
     const availableSources = snapshot
       ? SOURCE_STATUS_KEYS.filter((key) => snapshot.sourceStatus[key]).length
       : 0;
@@ -625,7 +632,9 @@ export function createLiveMarketController({
     setLabel(elements.clock, formatClock(instant));
     setLabel(elements.coverage, `${availableSources} / ${SOURCE_STATUS_KEYS.length}`);
     setLabel(elements.delta, deltaLabel(lastDelta));
-    setLabel(elements.age, freshnessLabel(snapshot, instant, displayPhase));
+    setLabel(elements.age, !autoRefresh && snapshot?.session.provisional
+      ? `${snapshot.marketDate} 盘中快照 · 未确认收盘`
+      : freshnessLabel(snapshot, instant, displayPhase));
     let connection, countdown;
     if (loading && !networkLoading) {
       connection = "正在读取本地行情";
@@ -719,7 +728,7 @@ export function createLiveMarketController({
     if (["settling", "close-pending"].includes(displayPhase)) {
       const settling = displayPhase === "settling";
       elements.eyebrow.textContent = settling ? "CLOSE SETTLEMENT · A SHARE" : "CLOSE SNAPSHOT PENDING · A SHARE";
-      elements.title.textContent = settling ? "A 股收盘结算中" : "A 股等待收盘快照";
+      elements.title.textContent = !autoRefresh ? "A 股盘中快照" : settling ? "A 股收盘结算中" : "A 股等待收盘快照";
       elements.refresh.textContent = "重试收盘数据";
       elements.sectorsTitle.textContent = "收盘前最后板块温度";
       elements.rankingsTitle.textContent = "收盘前最后排行";
@@ -799,7 +808,7 @@ export function createLiveMarketController({
       );
       return;
     }
-    const displayPhase = displayedAShareSessionPhase(snapshot, now());
+    const displayPhase = marketDisplayPhase(snapshot, now());
     const phaseLabel = displayPhase === "settling"
       ? "收盘结算中"
       : displayPhase === "close-pending"
@@ -809,7 +818,9 @@ export function createLiveMarketController({
           : displayPhase === "previous-close"
             ? "最近收盘"
             : "当日收盘";
-    elements.overviewSession.textContent = `${phaseLabel} · ${snapshot.marketDate} ${formatClock(snapshot.asOf)}`;
+    const snapshotLabel = snapshot.session.provisional ? "盘中快照" : "收盘快照";
+    const label = loading || !autoRefresh || lastRefreshFailed ? snapshotLabel : phaseLabel;
+    elements.overviewSession.textContent = `${label} · ${snapshot.marketDate} ${formatClock(snapshot.asOf)}`;
     for (const index of snapshot.indexes) {
       const button = element("button", "market-home-index");
       button.type = "button";
@@ -867,7 +878,7 @@ export function createLiveMarketController({
       return;
     }
     elements.overviewSectorDetail.hidden = false;
-    const displayPhase = displayedAShareSessionPhase(snapshot, now());
+    const displayPhase = marketDisplayPhase(snapshot, now());
     elements.overviewSectorDetailName.textContent = sector.name;
     elements.overviewSectorDetailStats.replaceChildren();
     for (const [label, value] of [
@@ -945,10 +956,10 @@ export function createLiveMarketController({
     renderOverview();
     elements.root.setAttribute("aria-busy", String(loading));
     elements.refresh.disabled = loading;
-    onActivity();
+    onActivity(loading ? "loading" : lastRefreshFailed ? "failed" : "idle");
     if (!snapshot) {
       elements.root.dataset.state = loading ? "loading" : elements.status.dataset.tone === "error" ? "error" : "empty";
-      elements.badge.textContent = loading ? networkLoading ? "正在连接" : "读取本地数据" : autoRefresh ? "等待行情" : "暂无快照";
+      elements.badge.textContent = loading ? networkLoading ? "正在连接" : "读取本地数据" : lastRefreshFailed ? "刷新失败" : "暂无快照";
       elements.refresh.textContent = loading ? "连接中…" : "立即刷新";
       delete elements.badge.dataset.phase;
       elements.indexes.replaceChildren(
@@ -978,7 +989,7 @@ export function createLiveMarketController({
       return;
     }
     const { breadth } = snapshot;
-    const displayPhase = displayedAShareSessionPhase(snapshot, now());
+    const displayPhase = marketDisplayPhase(snapshot, now());
     elements.root.dataset.state = loading ? "refreshing" : elements.status.dataset.tone === "warning" ? "warning" : "ready";
     elements.badge.textContent = loading
       ? "正在刷新"
@@ -1338,7 +1349,7 @@ export function createLiveMarketController({
       const localPersistence = (await ensureRuntime()).persistent;
       if (loadGeneration !== generation) return snapshot;
       const degraded = Object.values(next.sourceStatus).some((available) => !available) || next.validationWarnings.length > 0;
-      const nextDisplayPhase = displayedAShareSessionPhase(next, now());
+      const nextDisplayPhase = marketDisplayPhase(next, now());
       elements.status.dataset.tone = degraded ? "warning" : "active";
       elements.status.textContent = [
         `${manual ? "已读取" : "已自动读取"} ${next.breadth.total.toLocaleString("zh-CN")} 只沪深股票，耗时 ${(next.elapsedMs / 1_000).toFixed(1)} 秒。`,
@@ -1505,6 +1516,7 @@ export function createLiveMarketController({
         clearUiTimer();
         renderRealtime();
       } else {
+        if (snapshot && elements.badge.dataset.phase !== marketDisplayPhase(snapshot, now())) render();
         startUiTimer();
         if (!loading && !snapshot) void load();
         else if (!loading) scheduleRefresh();
