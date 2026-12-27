@@ -2810,16 +2810,28 @@ test("free timeline positions survive reload, accept asset drops at the cursor, 
       input.value = "1";
       input.dispatchEvent(new Event("change", { bubbles: true }));
     });
+    const lane = page.locator(`[data-et-lane="${trackId}"]`);
+    await lane.evaluate((element) => {
+      element.addEventListener(
+        "drop",
+        (event) => {
+          // Native drag events have integer client coordinates, but a lane may start at a subpixel.
+          window.__freeTimelineDrop = event.clientX - element.getBoundingClientRect().left;
+        },
+        { capture: true, once: true },
+      );
+    });
     await page
       .locator(`[data-asset="${original.clips[0].assetId}"]`)
-      .dragTo(page.locator(`[data-et-lane="${trackId}"]`), { targetPosition: { x: 400, y: 25 } });
+      .dragTo(lane, { targetPosition: { x: 400, y: 25 } });
     await saved(page);
     const dropped = await readProject(page);
+    const dropPixels = await page.evaluate(() => window.__freeTimelineDrop);
     assert.equal(dropped.clips.length, positioned.clips.length + 1);
     assert.equal(
       dropped.clips.at(-1).startFrame,
-      1200,
-      "A library drop uses its actual timeline position",
+      Math.round((dropPixels / 10) * 30),
+      "A library drop uses its actual timeline position at 10 px/s and 30 fps",
     );
     assert.deepEqual(dropped.clips.slice(0, -1), positioned.clips);
     await page.locator(".editor-timing summary").filter({ hasText: "时间线排列" }).click();
