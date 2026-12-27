@@ -59,8 +59,13 @@ code-shell panel console starter-panel
 选择「普通聊天（默认）」并保存可以关闭。桌面端和 CLI 在同一本机用户目录、同一工作目录下共用这项设置。
 若其他窗口或终端已更改选择，请先刷新并核对。保存设置不会启动进程。
 
+在交互终端运行 `code-shell panel startup --choose`，可查看已保存的选择和当前安装版本。
+输入序号或面板 ID 保存，输入 `0` 切回普通聊天。空行回车取消，保留原设置。
+选择过程中如果项目、所选安装包或已保存的设置发生变更，请重新选择。
+
 | 操作 | 命令 |
 | --- | --- |
+| 从菜单选择终端启动页 | `code-shell panel startup --choose` |
 | 选择当前目录的终端启动页 | `code-shell panel startup starter-panel` |
 | 检查本机选择和可用性 | `code-shell panel startup` |
 | 这次进入普通聊天 | `code-shell repl` |
