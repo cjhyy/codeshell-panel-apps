@@ -647,6 +647,7 @@ let backgroundWatchRestoreFlight = null;
 let backgroundWatchRestored = false;
 let backgroundWatchRevision = 0;
 let activeModule = "today";
+let spaceTarget = null;
 let moduleNavigationRevision = 0;
 let lastMarketProbeAt = null;
 let visibilityMarketProbeInFlight = false;
@@ -733,8 +734,16 @@ const selectionRefresh = createSelectionRefreshSetting({
   },
 });
 
+function panelVisible() {
+  return context.visible !== false && document.visibilityState !== "hidden";
+}
+
+function acceptsPanelInput() {
+  return panelVisible() && document.hasFocus();
+}
+
 function selectionState() {
-  return { ready: bootstrap.isOpen(), visible: context.visible !== false && document.visibilityState !== "hidden", module: activeModule, backgroundRestored: backgroundWatchRestored };
+  return { ready: bootstrap.isOpen(), visible: panelVisible(), module: activeModule, backgroundRestored: backgroundWatchRestored };
 }
 function automaticSelectionAllowed() {
   return selectionVisible && selectionRefresh.enabled && selectionState().visible;
@@ -743,6 +752,7 @@ function syncSelectionActivity() {
   const current = selectionState();
   const resumed = current.visible && !selectionVisible;
   selectionVisible = current.visible;
+  if (!current.visible) spaceTarget = null;
   // Host and document visibility can arrive in either order. Read once at
   // the combined visible edge, before either controller checks freshness.
   if (resumed && context.trusted) void selectionRefresh.resume();
@@ -3985,13 +3995,13 @@ function checkVisibleConfiguration(resumed = false) {
   renderConfigurationStorage();
 }
 
-async function saveUiState() {
+async function saveUiState({ draftOnly = false } = {}) {
   const session = configurationSession;
   if (!session || session.loading) return;
   session.dirty = true;
   const sequence = ++session.sequence;
   rememberConfigurationDraft(session);
-  if (!session.ready) return renderConfigurationStorage();
+  if (draftOnly || !session.ready) return renderConfigurationStorage();
   let value;
   try {
     value = {
@@ -4630,6 +4640,7 @@ function updateContext(next) {
   const nextWorkspaceRoot = typeof nextContext.cwd === "string" ? nextContext.cwd : null;
   const workspaceChanged = contextInitialized && (projectContextChanged(context, nextContext) || context.executionId !== nextContext.executionId);
   if (workspaceChanged) {
+    spaceTarget = null;
     workspaceRequests.abort();
     workspaceRequests = new AbortController();
     clearTimeout(backgroundWatchRestoreTimer); backgroundWatchRestoreTimer = null;
@@ -5846,8 +5857,16 @@ function runValidation() {
   }, 0);
 }
 
+function editConfiguration(recalculate = false) {
+  // A final input/change can arrive after a tab or Host visibility change.
+  // Retain the fields without running a backtest or committing a hidden edit.
+  const draftOnly = activeModule !== "research" || !acceptsPanelInput();
+  if (recalculate && !draftOnly) return run();
+  if (recalculate) setRunState("参数已变更");
+  void saveUiState({ draftOnly });
+}
 for (const name of configurationFieldNames) {
-  elements[name].addEventListener("input", () => void saveUiState());
+  elements[name].addEventListener("input", () => editConfiguration());
 }
 document.getElementById("backtest-storage-import").addEventListener("click", () => {
   if (!configurationSession?.loading) document.getElementById("backtest-storage-file").click();
@@ -5894,7 +5913,7 @@ document.getElementById("backtest-storage-reload").addEventListener("click", asy
 elements.strategyType.addEventListener("change", () => {
   updateParameterVisibility();
   invalidateValidation();
-  run();
+  editConfiguration(true);
 });
 for (const input of [
   elements.fastPeriod,
@@ -5920,12 +5939,12 @@ for (const input of [
 }
 elements.signalMode.addEventListener("change", () => {
   invalidateValidation();
-  run();
+  editConfiguration(true);
 });
 elements.sizerType.addEventListener("change", () => {
   syncSizerFields();
   invalidateValidation();
-  run();
+  editConfiguration(true);
 });
 elements.runValidation.addEventListener("click", runValidation);
 elements.watchRule.addEventListener("change", syncWatchThresholdField);
@@ -6211,17 +6230,34 @@ for (const button of document.querySelectorAll("[data-prompt]")) {
 }
 elements.chart.addEventListener("pointermove", updateChartTooltip);
 elements.chart.addEventListener("pointerleave", hideChartTooltip);
+// Enter activates native buttons on keydown, Space on keyup. A hidden Host
+// can keep its document visible and focused through both events.
+window.addEventListener("blur", () => { spaceTarget = null; });
+window.addEventListener("keydown", event => {
+  const repeatedEnter = event.key === "Enter" && event.repeat && !event.isComposing &&
+    event.target?.tagName !== "TEXTAREA" && !event.target?.isContentEditable;
+  if (!acceptsPanelInput() || repeatedEnter) {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    return;
+  }
+  if (event.key === " " && !event.repeat) spaceTarget = event.target;
+}, true);
+window.addEventListener("keyup", event => {
+  if (event.key !== " ") return;
+  if (event.target !== spaceTarget || !acceptsPanelInput()) event.preventDefault();
+  spaceTarget = null;
+}, true);
 window.addEventListener("keydown", (event) => {
-  if (event.defaultPrevented) return;
-  const activeTag = document.activeElement?.tagName;
-  const interactive = ["INPUT", "TEXTAREA", "SELECT", "BUTTON", "A"].includes(activeTag);
-  if (event.key === "/" && !interactive && !elements.agentDialog.open) {
+  if (event.defaultPrevented || event.repeat || event.isComposing || elements.agentDialog.open) return;
+  if (document.activeElement?.closest("input, textarea, select, button, a, summary, [contenteditable]")) return;
+  if (event.key === "/") {
     event.preventDefault();
     activateModule("stock", { focusTarget: "none" });
     elements.stockDiagnosisSymbol.focus();
     return;
   }
-  if (event.key === "Enter" && !interactive && !elements.agentDialog.open) run();
+  if (event.key === "Enter" && activeModule === "research") run();
 });
 
 async function initialize() {

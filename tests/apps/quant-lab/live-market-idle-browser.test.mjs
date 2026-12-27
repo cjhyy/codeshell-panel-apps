@@ -5,7 +5,7 @@ import { chromium } from "playwright";
 
 const root = new URL("../../../apps/quant-lab/app/", import.meta.url);
 
-test("market clock preserves idle text selection and pauses while hidden", async t => {
+async function withOfflinePanel(check) {
   const browser = await chromium.launch({ headless: true });
   try {
     const context = await browser.newContext({ offline: true, serviceWorkers: "block" });
@@ -25,7 +25,7 @@ test("market clock preserves idle text selection and pauses while hidden", async
     await context.addInitScript(() => {
       const host = { cwd: "/fixture/idle", trusted: true, visible: true,
         availableMethods: ["storage.get", "workspace.list"] };
-      const calls = [], listeners = new Set(), intervals = new Map();
+      const calls = [], intents = [], listeners = new Set(), intervals = new Map();
       let id = 0;
       window.__quantLabNow = "2026-10-28T02:00:00.000Z";
       window.setInterval = (tick, ms) => {
@@ -45,13 +45,15 @@ test("market clock preserves idle text selection and pauses while hidden", async
           calls.push(method);
           if (method === "storage.get") return params.key.startsWith("selectionAutoRefresh.")
             ? { format: "quant.selection-refresh/1", enabled: false } : null;
+          // Count attempted saves without persisting a value, even in memory.
+          if (method === "storage.set") { intents.push(params.key.split(".")[0]); return null; }
           if (method === "workspace.list") return { entries: [] };
           if (method === "process.find") return { available: false };
           throw Error(`Blocked fixture method: ${method}`);
         },
       };
       window.idle = {
-        calls, intervals,
+        calls, intents, intervals,
         tick(seconds) {
           for (let i = 0; i < seconds; i++) {
             window.__quantLabNow = new Date(Date.parse(window.__quantLabNow) + 1000).toISOString();
@@ -73,6 +75,18 @@ test("market clock preserves idle text selection and pauses while hidden", async
       document.querySelector("#live-market-board").getAttribute("aria-busy") === "false",
       null, { timeout: 6000 });
     await ready();
+    await check(page, ready);
+    assert.deepEqual(await page.evaluate(() => window.idle.calls.filter(method =>
+      ["process.spawn", "tasks.start", "workspace.writeText", "agent.task.start"].includes(method))), []);
+    assert.deepEqual(unexpected, []);
+    await context.close();
+  } finally {
+    await browser.close();
+  }
+}
+
+test("market clock preserves idle text selection and pauses while hidden", t =>
+  withOfflinePanel(async (page, ready) => {
     const realtime = page.locator("#live-market-realtime");
     assert.equal(await realtime.isVisible(), false);
     const hiddenTimers = await page.evaluate(() => window.idle.intervals.size);
@@ -142,11 +156,114 @@ test("market clock preserves idle text selection and pauses while hidden", async
     const probes = await page.evaluate(() => window.idle.calls.filter(method => method === "process.find").length);
     t.diagnostic(JSON.stringify({ hiddenTimers, ...result, extraProbes: probes - result.initialProbes }));
     assert.equal(probes, result.initialProbes, "clock and visibility changes must not trigger new runtime probes");
-    assert.deepEqual(await page.evaluate(() => window.idle.calls.filter(method =>
-      ["process.spawn", "tasks.start", "workspace.writeText", "agent.task.start"].includes(method))), []);
-    assert.deepEqual(unexpected, []);
-    await context.close();
-  } finally {
-    await browser.close();
-  }
-});
+  }));
+
+test("background keyboard activation cannot refresh or navigate the panel", t =>
+  withOfflinePanel(async page => {
+    const refresh = page.locator("#selection-refresh-once");
+    await page.waitForFunction(() => !document.querySelector("#selection-refresh-once").disabled);
+    await refresh.evaluate(button => {
+      window.idle.refreshClicks = 0;
+      // Stop the click before any refresh handler can run.
+      button.addEventListener("click", event => {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        window.idle.refreshClicks++;
+      }, true);
+    });
+    await refresh.focus();
+    const show = visible => page.evaluate(visible => window.idle.showHost(visible), visible);
+    const clicks = () => page.evaluate(() => {
+      const count = window.idle.refreshClicks;
+      window.idle.refreshClicks = 0;
+      return count;
+    });
+    await page.keyboard.down("Space");
+    await show(false);
+    assert.equal(await page.evaluate(() => document.hidden), false);
+    await show(true);
+    await page.keyboard.up("Space");
+    const interrupted = await clicks();
+    await page.keyboard.down("Space");
+    await page.evaluate(() => window.dispatchEvent(new Event("blur")));
+    await page.keyboard.up("Space");
+    const blurred = await clicks();
+    await show(false);
+    await page.keyboard.press("Enter");
+    const hidden = await clicks();
+    await show(true);
+    await page.keyboard.down("Enter");
+    await show(false);
+    await show(true);
+    await page.keyboard.down("Enter");
+    await page.keyboard.up("Enter");
+    const held = await clicks();
+    await page.keyboard.press("Space");
+    const fresh = await clicks();
+    await refresh.click({ timeout: 2500 });
+    assert.equal(await clicks(), 1);
+    await page.evaluate(() => document.activeElement.blur());
+    await show(false);
+    await page.keyboard.press("/");
+    const active = await page.locator('[data-module-tab][aria-selected="true"]').getAttribute("data-module-tab");
+    t.diagnostic(JSON.stringify({ interrupted, blurred, hidden, held, fresh, active }));
+    assert.deepEqual({ interrupted, blurred, hidden, held, fresh, active },
+      { interrupted: 0, blurred: 0, hidden: 0, held: 1, fresh: 1, active: "today" });
+    await show(true);
+    await page.keyboard.press("/");
+    assert.equal(await page.evaluate(() => document.activeElement.id), "stock-diagnosis-symbol");
+  }));
+
+test("late research input and global Enter outside the active view never submit a save", t =>
+  withOfflinePanel(async page => {
+    await page.click("#module-tab-research");
+    await page.waitForFunction(() => document.querySelector("#run-state").textContent === "已完成");
+    await page.evaluate(() => {
+      window.idle.intents.length = 0;
+      document.activeElement.blur();
+    });
+    const saves = () => page.evaluate(() => window.idle.intents.splice(0));
+    await page.evaluate(() => Object.defineProperty(document, "hasFocus", { configurable: true, value: () => false }));
+    await page.keyboard.press("Enter");
+    const blurred = await saves();
+    await page.evaluate(() => { delete document.hasFocus; });
+    await page.focus("#research-advanced-loader > summary");
+    await page.keyboard.press("Enter");
+    const disclosure = await saves();
+    await page.evaluate(() => {
+      document.activeElement.blur();
+      window.idle.showHost(false);
+    });
+    await page.keyboard.press("Enter");
+    const hiddenEnter = await saves();
+    await page.evaluate(() => {
+      const fee = document.querySelector("#fee-bps");
+      fee.value = "7";
+      fee.dispatchEvent(new InputEvent("input", { bubbles: true }));
+    });
+    const hiddenInput = await saves();
+    await page.evaluate(() => {
+      const mode = document.querySelector("#signal-mode");
+      mode.value = "edge";
+      mode.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    const hiddenChange = await saves();
+    await page.evaluate(() => window.idle.showHost(true));
+    await page.waitForFunction(() => !document.querySelector("#backtest-storage-reload").disabled);
+    t.diagnostic(JSON.stringify({ hiddenEnter, hiddenInput, hiddenChange, blurred, disclosure }));
+    assert.deepEqual({ hiddenEnter, hiddenInput, hiddenChange, blurred, disclosure },
+      { hiddenEnter: [], hiddenInput: [], hiddenChange: [], blurred: [], disclosure: [] });
+    assert.equal(await page.inputValue("#fee-bps"), "7");
+    assert.equal(await page.inputValue("#signal-mode"), "edge");
+    assert.equal(await page.textContent("#run-state"), "参数已变更");
+    assert.match(await page.textContent("#backtest-storage-status"), /尚未保存/u);
+    assert.equal(await page.locator("#research-advanced-loader").evaluate(el => el.open), true);
+    await page.evaluate(() => document.activeElement.blur());
+    await page.keyboard.press("Enter");
+    assert.deepEqual(await saves(), ["configuration"]);
+    await page.click("#module-tab-notes");
+    await page.evaluate(() => document.activeElement.blur());
+    await saves();
+    await page.keyboard.press("Enter");
+    assert.deepEqual(await saves(), []);
+  }));
