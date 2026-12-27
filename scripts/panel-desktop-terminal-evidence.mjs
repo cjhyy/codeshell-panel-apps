@@ -16,14 +16,28 @@ export async function verifyPanelTerminalExits({
 }) {
   const starts = receipts.filter((row) => row.event === "terminal-start");
   const expected = terminals ? [...terminals.launched, terminals.reopened] : [];
-  assert.equal(starts.length, expected.length, "Unexpected number of panel PTYs");
-  assert.equal(receipts.filter((row) => row.event === "terminal-exit").length, expected.length);
+  const automatic = terminals?.automatic ?? [];
+  const total = expected.length + automatic.length;
+  assert.equal(starts.length, total, "Unexpected number of panel PTYs");
+  assert.equal(receipts.filter((row) => row.event === "terminal-exit").length, total);
   if (!expected.length) return [];
   const cwd = await realpath(project);
   const root = await realpath(projectsRoot);
+  // The manual launches are ordered. Concurrent automatic starts can reach
+  // their wrappers in any order, but each must have its own approved entry.
+  const entries = new Map(
+    sources.map(({ id, digest }) => [
+      join(root, ".versions", id, digest, "app/tools/console.mjs"),
+      id,
+    ]),
+  );
+  const pending = new Set(automatic);
+  assert.equal(pending.size, automatic.length, "Duplicate automatic launch selection");
   const evidence = [];
   for (const [index, started] of starts.entries()) {
-    const appId = expected[index];
+    const appId = index < expected.length ? expected[index] : entries.get(started.entry);
+    if (index >= expected.length)
+      assert.ok(pending.delete(appId), "Unselected or duplicate startup console");
     const source = sources.find((row) => row.id === appId);
     assert.ok(source, "Unreviewed terminal app");
     assert.match(source.digest, /^[a-f0-9]{64}$/u);
@@ -61,11 +75,24 @@ export async function verifyPanelTerminalExits({
     });
   }
   // The six initial shells must all have been alive before the first quit.
-  const group = evidence.slice(0, -1);
+  const group = evidence.slice(0, expected.length - 1);
   assert.equal(new Set(group.map((row) => row.appId)).size, sources.length);
   assert.ok(
     Math.max(...group.map((row) => row.start)) <= Math.min(...group.map((row) => row.exit)),
   );
-  assert.ok(evidence.at(-1).start >= Math.max(...group.map((row) => row.exit)));
+  const reopened = evidence[expected.length - 1];
+  assert.ok(reopened.start >= Math.max(...group.map((row) => row.exit)));
+  assert.equal(pending.size, 0);
+  if (automatic.length) {
+    const restored = evidence.slice(expected.length);
+    assert.ok(
+      restored.every((row) => row.start >= reopened.exit),
+      "A setting change ran a console before relaunch",
+    );
+    assert.ok(
+      Math.max(...restored.map((row) => row.start)) <= Math.min(...restored.map((row) => row.exit)),
+      "Automatic terminals did not stay open together",
+    );
+  }
   return evidence;
 }

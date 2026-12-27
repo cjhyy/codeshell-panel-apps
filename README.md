@@ -49,6 +49,8 @@ its supported commands and data-sharing boundary.
 
 在支持面板控制台的 CodeShell 中，先在「扩展 → Panel Apps」将面板绑定到项目。
 已有本地对话时，按 ⌘K 或 Ctrl+K 可以按名称或 ID 打开面板。点击「＋ → 启动设置」配置自动打开和终端启动页。
+需要桌面端常驻一个或多个控制台时，逐个开启「桌面启动时运行 CLI」。默认关闭。
+下一次进入该项目的可信本地对话时生效。关闭开关会保留当前进程，输入 `:quit` 可立即退出。
 想在桌面里直接输入命令，打开「＋ → 面板 CLI」，核对项目路径和版本后选择面板。
 已经打开的控制台可以按 ⌘K 或 Ctrl+K，搜索 `CLI` 加面板 ID 找回。
 每次选择都会打开一个独立终端标签。退出后可以在原标签点「重新打开」。
@@ -56,6 +58,7 @@ its supported commands and data-sharing boundary.
 在项目目录运行 `code-shell panel console`，按序号或 ID 选择一个面板，连续操作当前项目。
 在该命令打开的交互控制台输入 `:switch` 可切换面板，保留原来的启动页设置。
 可用 `code-shell panel startup --choose` 从菜单设置当前目录的默认启动页，`code-shell panel startup --off` 关闭。
+想在每次运行 `code-shell` 时再选，使用 `code-shell panel startup --menu`，届时直接按回车可进入普通聊天。
 也可以点击「复制常驻 CLI 命令」，或直接指定已安装并经确认的包目录。
 
 ```sh
@@ -71,7 +74,7 @@ node -- "<selected-package>/app/tools/console.mjs" --project "<current-project>"
 终端不会展开变量或管道。切换项目或更新安装包后请退出再打开。
 
 「启动时自动打开面板」默认关闭，按项目和面板分别保存。打开后，首次进入该项目的本地会话时会恢复面板。
-有后台服务的面板还可选关闭、按需或随 CodeShell 启动。后台服务与手动打开的终端分别管理。
+有后台服务的面板还可选关闭、按需或随 CodeShell 启动。后台服务与面板终端分别管理。
 详见[启动和常驻运行说明](docs/panel-startup.md)。
 
 ## Install from GitHub

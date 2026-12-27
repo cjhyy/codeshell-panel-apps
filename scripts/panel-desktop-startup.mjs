@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { realpath } from "node:fs/promises";
+import { setTimeout as delay } from "node:timers/promises";
 
 // Evaluated in the isolated workbench. Keep only the fields needed to
 // identify the six guests and check their grants, not their project data.
@@ -39,10 +40,27 @@ async function chooseFromPalette(win, query, fromTerminal = false) {
   const palette = win.getByRole("dialog", { name: /命令面板|Command palette/i });
   const search = palette.getByRole("combobox");
   await search.fill(query);
-  await palette.getByRole("option", { name: new RegExp(query) }).waitFor({ timeout: 5_000 });
+  // The panel and an open CLI tab can share an ID. Check the item that
+  // Enter will actually activate, then verify the destination below.
+  await palette
+    .getByRole("option", { name: new RegExp(query), selected: true })
+    .waitFor({ timeout: 5_000 });
   await search.press("Enter");
   await palette.waitFor({ state: "hidden" });
 }
+
+const readTerminalOutput = (win, text) =>
+  win.waitForFunction(
+    (expected) => {
+      // xterm wraps the JSON across visual rows and substitutes nonbreaking spaces.
+      const rows = document.querySelector(
+        '[data-panel-active="true"][data-panel-id="terminal"] [role="tabpanel"]:not([hidden]) .xterm-rows',
+      );
+      return rows?.textContent.replace(/\u00a0/g, " ").includes(expected);
+    },
+    text,
+    { timeout: 15_000 },
+  );
 
 // Drive the actual dock, keyboard and xterm output. No direct PTY calls or
 // injected shell commands. Only built-in read-only console controls are used.
@@ -62,7 +80,9 @@ async function verifyPanelTerminals(win, cwd, ids) {
   for (const id of ids) assert.equal(await rows.filter({ hasText: id + " ·" }).count(), 1);
   await win.keyboard.press("End");
   await win.waitForFunction(
-    () => [...document.querySelectorAll('[role="menu"] [role="menuitem"]')].at(-1) === document.activeElement,
+    () =>
+      [...document.querySelectorAll('[role="menu"] [role="menuitem"]')].at(-1) ===
+      document.activeElement,
     undefined,
     { timeout: 5_000 },
   );
@@ -70,18 +90,7 @@ async function verifyPanelTerminals(win, cwd, ids) {
   await picker.waitFor({ state: "hidden", timeout: 5_000 });
   assert.equal(await tabs.count(), 1);
   console.log("PASS keyboard opens and cancels the six-panel CLI menu before the first launch");
-  const readOutput = (text) =>
-    win.waitForFunction(
-      (expected) => {
-        // xterm wraps the JSON across visual rows and substitutes nonbreaking spaces.
-        const rows = document.querySelector(
-          '[data-panel-active="true"][data-panel-id="terminal"] [role="tabpanel"]:not([hidden]) .xterm-rows',
-        );
-        return rows?.textContent.replace(/\u00a0/g, " ").includes(expected);
-      },
-      text,
-      { timeout: 15_000 },
-    );
+  const readOutput = (text) => readTerminalOutput(win, text);
   const enter = async (command) => {
     try {
       await win.waitForFunction(
@@ -182,7 +191,7 @@ async function verifyPanelTerminals(win, cwd, ids) {
 
 /** Run once after the six exact package restores, under the same network,
  * credential, process and temporary-home boundaries as the installation gate. */
-export async function verifyLauncherStartup({ win, cwd, cases, ipc, harness }) {
+export async function verifyLauncherStartup({ win, cwd, cases, ipc, harness, receipts }) {
   const { seedWorkbenchSessions, waitForWorkbenchSelection, waitForAsyncFunction } = harness;
   const project = await win.evaluate(
     async (root) =>
@@ -264,6 +273,97 @@ export async function verifyLauncherStartup({ win, cwd, cases, ipc, harness }) {
   }
   const terminals = await verifyPanelTerminals(win, cwd, wanted);
   await verify(null);
+  // All console tabs have exited. Their saved layout cannot authorize
+  // anything on its own. Opt in through each package's desktop control.
+  const configure = async (enabled) => {
+    await win.locator('[data-panel-action="new-tab"]').click();
+    const center = win.locator("[data-panel-launcher]");
+    await center.locator("[data-panel-startup-settings]").click();
+    const toggles = center.getByRole("switch", {
+      name: /桌面启动时运行|Run .* CLI at desktop startup/,
+    });
+    await toggles.nth(wanted.length - 1).waitFor();
+    assert.equal(await toggles.count(), wanted.length);
+    for (let i = 0; i < wanted.length; i++) {
+      const control = toggles.nth(i);
+      await control.waitFor();
+      const card = center.getByRole("article").filter({
+        has: win.getByRole("switch", {
+          name: await control.getAttribute("aria-label"),
+          exact: true,
+        }),
+      });
+      await win.waitForFunction((item) => !item.disabled, await control.elementHandle(), {
+        timeout: 15000,
+      });
+      assert.equal(await control.isChecked(), !enabled);
+      await control.click();
+      await card
+        .getByText(
+          enabled ? /下次启动桌面端|next desktop launch/ : /已关闭自启动|Auto-start is off/,
+        )
+        .waitFor({ timeout: 15000 });
+      assert.equal(await control.isChecked(), enabled);
+    }
+    await win.getByRole("button", { name: /^(关闭标签|Close tab): (新标签页|New tab)$/ }).click();
+    assert.equal((await ipc("panelConsolePreference", cwd)).selection, null);
+  };
+  await configure(true);
+  await chooseFromPalette(win, first);
+  await verify(first);
+  const autoStart = Date.now();
+  await win.reload({ waitUntil: "domcontentloaded" });
+  await waitForWorkbenchSelection(win, project.id, sessionId);
+  await verify(first);
+  const dock = win.locator('[data-panel-id="terminal"]');
+  // Hidden xterms can defer painting indefinitely. Establish concurrency
+  // from actual process receipts while the preferred panel still has focus.
+  const deadline = Date.now() + 30_000;
+  for (;;) {
+    const records = await receipts();
+    const started = records.filter((row) => row.event === "terminal-start" && row.at >= autoStart);
+    assert.ok(started.length <= wanted.length, "Unexpected duplicate automatic PTY");
+    if (started.length === wanted.length) {
+      for (const row of started) process.kill(row.pid, 0);
+      break;
+    }
+    assert.ok(Date.now() < deadline, "Only " + started.length + " automatic PTYs reached Node");
+    await delay(100);
+  }
+  await verify(first);
+  await win.waitForFunction(
+    (count) => document.querySelectorAll('[data-panel-id="terminal"] .xterm').length === count,
+    wanted.length + 1,
+    { timeout: 15000 },
+  );
+  terminals.automaticMs = Date.now() - autoStart;
+  assert.equal(await dock.locator(".xterm").count(), wanted.length + 1, "Reused terminal layout");
+  await configure(false);
+  terminals.automatic = [];
+  for (const id of wanted) {
+    await chooseFromPalette(win, "CLI " + id);
+    await win.waitForFunction(
+      () =>
+        document.activeElement?.classList.contains("xterm-helper-textarea") &&
+        !document.activeElement.closest("[hidden]"),
+      undefined,
+      { timeout: 10000 },
+    );
+    await readTerminalOutput(win, id + ">");
+    await win.keyboard.type(":status");
+    await win.keyboard.press("Enter");
+    await readTerminalOutput(
+      win,
+      JSON.stringify({ ok: true, result: { panel: id, project: await realpath(cwd) } }),
+    );
+    await win.keyboard.type(":quit");
+    await win.keyboard.press("Enter");
+    await dock.getByRole("button", { name: /重新打开 ·|Reopen ·/ }).waitFor({ timeout: 10000 });
+    terminals.automatic.push(id);
+  }
+  console.log(
+    "PASS all six approved desktop terminals restored concurrently and remained usable after opt-out",
+  );
   assert.equal(await countSessions(), before + 1);
   assert.equal((await ipc("panelConsolePreference", cwd)).selection, null);
   console.log("PASS six restored guests, visibility, session grants and command palette focus");

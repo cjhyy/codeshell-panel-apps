@@ -19,7 +19,7 @@ test("PTY evidence requires the reviewed console, owned Host, correct project, a
     await mkdir(path, { recursive: true });
     await writeFile(join(path, "console.mjs"), bytes);
   }
-  const receipts = [1, 4].flatMap((at) => {
+  const all = [1, 4, 7].flatMap((at) => {
     const { pid, status } = spawnSync(process.execPath, ["-e", ""]);
     assert.equal(status, 0);
     const common = { pid, ppid: process.pid, entry };
@@ -36,6 +36,7 @@ test("PTY evidence requires the reviewed console, owned Host, correct project, a
       { ...common, event: "terminal-exit", at: at + 1, code: 0 },
     ];
   });
+  const receipts = all.slice(0, 4);
   const verify = (overrides) =>
     verifyPanelTerminalExits({
       projectsRoot: root,
@@ -47,6 +48,24 @@ test("PTY evidence requires the reviewed console, owned Host, correct project, a
       ...overrides,
     });
   assert.equal((await verify()).length, 2);
+  const automatic = { launched: [id], reopened: id, automatic: [id] };
+  assert.equal((await verify({ receipts: all, terminals: automatic })).length, 3);
+  await assert.rejects(verify({ terminals: automatic }));
+  await assert.rejects(
+    verify({ receipts: all, terminals: { ...automatic, automatic: ["unapproved"] } }),
+  );
+  await assert.rejects(
+    verify({
+      receipts: all.map((row, index) => (index === 4 ? { ...row, at: 4 } : row)),
+      terminals: automatic,
+    }),
+  );
+  await assert.rejects(
+    verify({
+      receipts: all.map((row, index) => (index === 5 ? { ...row, code: 1 } : row)),
+      terminals: automatic,
+    }),
+  );
   await assert.rejects(verify({ terminals: undefined }));
   await assert.rejects(verify({ ownerPids: [] }));
   await assert.rejects(verify({ receipts: receipts.slice(0, -1) }));

@@ -753,7 +753,7 @@ app.on("session-created", session => {
   if (checkLauncherStartup) {
     stage = "six installed panels: startup and command palette";
     launcherStartup = await verifyLauncherStartup({
-      win, cwd: projects[0], cases, ipc,
+      win, cwd: projects[0], cases, ipc, receipts: () => nativeFixture.receipts(),
       harness: await hostModule("packages/desktop/scripts/electron-harness.mjs"),
     });
     terminalOwners = await app.evaluate(({ app }) => app.getAppMetrics()
