@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import {
   cp,
@@ -374,6 +374,63 @@ for (const replaced of ["project", "entry"]) {
     );
   });
 }
+
+test("only an interactive host picker can switch panels and it receives no arguments", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "console-switch-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const entry = join(root, "entry.mjs");
+  const adapter = new URL("../shared/panel-console.mjs", import.meta.url).href;
+  await writeFile(
+    entry,
+    `
+    import { runConsole } from ${JSON.stringify(adapter)};
+    if (process.env.TERMINAL) {
+      for (const stream of [process.stdin, process.stdout, process.stderr])
+        Object.defineProperty(stream, "isTTY", { value: true });
+      process.stdin.setRawMode = () => {};
+    }
+    await runConsole("fixture", async ([command]) => {
+      if (command === "ops") return { result: { commands: ["write"] } };
+      return { ok: true, command };
+    });
+  `,
+  );
+  for (const [tty, host] of [
+    [true, true],
+    [true, false],
+    [false, true],
+  ]) {
+    const child = spawn(process.execPath, [entry], {
+      cwd: root,
+      env: {
+        HOME: root,
+        PATH: "",
+        TERMINAL: tty ? "yes" : "",
+        CODESHELL_PANEL_PICKER: host ? "fd3-v1" : "",
+      },
+      timeout: 10000,
+      stdio: ["pipe", "pipe", "pipe", "pipe"],
+    });
+    let output = "",
+      request = "";
+    child.stdout.on("data", (bytes) => (output += bytes));
+    child.stderr.resume();
+    child.stdio[3].on("data", (bytes) => (request += bytes));
+    const closed = once(child, "close");
+    child.stdin.end(":help\n:switch other\n:switch\nwrite\n:quit\n");
+    assert.deepEqual(await closed, [0, null]);
+    const rows = output.trim().split("\n").map(JSON.parse);
+    const supported = tty && host;
+    assert.equal(rows[0].result.usage.includes(":switch"), supported);
+    assert.equal(rows[1].ok, false);
+    assert.equal(request, supported ? "?" : "");
+    assert.equal(rows.length, supported ? 2 : 4);
+    if (!supported) {
+      assert.equal(rows[2].ok, false);
+      assert.equal(rows[3].command, "write");
+    }
+  }
+});
 
 test("Ctrl+C cancels pasted terminal commands before a queued line can dispatch", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "console-interrupt-"));

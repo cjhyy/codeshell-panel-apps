@@ -1,5 +1,6 @@
 // Long-lived terminal adapter. Only a package's own CLI is callable, never shell source.
 import { once } from "node:events";
+import { writeSync } from "node:fs";
 import { realpath, stat } from "node:fs/promises";
 import { createInterface } from "node:readline";
 
@@ -146,10 +147,17 @@ export async function runConsole(name, invoke, { extra = [], example = ["ops"] }
   };
   try {
     const args = process.argv.slice(2);
+    const interactive = process.stdin.isTTY && process.stderr.isTTY;
+    const picker =
+      interactive && process.stdout.isTTY && process.env.CODESHELL_PANEL_PICKER === "fd3-v1";
+    // Do not pass the host's foreground terminal capability to nested CLIs.
+    delete process.env.CODESHELL_PANEL_PICKER;
     const launch = "node console.mjs [--project 项目目录]";
     const help = {
       usage:
-        ":commands 列出命令，:help 命令名 查看单个命令，ops 查看全部参数，:status 查看项目，:quit 退出。含空格的参数可用单引号、双引号或 JSON 数组。",
+        ":commands 列出命令，:help 命令名 查看单个命令，ops 查看全部参数，:status 查看项目，" +
+        (picker ? ":switch 切换面板，" : "") +
+        ":quit 退出。含空格的参数可用单引号、双引号或 JSON 数组。",
       example,
       maxLineBytes: lineLimit,
     };
@@ -163,13 +171,13 @@ export async function runConsole(name, invoke, { extra = [], example = ["ops"] }
     process.chdir(project);
     const initial = await identity(project);
     const entry = await identity(process.argv[1]);
-    const interactive = process.stdin.isTTY && process.stderr.isTTY;
     let commands;
     const discover = async () =>
       (commands ??= publicCommands(await invoke(["ops"], project), extra));
     if (interactive) {
       const names = [...(await discover()).keys()];
       const choices = [...names, ":commands", ":status", ":help", ":quit"];
+      if (picker) choices.push(":switch");
       const lookups = names.map((command) => ":help " + command);
       process.stderr.write(
         name +
@@ -219,6 +227,13 @@ export async function runConsole(name, invoke, { extra = [], example = ["ops"] }
       process.once("SIGTERM", stop);
       try {
         if (error) throw error;
+        if (/^:switch(?:\s|$)/u.test(text)) {
+          if (!picker) throw invalid("请在交互终端中用 code-shell panel console 选择面板。");
+          if (text !== ":switch") throw invalid("请单独输入 :switch，然后在菜单里选择面板。");
+          // Ask only for a fresh menu. No command or panel ID may cross this boundary.
+          writeSync(3, "?");
+          break;
+        }
         if (text === ":status") await write({ ok: true, result: { panel: name, project } });
         else if ([":help", "-h", "--help"].includes(text)) await write({ ok: true, result: help });
         else if (/^:help\s/u.test(text)) {
