@@ -162,7 +162,10 @@ node "$tool" queue --project "$project"
 node "$tool" status --project "$project" --job "<full-uuid>"
 ```
 
-`jobs` returns up to 100 unarchived records. If `result.truncated` is true or
+`jobs` returns up to 100 unarchived records. Copy a full ID from
+`result.jobs[].id` or the `result.id` field of `status` into **任务**. If the task
+has already finished, **在下载记录中查找** carries the same ID into History.
+If `result.truncated` is true or
 `result.warnings` contains unreadable records, verify a known ID with `status`
 before resubmitting. An empty list creates no project state. Account-backed Host
 tasks use the panel's separate authorized queue.

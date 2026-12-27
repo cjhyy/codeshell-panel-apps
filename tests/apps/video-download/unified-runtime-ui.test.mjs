@@ -1842,6 +1842,39 @@ test("task search filters cards and details without changing admission; reopenin
   assert.deepEqual(await page.evaluate(() => window.__serviceCalls.filter((call) => call.action !== "list")), []);
 });
 
+for (const width of [320, 1280])
+  test(`keyboard search follows a finished terminal ID from Tasks into History at ${width}px`, async (t) => {
+    const page = await openPanel(t, { width, height: 760 });
+    await page.evaluate((second) => {
+      const done = { source: "cli", title: "Terminal", status: "cancelled", finishedAt: 300 };
+      window.__jobs[second] = window.__chatJob({ ...done, id: second });
+      window.__addChatJob(done);
+    }, hostId);
+    await page.waitForFunction(() => document.querySelectorAll(".history-item").length === 2);
+    await page.locator("#tab-download").press("End");
+    await page.keyboard.press("ArrowLeft");
+    assert.equal(await page.locator("#tab-task:focus").count(), 1);
+    const search = page.locator("#task-search");
+    assert.equal(await search.isVisible(), true);
+    await search.fill(chatId);
+    await page.keyboard.press("Tab");
+    await page.keyboard.press("Tab");
+    assert.equal(await page.locator("#task-history-link:focus").count(), 1);
+    await page.keyboard.press("Enter");
+    assert.equal(await page.locator("#history-search:focus").inputValue(), chatId);
+    const row = page.locator(".history-item");
+    assert.equal(await row.count(), 1);
+    assert.equal(await row.getAttribute("data-history-id"), `cli:${chatId}`);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    await row.locator(".history-row-heading").focus();
+    await page.evaluate((id) => { window.__jobs[id].archivedAt = 350; }, chatId);
+    await row.waitFor({ state: "detached" });
+    assert.equal(await page.locator("#history-search:focus").count(), 1);
+    await page.locator("#history-reset").press("Enter");
+    assert.equal(await row.getAttribute("data-history-id"), `cli:${hostId}`);
+    assert.deepEqual(await page.evaluate(() => window.__serviceCalls.filter((call) => call.action !== "list")), []);
+  });
+
 test("history bulk check and archive operate on matches only, with a keyboard-accessible reset", async (t) => {
   const page = await openPanel(t, { width: 320 });
   await page.evaluate((second) => {

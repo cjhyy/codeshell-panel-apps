@@ -3800,11 +3800,20 @@ function applyTaskFilter(tasks = allTasks()) {
   updatePendingStart(tasks, matches);
   const info = document.querySelector("#task-filter-info");
   const wasFiltered = !info.hidden;
-  document.querySelector("#task-tools").hidden = !tasks.length && !filtering;
-  info.hidden = !filtering;
+  // A shared task leaves the active list as soon as it finishes. Keep its
+  // terminal ID searchable even when the project has only history left.
+  const historyLink = document.querySelector("#task-history-link");
+  const status = document.querySelector("#task-filter-status");
+  const hasHistory = !matches.length && allHistory().length > 0;
+  historyLink.hidden = !hasHistory;
+  historyLink.textContent = taskSearch.value.trim() ? "在下载记录中查找" : "查看下载记录";
+  document.querySelector("#task-tools").hidden = !tasks.length && !filtering && !hasHistory;
+  document.querySelector("#task-reset").hidden = !filtering;
+  info.hidden = !filtering && !hasHistory;
   document.querySelector("#queue-filter-note").hidden = !filtering;
   document.querySelector("#task-overview-empty").hidden =
-    tasks.length > 0 || filtering || Boolean(previousSharedTaskId || currentJob || downloadService?.stale);
+    tasks.length > 0 || filtering || hasHistory ||
+    Boolean(previousSharedTaskId || currentJob || downloadService?.stale);
   const count = document.querySelector("#task-overview-count");
   const details = document.querySelector("#task-card");
   if (!filtering) {
@@ -3814,6 +3823,8 @@ function applyTaskFilter(tasks = allTasks()) {
     }
     details.hidden = !currentJob;
     count.textContent = `${tasks.length} 项`;
+    if (hasHistory && status.textContent !== "当前没有进行中的任务。")
+      status.textContent = "当前没有进行中的任务。";
     return;
   }
   // Keep the underlying queue, admission settings and agent receipts unfiltered.
@@ -3825,7 +3836,6 @@ function applyTaskFilter(tasks = allTasks()) {
   const message = visible.size
     ? `已筛选出 ${visible.size} 项任务`
     : "没有匹配的任务，可在下载记录中查找已结束的任务。";
-  const status = document.querySelector("#task-filter-status");
   if (status.textContent !== message) status.textContent = message;
 }
 
@@ -4598,6 +4608,7 @@ function renderHistory() {
         ? "没有找到相关记录，试试其他关键词或状态。"
         : "还没有下载记录，完成后会显示在这里。";
     elements.historyList.append(empty);
+    if (focused) document.querySelector("#history-search").focus({ preventScroll: true });
     return;
   }
   for (const item of entries) {
@@ -4828,6 +4839,7 @@ function renderHistory() {
           button.dataset.fileIndex === focused.fileIndex,
       );
     if (target?.getClientRects().length && !target.disabled) target.focus({ preventScroll: true });
+    else if (!row) document.querySelector("#history-search").focus({ preventScroll: true });
   }
 }
 
@@ -7526,11 +7538,21 @@ document.addEventListener("keydown", (event) => {
 queueRestore.addEventListener("click", () => void restoreQueue());
 taskSearch.addEventListener("input", () => applyTaskFilter());
 taskFilter.addEventListener("change", () => applyTaskFilter());
+document.querySelector("#task-history-link").addEventListener("click", () => {
+  const search = document.querySelector("#history-search");
+  search.value = taskSearch.value;
+  document.querySelector("#history-filter").value = "all";
+  clearHistoryHighlight();
+  activateTab("history");
+  renderHistory();
+  search.focus();
+});
 document.querySelector("#task-reset").addEventListener("click", () => {
   taskSearch.value = "";
   taskFilter.value = "all";
   applyTaskFilter();
-  taskSearch.focus();
+  if (taskSearch.getClientRects().length) taskSearch.focus();
+  else document.querySelector("#shared-refresh").focus();
 });
 document.querySelector("#history-reset").addEventListener("click", () => {
   const search = document.querySelector("#history-search");
