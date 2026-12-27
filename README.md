@@ -49,8 +49,11 @@ its supported commands and data-sharing boundary.
 
 在支持面板控制台的 CodeShell 中，先在「扩展 → Panel Apps」将面板绑定到项目。
 已有本地对话时，按 ⌘K 或 Ctrl+K 可以按名称或 ID 打开面板。点击「＋ → 启动设置」配置自动打开和终端启动页。
+想在桌面里直接输入命令，打开「＋ → 终端 → 面板 CLI」，核对项目路径后选择面板。
+每次选择都会打开一个独立终端标签。退出后可以在原标签点「重新打开」。
 
 在项目目录运行 `code-shell panel console`，按序号或 ID 选择一个面板，连续操作当前项目。
+在该命令打开的交互控制台输入 `:switch` 可切换面板，保留原来的启动页设置。
 可用 `code-shell panel startup --choose` 从菜单设置当前目录的默认启动页，`code-shell panel startup --off` 关闭。
 也可以点击「复制常驻 CLI 命令」，或直接指定已安装并经确认的包目录。
 
