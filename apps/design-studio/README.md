@@ -538,10 +538,13 @@ node "<selected-package>/app/tools/design-studio.mjs" run inspect \
 ```
 
 Start with `run list`. It needs no request file, reads only directory metadata
-and leaves an empty project untouched. In the resident console, enter
-`:help run list` for the schema, then `run list`. Save a design in the same
-project and repeat the command to see the new path. To open a listed design,
-press **Ctrl+O** or **⌘O** in Design Studio, paste its path and press Enter.
+and leaves an empty project untouched. In the resident console, use `:status`
+to check the project and `:commands 设计` to find the lookup commands. To switch
+projects, enter `:quit`, reopen the console in the new project and check
+`:status` again. Enter `:help run list` for the schema, then `run list`. Save a
+design in the same project and repeat the command to see the new path. To open
+a listed design, press **Ctrl+O** or **⌘O** in Design Studio, paste its path
+and press Enter.
 
 In the resident console, you can narrow a long list and read a chosen file
 directly. Quote paths that contain spaces.

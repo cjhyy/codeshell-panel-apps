@@ -106,11 +106,48 @@ test("installed package discovers CLI schemas without a webview, dependencies or
   const list = result.value.result.find((op) => op.name === "list");
   assert.equal(list.readOnly, true);
   assert.match(list.description, /--filter/u);
+  // The resident console matches :commands keywords against these descriptions.
+  for (const keyword of ["查找", "项目", "设计文件", "路径"]) assert.ok(list.description.includes(keyword));
+  const inspect = result.value.result.find((op) => op.name === "inspect");
+  assert.match(inspect.description, /查看.*设计.*run list/u);
   for (const name of ["inspect", "brief"])
     assert.match(result.value.result.find((op) => op.name === name).description, /--path/u);
   assert.deepEqual(list.inputSchema.required, []);
   assert.equal(list.inputSchema.additionalProperties, false);
   assert.deepEqual(await readdir(f.project), []);
+});
+
+test("project lookup help recovers from bad arguments and a stale path after reopening elsewhere", async t => {
+  const f = await fixture(t);
+  const { main } = await import(pathToFileURL(join(f.installed, "app/tools/design-studio.mjs")));
+  const other = join(f.root, "第二个项目");
+  const shared = "designs/移动 首页.codesign.json";
+  await f.put(shared, JSON.stringify(document("First")));
+  await f.put(path, JSON.stringify(document("Only in first")));
+  await mkdir(join(other, "designs"), { recursive: true });
+  await writeFile(join(other, shared), JSON.stringify(document("Second")));
+  const inspect = (cwd, file) => main(["run", "inspect", "--path", file], { cwd });
+  assert.equal((await inspect(f.project, shared)).result.name, "First");
+  for (const args of [["list"], ["run"], ["run", "inspect"], ["run", "inspect", "--path"], ["run", "list", "--filter"]]) {
+    await assert.rejects(main(args, { cwd: other }), error => {
+      assert.equal(error.code, "INVALID_ARGUMENT");
+      assert.match(error.message, /run list/u);
+      if (args.length === 1) assert.match(error.message, /:status.*:quit/u);
+      return true;
+    });
+  }
+  await assert.rejects(inspect(other, path), error => {
+    assert.equal(error.code, "ENOENT");
+    assert.ok(error.message.includes(path));
+    assert.match(error.message, /run list/u);
+    assert.match(error.message, /:status/u);
+    return true;
+  });
+  const files = (await main(["run", "list"], { cwd: other })).result.files;
+  assert.deepEqual(files.map(file => file.path), [shared]);
+  assert.equal((await inspect(other, files[0].path)).result.name, "Second");
+  assert.equal((await inspect(f.project, shared)).result.name, "First");
+  assert.deepEqual(await readdir(join(other, "designs")), ["移动 首页.codesign.json"]);
 });
 
 test("run list needs no request, leaves an empty project untouched and refreshes saved paths", async (t) => {
@@ -535,6 +572,9 @@ test("resource verification works from the installed package and refuses altered
   await f.put(part.path, "AA==");
   assert.equal((await f.run("inspect", { path })).value.ok, false);
   await rm(absolute);
+  const missing = await f.run("inspect", { path });
+  assert.equal(missing.value.ok, false);
+  assert.doesNotMatch(missing.value.error.message, /run list|:status/u);
   const outside = join(f.root, "outside.txt");
   await writeFile(outside, part.content);
   await symlink(outside, absolute);

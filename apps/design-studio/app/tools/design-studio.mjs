@@ -48,7 +48,10 @@ const pathExamples = new Map([
   ["inspect", 'run inspect --path "designs/首页.codesign.json"'],
   ["brief", 'run brief --path "docs/产品需求.md"'],
 ]);
+const lookupHint = "先用 run list 查找当前项目的设计文件路径。";
+const projectHint = "在常驻控制台用 :status 核对项目。切换项目请用 :quit 退出，在目标项目中重开。";
 const requestHint = (name) =>
+  (name === "inspect" ? lookupHint : "") +
   `--input-file 需要 JSON 请求文件。直接读取项目文件时可用 --path，例如 ${pathExamples.get(name)}。`;
 const pageId = { type: "string", pattern: "^[a-z][a-z0-9-]{0,63}$" };
 const revision = {
@@ -72,7 +75,7 @@ export const operations = [
   {
     name: "inspect",
     readOnly: true,
-    description: `Read saved revision, page catalog and document metadata. Use ${pathExamples.get("inspect")} or --input-file request.json.`,
+    description: `查看设计文件的版本和页面。${lookupHint} Read saved revision, page catalog and document metadata. Use ${pathExamples.get("inspect")} or --input-file request.json.`,
     inputSchema: schema({ path: designPath }, ["path"]),
   },
   {
@@ -152,7 +155,8 @@ export const operations = [
     name: "list",
     readOnly: true,
     description:
-      'List saved design paths and metadata under designs/. Use run list without a request file, or run list --filter "首页" to match a path fragment. A full designs/*.codesign.json path must match exactly. Use run inspect --path to inspect a design.',
+      `用 run list 列出当前项目的设计文件路径，或用 run list --filter "首页" 查找路径片段。${projectHint} ` +
+      "List saved design paths and metadata under designs/ without a request file. Full designs/*.codesign.json paths must match exactly. Use run inspect --path to inspect a design.",
     inputSchema: schema({}, []),
   },
 ];
@@ -521,7 +525,8 @@ function parse(argv) {
   if (command !== "run" || !name || name.startsWith("--"))
     throw fail(
       "INVALID_ARGUMENT",
-      "Usage: design-studio.mjs ops | run list [--filter text] | run <inspect|brief> --path relative-file | run <operation> --input-file request.json. Add --project directory to run commands.",
+      `${lookupHint}${projectHint}单次调用 design-studio.mjs 可加 --project 目录。 ` +
+        "ops | run list [--filter text] | run <inspect|brief> --path relative-file | run <operation> --input-file request.json",
     );
   const options = {};
   const flags = ["--input-file", "--project"];
@@ -530,6 +535,10 @@ function parse(argv) {
   while (rest.length) {
     const flag = rest.shift(),
       value = rest.shift();
+    if (!value && flag === "--path" && pathExamples.has(name))
+      throw fail("INVALID_ARGUMENT", `--path 后缺少文件路径。${requestHint(name)}`);
+    if (!value && name === "list" && flag === "--filter")
+      throw fail("INVALID_ARGUMENT", '--filter 后缺少路径片段。试试 run list --filter "首页"，或用 run list 列出全部可见路径。');
     if (
       !flags.includes(flag) ||
       !value ||
@@ -566,7 +575,13 @@ export async function main(argv, { cwd = process.cwd() } = {}) {
   if (pathExamples.has(parsed.name) && typeof input?.format === "string" && /^codeshell\.design(?:\.|$)/u.test(input.format))
     throw fail("INVALID_ARGUMENT", `这是设计文档。${requestHint("inspect")}`);
   const project = createNodeProject(resolve(cwd, parsed.options["--project"] ?? "."));
-  const result = await runOperation(project, parsed.name, input, { filter: parsed.options["--filter"] });
+  const result = await runOperation(project, parsed.name, input, { filter: parsed.options["--filter"] }).catch((error) => {
+    // A stale primary path is recoverable via list. Missing pages or resources
+    // still need their own diagnostics, even if the primary file exists.
+    if (parsed.name === "inspect" && error.code === "ENOENT" && error.path === resolve(project.root, input.path))
+      throw fail("ENOENT", `未找到设计文件 ${input.path}。${lookupHint}${projectHint}`);
+    throw error;
+  });
   const response = { ok: true, result };
   if (Buffer.byteLength(JSON.stringify(response)) > MAX_RESULT_BYTES)
     throw fail(
