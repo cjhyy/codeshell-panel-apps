@@ -219,25 +219,84 @@ test("a renamed Starter console reports the installed manifest id and refuses te
   );
 });
 
-test("the resident console preserves paths with spaces, CRLF and final commands without a newline", async (t) => {
+test("the resident console preserves quoted paths, CRLF and final commands without a newline", async (t) => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "console project ")));
   t.after(() => rm(root, { recursive: true, force: true }));
   await writeFile(join(root, "counter data.json"), '{"value": 4, "amount": 3}');
+  await writeFile(join(root, "Ada's data.json"), '{"value": 2, "amount": 6}');
   const file = new URL("../templates/starter/app/tools/console.mjs", import.meta.url);
   const session = execute(process.execPath, [fileURLToPath(file)], {
     cwd: root,
     env: { HOME: root, PATH: "" },
     timeout: 5000,
   });
-  session.child.stdin.end('["counter","--input-file","counter data.json"]\r\ncontext');
+  session.child.stdin.end(
+    [
+      '["counter","--input-file","counter data.json"]',
+      'counter --input-file "counter data.json"',
+      "counter --input-file 'counter data.json'",
+      'counter --input-file "Ada\'s data.json"',
+      'counter --input-file "counter data.json',
+      'counter --input-file "counter data.json"extra',
+      'context "--project" ..',
+      "context",
+    ].join("\r\n"),
+  );
   const { stdout } = await session;
   const receipts = stdout
     .trim()
     .split("\n")
     .map((line) => JSON.parse(line));
-  assert.equal(receipts.length, 2);
-  assert.equal(receipts[0].result.value, 7);
-  assert.equal(receipts[1].result.root, root);
+  assert.equal(receipts.length, 8);
+  assert.deepEqual(
+    receipts.slice(0, 4).map((item) => item.result?.value),
+    [7, 7, 7, 8],
+  );
+  for (const item of receipts.slice(4, 7)) assert.equal(item.error.code, "INVALID_ARGUMENT");
+  assert.equal(receipts[7].result.root, root);
+});
+
+test("quoted arguments are literal, cannot change the project, and never expand shell syntax", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "console-literals-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const entry = join(root, "echo.mjs");
+  const adapter = new URL("../shared/panel-console.mjs", import.meta.url).href;
+  await writeFile(
+    entry,
+    `
+    import { runConsole } from ${JSON.stringify(adapter)};
+    await runConsole("echo", async (argv) => ({ ok: true, result: argv }));
+  `,
+  );
+  const session = execute(process.execPath, [entry], {
+    cwd: root,
+    env: { HOME: root, PATH: "" },
+    timeout: 5000,
+  });
+  session.child.stdin.end(
+    [
+      String.raw`echo "C:\Program Files\example.json" '$HOME $(pwd) * | > out' operator's`,
+      'echo "--project=other"',
+      '"_worker" do-not-run',
+      'echo ""',
+      'echo "unclosed',
+      "echo plain",
+    ].join("\n"),
+  );
+  const receipts = (await session).stdout
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  assert.equal(receipts.length, 6);
+  assert.deepEqual(receipts[0].result, [
+    "echo",
+    String.raw`C:\Program Files\example.json`,
+    "$HOME $(pwd) * | > out",
+    "operator's",
+  ]);
+  for (const item of receipts.slice(1, 5)) assert.equal(item.error.code, "INVALID_ARGUMENT");
+  assert.deepEqual(receipts[5].result, ["echo", "plain"]);
+  assert.deepEqual(await readdir(root), ["echo.mjs"]);
 });
 
 for (const replaced of ["project", "entry"]) {

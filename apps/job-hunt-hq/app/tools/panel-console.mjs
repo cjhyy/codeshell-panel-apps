@@ -58,8 +58,34 @@ async function* lines(stream) {
   if (size) yield finish();
 }
 
+// A quote groups a whole argument only when it starts the word. All other
+// characters are data, including apostrophes in names and Windows backslashes.
+function words(text) {
+  const tokens = [];
+  let index = 0;
+  while (index < text.length) {
+    if (/\s/u.test(text[index])) {
+      index++;
+      continue;
+    }
+    const start = index;
+    const quote = text[index];
+    if (quote !== '"' && quote !== "'") {
+      while (index < text.length && !/\s/u.test(text[index])) index++;
+      tokens.push(text.slice(start, index));
+      continue;
+    }
+    const end = text.indexOf(quote, start + 1);
+    if (end < 0 || (end + 1 < text.length && !/\s/u.test(text[end + 1])))
+      throw invalid("请用一对引号包住整个参数。参数中含有同类引号时，请用 JSON 数组。");
+    tokens.push(text.slice(start + 1, end));
+    index = end + 1;
+  }
+  return tokens;
+}
+
 function argumentsFor(text) {
-  const tokens = text.startsWith("[") ? JSON.parse(text) : text.split(/\s+/u);
+  const tokens = text.startsWith("[") ? JSON.parse(text) : words(text);
   if (
     !Array.isArray(tokens) ||
     !tokens.length ||
@@ -113,7 +139,7 @@ export async function runConsole(name, invoke, { extra = [], example = ["ops"] }
     const launch = "node console.mjs [--project 项目目录]";
     const help = {
       usage:
-        ":commands 列出命令，ops 查看参数，:status 查看项目，:quit 退出。含空格的参数请用 JSON 数组。",
+        ":commands 列出命令，ops 查看参数，:status 查看项目，:quit 退出。含空格的参数可用单引号、双引号或 JSON 数组。",
       example,
       maxLineBytes: lineLimit,
     };

@@ -94,8 +94,10 @@ node -- "<selected-package>/app/tools/console.mjs" --project .
 | Video Studio | `inspect` | 独立 CLI 工程，需已有工程，另有显式导入导出 |
 | Starter | `context` | 当前项目路径，计数示例不会持久化 |
 
-参数含空格时，整行改用 JSON 数组，例如
-`["run","brief","--input-file","request files/brief.json"]`。不支持 shell 展开。每行至多 16 KiB，
+参数含空格时，用一对单引号或双引号包住整个参数，例如
+`run brief --input-file "request files/brief.json"`。反斜杠按原样保留，变量、管道和命令替换不会展开。
+路径里也有引号时，可将整行写成 JSON 数组，例如
+`["run","brief","--input-file","request files/brief.json"]`。每行至多 16 KiB，
 最多 64 个参数。CLI 按顺序处理，标准输出每条请求一行 JSON，提示和进度走标准错误。
 单条操作失败后可继续输入。收到错误或丢失回执时先读取现状，谨慎核对后再决定是否重试写入。
 
