@@ -1484,6 +1484,7 @@ const projectContext = {
 };
 const initialProjectContext = structuredClone(projectContext);
 let projectEpoch = 0;
+let initialContextInFlight = false;
 let projectReady = false;
 let draftImportPending = null;
 let draftImportBusy = false;
@@ -1530,8 +1531,9 @@ let projectSnapshotTimer = null;
 let projectSnapshotSaveInFlight = null;
 let projectSnapshotRequestedVersion = 0;
 let projectSnapshotCommittedVersion = 0;
-let projectSnapshotRevisionCheckInFlight = false;
+let activeSnapshotCheck = null;
 let projectSnapshotWatchTimer = null;
+let projectReadInterrupted = false;
 let sessionSubmissionPending = false;
 let activeChannelVerificationProviderId = "";
 let activeChannelLoginProviderId = "";
@@ -2179,6 +2181,12 @@ function getContext() {
   });
 }
 
+function renderWorkspaceLabel() {
+  const name = context.cwd ? context.cwd.split(/[\\/]/).filter(Boolean).at(-1) : "浏览器预览";
+  const status = projectReadInterrupted ? "读取中断，等待重试" : context.busy ? "Agent 忙碌中" : "已连接";
+  elements.workspaceLabel.textContent = `${name || "未绑定项目"} · ${status}`;
+}
+
 function updateContext(next) {
   const wasBusy = Boolean(context.busy);
   const nextContext = next && typeof next === "object" && !Array.isArray(next) ? next : {};
@@ -2258,8 +2266,7 @@ function updateContext(next) {
   }
   syncActiveTraceLifecycle(wasBusy, Boolean(context.busy));
   if (wasBusy && !context.busy) activeSessionTraceId = "";
-  const name = context.cwd ? context.cwd.split(/[\\/]/).filter(Boolean).at(-1) : "浏览器预览";
-  elements.workspaceLabel.textContent = `${name || "未绑定项目"}${context.busy ? " · Agent 忙碌中" : " · 已连接"}`;
+  renderWorkspaceLabel();
   elements.generateResume.disabled = Boolean(context.busy);
   elements.tailorResume.disabled =
     Boolean(context.busy) ||
@@ -3719,8 +3726,12 @@ async function writeProjectSnapshotNow(scope = currentProject()) {
     let expectedModifiedAt = null;
     let expectedRevision;
     let previousSnapshot = null;
+    let readCompleted = false;
     try {
       const existing = await scope.call("workspace.readText", { path: PROJECT_STATE_PATH });
+      readCompleted = true;
+      projectReadInterrupted = false;
+      renderWorkspaceLabel();
       if (projectSnapshotChangedExternally(existing)) {
         markProjectSnapshotConflict(existing);
         setProjectSnapshotSaveProgress(false);
@@ -3749,6 +3760,8 @@ async function writeProjectSnapshotNow(scope = currentProject()) {
       } else {
         projectContext.snapshotDirty = true;
         projectContext.snapshotUnreadable = true;
+        projectReadInterrupted = !readCompleted && projectContext.hasSnapshot;
+        renderWorkspaceLabel();
         projectContext.snapshotError = `无法安全读取现有项目快照：${message.slice(0, 240)}`;
         setProjectSnapshotSaveProgress(false);
         return false;
@@ -4008,6 +4021,7 @@ async function syncProjectContext({
   allowLegacyMigration = false,
   browserRecoveries = [],
   beforeAdopt = null,
+  readActive = () => true,
 } = {}) {
   const scope = currentProject();
   const retry = !quiet && projectContext.snapshotReloading;
@@ -4019,19 +4033,23 @@ async function syncProjectContext({
       hostCallWithRateLimitRetry("workspace.list", { path: "." }, 6, scope),
     ]);
     scope.check();
+    if (!readActive()) return false;
     const entries = listing?.entries ?? [];
     projectContext.name =
       info?.name || context.cwd?.split(/[\\/]/).filter(Boolean).at(-1) || "当前项目";
     projectContext.hasCodeshellFile = entries.some(
       (entry) => String(entry.name || "").toLowerCase() === "codeshell.md",
     );
+    let receivedRoot = false;
     try {
       const snapshot = await hostCallWithRateLimitRetry("workspace.readText", {
         path: PROJECT_STATE_PATH,
       }, 6, scope);
+      receivedRoot = true;
       const root = JSON.parse(snapshot.content);
       const parsed = await readProjectSnapshotShards(root, scope);
       scope.check();
+      if (!readActive()) return false;
       if (parsed?.schemaVersion !== 1 && parsed?.schemaVersion !== 2) {
         throw new Error("项目快照 schemaVersion 不受支持");
       }
@@ -4091,6 +4109,8 @@ async function syncProjectContext({
       projectContext.snapshotDirty = false;
       projectContext.snapshotError = "";
       projectContext.snapshotUnreadable = false;
+      projectReadInterrupted = false;
+      renderWorkspaceLabel();
       projectContext.snapshotStorageMigrationPending = projectSnapshotNeedsMigration || projectStorageNeedsMigration;
       clearProjectSnapshotConflict();
       const resumeDraftRecovery = recoverResumeEditorDraft();
@@ -4115,7 +4135,7 @@ async function syncProjectContext({
         if (!migratedProject) projectContext.snapshotDirty = true;
       }
     } catch (error) {
-      if (!scope.active()) return;
+      if (!scope.active() || !readActive()) return false;
       const message = error instanceof Error ? error.message : String(error || "");
       const snapshotMissing = /ENOENT|no such file|file not found/i.test(message);
       if (retry || (beforeAdopt && (!snapshotMissing || projectContext.hasSnapshot))) {
@@ -4125,6 +4145,8 @@ async function syncProjectContext({
       }
       projectContext.hasSnapshot = false;
       projectContext.snapshotUnreadable = !snapshotMissing;
+      projectReadInterrupted = !receivedRoot && !snapshotMissing;
+      renderWorkspaceLabel();
       projectContext.snapshotStorageMigrationPending = false;
       if (snapshotMissing) {
         projectContext.snapshotRevision = "";
@@ -4174,11 +4196,12 @@ function hasUnsavedProjectEditors() {
   return Boolean(state.careerDraft?.dirty || (resumeMode === "edit" && resumeManualEditRevisionStarted) || candidateProfileHasUnsavedChanges());
 }
 
-function refreshOpenProject({ quiet }) {
+function refreshOpenProject({ quiet, readActive }) {
   const baseline = projectRefreshKey();
   const savedThrough = projectSnapshotRequestedVersion;
   return syncProjectContext({
     quiet,
+    readActive,
     beforeAdopt: latest => {
       if (projectContext.snapshotDirty || hasUnsavedProjectEditors() || careerMutationPending ||
           projectSnapshotSaveInFlight || savedThrough !== projectSnapshotRequestedVersion ||
@@ -4195,20 +4218,42 @@ function refreshOpenProject({ quiet }) {
 async function checkProjectSnapshotRevision({ notifyOnReload = true } = {}) {
   const scope = currentProject();
   if (
+    !projectReady ||
+    projectSnapshotWatchTimer === null ||
     draftImportBusy ||
-    projectSnapshotRevisionCheckInFlight ||
+    activeSnapshotCheck ||
     projectSnapshotSaveInFlight ||
     !window.codeshellPanel?.call ||
     !context.cwd ||
     document.hidden ||
     projectContext.snapshotConflict ||
-    projectContext.snapshotUnreadable
+    (projectContext.snapshotUnreadable && !projectReadInterrupted)
   ) {
     return;
   }
-  projectSnapshotRevisionCheckInFlight = true;
+  // A suspended page can return before a previous Host read has settled.
+  const readActive = () => scope.active() && activeSnapshotCheck === readActive && !document.hidden;
+  activeSnapshotCheck = readActive;
   try {
     const snapshot = await scope.call("workspace.readText", { path: PROJECT_STATE_PATH });
+    if (!readActive()) return;
+    if (projectReadInterrupted) {
+      projectReadInterrupted = false;
+      renderWorkspaceLabel();
+      if (projectContext.snapshotUnreadable && projectContext.hasSnapshot) {
+        // A failed pre-write read is recoverable only against the exact original
+        // revision. Never replay the write just because connectivity returned.
+        if (!projectContext.snapshotRevision || projectContext.snapshotRevision !== snapshot.revision) {
+          markProjectSnapshotConflict(snapshot, "读取中断期间项目版本发生变化或无法核实。当前输入已保留");
+          return;
+        }
+        projectContext.snapshotUnreadable = false;
+        projectContext.snapshotError = "";
+        renderMaterials();
+        renderJobPoolDetail(selectedJob());
+        notify("项目已重新连接，请核对当前输入后重试保存");
+      }
+    }
     if (!projectSnapshotChangedExternally(snapshot)) return;
     if (projectContext.snapshotDirty || hasUnsavedProjectEditors()) {
       const wasAlreadyVisible = projectContext.snapshotConflict;
@@ -4218,8 +4263,8 @@ async function checkProjectSnapshotRevision({ notifyOnReload = true } = {}) {
       }
       return;
     }
-    const reloaded = await refreshOpenProject({ quiet: true });
-    if (reloaded && scope.active() && notifyOnReload) {
+    const reloaded = await refreshOpenProject({ quiet: true, readActive });
+    if (reloaded && readActive() && notifyOnReload) {
       notify(
         state.resume.source === "cli"
           ? "检测到项目数据更新，面板已自动重新读取；当前简历由 Chat / CLI 保存"
@@ -4228,28 +4273,44 @@ async function checkProjectSnapshotRevision({ notifyOnReload = true } = {}) {
       );
     }
   } catch (error) {
-    if (!scope.active()) return;
+    if (!readActive()) return;
     const message = error instanceof Error ? error.message : String(error || "");
-    if (projectContext.hasSnapshot && /ENOENT|no such file|file not found/i.test(message)) {
+    if (/ENOENT|no such file|file not found/i.test(message)) {
+      if (!projectContext.hasSnapshot) return;
       const wasAlreadyVisible = projectContext.snapshotConflict;
       markProjectSnapshotConflict(
         {},
         "项目快照已被其他窗口或任务移除。当前面板不会重新创建或覆盖它",
       );
       if (!wasAlreadyVisible) notify("项目快照已在外部移除；当前修改仍保留", "error");
+    } else {
+      projectReadInterrupted = true;
+      renderWorkspaceLabel();
     }
   } finally {
-    if (scope.active()) projectSnapshotRevisionCheckInFlight = false;
+    if (activeSnapshotCheck === readActive) activeSnapshotCheck = null;
   }
 }
 
-function startProjectSnapshotWatch() {
+function pauseProjectSnapshotWatch() {
   clearInterval(projectSnapshotWatchTimer);
   projectSnapshotWatchTimer = null;
-  if (!window.codeshellPanel?.call || !context.cwd) return;
+  activeSnapshotCheck = null;
+}
+
+function startProjectSnapshotWatch() {
+  if (projectSnapshotWatchTimer !== null || document.hidden || !projectReady ||
+      document.querySelector(".app-shell").inert || !window.codeshellPanel?.call || !context.cwd) return;
   projectSnapshotWatchTimer = setInterval(() => {
     void checkProjectSnapshotRevision();
   }, 15_000);
+}
+
+function resumeProjectSnapshotWatch() {
+  if (document.hidden) return;
+  if (projectEpoch === 0) return void connectInitialProject();
+  startProjectSnapshotWatch();
+  void checkProjectSnapshotRevision();
 }
 
 function extractKeywords(job) {
@@ -16814,20 +16875,26 @@ function bindEvents() {
   window.addEventListener("unhandledrejection", (event) => {
     reportPanelRuntimeFailure(event.reason);
   });
-  window.addEventListener("focus", () => void checkProjectSnapshotRevision());
+  window.addEventListener("focus", resumeProjectSnapshotWatch);
+  window.addEventListener("online", resumeProjectSnapshotWatch);
+  window.addEventListener("pageshow", event => {
+    if (event.persisted) resumeProjectSnapshotWatch();
+  });
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden) void checkProjectSnapshotRevision();
+    if (document.hidden) pauseProjectSnapshotWatch();
+    else resumeProjectSnapshotWatch();
   });
   window.addEventListener("beforeunload", (event) => {
-    if (candidateProfileSavePending || candidateProfileHasUnsavedChanges()) {
+    if (candidateProfileSavePending || candidateProfileHasUnsavedChanges() ||
+        applicationProgressSavePending || state.jobs.some(job => applicationEdits.has(job))) {
       event.preventDefault();
       event.returnValue = "";
     }
   });
-  window.addEventListener("pagehide", () => {
-    clearInterval(projectSnapshotWatchTimer);
+  window.addEventListener("pagehide", (event) => {
+    pauseProjectSnapshotWatch();
     stopPanelAudioRecording({ discard: true });
-    interviewAudioUI?.close();
+    if (!event.persisted) interviewAudioUI?.close();
   });
 }
 
@@ -16858,10 +16925,10 @@ async function activateProject(next, { restoreBrowserDrafts = true, keepSnapshot
   draftStorage = null;
   clearTimeout(saveTimer);
   clearTimeout(projectSnapshotTimer);
-  clearInterval(projectSnapshotWatchTimer);
+  pauseProjectSnapshotWatch();
+  projectReadInterrupted = false;
   projectSnapshotSaveInFlight = null;
   projectSnapshotRequestedVersion = projectSnapshotCommittedVersion = 0;
-  projectSnapshotRevisionCheckInFlight = false;
   scheduledReceiptImportPending = false;
   Object.assign(projectContext, structuredClone(initialProjectContext));
   state = mergeState(window.codeshellPanel?.call ? emptyProjectState() : null);
@@ -16964,29 +17031,33 @@ async function activateProject(next, { restoreBrowserDrafts = true, keepSnapshot
   }
 }
 
-async function initialize() {
-  let receivedContextEvent = false;
-  let hasInitialContext = false;
-  if (window.codeshellPanel?.on) {
-    window.codeshellPanel.on("context.changed", next => {
-      receivedContextEvent = true;
-      const needsInitialization = !hasInitialContext;
-      hasInitialContext = true;
-      if (needsInitialization || projectContextChanged(context, next))
-        void activateProject(next);
-      else updateContext(next);
-    });
-  }
-  const epoch = projectEpoch;
+async function connectInitialProject() {
+  if (projectEpoch !== 0 || initialContextInFlight) return;
+  initialContextInFlight = true;
   try {
     const next = await getContext();
-    if (!receivedContextEvent && epoch === projectEpoch) {
-      hasInitialContext = true;
-      await activateProject(next);
-    }
+    // A context event can establish the binding before getContext returns.
+    if (projectEpoch === 0) await activateProject(next);
   } catch (error) {
-    if (epoch === projectEpoch) draftStatus(`连接失败：${error.message}`);
+    if (projectEpoch === 0) draftStatus(`连接失败，请重新读取或等待恢复连接。\n${error.message}`);
+  } finally {
+    initialContextInFlight = false;
   }
+}
+
+function initialize() {
+  document.querySelector(".app-shell").inert = true;
+  if (window.codeshellPanel?.on) {
+    window.codeshellPanel.on("context.changed", next => {
+      if (projectEpoch === 0 || projectContextChanged(context, next))
+        void activateProject(next);
+      else {
+        updateContext(next);
+        if (projectReadInterrupted) resumeProjectSnapshotWatch();
+      }
+    });
+  }
+  return connectInitialProject();
 }
 
 function downloadDraftBackup() {
@@ -17008,6 +17079,7 @@ function downloadDraftBackup() {
 
 document.querySelector("#download-draft-backup").addEventListener("click", downloadDraftBackup);
 document.querySelector("#reload-draft-storage").addEventListener("click", () => {
+  if (projectEpoch === 0) return void connectInitialProject();
   if (window.confirm("重新读取会替换当前输入。请先下载草稿备份；确认继续？")) void activateProject(context, { restoreBrowserDrafts: false });
 });
 

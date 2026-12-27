@@ -80,9 +80,34 @@ async function fixture(t, options = {}) {
       return { exists: true, value, revision: 'sha256:' + [...new Uint8Array(digest)].map(n => n.toString(16).padStart(2, '0')).join('') };
     };
     window.__fixture = { projects, calls, tools, switch(id) { current = id; listeners.forEach(fn => fn(ctx())); },
-      failRead: options.failRead, failSnapshotBackup: options.failSnapshotBackup, hold: null, release: null };
+      failRead: options.failRead, failSnapshotBackup: options.failSnapshotBackup, hold: null, release: null,
+      readOffline: options.readOffline, contextOffline: options.contextOffline, getContextCalls: 0 };
+    if (options.lifecycle) {
+      const watches = new Map(), schedule = window.setInterval, cancel = window.clearInterval;
+      let sequence = 0;
+      window.setInterval = (run, delay, ...args) => {
+        if (delay !== 15_000) return schedule(run, delay, ...args);
+        watches.set(--sequence, run);
+        return sequence;
+      };
+      window.clearInterval = id => { if (!watches.delete(id)) cancel(id); };
+      window.__fixture.watchCount = () => watches.size;
+      window.__fixture.listenerCount = () => listeners.length;
+      window.__fixture.tick = () => [...watches.values()].forEach(run => run());
+      window.__fixture.hide = hidden => {
+        Object.defineProperty(document, "hidden", { configurable: true, value: hidden });
+        document.dispatchEvent(new Event("visibilitychange"));
+      };
+    }
     window.codeshellPanel = {
-      getContext: async () => { const captured = ctx(); if (options.deferInitial) await new Promise(resolve => { window.__fixture.releaseInitial = resolve; }); return captured; }, on(event, callback) { if (event === 'context.changed') listeners.push(callback); },
+      getContext: async () => {
+        window.__fixture.getContextCalls++;
+        if (window.__fixture.contextOffline) throw Error("context offline");
+        const captured = ctx();
+        if (options.deferInitial) await new Promise(resolve => { window.__fixture.releaseInitial = resolve; });
+        return captured;
+      },
+      on(event, callback) { if (event === 'context.changed') listeners.push(callback); },
       registerTool(name, handler) { tools[name] = options.strictTools ? async args => { const error = await window.__validateTool(name, args); if (error) throw Error(error); return handler(args); } : handler; },
       async call(method, params = {}) {
         const id = current, project = projects[id]; calls.push({ id, method, params: structuredClone(params) });
@@ -131,6 +156,7 @@ async function fixture(t, options = {}) {
           return { entries: [...children.values()] };
         }
         if (method === 'workspace.readText') {
+          if (window.__fixture.readOffline && params.path === "job-hunt-panel.json") throw Error("workspace offline");
           if (!(params.path in project.files)) throw new Error('ENOENT');
           const record = await snapshot(project.files, params.path);
           const written = project.writtenText[params.path];
@@ -1801,7 +1827,7 @@ test("narrow job pool opens details and returns focus to the selected card witho
     actions.scrollWidth <= actions.clientWidth), true);
 });
 
-async function applicationFixture(t, status = "saved") {
+async function applicationFixture(t, status = "saved", options = {}) {
   const project = (company) => ({
     schemaVersion: 2, updatedAt: "2026-01-01T00:00:00Z", careerLibraryMigrationVersion: 1,
     jobs: ["first", "second"].map(id => ({
@@ -1811,7 +1837,7 @@ async function applicationFixture(t, status = "saved") {
     jobLeads: [{ id: "lead", company, title: "线索" }],
     versions: [], profile: { name: "Example" },
   });
-  const page = await fixture(t, { scoped: true, strictTools: true, projectSnapshots: { a: project("Alpha"), b: project("Beta") } });
+  const page = await fixture(t, { ...options, scoped: true, strictTools: true, projectSnapshots: { a: project("Alpha"), b: project("Beta") } });
   await ready(page);
   await page.locator('.side-nav [data-view-target="dashboard"]').click();
   return page;
@@ -2198,5 +2224,185 @@ test("live project refresh does not accept a corrupt jobs field as an empty job 
   await waitForExternalUpdate(page);
   assert.equal(await page.locator("#project-sync-conflict").isVisible(), true);
   assert.equal(await page.locator("#job-list .job-card").count(), 2);
+  assert.equal(await page.evaluate(() => window.__fixture.calls.some(c => c.method === "workspace.writeText")), false);
+});
+
+test("resident panel restarts one watcher after a cached page returns, without losing the current editor", async t => {
+  const page = await applicationFixture(t, "saved", { lifecycle: true, audioTasks: true });
+  const counts = () => page.evaluate(() => [window.__fixture.listenerCount(), window.__fixture.watchCount()]);
+  assert.deepEqual(await counts(), [1, 1]);
+  for (const next of ["b", "a", "a"]) {
+    await page.evaluate(id => window.__fixture.switch(id), next);
+    await ready(page);
+  }
+  assert.deepEqual(await counts(), [1, 1]);
+  await page.locator('.side-nav [data-view-target="dashboard"]').click();
+  await page.locator(".application-disclosure summary").click();
+  await page.locator("#application-note").fill("返回后继续填写");
+  await page.evaluate(() => {
+    window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+    window.__fixture.projects.a.files["job-hunt-panel.json"].profile.name = "CLI cached change";
+  });
+  assert.deepEqual(await counts(), [1, 0]);
+  await page.evaluate(() => {
+    window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+    window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+  });
+  assert.deepEqual(await counts(), [1, 1]);
+  assert.equal(await page.locator(".interview-cloud-audio").count(), 1);
+  await page.waitForFunction(() => document.querySelector("#profile-name").value === "CLI cached change",
+    undefined, { timeout: 2500 });
+  await page.evaluate(() => {
+    window.__fixture.projects.a.files["job-hunt-panel.json"].profile.name = "Update after restore";
+    window.__fixture.tick();
+  });
+  await page.waitForFunction(() => document.querySelector("#profile-name").value === "Update after restore",
+    undefined, { timeout: 2500 });
+  assert.equal(await page.locator("#application-note").inputValue(), "返回后继续填写");
+  assert.equal(await page.evaluate(() => window.__fixture.calls.some(c =>
+    ["workspace.writeText", "tasks.start", "resources.recordAudio"].includes(c.method))), false);
+});
+
+test("resident panel ignores a stale background read and checks the CLI winner when shown again", async t => {
+  const page = await fixture(t, { scoped: true, lifecycle: true });
+  await ready(page);
+  await page.evaluate(() => {
+    const original = window.codeshellPanel.call;
+    const host = window.__fixture;
+    let first = true;
+    window.codeshellPanel.call = async (method, params) => {
+      const result = await original(method, params);
+      if (first && method === "workspace.readText" && params.path === "job-hunt-panel.json") {
+        first = false;
+        await new Promise(resolve => { host.resumeOldRead = resolve; });
+      }
+      return result;
+    };
+    host.tick();
+  });
+  await page.waitForFunction(() => Boolean(window.__fixture.resumeOldRead), undefined, { timeout: 2500 });
+  const suspended = await page.evaluate(() => {
+    const host = window.__fixture;
+    host.hide(true);
+    const reads = host.calls.length;
+    window.dispatchEvent(new Event("focus"));
+    host.tick();
+    host.projects.a.files["job-hunt-panel.json"].profile.name = "CLI while hidden";
+    return [host.watchCount(), host.calls.length - reads];
+  });
+  assert.deepEqual(suspended, [0, 0]);
+  await page.evaluate(() => {
+    window.__fixture.hide(false);
+    window.dispatchEvent(new Event("focus"));
+    window.__fixture.resumeOldRead();
+  });
+  await page.waitForFunction(() => document.querySelector("#profile-name").value === "CLI while hidden",
+    undefined, { timeout: 2500 });
+  assert.equal(await page.evaluate(() => window.__fixture.watchCount()), 1);
+  assert.equal(await page.locator("#project-sync-conflict").isVisible(), false);
+});
+
+for (const changed of [false, true]) {
+  test("resident panel recovers an interrupted save check without overwriting " +
+    (changed ? "a changed project" : "the saved version"), async t => {
+    const page = await applicationFixture(t);
+    await page.locator(".application-disclosure summary").click();
+    await page.locator("#application-note").fill("离线时的新备注");
+    await page.evaluate(() => { window.__fixture.readOffline = true; });
+    await page.locator("#update-application").click();
+    await page.waitForFunction(() => document.querySelector("#project-snapshot-error").textContent.includes("workspace offline"),
+      undefined, { timeout: 2500 });
+    assert.equal(await page.locator("#application-note").inputValue(), "离线时的新备注");
+    await page.evaluate(changed => {
+      const host = window.__fixture;
+      if (changed) host.projects.a.files["job-hunt-panel.json"].jobs[0].status = "interviewing";
+      host.readOffline = false;
+      window.dispatchEvent(new Event("online"));
+    }, changed);
+    await page.waitForFunction(() => document.querySelector("#project-snapshot-error").hidden ||
+      !document.querySelector("#project-sync-conflict").hidden, undefined, { timeout: 2000 });
+    assert.equal(await page.locator("#project-sync-conflict").isVisible(), changed);
+    assert.equal(await page.locator("#application-note").inputValue(), "离线时的新备注");
+    assert.equal(await page.evaluate(() => window.__fixture.calls.some(c => c.method === "workspace.writeText")), false);
+    await page.locator("#update-application").click();
+    if (changed) {
+      assert.equal(await page.evaluate(() => window.__fixture.projects.a.files["job-hunt-panel.json"].jobs[0].status), "interviewing");
+      assert.equal(await page.evaluate(() => window.__fixture.calls.some(c => c.method === "workspace.writeText")), false);
+    } else {
+      await page.waitForFunction(() => !document.querySelector("#update-application").disabled);
+      const history = await page.evaluate(() => window.__fixture.projects.a.files["job-hunt-panel.json"].jobs[0].application.history);
+      assert.equal(history.length, 1);
+      assert.equal(history[0].note, "离线时的新备注");
+    }
+  });
+}
+
+test("resident panel warns on close for unsaved application edits even when filtered out", async t => {
+  const page = await applicationFixture(t);
+  const warns = () => page.evaluate(() => !window.dispatchEvent(new Event("beforeunload", { cancelable: true })));
+  assert.equal(await warns(), false);
+  await page.locator(".application-disclosure summary").click();
+  await page.locator("#application-note").fill("还没提交");
+  await page.locator("#job-search-query").fill("second");
+  assert.equal(await warns(), true);
+  await page.locator("#job-search-query").fill("first");
+  await page.locator("#discard-application-draft").click();
+  assert.equal(await warns(), false);
+});
+
+test("resident panel retries a failed initial connection once without adding another context listener", async t => {
+  const page = await fixture(t, { scoped: true, lifecycle: true, contextOffline: true });
+  await page.waitForFunction(() => document.querySelector("#draft-storage-status").textContent.includes("context offline"));
+  assert.equal(await page.locator(".app-shell").evaluate(shell => shell.inert), true);
+  await page.evaluate(() => {
+    window.__fixture.contextOffline = false;
+    window.dispatchEvent(new Event("online"));
+    window.dispatchEvent(new Event("focus"));
+  });
+  await page.waitForFunction(() => document.querySelector("#profile-name").value === "a", undefined, { timeout: 2500 });
+  await ready(page);
+  assert.deepEqual(await page.evaluate(() => [
+    window.__fixture.listenerCount(), window.__fixture.watchCount(), window.__fixture.getContextCalls,
+  ]), [1, 1, 2]);
+  assert.equal(await page.evaluate(() => window.__fixture.calls.some(c => c.method === "workspace.writeText")), false);
+});
+
+test("resident panel coalesces repeated same-project reconnect signals after an offline poll", async t => {
+  const page = await fixture(t, { scoped: true, lifecycle: true });
+  await ready(page);
+  await page.evaluate(() => { window.__fixture.readOffline = true; window.__fixture.tick(); });
+  await page.waitForFunction(() => document.querySelector("#workspace-label").textContent.includes("读取中断"),
+    undefined, { timeout: 2000 });
+  const count = await page.evaluate(() => {
+    const host = window.__fixture;
+    host.readOffline = false;
+    host.hold = "workspace.readText";
+    const before = host.calls.length;
+    host.switch("a");
+    host.switch("a");
+    window.dispatchEvent(new Event("online"));
+    window.dispatchEvent(new Event("focus"));
+    return host.calls.slice(before).filter(c => c.method === "workspace.readText").length;
+  });
+  assert.equal(count, 1);
+  await page.evaluate(() => { window.__fixture.hold = null; window.__fixture.release(); });
+  await page.waitForFunction(() => document.querySelector("#workspace-label").textContent.includes("已连接"),
+    undefined, { timeout: 2000 });
+  assert.deepEqual(await page.evaluate(() => [window.__fixture.listenerCount(), window.__fixture.watchCount()]), [1, 1]);
+});
+
+test("resident panel checks the real project after an offline first snapshot read", async t => {
+  const page = await fixture(t, { scoped: true, lifecycle: true, readOffline: true });
+  await ready(page);
+  assert.match(await page.locator("#project-snapshot-error").textContent(), /workspace offline/u);
+  await page.evaluate(() => {
+    const host = window.__fixture;
+    host.projects.a.files["job-hunt-panel.json"].profile.name = "CLI while disconnected";
+    host.readOffline = false;
+    window.dispatchEvent(new Event("online"));
+  });
+  await page.waitForFunction(() => document.querySelector("#profile-name").value === "CLI while disconnected",
+    undefined, { timeout: 2000 });
+  assert.equal(await page.locator("#project-sync-conflict").isVisible(), false);
   assert.equal(await page.evaluate(() => window.__fixture.calls.some(c => c.method === "workspace.writeText")), false);
 });
