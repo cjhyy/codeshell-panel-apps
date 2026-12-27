@@ -4142,10 +4142,10 @@ export function createAShareSelectionController({
   render();
 
   return {
-    async load({ backgroundOnly = false } = {}) {
+    async load({ backgroundOnly = false, watchOnly = false } = {}) {
       const loadGeneration = generation, loadEpoch = currentEpoch();
       const loaded = await readWatch();
-      if (!loaded || loadGeneration !== generation || loadEpoch !== currentEpoch()) return watch;
+      if (watchOnly || !loaded || loadGeneration !== generation || loadEpoch !== currentEpoch()) return watch;
       if (backgroundOnly && watch.stocks.length === 0 && watch.sectors.length === 0) return watch;
       const cached = await fetchSnapshot("read-local").catch(() => null);
       if (loadGeneration !== generation || loadEpoch !== currentEpoch()) return watch;

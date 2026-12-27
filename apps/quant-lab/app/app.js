@@ -746,6 +746,9 @@ function syncSelectionActivity() {
   // Host and document visibility can arrive in either order. Read once at
   // the combined visible edge, before either controller checks freshness.
   if (resumed && context.trusted) void selectionRefresh.resume();
+  if (resumed && current.ready && !bootstrap.has(current.module)) {
+    void ensureActiveModule().then(scheduleBackgroundWatchRestore).catch(error => notify(error.message, "error"));
+  }
   const state = selectionActivity(current);
   liveMarketController?.setActive(state.active && current.module === "today");
   aShareSelectionController?.setActive(state.active, { backgroundWatch: state.backgroundWatch });
@@ -2556,7 +2559,8 @@ elements.stockDetailClose.addEventListener("click", () => {
 });
 
 function updateMarketRefreshButtons() {
-  const disabled = context.trusted !== true || !bootstrap.isOpen() || !backgroundWatchRestored ||
+  const prepared = backgroundWatchRestored || (!selectionVisible && bootstrap.isReady("selection-inputs"));
+  const disabled = context.trusted !== true || !bootstrap.isOpen() || !prepared ||
     elements.selectionRefresh.disabled || elements.liveMarketRefresh.disabled;
   elements.marketHomeRefresh.disabled = disabled;
   elements.selectionRefreshOnce.disabled = disabled;
@@ -4105,7 +4109,7 @@ function restoreUiState(value) {
   updateParameterVisibility();
 }
 
-async function ensureActiveModule() {
+async function ensureActiveModule({ deferNative = false } = {}) {
   const epoch = workspaceEpoch;
   const scope = context.cwd ?? null;
   // Bootstrap invokes the loader asynchronously. Capture the selected module
@@ -4113,6 +4117,21 @@ async function ensureActiveModule() {
   const moduleId = activeModule;
   const shared = (name, load) => bootstrap.ensure(name, load);
   const base = () => shared("holdings", () => holdingsController.loadBase(epoch));
+  const researchInputs = () => shared("research-inputs", async () => {
+    if (epoch !== workspaceEpoch) return;
+    await loadConfiguration(scope, scope ?? "preview", epoch);
+    if (epoch !== workspaceEpoch) return;
+    updateParameterVisibility(); renderDataset(); run({ persist: false });
+  });
+  // Even read-only --status and --read-local require native processes. Restore
+  // inputs for explicit actions, leaving the module itself pending until shown.
+  if (deferNative && moduleId === "research") return researchInputs();
+  if (deferNative && ["today", "watch"].includes(moduleId)) {
+    return shared("selection-inputs", async () => {
+      if (epoch !== workspaceEpoch) return;
+      await Promise.all([dataSourcesController.load(), aShareSelectionController.load({ watchOnly: true })]);
+    });
+  }
   return shared(moduleId, async () => {
     if (epoch !== workspaceEpoch) return;
     switch (moduleId) {
@@ -4134,9 +4153,8 @@ async function ensureActiveModule() {
       case "notes": await notesController.load(epoch); break;
       case "stock": await marketInsightsController.load(); break;
       case "research":
-        await loadConfiguration(scope, scope ?? "preview", epoch);
+        await researchInputs();
         if (epoch !== workspaceEpoch) return;
-        updateParameterVisibility(); renderDataset(); run({ persist: false });
         await Promise.all([dataSourcesController.load(), historyDataController.load()]);
         break;
     }
@@ -4156,7 +4174,7 @@ async function restoreWorkspaceState(workspaceIdentity, storageRoot, epoch) {
   await restoreActiveModule(storageRoot, epoch, navigationRevision);
   if (epoch !== workspaceEpoch || (context.cwd ?? null) !== workspaceIdentity) return;
   bootstrap.open(epoch);
-  await ensureActiveModule();
+  await ensureActiveModule({ deferNative: navigationRevision === moduleNavigationRevision && !selectionState().visible });
   scheduleBackgroundWatchRestore();
 }
 

@@ -1483,10 +1483,11 @@ async function installHostStub(
     localDataAvailable = true,
     liveRefreshFailure = "",
     versionedStorage = true,
+    initiallyHidden = false,
   } = {},
 ) {
   await target.addInitScript(
-    ([fixtureCsv, fixtureFingerprint, seed, expectedWorkspaceRoot, fixedNow, rejectedKeys, fileSeed, rejectedWritePaths, seededAutomations, rejectedAutomationNames, rejectedAutomationDeleteIds, fixtureLiveSnapshot, fixtureSelectionSnapshot, fixtureStockDetailSnapshot, fixtureUsStockDetailSnapshot, fixtureHistoryLibrarySummary, fixtureRuntimeNames, fixtureLocalDataAvailable, fixtureLiveRefreshFailure, fixtureVersionedStorage]) => {
+    ([fixtureCsv, fixtureFingerprint, seed, expectedWorkspaceRoot, fixedNow, rejectedKeys, fileSeed, rejectedWritePaths, seededAutomations, rejectedAutomationNames, rejectedAutomationDeleteIds, fixtureLiveSnapshot, fixtureSelectionSnapshot, fixtureStockDetailSnapshot, fixtureUsStockDetailSnapshot, fixtureHistoryLibrarySummary, fixtureRuntimeNames, fixtureLocalDataAvailable, fixtureLiveRefreshFailure, fixtureVersionedStorage, fixtureHidden]) => {
       const persisted = window.localStorage.getItem("quant-lab-e2e-storage");
       const store = new Map(persisted ? JSON.parse(persisted) : seed);
       const persistedFiles = window.localStorage.getItem("quant-lab-e2e-files");
@@ -1547,6 +1548,7 @@ async function installHostStub(
       };
       window.__panelContext = {
         cwd: expectedWorkspaceRoot,
+        ...(fixtureHidden ? { visible: false } : {}),
         trusted: true,
         busy: false,
         availableMethods: ["storage.get", "storage.set", "process.find", "process.resolveEntry", "process.spawn", "process.cancel", "tasks.start", "tasks.find", "tasks.get", "tasks.cancel", "filesystem.getKnownDirectory", "workspace.list", "workspace.readText", "workspace.writeText", "agent.submitPrompt", "agent.task.start", "agent.task.get", "automations.list", "automations.create", "automations.update", "automations.delete", "external.open", "notifications.send", ...(fixtureVersionedStorage ? ["storage.getSnapshot", "storage.compareAndSet", "automations.createUnique", "automations.updateIfRevision", "automations.deleteIfRevision"] : [])],
@@ -2003,6 +2005,7 @@ async function installHostStub(
       localDataAvailable,
       liveRefreshFailure,
       versionedStorage,
+      initiallyHidden,
     ],
   );
 }
@@ -4553,6 +4556,59 @@ async function openScenario(storageSeed, options) {
   await scenarioPage.goto("http://quant-lab.localhost/index.html");
   await scenarioPage.waitForSelector("#run-backtest", { state: "attached" });
   return { scenarioContext, scenarioPage };
+}
+
+// A Desktop webview can have a visible DOM while its Host binding is hidden.
+// Even local status and cache reads must wait for a foreground or explicit action.
+for (const tab of ["today", "watch", "research"]) {
+  const seed = tab === "today" ? [] : [[activeTabKey, tab]];
+  // Isolate the Watch restore from optional close-of-day history maintenance.
+  if (tab === "watch") seed.push([scopedStorageKey("selectionAutoRefresh", workspaceRoot),
+    { format: "quant.selection-refresh/1", enabled: false }]);
+  const { scenarioContext, scenarioPage: p } = await openScenario(seed, { initiallyHidden: true });
+  const show = () => p.evaluate(() => {
+    window.__panelContext.visible = true;
+    for (const handler of window.__contextChangedHandlers) handler(structuredClone(window.__panelContext));
+  });
+  const launches = () => p.evaluate(() => window.__hostCalls.filter(c => c.method === "process.spawn")
+    .map(c => ({ entry: c.params.entryHandle, args: c.params.args })));
+  const waitForInputs = () => p.waitForFunction(tab => tab === "research"
+    ? document.querySelector("#run-state").textContent === "已完成"
+    : !document.querySelector("#selection-refresh-once").disabled, tab);
+  await waitForInputs();
+  assert.deepEqual(await p.evaluate(() => [window.__panelContext.visible, document.visibilityState]), [false, "visible"]);
+  assert.equal(await p.locator(`[data-module-tab="${tab}"]`).getAttribute("aria-selected"), "true");
+  assert.deepEqual(await launches(), [], "a hidden binding must not start native processes for " + tab);
+  if (tab === "today") {
+    await p.click("#selection-refresh-once");
+    await waitForInputs();
+    assert.deepEqual((await launches()).filter(call => !call.args.includes("--read-local")).map(call => call.entry).sort(),
+      ["entry:build-a-share-selection", "entry:build-market-pulse"], "a manual refresh still runs one round");
+    await p.reload();
+    await waitForInputs();
+    assert.deepEqual(await launches(), []);
+  }
+  await show();
+  await show();
+  await p.waitForFunction(tab => {
+    const entries = window.__hostCalls.filter(c => c.method === "process.spawn");
+    return (tab === "watch" || entries.some(c => c.params.entryHandle === "entry:initialize-a-share-history" && c.params.args.includes("--status"))) &&
+      (tab === "research" || entries.some(c => c.params.entryHandle === "entry:build-a-share-selection" && c.params.args.includes("--read-local")));
+  }, tab);
+  const calls = await launches();
+  assert.equal(calls.filter(c => c.entry === "entry:initialize-a-share-history").length, tab === "watch" ? 0 : 1);
+  assert.equal(calls.filter(c => c.entry === "entry:build-a-share-selection").length, tab === "research" ? 0 : 1);
+  await scenarioContext.close();
+}
+
+{
+  const { scenarioContext, scenarioPage: p } = await openScenario([], { initiallyHidden: true });
+  await p.waitForFunction(() => !document.querySelector("#selection-refresh-once").disabled);
+  await p.click("#module-tab-holdings");
+  await p.locator("#portfolio-empty").waitFor();
+  assert.equal(await p.evaluate(() => window.__hostCalls.some(c => c.method === "process.spawn")), false,
+    "explicitly opening Holdings while hidden must not load the deferred home module");
+  await scenarioContext.close();
 }
 
 // A saved opt-out must win before any collector runs, even if its read arrives
