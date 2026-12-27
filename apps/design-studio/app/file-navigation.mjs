@@ -17,7 +17,14 @@ export function rememberDesignPath(paths, path) {
 
 /** Recency is navigation metadata; it never changes the file or its saved baseline. */
 export function visibleDesignFiles(files, { query = "", recent = [], activePath = "" } = {}) {
-  const search = query.trim().toLocaleLowerCase();
+  const path = query.trim();
+  // A pasted path identifies one file. Never fall back to an archive whose
+  // path contains the original, even if the original has since been moved.
+  if (isSafeDesignPath(path)) {
+    const match = files?.find(file => file?.path === path);
+    return match ? [match] : [];
+  }
+  const search = path.toLocaleLowerCase();
   const ranks = new Map(recentDesignPaths(recent).map((path, index) => [path, index]));
   const unique = new Map();
   for (const file of files ?? []) {

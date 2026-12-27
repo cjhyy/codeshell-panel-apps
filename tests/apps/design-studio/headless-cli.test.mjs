@@ -178,6 +178,14 @@ test("run list --filter matches literal path fragments without reading designs o
   assert.equal(miss.suggestedPath, null);
   assert.match(miss.nextStep, /匹配/u);
   assert.equal((await f.invoke(["run", "list"])).value.result.files.length, 3);
+  await f.put("designs/archive/" + target, "{}");
+  const exact = await filter(target);
+  assert.deepEqual(exact.files.map(file => file.path), [target]);
+  assert.equal(exact.suggestedPath, target);
+  await rm(join(f.project, target));
+  const removed = await filter(target);
+  assert.deepEqual(removed.files, []);
+  assert.equal(removed.suggestedPath, null);
 });
 
 test("run inspect and brief --path are read-only shorthands for the existing JSON requests", async t => {

@@ -552,8 +552,11 @@ run inspect --path "designs/迭代 05/Checkout 桌面端.codesign.json"
 run brief --path "需求 草稿/订单录入.md"
 ```
 
-`--filter` matches a literal path fragment, ignoring case, within the same
-discovery limits as `run list`. Matches appear in most recently modified order.
+`--filter` searches within the same discovery limits as `run list`. Path fragments
+match literally, ignoring case, with the most recently modified matches first.
+In both the CLI and the desktop picker, a complete `designs/*.codesign.json`
+path must match exactly, including case. If the design moves, its old path
+returns no matches even when a backup contains the same directory structure.
 `inspect` reads a saved design. `brief` parses a separate Markdown, MDX or text
 requirements document. Each accepts a project-relative `--path` as shorthand
 for a JSON request with the same `path`. Reserve `--input-file` for the JSON

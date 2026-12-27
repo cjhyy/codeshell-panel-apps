@@ -481,6 +481,67 @@ test("the filename opens a focused searchable picker that disambiguates paths an
   assert.deepEqual(f.errors, []);
 });
 
+test("a pasted CLI path cannot open or write a newer same-named archive at 320px", async t => {
+  const original = "designs/产品交互 开发版/桌面客户端工作台侧栏展开与常用面板固定位置设计/结算页.codesign.json";
+  const archive = "designs/历史归档/" + original;
+  const copy = source("归档");
+  const f = await fixture(t, { extraFiles: [[original, source("原稿")], [archive, copy]] });
+  const { page } = f;
+  await page.setViewportSize({ width: 320, height: 568 });
+  const search = page.locator("#design-file-search");
+  const rows = page.locator("#files-list .file-row");
+  const choose = async path => {
+    await page.locator("#open-files").click();
+    await rows.first().waitFor();
+    await search.fill(path);
+    await search.press("Enter");
+    await page.waitForFunction(() => !document.querySelector("#files-dialog").open);
+    assert.equal(await page.locator("#document-path").inputValue(), path);
+  };
+  await choose(archive);
+  await page.locator("#open-files").click();
+  await rows.first().waitFor();
+  await search.fill("结算页");
+  assert.equal(await rows.count(), 2);
+  await search.fill(original);
+  f.files.set("/project/A:" + original, source("CLI 更新"));
+  await search.press("Enter");
+  await page.waitForFunction(() => !document.querySelector("#files-dialog").open);
+  assert.equal(await page.locator("#prop-document-name").inputValue(), "CLI 更新");
+  await page.locator("#toggle-inspector").click();
+  await f.rename("编辑后");
+  await page.locator("#close-inspector").click();
+  // Switching back must flush the local edit only to the exact path.
+  await choose(archive);
+  assert.equal(JSON.parse(f.files.get("/project/A:" + original)).name, "编辑后");
+  assert.equal(f.files.get("/project/A:" + archive), copy);
+  assert.deepEqual(f.calls.filter(c => c.method === "workspace.writeText").map(c => c.path), [original]);
+  await choose(original);
+  assert.equal(await page.locator("#prop-document-name").inputValue(), "编辑后");
+  assert.deepEqual(f.errors, []);
+});
+
+test("the file drawer keeps the current document if a pasted path was removed but an archive remains", async t => {
+  const original = "designs/产品界面/首页.codesign.json";
+  const archive = "designs/archive/" + original;
+  const f = await fixture(t, { extraFiles: [[archive, source("归档")]] });
+  const { page } = f;
+  await page.setViewportSize({ width: 320, height: 568 });
+  await page.locator("#toggle-inspector").click();
+  await page.locator("#repo-files-tab-button").click();
+  await page.locator("#repo-files-list .file-row").first().waitFor();
+  const search = page.locator("#repo-file-search");
+  await search.fill(original);
+  assert.equal(await page.locator("#repo-files-list .file-row").count(), 0);
+  await search.press("Enter");
+  assert.equal(await page.locator("#document-path").inputValue(), initialPath);
+  assert.match(await page.locator("#repo-files-list").innerText(), /完整路径/u);
+  await search.fill("首页");
+  assert.equal(await page.locator("#repo-files-list .file-copy span").textContent(), archive);
+  noWrites(f);
+  assert.deepEqual(f.errors, []);
+});
+
 test("a failed open keeps the picker and current design, then permits the same row to retry", async t => {
   const f = await setup(t);
   f.files.set(`/project/A:${secondPath}`, "invalid design JSON");

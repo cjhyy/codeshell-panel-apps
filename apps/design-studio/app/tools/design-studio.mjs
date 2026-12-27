@@ -151,7 +151,7 @@ export const operations = [
     name: "list",
     readOnly: true,
     description:
-      'List saved design paths and metadata under designs/. Use run list without a request file, or run list --filter "首页" to match a path fragment in the same listing. Use run inspect --path to inspect a design.',
+      'List saved design paths and metadata under designs/. Use run list without a request file, or run list --filter "首页" to match a path fragment. A full designs/*.codesign.json path must match exactly. Use run inspect --path to inspect a design.',
     inputSchema: schema({}, []),
   },
 ];

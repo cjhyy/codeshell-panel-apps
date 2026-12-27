@@ -4833,13 +4833,13 @@ function renderFileInventory(closeDialog) {
     recent: recentlyOpenedDesigns.get(recentDesignScope()),
   });
   const list = closeDialog ? elements.filesList : elements.repoFilesList;
-  renderDesignFileRows(list, files, { closeDialog, filtered: Boolean(query) });
+  renderDesignFileRows(list, files, { closeDialog, query });
   const count = `${files.length} 个匹配文件`;
   if (closeDialog) fileSwitchStatus(query ? count : "↑↓ 选择，回车打开。切换前自动保存。");
   else elements.repoFilesSummary.textContent = query ? `${count} · ${inventory.summary}` : inventory.summary;
 }
 
-function renderDesignFileRows(container, files, { closeDialog = false, filtered = false } = {}) {
+function renderDesignFileRows(container, files, { closeDialog = false, query = "" } = {}) {
   const expectedEpoch = workspaceEpoch;
   const inventory = closeDialog ? fileDialogInventory : null;
   container.replaceChildren();
@@ -4847,7 +4847,9 @@ function renderDesignFileRows(container, files, { closeDialog = false, filtered 
   if (!files.length) {
     const empty = document.createElement("div");
     empty.className = "files-empty";
-    empty.textContent = filtered ? "没有匹配的设计文件，试试文件名或目录。" : "还没有设计文件。编辑画布后会自动保存。";
+    empty.textContent = safeDesignPath(query)
+      ? "列表中没有这条完整路径。请核对文件位置和大小写，或改用文件名查找。"
+      : query ? "没有匹配的设计文件，试试文件名或目录。" : "还没有设计文件。编辑画布后会自动保存。";
     container.append(empty);
     return;
   }
