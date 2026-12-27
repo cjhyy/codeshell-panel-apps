@@ -8178,8 +8178,9 @@ function closePanelInterviewStage() {
   }
   stopPanelAudioRecording({ discard: true });
   const session = panelInterviewSession();
+  const hasDraft = mockSessionHasDraft(session);
   const removeEmptySession =
-    session?.status === "in_progress" && !mockSessionHasSavedPractice(session);
+    session?.status === "in_progress" && !hasDraft && !mockSessionHasSavedPractice(session);
   const returnFocus = panelInterviewReturnFocus;
   panelInterviewReturnFocus = null;
   if (removeEmptySession) {
@@ -8192,7 +8193,8 @@ function closePanelInterviewStage() {
     return;
   }
   panelInterviewStage = null;
-  renderPanelInterviewStage();
+  if (hasDraft) renderInterviews();
+  else renderPanelInterviewStage();
   requestAnimationFrame(() => {
     if (returnFocus?.isConnected) returnFocus.focus();
   });
@@ -8231,6 +8233,7 @@ async function finishPanelInterviewStage() {
     ]);
     const remaining = session.questionIds.filter((id) => !answered.has(id));
     if (!remaining.length) {
+      const scope = currentProject();
       const previousSessions = clone(state.mockInterviewSessions);
       session.status = "completed";
       session.summary = session.summary || "已在面板中完成全部逐题回答，原始回答已保存到项目。";
@@ -8244,6 +8247,7 @@ async function finishPanelInterviewStage() {
       persist();
       renderPanelInterviewStage();
       const projectSaved = window.codeshellPanel?.call ? await writeProjectSnapshot() : true;
+      if (!scope.active()) return;
       if (!projectSaved) {
         state.mockInterviewSessions = previousSessions;
         if (panelInterviewStage === stage && stage) {
@@ -9674,7 +9678,11 @@ function renderMockInterviewSessions() {
           empty ? "移除空场" : "标记停止",
         );
         stop.type = "button";
-        if (empty) stop.dataset.removeEmptyMockSessionId = session.id;
+        if (empty && mockSessionHasDraft(session)) {
+          stop.disabled = true;
+          stop.textContent = "有未提交草稿";
+          stop.title = "继续这场并清空回答后退出，即可移除空场";
+        } else if (empty) stop.dataset.removeEmptyMockSessionId = session.id;
         else stop.dataset.abandonMockSessionId = session.id;
         actions.append(resume, stop);
       }
@@ -9682,6 +9690,12 @@ function renderMockInterviewSessions() {
     }
     elements.mockSessionList.append(card);
   }
+}
+
+function mockSessionHasDraft(session) {
+  const draft = state.interviewDraft;
+  return Boolean(session && draft.answer.trim() && draft.practiceSessionId === session.id &&
+    draft.questionId === mockSessionRemainingPracticeQuestionIds(session)[0]);
 }
 
 function mockSessionHasSavedPractice(session) {
@@ -9752,6 +9766,7 @@ async function removeEmptyMockInterviewSession(session, { automatic = false } = 
   if (mockSessionHasSavedPractice(session)) {
     return notify("这场已有保存的回答或评分，请改用“标记停止”保留历史", "error");
   }
+  const scope = currentProject();
   const previousSessions = clone(state.mockInterviewSessions);
   state.mockInterviewSessions = state.mockInterviewSessions.filter(
     (item) => item.id !== session.id,
@@ -9759,6 +9774,7 @@ async function removeEmptyMockInterviewSession(session, { automatic = false } = 
   persist();
   renderAll();
   const projectSaved = window.codeshellPanel?.call ? await writeProjectSnapshot() : true;
+  if (!scope.active()) return;
   if (!projectSaved) {
     state.mockInterviewSessions = previousSessions;
     persist();
@@ -9771,6 +9787,7 @@ async function removeEmptyMockInterviewSession(session, { automatic = false } = 
 
 async function abandonMockInterviewSession(session) {
   if (!session || session.status !== "in_progress") return;
+  const scope = currentProject();
   const previousSessions = clone(state.mockInterviewSessions);
   session.status = "abandoned";
   session.summary = session.summary || "用户在面板中结束了这场模拟；此前的逐题回答已保存。";
@@ -9783,6 +9800,7 @@ async function abandonMockInterviewSession(session) {
   persist();
   renderAll();
   const projectSaved = window.codeshellPanel?.call ? await writeProjectSnapshot() : true;
+  if (!scope.active()) return;
   if (!projectSaved) {
     state.mockInterviewSessions = previousSessions;
     persist();
@@ -10175,6 +10193,10 @@ function interviewLearningScheduleLabel(schedule = {}) {
 }
 
 function latestResumableMockSession() {
+  const draftSession = state.mockInterviewSessions.find(
+    session => session.status === "in_progress" && mockSessionHasDraft(session),
+  );
+  if (draftSession) return draftSession;
   return (
     resumableMockSessions(state.mockInterviewSessions).find(
       (session) =>
@@ -10288,6 +10310,7 @@ async function openDurableMockInterview({
   interviewSetId = "",
   successMessage,
 }) {
+  const scope = currentProject();
   const previousSessions = clone(state.mockInterviewSessions);
   state.mockInterviewSessions = retainedMockSessions;
   persist();
@@ -10300,6 +10323,7 @@ async function openDurableMockInterview({
     error: "正在创建本场记录；写入项目后即可开始回答。",
   });
   const saved = window.codeshellPanel?.call ? await writeProjectSnapshot() : true;
+  if (!scope.active()) return false;
   if (!saved) {
     state.mockInterviewSessions = previousSessions;
     if (panelInterviewStage?.mockSessionId === pendingSession.id) panelInterviewStage = null;

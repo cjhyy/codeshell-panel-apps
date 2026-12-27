@@ -3218,6 +3218,78 @@ test("resident ID lookups and a CLI refresh leave focus in the host input", asyn
   await checkEnter("#job-search-query", "job-example");
 });
 
+async function interviewFixture(t) {
+  const page = await fixture(t, { scoped: true, lifecycle: true, audioTasks: true });
+  const answer = page.locator("#panel-interview-answer");
+  const start = async (button = "#quick-ten-minute-interview") => {
+    await ready(page);
+    await page.locator('.side-nav [data-view-target="interviews"]').click();
+    await page.locator(button).click();
+  };
+  const waitForAnswer = () => page.waitForFunction(() =>
+    !document.querySelector("#panel-interview-stage").hidden && !document.querySelector("#panel-interview-answer").disabled,
+  undefined, { timeout: 2500 });
+  return { page, answer, start, waitForAnswer };
+}
+
+test("resident interview resumes the first draft after Escape but still removes a truly empty session", async t => {
+  const { page, start, answer, waitForAnswer } = await interviewFixture(t);
+  await start();
+  await waitForAnswer();
+  await answer.fill("这是未保存的首题回答");
+  await answer.press("Escape");
+  assert.equal(await page.locator("#continue-interview-session").isVisible(), true);
+  await page.locator("#continue-interview-session").click();
+  assert.equal(await answer.inputValue(), "这是未保存的首题回答");
+  await answer.fill("");
+  await answer.press("Escape");
+  await page.waitForFunction(() => window.__fixture.projects.a.files["job-hunt-panel.json"].mockInterviewSessions.length === 0,
+    undefined, { timeout: 2500 });
+});
+
+for (const action of ["start", "complete", "close empty", "stop"]) {
+  test("resident interview ignores a late " + action + " receipt after switching projects", async t => {
+    const { page, answer, start, waitForAnswer } = await interviewFixture(t);
+    await ready(page);
+    if (action !== "start") {
+      await start();
+      await waitForAnswer();
+      if (action !== "close empty") {
+        await answer.fill("甲项目已保存的回答");
+        await answer.press("Control+Enter");
+        await page.locator("#panel-interview-next-question").waitFor({ timeout: 2500 });
+        await waitForAnswer();
+      }
+    }
+    await page.evaluate(() => { window.__fixture.holdRootAck = true; });
+    if (action === "start") await start();
+    else if (action === "complete") await page.locator("#panel-interview-next-question").click();
+    else {
+      await answer.press("Escape");
+      if (action === "stop") {
+        await page.locator('[data-interview-workspace="history"]').click();
+        await page.locator("[data-abandon-mock-session-id]").click();
+      }
+    }
+    await page.waitForFunction(() => !!window.__fixture.releaseRootAck, undefined, { timeout: 2500 });
+    await page.evaluate(() => window.__fixture.switch("b"));
+    await start();
+    await waitForAnswer();
+    const sessionId = await page.evaluate(() => window.__fixture.projects.b.files["job-hunt-panel.json"].mockInterviewSessions[0].id);
+    await page.evaluate(() => window.__fixture.releaseRootAck());
+    await answer.fill("乙项目自己的回答");
+    await answer.press("Control+Enter");
+    await page.waitForFunction(() => window.__fixture.projects.b.files["job-hunt-panel.json"].questionBank[0].practiceAttempts?.length,
+      undefined, { timeout: 2500 });
+    const sessions = await page.evaluate(() => ["a", "b"].map(id =>
+      window.__fixture.projects[id].files["job-hunt-panel.json"].mockInterviewSessions));
+    const status = { start: "in_progress", complete: "completed", stop: "abandoned" }[action];
+    assert.deepEqual(sessions[0].map(item => item.status), status ? [status] : []);
+    assert.deepEqual(sessions[1].map(item => [item.id, item.questionIds, item.answeredQuestionIds]),
+      [[sessionId, ["question-b"], ["question-b"]]]);
+  });
+}
+
 test("resident panel leaves instructions and interview answers unsubmitted until the panel is visible again", async t => {
   const page = await fixture(t, { scoped: true, lifecycle: true, audioTasks: true });
   await ready(page);
