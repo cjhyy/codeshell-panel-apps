@@ -26,10 +26,7 @@ export const contentRevision = (bytes: Uint8Array | string) =>
   `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
 
 /** Explicit CLI inputs may be outside the project; they are never Host resource paths. */
-export async function readJsonFile(
-  path: string,
-  limit: number,
-): Promise<{ data: unknown; content: string }> {
+async function readJsonBytes(path: string, limit: number) {
   const file = await open(
     path,
     constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
@@ -53,14 +50,47 @@ export async function readJsonFile(
       after.mtimeMs !== info.mtimeMs
     )
       throw cliError("INPUT_CHANGED", "JSON 文件在读取时变化，请重新读取");
-    try {
-      const content = new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, count));
-      return { data: JSON.parse(content), content };
-    } catch {
-      throw cliError("INVALID_INPUT", "文件不是有效 JSON");
-    }
+    return bytes.subarray(0, count);
   } finally {
     await file.close();
+  }
+}
+
+/** Keep the input role and parser location, never the supplied path or a JSON excerpt. */
+export async function readJsonFile(
+  path: string,
+  limit: number,
+  source: "--input-file" | "documentFile" | typeof PROJECT_FILE | typeof MEDIA_FILE,
+): Promise<{ data: unknown; content: string }> {
+  const bytes = await readJsonBytes(path, limit).catch((error: NodeJS.ErrnoException) => {
+    const code = error.code ?? "OPERATION_FAILED";
+    const detail =
+      code === "INPUT_LIMIT" || code === "INPUT_CHANGED"
+        ? error.message
+        : code === "ENOENT"
+          ? "文件不存在，请检查路径"
+          : "读取失败，请检查文件路径和访问权限";
+    throw cliError(code, `${source} ${detail}`);
+  });
+  let content: string;
+  try {
+    content = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    throw cliError("INVALID_INPUT", `${source} 需要 UTF-8 编码的 JSON 文件`);
+  }
+  try {
+    return { data: JSON.parse(content), content };
+  } catch (error) {
+    const location =
+      error instanceof SyntaxError
+        ? / at position (\d{1,8})(?: \(line (\d{1,8}) column (\d{1,8})\))?$/.exec(error.message)
+        : null;
+    const at = location?.[2]
+      ? `，请检查第 ${location[2]} 行第 ${location[3]} 列`
+      : location
+        ? `，请检查字符偏移 ${location[1]}`
+        : "，请检查引号、逗号和括号";
+    throw cliError("INVALID_INPUT", `${source} 文件不是有效 JSON${at}`);
   }
 }
 
@@ -120,7 +150,7 @@ export async function createProjectStore(project: string) {
   const read = async () => {
     const path = await pathFor(PROJECT_FILE);
     try {
-      const file = await readJsonFile(path, DOCUMENT_BYTES);
+      const file = await readJsonFile(path, DOCUMENT_BYTES, PROJECT_FILE);
       return { ...file, revision: contentRevision(file.content) };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
@@ -264,7 +294,7 @@ export async function createProjectStore(project: string) {
   const readMedia = async () => {
     const path = await pathFor(MEDIA_FILE);
     try {
-      return (await readJsonFile(path, DOCUMENT_BYTES)).data;
+      return (await readJsonFile(path, DOCUMENT_BYTES, MEDIA_FILE)).data;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       return undefined;

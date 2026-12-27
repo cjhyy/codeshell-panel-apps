@@ -30,6 +30,13 @@ const MAX_DOCUMENT_NODES = 1_000_000;
 const MAX_DOCUMENT_CHARACTERS = 16 * 1024 * 1024;
 const controls = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
 
+/** The editor can display the offending value. Terminal receipts use only the locator. */
+export class EditorDocumentDataError extends Error {
+  constructor(message: string, readonly locator: string) {
+    super(message);
+  }
+}
+
 /** Reject getters, symbols, cycles and dangerous keys before reading any user-provided property. */
 function copyData(value: unknown): unknown {
   let nodes = 0,
@@ -86,7 +93,8 @@ function object(value: unknown, allowed: readonly string[], label: string): Reco
     throw new Error(`${label}必须是对象`);
   const data = value as Record<string, any>;
   for (const key of Object.keys(data))
-    if (!allowed.includes(key)) throw new Error(`${label}包含未知字段：${key}`);
+    if (!allowed.includes(key))
+      throw new EditorDocumentDataError(`${label}包含未知字段：${key}`, `${label}包含未知字段`);
   return data;
 }
 function list(value: unknown, limit: number, label: string, minimum = 0): any[] {
@@ -148,7 +156,11 @@ function color(value: unknown, label: string): string {
 function unique<T extends { id: string }>(items: T[], label: string): Map<string, T> {
   const result = new Map<string, T>();
   for (const item of items) {
-    if (result.has(item.id)) throw new Error(`${label} ID 重复：${item.id}`);
+    if (result.has(item.id))
+      throw new EditorDocumentDataError(
+        `${label} ID 重复：${item.id}`,
+        `${label} ID 重复，请检查第 ${result.size + 1} 项的 id`,
+      );
     result.set(item.id, item);
   }
   return result;
@@ -533,7 +545,11 @@ function clip(value: unknown, assets: Map<string, EditorAsset>): EditorClip {
   if (kind === "media") {
     const assetId = id(data.assetId, "片段素材 ID"),
       source = assets.get(assetId);
-    if (!source) throw new Error(`片段引用不存在的素材：${assetId}`);
+    if (!source)
+      throw new EditorDocumentDataError(
+        `片段引用不存在的素材：${assetId}`,
+        "片段 assetId 引用不存在的素材",
+      );
     const mapping = timeMap(data.timeMap, duration, source.duration);
     if (source.kind !== "image") assertNoEmptyHold(mapping, source.duration, "媒体片段");
     return { ...base, kind, assetId, timeMap: mapping, audio: audio(data.audio, duration) };
@@ -795,7 +811,10 @@ function multicamBounds(clip: MulticamClip, assets: Map<string, EditorAsset>): v
         (position) => position + angle.offset < 0 || position + angle.offset > source.duration,
       )
     )
-      throw new Error(`机位 ${angle.name} 的画面或声音范围超出素材`);
+      throw new EditorDocumentDataError(
+        `机位 ${angle.name} 的画面或声音范围超出素材`,
+        `机位 angles[${clip.angles.indexOf(angle)}] 的画面或声音范围超出素材`,
+      );
     if (
       coordinates.some(
         (position, index) =>
@@ -804,7 +823,10 @@ function multicamBounds(clip: MulticamClip, assets: Map<string, EditorAsset>): v
           coordinates[index - 1]! + angle.offset === source.duration,
       )
     )
-      throw new Error(`机位 ${angle.name} 不能在素材结束边界定格`);
+      throw new EditorDocumentDataError(
+        `机位 ${angle.name} 不能在素材结束边界定格`,
+        `机位 angles[${clip.angles.indexOf(angle)}] 不能在素材结束边界定格`,
+      );
   }
   for (const [index, change] of clip.switches.entries())
     range(change.angleId, change.time, clip.switches[index + 1]?.time ?? clip.duration);
@@ -821,11 +843,23 @@ function checkSequenceReferences(
   const clips = new Map(sequence.clips.map((clip) => [clip.id, clip]));
   for (const clip of sequence.clips) {
     const track = tracks.get(clip.trackId);
-    if (!track) throw new Error(`片段引用不存在的轨道：${clip.trackId}`);
-    if (!compatibleTrack(clip, track, assets)) throw new Error(`片段 ${clip.id} 与轨道类型不兼容`);
+    if (!track)
+      throw new EditorDocumentDataError(
+        `片段引用不存在的轨道：${clip.trackId}`,
+        `clips[${sequence.clips.indexOf(clip)}].trackId 引用不存在的轨道`,
+      );
+    if (!compatibleTrack(clip, track, assets))
+      throw new EditorDocumentDataError(
+        `片段 ${clip.id} 与轨道类型不兼容`,
+        `clips[${sequence.clips.indexOf(clip)}] 与轨道类型不兼容`,
+      );
     if (clip.kind === "sequence") {
       const source = sequences.get(clip.sequenceId);
-      if (!source) throw new Error(`嵌套引用不存在的序列：${clip.sequenceId}`);
+      if (!source)
+        throw new EditorDocumentDataError(
+          `嵌套引用不存在的序列：${clip.sequenceId}`,
+          `clips[${sequence.clips.indexOf(clip)}].sequenceId 引用不存在的序列`,
+        );
       const sourceDuration = sequenceDuration(source);
       if (!sourceDuration) throw new Error("嵌套片段不能引用空序列");
       validateTimeMap(clip.timeMap, clip.duration, sourceDuration);

@@ -10,7 +10,11 @@ import { applyEditorOperations } from "../src/editor/operations.js";
 import { reconcileEditorProduction } from "../src/editor/production-guard.js";
 import { EditorSession } from "../src/editor/session.js";
 import { ticksToFrame, ticksToSeconds } from "../src/editor/time.js";
-import { sequenceDuration, validateEditorDocument } from "../src/editor/validation.js";
+import {
+  EditorDocumentDataError,
+  sequenceDuration,
+  validateEditorDocument,
+} from "../src/editor/validation.js";
 import { exportSettings, mediaCommands, runMediaCommand } from "./project-media.js";
 import {
   cliError,
@@ -25,9 +29,28 @@ import {
 const plain = (value: unknown): value is Record<string, any> =>
   !!value && typeof value === "object" && !Array.isArray(value);
 function fields(value: unknown, allowed: string[]): Record<string, any> {
-  if (!plain(value) || Object.keys(value).some((key) => !allowed.includes(key)))
-    throw cliError("INVALID_INPUT", "请求须为仅包含当前操作字段的 JSON 对象");
+  if (!plain(value)) throw cliError("INVALID_INPUT", "--input-file 请求须为 JSON 对象");
+  if (Object.keys(value).some((key) => !allowed.includes(key)))
+    throw cliError("INVALID_INPUT", `--input-file 包含未知字段，可用字段为 ${allowed.join("、") || "无"}`);
   return value;
+}
+function validateFileDocument(value: unknown, source: typeof PROJECT_FILE | "documentFile") {
+  try {
+    return validateEditorDocument(value);
+  } catch (error) {
+    // A schema error can identify an offending field without printing a private name or ID.
+    const detail =
+      error instanceof EditorDocumentDataError
+        ? error.locator
+        : error instanceof Error && error.constructor === Error
+          ? error.message
+          : "请检查工程 JSON 字段类型与结构";
+    throw cliError("OPERATION_FAILED", `${source} 工程校验失败：${detail}`);
+  }
+}
+async function suppliedDocument(path: string) {
+  const { data } = await readJsonFile(path, DOCUMENT_BYTES, "documentFile");
+  return validateFileDocument(data, "documentFile");
 }
 function expected(value: unknown): string {
   if (typeof value !== "string" || !/^sha256:[a-f0-9]{64}$/.test(value))
@@ -258,13 +281,10 @@ function parse(argv: string[]) {
   while (remaining.length) {
     const flag = remaining.shift()!,
       value = remaining.shift();
-    if (
-      !["--project", "--input-file"].includes(flag) ||
-      options[flag] ||
-      !value ||
-      value.startsWith("--")
-    )
-      throw cliError("INVALID_ARGUMENT", `参数无效：${flag}`);
+    if (!["--project", "--input-file"].includes(flag))
+      throw cliError("INVALID_ARGUMENT", "参数无效，请使用 --project 或 --input-file");
+    if (options[flag] || !value || value.startsWith("--"))
+      throw cliError("INVALID_ARGUMENT", `${flag} 重复或缺少有效值`);
     options[flag] = value;
   }
   if (command === "ops" && Object.keys(options).length)
@@ -316,7 +336,7 @@ export async function runProjectCli(argv: string[], cwd = process.cwd()): Promis
       },
     };
   const raw = options["--input-file"]
-    ? (await readJsonFile(resolve(cwd, options["--input-file"]), REQUEST_BYTES)).data
+    ? (await readJsonFile(resolve(cwd, options["--input-file"]), REQUEST_BYTES, "--input-file")).data
     : {};
   const allowed: Record<string, string[]> = {
     overview: [],
@@ -333,9 +353,7 @@ export async function runProjectCli(argv: string[], cwd = process.cwd()): Promis
   if (command === "validate" && input.documentFile !== undefined) {
     if (typeof input.documentFile !== "string" || !input.documentFile)
       throw cliError("INVALID_INPUT", "documentFile 须为明确指定的 JSON 文件路径");
-    const document = validateEditorDocument(
-      (await readJsonFile(resolve(cwd, input.documentFile), DOCUMENT_BYTES)).data,
-    );
+    const document = await suppliedDocument(resolve(cwd, input.documentFile));
     return { ok: true, result: { valid: true, ...summary(document), mediaChecked: false } };
   }
   const store = await createProjectStore(resolve(cwd, options["--project"] ?? "."));
@@ -367,7 +385,7 @@ export async function runProjectCli(argv: string[], cwd = process.cwd()): Promis
         return result({
           initialized: false,
           revision: existing.revision,
-          ...summary(validateEditorDocument(existing.data)),
+          ...summary(validateFileDocument(existing.data, PROJECT_FILE)),
         });
       const document = initialDocument(input),
         receipt = { initialized: true, ...summary(document) };
@@ -385,7 +403,7 @@ export async function runProjectCli(argv: string[], cwd = process.cwd()): Promis
       });
     if (!stored)
       throw cliError("PROJECT_NOT_INITIALIZED", `当前项目缺少 ${PROJECT_FILE}，请先执行 init`);
-    const document = validateEditorDocument(stored.data);
+    const document = validateFileDocument(stored.data, PROJECT_FILE);
     if (command === "overview") {
       const index = document.sequences.findIndex((item) => item.id === document.activeSequenceId);
       const sequence = document.sequences[index]!;
@@ -482,9 +500,7 @@ export async function runProjectCli(argv: string[], cwd = process.cwd()): Promis
       expected(input.expectedRevision);
       if (typeof input.documentFile !== "string" || !input.documentFile)
         throw cliError("INVALID_INPUT", "documentFile 须为明确指定的 JSON 文件路径");
-      const imported = validateEditorDocument(
-          (await readJsonFile(resolve(cwd, input.documentFile), DOCUMENT_BYTES)).data,
-        ),
+      const imported = await suppliedDocument(resolve(cwd, input.documentFile)),
         receipt = { imported: true, ...summary(imported), mediaCopied: false };
       bounded(receipt);
       const saved = await store.write(imported, stored.revision);

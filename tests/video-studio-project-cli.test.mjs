@@ -181,6 +181,61 @@ test("overview guides an empty CLI project and summarizes a saved timeline witho
   assert.deepEqual(await readdir(f.env.HOME), []);
 });
 
+test("read-only CLI distinguishes bad request, supplied document and saved slot without echoing file data", async (t) => {
+  const f = await fixture(t);
+  const marker = "PRIVATE_MARKER";
+  const state = join(f.project, "video-studio-cli.json");
+  const request = join(f.root, marker + ".json");
+  const malformed = '{\n  "PRIVATE_MARKER": }';
+  const rejected = (receipt, code, reason) => {
+    assert.equal(receipt.ok, false);
+    assert.equal(receipt.error.code, code);
+    assert.doesNotMatch(JSON.stringify(receipt), /PRIVATE_MARKER/);
+    assert.match(receipt.error.message, reason);
+    assert.equal("result" in receipt, false);
+  };
+  const inspect = (args = f.args("inspect", request)) =>
+    f.decode(spawnSync(process.execPath, args, {
+      cwd: f.project, env: f.env, encoding: "utf8", timeout: 10000,
+    }));
+  rejected(inspect([...f.args("inspect"), marker]), "INVALID_ARGUMENT", /--input-file/);
+  rejected(await f.run("inspect", { [marker]: 1 }), "INVALID_INPUT", /--input-file.*path/);
+  rejected(await f.run("validate", { documentFile: request }), "ENOENT", /documentFile/);
+  rejected(inspect(), "ENOENT", /--input-file/);
+  await writeFile(request, malformed);
+  rejected(inspect(), "INVALID_INPUT", /--input-file.*JSON/);
+  rejected(await f.run("validate", { documentFile: request }), "INVALID_INPUT", /documentFile.*JSON/);
+  assert.equal((await f.run("overview")).result.exists, false);
+  const initialized = await f.run("init");
+  const saved = await f.bytes();
+  const doc = await f.document();
+  const broken = '{\n  "PRIVATE_MARKER": true, }';
+  await writeFile(state, broken);
+  for (const command of ["overview", "inspect"]) {
+    const error = await f.run(command);
+    rejected(error, "INVALID_INPUT", /video-studio-cli\.json.*JSON/);
+    assert.equal(error.status, 2);
+    assert.match(error.error.message, /第 2 行|字符偏移/);
+  }
+  assert.equal(await readFile(state, "utf8"), broken);
+  await writeFile(state, Buffer.from([0xff]));
+  rejected(await f.run("overview"), "INVALID_INPUT", /video-studio-cli\.json.*UTF-8/);
+  await writeFile(state, JSON.stringify({ ...doc, [marker]: "private" }));
+  for (const command of ["overview", "inspect", "validate", "plan"])
+    rejected(await f.run(command), "OPERATION_FAILED", /video-studio-cli\.json.*工程.*未知字段/);
+  doc.sequences[0].tracks[0].id = doc.sequences[0].tracks[1].id = marker;
+  await writeFile(request, JSON.stringify(doc));
+  rejected(
+    await f.run("validate", { documentFile: request }),
+    "OPERATION_FAILED",
+    /documentFile.*轨道 ID 重复.*2/,
+  );
+  await writeFile(state, saved);
+  await writeFile(request, JSON.stringify({ path: "/assets" }));
+  assert.equal(inspect().result.revision, initialized.result.revision);
+  assert.deepEqual(await f.bytes(), saved);
+});
+
 test("init preserves existing documents and inspect uses exact bounded editor-domain pages", async (t) => {
   const f = await fixture(t),
     missing = await f.run("inspect");

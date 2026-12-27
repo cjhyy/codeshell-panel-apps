@@ -2577,6 +2577,13 @@ var MAX_EDITOR_TICK = 24 * 60 * 60 * TICKS_PER_SECOND;
 var MAX_DOCUMENT_NODES = 1e6;
 var MAX_DOCUMENT_CHARACTERS = 16 * 1024 * 1024;
 var controls = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
+var EditorDocumentDataError = class extends Error {
+  constructor(message, locator) {
+    super(message);
+    this.locator = locator;
+  }
+  locator;
+};
 function copyData(value) {
   let nodes = 0, characters = 0;
   const ancestors = /* @__PURE__ */ new Set();
@@ -2628,7 +2635,8 @@ function object4(value, allowed, label2) {
     throw new Error(`${label2}必须是对象`);
   const data = value;
   for (const key of Object.keys(data))
-    if (!allowed.includes(key)) throw new Error(`${label2}包含未知字段：${key}`);
+    if (!allowed.includes(key))
+      throw new EditorDocumentDataError(`${label2}包含未知字段：${key}`, `${label2}包含未知字段`);
   return data;
 }
 function list(value, limit, label2, minimum = 0) {
@@ -2675,7 +2683,11 @@ function color(value, label2) {
 function unique(items, label2) {
   const result = /* @__PURE__ */ new Map();
   for (const item of items) {
-    if (result.has(item.id)) throw new Error(`${label2} ID 重复：${item.id}`);
+    if (result.has(item.id))
+      throw new EditorDocumentDataError(
+        `${label2} ID 重复：${item.id}`,
+        `${label2} ID 重复，请检查第 ${result.size + 1} 项的 id`
+      );
     result.set(item.id, item);
   }
   return result;
@@ -3035,7 +3047,11 @@ function clip(value, assets) {
   };
   if (kind === "media") {
     const assetId = id(data.assetId, "片段素材 ID"), source = assets.get(assetId);
-    if (!source) throw new Error(`片段引用不存在的素材：${assetId}`);
+    if (!source)
+      throw new EditorDocumentDataError(
+        `片段引用不存在的素材：${assetId}`,
+        "片段 assetId 引用不存在的素材"
+      );
     const mapping = timeMap(data.timeMap, duration, source.duration);
     if (source.kind !== "image") assertNoEmptyHold(mapping, source.duration, "媒体片段");
     return { ...base, kind, assetId, timeMap: mapping, audio: audio(data.audio, duration) };
@@ -3269,11 +3285,17 @@ function multicamBounds(clip2, assets) {
     if (coordinates.some(
       (position) => position + angle.offset < 0 || position + angle.offset > source.duration
     ))
-      throw new Error(`机位 ${angle.name} 的画面或声音范围超出素材`);
+      throw new EditorDocumentDataError(
+        `机位 ${angle.name} 的画面或声音范围超出素材`,
+        `机位 angles[${clip2.angles.indexOf(angle)}] 的画面或声音范围超出素材`
+      );
     if (coordinates.some(
       (position, index) => index > 0 && position + angle.offset === source.duration && coordinates[index - 1] + angle.offset === source.duration
     ))
-      throw new Error(`机位 ${angle.name} 不能在素材结束边界定格`);
+      throw new EditorDocumentDataError(
+        `机位 ${angle.name} 不能在素材结束边界定格`,
+        `机位 angles[${clip2.angles.indexOf(angle)}] 不能在素材结束边界定格`
+      );
   }
   for (const [index, change] of clip2.switches.entries())
     range(change.angleId, change.time, clip2.switches[index + 1]?.time ?? clip2.duration);
@@ -3286,11 +3308,23 @@ function checkSequenceReferences(sequence2, assets, sequences) {
   const clips = new Map(sequence2.clips.map((clip2) => [clip2.id, clip2]));
   for (const clip2 of sequence2.clips) {
     const track2 = tracks.get(clip2.trackId);
-    if (!track2) throw new Error(`片段引用不存在的轨道：${clip2.trackId}`);
-    if (!compatibleTrack(clip2, track2, assets)) throw new Error(`片段 ${clip2.id} 与轨道类型不兼容`);
+    if (!track2)
+      throw new EditorDocumentDataError(
+        `片段引用不存在的轨道：${clip2.trackId}`,
+        `clips[${sequence2.clips.indexOf(clip2)}].trackId 引用不存在的轨道`
+      );
+    if (!compatibleTrack(clip2, track2, assets))
+      throw new EditorDocumentDataError(
+        `片段 ${clip2.id} 与轨道类型不兼容`,
+        `clips[${sequence2.clips.indexOf(clip2)}] 与轨道类型不兼容`
+      );
     if (clip2.kind === "sequence") {
       const source = sequences.get(clip2.sequenceId);
-      if (!source) throw new Error(`嵌套引用不存在的序列：${clip2.sequenceId}`);
+      if (!source)
+        throw new EditorDocumentDataError(
+          `嵌套引用不存在的序列：${clip2.sequenceId}`,
+          `clips[${sequence2.clips.indexOf(clip2)}].sequenceId 引用不存在的序列`
+        );
       const sourceDuration = sequenceDuration(source);
       if (!sourceDuration) throw new Error("嵌套片段不能引用空序列");
       validateTimeMap(clip2.timeMap, clip2.duration, sourceDuration);

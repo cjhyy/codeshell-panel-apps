@@ -19,6 +19,7 @@ import type {
   TextClip,
 } from "../apps/video-studio/src/editor/types";
 import {
+  EditorDocumentDataError,
   MAX_EDITOR_TICK,
   sequenceDuration,
   validateEditorDocument,
@@ -709,6 +710,30 @@ function multicam(): MulticamClip {
     audioAngleId: "a",
   };
 }
+test("document diagnostics keep local details and provide value-free terminal locators", () => {
+  const marker = "PRIVATE_MARKER";
+  const clip = multicam();
+  clip.angles[1]!.name = marker;
+  clip.switches[1]!.time = 4 * T;
+  const cases: [EditorClip, RegExp][] = [
+    [media("clip", { assetId: marker }), /assetId/],
+    [media("clip", { trackId: marker }), /clips\[0\]\.trackId/],
+    [media(marker, { trackId: "text" }), /clips\[0\].*不兼容/],
+    [clip, /angles\[1\].*范围超出/],
+  ];
+  for (const [example, location] of cases) {
+    const value = document();
+    value.sequences[0]!.clips = [example];
+    assert.throws(() => validateEditorDocument(value), (error) => {
+      assert.ok(error instanceof EditorDocumentDataError);
+      assert.match(error.message, /PRIVATE_MARKER/);
+      assert.doesNotMatch(error.locator, /PRIVATE_MARKER/);
+      assert.match(error.locator, location);
+      return true;
+    });
+  }
+});
+
 test("multicam validates active angle ranges and continuous main audio without requiring unused early frames", () => {
   const value = document();
   value.sequences[0]!.clips = [multicam()];
