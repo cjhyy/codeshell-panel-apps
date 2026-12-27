@@ -34,6 +34,9 @@ export function createEnvironmentClient({ panel, processes, assertCurrent = () =
           input: { action: refresh ? "refresh" : "get", includeLatest },
           timeout: 70_000,
           ...(onPhase ? { onPhase } : {}),
+        }).catch((failure) => {
+          handles = null;
+          throw failure;
         });
         current();
         let envelope;

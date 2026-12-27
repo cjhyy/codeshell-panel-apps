@@ -125,6 +125,9 @@ export function createLibraryProcess(
         if (ids.size > 500) ids.delete(ids.values().next().value);
         reportPhase("running");
       } catch (cause) {
+        // A failed spawn can be the first sign that the Host replaced its
+        // grants. Only the next explicit operation may resolve a new entry.
+        if (entryHandle) entryPromises.clear();
         // Current Hosts share this exact pre-spawn rejection for refusal and
         // confirmation expiry. Other operation/network errors are not consent.
         if (

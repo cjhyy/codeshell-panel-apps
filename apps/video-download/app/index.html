@@ -627,6 +627,7 @@
           </p>
           <div id="shared-queue-controls" class="shared-queue-controls" hidden>
             <p id="shared-queue-state" class="queue-summary" role="status"></p>
+            <p id="shared-queue-feedback" class="queue-summary" role="status" hidden></p>
             <div id="shared-queue-actions" class="queue-toolbar-actions" hidden>
               <button id="shared-start-pending" class="secondary-button" type="button" disabled>
                 开始待下载任务
@@ -739,6 +740,9 @@
             <span>检查和清除仅作用于筛选结果</span>
             <button id="history-reset" class="text-button" type="button">清除筛选</button>
           </div>
+          <p id="history-service-notice" class="history-jump-status" role="status" hidden>
+            共享记录尚未同步，请到「任务」页刷新后再检查、重试或清除。
+          </p>
           <p id="history-jump-status" class="history-jump-status" role="status"></p>
           <p
             id="history-action-status"

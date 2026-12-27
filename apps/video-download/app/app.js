@@ -332,8 +332,14 @@ function renderServiceConfirmationNotice() {
   if (serviceConfirmationError)
     document.querySelector("#shared-service-status").textContent =
       "运行未获确认，自动刷新已暂停。已知任务与历史保留；点击「手动重试」重新发起确认。";
+  else if (downloadService?.stale && sharedObservationError)
+    document.querySelector("#shared-service-status").textContent =
+      `共享任务同步中断：${sharedObservationError.message}。` +
+      (sharedServiceReady ? "仅显示上次读取的记录，请刷新核对。" : "请刷新任务后核对。");
 }
 let sharedServiceReady = false;
+const sharedServiceUsable = () =>
+  sharedServiceReady && !downloadService?.stale && !serviceConfirmationError;
 let sharedObservationUpdatedAt = null;
 let sharedObservationError = null;
 let sharedObservationTruncated = false;
@@ -469,8 +475,13 @@ const downloadService = panel
       onError(error) {
         sharedObservationError = {
           code: error.code || "SERVICE_READ_FAILED",
-          message: error.message || String(error),
+          message: sanitizeDiagnosticText(error.message || String(error), 500),
         };
+        if (!sharedServiceUsable()) {
+          renderQueue();
+          renderHistory();
+          setControlsBusy(false);
+        }
         document.querySelector("#shared-service-status").textContent =
           `下载任务同步失败：${error.message}。请刷新后核对，不要重复提交。`;
         renderServiceConfirmationNotice();
@@ -515,6 +526,13 @@ async function refreshSharedQueue() {
   renderSharedQueue();
 }
 let startingSharedBatch = false;
+let sharedQueuePending = false;
+function showSharedQueueFeedback(message) {
+  if (projectBinding?.invalidated) return;
+  const feedback = document.querySelector("#shared-queue-feedback");
+  feedback.textContent = message;
+  feedback.hidden = !message;
+}
 function renderSharedQueue() {
   if (projectBinding?.invalidated) return;
   const controls = document.querySelector("#shared-queue-controls");
@@ -526,12 +544,17 @@ function renderSharedQueue() {
   const queue = sharedQueue || downloadService.queue;
   const tasks = allTasks();
   if (queue) {
+    const unavailable = sharedQueuePending || !sharedServiceUsable();
+    document.querySelector("#shared-concurrency").disabled = unavailable;
+    document.querySelector("#shared-queue-toggle").disabled = unavailable;
     document.querySelector("#shared-concurrency").value = String(queue.maxConcurrent);
     document.querySelector("#shared-queue-toggle").textContent = queue.paused
       ? "恢复队列"
       : "暂停队列";
-    document.querySelector("#shared-queue-pump").disabled = queue.paused;
-    document.querySelector("#shared-queue-state").textContent = queue.warnings?.length
+    document.querySelector("#shared-queue-pump").disabled = unavailable || queue.paused;
+    document.querySelector("#shared-queue-state").textContent = !sharedServiceUsable()
+      ? "上次同步的队列 · 刷新成功后可继续操作"
+      : queue.warnings?.length
       ? queue.warnings.map(warning => warning.message || warning.code).join(" · ")
       : queue.stalled
       ? `${queue.stalled} 个执行槽位停滞（stalled）；请运行 doctor --slots 核查并按精确 token 恢复，继续队列不会自动释放未知进程。`
@@ -547,7 +570,7 @@ function renderSharedQueue() {
 }
 const sharedActionsPending = new Set();
 async function sharedTaskAction(item, action) {
-  if (projectBinding?.invalidated) return;
+  if (projectBinding?.invalidated || !sharedServiceUsable()) return;
   if (sharedActionsPending.has(item.queueId) || item.cancelRequested) return;
   sharedActionsPending.add(item.queueId);
   renderQueue();
@@ -559,7 +582,7 @@ async function sharedTaskAction(item, action) {
     else if (action === "archive") await downloadService.archive(item.cliJobId);
     await refreshSharedQueue();
   } catch (error) {
-    showError(error.message);
+    showSharedQueueFeedback(sanitizeDiagnosticText(error.message, 500));
   } finally {
     sharedActionsPending.delete(item.queueId);
     renderQueue();
@@ -1368,7 +1391,7 @@ async function enqueueCandidates(candidates, { copy = false, start = true } = {}
         }
       }
       if (usesSharedRuntime(item)) {
-        if (!sharedServiceReady) throw new Error("共享下载服务尚未就绪，请在任务页刷新后再提交。");
+        if (!sharedServiceUsable()) throw new Error("共享下载服务尚未就绪，请在任务页刷新后再提交。");
         const { cookieAccount: _cookie, ...configuration } = item.configuration;
         const request = {
           url: item.url,
@@ -2707,7 +2730,7 @@ function updateActionAvailability() {
   const ready =
     dependencyReady(runtime.ytDlp) &&
     Boolean(runtime.directory?.handle) &&
-    (!publicNeedsService || sharedServiceReady);
+    (!publicNeedsService || sharedServiceUsable());
   const validUrl = Boolean(normalizedUrl());
   const linkCount = parseVideoLinks(elements.urlInput.value).urls.length;
   const multipleUrls = linkCount > 1;
@@ -2744,7 +2767,7 @@ function updateActionAvailability() {
           ? "正在检查下载环境，完成后即可操作。"
           : !dependencyReady(runtime.ytDlp)
             ? "请展开「下载环境」安装或复检下载器。"
-            : publicNeedsService && !sharedServiceReady
+            : publicNeedsService && !sharedServiceUsable()
               ? "共享下载服务尚未就绪，请在任务页刷新后重试。"
               : !runtime.directory?.handle
                 ? "请在「更多选项」选择保存目录。"
@@ -2884,6 +2907,7 @@ function setControlsBusy(busy, operation = "download") {
     busy && operation === "inspect" ? "正在获取…" : "获取视频信息";
   elements.cancelButton.hidden = !currentJob?.running;
   elements.cancelButton.disabled = Boolean(
+    (currentJob?.backend === "cli" && !sharedServiceUsable()) ||
     currentJob?.cancelRequested ||
     currentJob?.pauseRequested ||
     sharedActionsPending.has(currentJob?.queueId),
@@ -3709,7 +3733,10 @@ function updateTaskOverviewItem(job, row) {
   primary.setAttribute("aria-label", `${primary.textContent}：${job.title}`);
   if (job.backend === "cli") {
     primary.disabled =
-      job.status === "cancelling" || job.cancelRequested || sharedActionsPending.has(job.queueId);
+      !sharedServiceUsable() ||
+      job.status === "cancelling" ||
+      job.cancelRequested ||
+      sharedActionsPending.has(job.queueId);
     if (job.cancelRequested) primary.textContent = "正在取消…";
     primary.setAttribute("aria-label", `${primary.textContent}：${job.title}${suffix}`);
     secondary.hidden = true;
@@ -3746,7 +3773,7 @@ function updatePendingStart(tasks, matches = filteredTasks(tasks)) {
   const button = document.querySelector("#shared-start-pending");
   const count = matches.filter(isSharedPending).length;
   button.hidden = !tasks.some(isSharedPending);
-  button.disabled = !count || startingSharedBatch;
+  button.disabled = !sharedServiceUsable() || !count || startingSharedBatch || sharedQueuePending;
   button.textContent = !taskFilterActive()
     ? "开始待下载任务"
     : count ? `开始匹配的 ${count} 项` : "没有匹配的待下载任务";
@@ -3762,7 +3789,7 @@ function applyTaskFilter(tasks = allTasks()) {
   info.hidden = !filtering;
   document.querySelector("#queue-filter-note").hidden = !filtering;
   document.querySelector("#task-overview-empty").hidden =
-    tasks.length > 0 || filtering || Boolean(previousSharedTaskId || currentJob);
+    tasks.length > 0 || filtering || Boolean(previousSharedTaskId || currentJob || downloadService?.stale);
   const count = document.querySelector("#task-overview-count");
   const details = document.querySelector("#task-card");
   if (!filtering) {
@@ -4024,6 +4051,7 @@ function renderQueue() {
       button.dataset.queueId = item.queueId;
       button.textContent = { start: "开始下载", cancel: "取消", retry: "重试" }[name];
       button.disabled =
+        !sharedServiceUsable() ||
         item.status === "cancelling" ||
         item.cancelRequested ||
         sharedActionsPending.has(item.queueId);
@@ -4531,9 +4559,16 @@ function renderHistory() {
     document.querySelector("#history-filter").value !== "all",
   );
   document.querySelector("#history-filter-info").hidden = !filtering;
+  document.querySelector("#history-service-notice").hidden =
+    !downloadService?.stale && !serviceConfirmationError;
   const partial = sharedListIncomplete();
   elements.clearHistory.textContent = filtering ? "清除结果" : partial ? "清除所列记录" : "清空记录";
-  const unavailable = Boolean(historyBulkAction || projectBinding?.invalidated || !entries.length);
+  const unavailable = Boolean(
+    historyBulkAction ||
+    projectBinding?.invalidated ||
+    !entries.length ||
+    (!sharedServiceUsable() && entries.some((item) => item.backend === "cli")),
+  );
   elements.clearHistory.disabled = unavailable;
   document.querySelector("#history-check").disabled = unavailable;
   const fileCount = entries.reduce((total, item) => total + (item.files?.length || 0), 0);
@@ -4658,7 +4693,13 @@ function renderHistory() {
       node.title = label;
       node.dataset[shortcut ? "historyShortcut" : "historyAction"] = action;
       node.dataset.historyId = item.queueId;
-      node.disabled = Boolean(projectBinding?.invalidated || historyActionsPending.has(item.queueId));
+      node.disabled = Boolean(
+        projectBinding?.invalidated ||
+        historyActionsPending.has(item.queueId) ||
+        (item.backend === "cli" &&
+          !sharedServiceUsable() &&
+          ["delete", "retry", "check"].includes(action)),
+      );
       node.setAttribute(
         "aria-label",
         `${label}：${index === undefined ? item.title : historyFileName(files[index]?.path)}${suffix}`,
@@ -5106,7 +5147,7 @@ function activityForAgent() {
   const ready =
     dependencyReady(runtime.ytDlp) &&
     Boolean(runtime.directory?.handle) &&
-    (!publicNeedsService || (sharedServiceReady && !serviceConfirmationError));
+    (!publicNeedsService || sharedServiceUsable());
   const validUrl = Boolean(normalizedUrl());
   reason(inspectionJob?.running, "inspection_running", "视频信息仍在获取，请继续查询状态。");
   reason(
@@ -5130,7 +5171,7 @@ function activityForAgent() {
   );
   reason(!runtime.directory?.handle, "directory_required", "保存目录需要选择或重新授权。");
   reason(
-    publicNeedsService && !sharedServiceReady,
+    publicNeedsService && (!sharedServiceReady || downloadService?.stale),
     "service_unavailable",
     "共享下载服务尚未就绪，请检查 sharedObservation。",
   );
@@ -5223,7 +5264,7 @@ function videoContextForAgent({ queueId } = {}) {
     inspection: inspectionForAgent(),
     activity: activityForAgent(),
     sharedObservation: {
-      ready: sharedServiceReady,
+      ready: sharedServiceUsable(),
       updatedAt: sharedObservationUpdatedAt,
       refreshing: serviceProcesses.busy,
       error: sharedObservationError,
@@ -6845,7 +6886,13 @@ function registerAgentTools() {
     }
     // A hidden panel has no timer. A Chat read must still observe current worker
     // progress, without replaying work or bypassing an execution refusal.
-    if (context.visible === false && sharedServiceReady && !serviceConfirmationError)
+    if (
+      context.visible === false &&
+      libraryReady &&
+      !initializationPending &&
+      context.availableMethods?.includes("process.resolveEntry") &&
+      !serviceConfirmationError
+    )
       await downloadService.refresh().catch(() => {}); // reported in sharedObservation.error
     return videoContextForAgent(args);
   });
@@ -7280,16 +7327,14 @@ async function retryServiceObservation() {
   button.disabled = true;
   const wasPaused = Boolean(serviceConfirmationError);
   serviceConfirmationError = null;
-  environmentCheckError = "";
   setEnvironmentProgress("service", "正在准备下载任务查询…");
   renderServiceConfirmationNotice();
   try {
     await downloadService.startObserving();
-    await refreshSharedQueue();
     environmentProgress = null;
     if (wasPaused) await refreshRuntimeDependencies({ force: true });
   } catch (error) {
-    if (projectBinding?.invalidated) return;
+    if (projectBinding?.invalidated || downloadService.stale) return;
     environmentCheckError = sanitizeDiagnosticText(error?.message || String(error), 500);
     showError(error.message);
   } finally {
@@ -7307,7 +7352,7 @@ document.querySelector("#shared-start-pending").addEventListener("click", async 
   startingSharedBatch = true;
   try {
     for (const item of filteredTasks(allTasks()).filter(isSharedPending)) {
-      if (projectBinding?.invalidated) break;
+      if (projectBinding?.invalidated || !sharedServiceUsable()) break;
       await sharedTaskAction(item, "start");
     }
   } finally {
@@ -7315,24 +7360,43 @@ document.querySelector("#shared-start-pending").addEventListener("click", async 
     renderSharedQueue();
   }
 });
-async function configureSharedQueue(change) {
-  if (!sharedServiceReady) return;
+async function runSharedQueueAction(action) {
+  if (!sharedServiceUsable() || sharedQueuePending) return;
+  sharedQueuePending = true;
+  showSharedQueueFeedback("正在更新队列…");
+  renderSharedQueue();
   try {
-    const queue = downloadService.queue || (await downloadService.getQueue());
-    sharedQueue = await downloadService.configure({
+    await action();
+    showSharedQueueFeedback("");
+  } catch (error) {
+    if (projectBinding?.invalidated) return;
+    if (error.code === "QUEUE_CONFLICT") {
+      // Another client owns the newer revision. Only read it back.
+      const refreshed = await downloadService.refresh().then(() => true, () => false);
+      showSharedQueueFeedback(
+        "其他窗口或终端已修改队列，本次设置未应用。" +
+        (refreshed ? "已显示最新设置，请核对后再操作。" : "请刷新任务后核对。"),
+      );
+    } else showSharedQueueFeedback(sanitizeDiagnosticText(error.message, 500));
+  } finally {
+    sharedQueuePending = false;
+    renderSharedQueue();
+  }
+}
+function configureSharedQueue(change) {
+  const queue = downloadService?.queue;
+  if (!queue) return;
+  return runSharedQueueAction(() =>
+    downloadService.configure({
       expectedRevision: queue.revision,
       paused: queue.paused,
       maxConcurrent: queue.maxConcurrent,
       ...change,
-    });
-  } catch (error) {
-    showError(error.message);
-    await refreshSharedQueue().catch(() => {});
-  }
-  renderSharedQueue();
+    }),
+  );
 }
 document.querySelector("#shared-queue-pump").addEventListener("click", () => {
-  void downloadService?.pump().then(refreshSharedQueue).catch((error) => showError(error.message));
+  void runSharedQueueAction(() => downloadService.pump());
 });
 document.querySelector("#shared-queue-toggle").addEventListener("click", () => {
   void configureSharedQueue({ paused: !downloadService?.queue?.paused });

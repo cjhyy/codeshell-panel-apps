@@ -197,7 +197,12 @@ async function openPanel(
         }
         if (input.action === "queue" || input.action === "pump") return envelope(window.__queue);
         if (input.action === "configure") {
-          assertQueueRevision(input.expectedRevision);
+          if (input.expectedRevision !== window.__queue.revision)
+            return {
+              ...envelope(null),
+              ok: false,
+              error: { code: "QUEUE_CONFLICT", message: "其他页面或 CLI 已修改队列，请刷新后再操作。" },
+            };
           window.__queue = {
             ...window.__queue,
             revision: input.expectedRevision + 1,
@@ -254,9 +259,6 @@ async function openPanel(
         persist();
         return envelope(record);
       };
-      function assertQueueRevision(revision) {
-        if (revision !== window.__queue.revision) throw new Error("Queue revision conflict");
-      }
       const methods = [
         "process.resolveEntry",
         "process.find",
@@ -1486,6 +1488,114 @@ test("an empty Tasks page offers an actionable start without an idle detail pane
     await page.locator("#url-input").evaluate((node) => node === document.activeElement),
     true,
   );
+});
+
+test("hidden startup can recover a failed initial list on Chat demand without starting a worker", async (t) => {
+  const page = await openPanel(t, {
+    startupFault: { method: "process.spawn", entry: "entry-download-service" },
+    waitForReady: false,
+  });
+  await page.waitForFunction(() => window.__startupWaiting > 0);
+  await page.evaluate(() => {
+    window.__emit("context.changed", { visible: false });
+    window.__releaseStartup({ code: "OPERATION_FAILED", message: "fixture offline" });
+  });
+  await page.waitForFunction(() =>
+    document.querySelector("#installed-ytdlp-version").textContent === "2026.09.17" &&
+    !document.querySelector("#refresh-versions").disabled);
+  const context = await page.evaluate(async () => {
+    window.__addChatJob({ status: "pending", title: "New CLI task", source: "cli" });
+    return window.__tools.get_video_download_context();
+  });
+  assert.equal(context.sharedObservation.ready, true);
+  assert.equal(context.sharedObservation.error, null);
+  assert.equal(context.queue[0].cliJobId, chatId);
+  assert.equal(context.queue[0].status, "pending");
+  assert.deepEqual(await page.evaluate(() => window.__serviceCalls.map((call) => call.action)), ["list"]);
+});
+
+test("disconnect preserves selected records read-only, and automatic recovery never replays user actions", async (t) => {
+  const page = await openPanel(t, { width: 390 });
+  await page.locator("#url-input").fill(videoUrl);
+  await page.evaluate((id) => {
+    window.__jobs[id] = window.__chatJob({ id, status: "pending", source: "cli" });
+    const failedId = "00000000-0000-4000-8000-000000000003";
+    window.__jobs[failedId] = window.__chatJob({ id: failedId, status: "failed", source: "cli" });
+    window.__addChatJob({ title: "Known task" });
+  }, hostId);
+  await page.locator("#tab-task").click();
+  const row = page.locator(`[data-task-id="cli:${chatId}"]`);
+  await row.locator(".task-overview-open").click();
+  await page.evaluate(() => {
+    window.__startupFault = {
+      method: "process.spawn", entry: "entry-download-service", mode: "reject",
+      code: "OPERATION_FAILED", message: "fixture offline",
+    };
+  });
+  await page.locator("#shared-refresh").click();
+  await page.waitForFunction(() =>
+    document.querySelector("#shared-service-status").textContent.includes("fixture offline") &&
+    !document.querySelector("#shared-refresh").disabled);
+  const snapshot = await page.evaluate(() => window.__tools.get_video_download_context());
+  assert.equal(snapshot.sharedObservation.ready, false);
+  assert.equal(snapshot.sharedObservation.error.code, "OPERATION_FAILED");
+  assert.equal(await page.locator("#task-title").innerText(), "Known task");
+  assert.match(await page.locator("#shared-queue-state").innerText(), /上次同步/);
+  assert.equal(await row.locator('[data-task-action="cancel"]').isDisabled(), true);
+  for (const id of ["cancel-button", "shared-queue-pump", "shared-queue-toggle", "shared-start-pending", "download-button"])
+    assert.equal(await page.locator(`#${id}`).isDisabled(), true, id);
+  assert.equal(await page.locator("#form-error").textContent(), "");
+  assert.equal(await page.locator("#url-input").getAttribute("data-invalid"), "false");
+  await page.locator("#tab-history").click();
+  assert.equal(await page.locator("#history-service-notice").isVisible(), true);
+  assert.equal(await page.locator('[data-history-shortcut="retry"]').isDisabled(), true);
+  assert.equal(await page.locator("#clear-history").isDisabled(), true);
+  await page.locator("#tab-task").click();
+  await page.evaluate(() => {
+    window.__addChatJob({ title: "Reconnected task", attempt: 2 });
+    window.__releaseStartup();
+  });
+  await page.waitForFunction(() => document.querySelector("#task-title").textContent === "Reconnected task");
+  assert.equal(await page.locator("#cancel-button").isEnabled(), true);
+  assert.equal(await page.locator('[data-history-shortcut="retry"]').isEnabled(), true);
+  assert.equal(await page.locator("#history-service-notice").evaluate((notice) => notice.hidden), true);
+  assert.equal(await page.locator("#download-button").isEnabled(), true);
+  assert.equal(await page.locator("#url-input").inputValue(), videoUrl);
+  assert.equal(await page.locator("#environment-status").textContent(), "已就绪");
+  assert.deepEqual(await page.evaluate(() => window.__serviceCalls.filter((call) => call.action !== "list")), []);
+  assert.deepEqual(await hostCalls(page, "tasks.start"), []);
+});
+
+test("a concurrent CLI queue edit stays visible and the panel never replays a rejected change", async (t) => {
+  const page = await openPanel(t, { width: 390 });
+  await page.evaluate(() => window.__addChatJob({ status: "pending" }));
+  await page.locator("#tab-task").click();
+  const toggle = page.locator("#shared-queue-toggle");
+  await toggle.waitFor();
+  await page.evaluate(() => {
+    window.__emit("context.changed", { visible: false });
+    window.__holdAction = "configure";
+    window.__queue = { ...window.__queue, revision: window.__queue.revision + 1, maxConcurrent: 4 };
+  });
+  await toggle.click();
+  await page.waitForFunction(() => window.__releaseAction);
+  const locked = await toggle.isDisabled();
+  await page.evaluate(() => window.__releaseAction());
+  await page.waitForFunction(() => document.querySelector("#shared-concurrency").value === "4");
+  assert.equal(locked, true);
+  assert.equal(await toggle.isEnabled(), true);
+  assert.equal(await toggle.innerText(), "暂停队列");
+  assert.equal(await page.locator("#form-error").textContent(), "");
+  assert.match(await page.locator("#shared-queue-feedback").innerText(), /其他.*未应用/);
+  await page.evaluate(() => window.__emit("context.changed", { visible: true }));
+  await page.waitForFunction(() => window.__serviceCalls.at(-1).action === "list");
+  assert.match(await page.locator("#shared-queue-feedback").innerText(), /未应用/);
+  assert.equal((await sharedCalls(page, "configure")).length, 1);
+  assert.equal((await sharedCalls(page, "pump")).length, 0);
+  await toggle.click();
+  await page.waitForFunction(() => document.querySelector("#shared-queue-toggle").textContent === "恢复队列");
+  await page.locator("#shared-queue-feedback").waitFor({ state: "hidden" });
+  assert.deepEqual((await sharedCalls(page, "configure")).map((call) => call.maxConcurrent), [2, 4]);
 });
 
 test("startup reuses queue state from the initial shared list", async (t) => {

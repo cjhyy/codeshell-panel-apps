@@ -50,6 +50,7 @@ export function createDownloadService({
 }) {
   let closed = false,
     invalidated = false,
+    stale = false,
     boundIdentity,
     entryPromise,
     records = [],
@@ -118,6 +119,11 @@ export function createDownloadService({
       directoryHandle: directory.handle,
       input,
       timeout: 30_000,
+    }).catch((failure) => {
+      // A restarted Host may no longer own these handles. Re-resolve on the
+      // next request, without repeating a possibly accepted command.
+      entryPromise = undefined;
+      throw failure;
     });
     await current();
     let response;
@@ -171,7 +177,7 @@ export function createDownloadService({
     return result;
   }
 
-  async function readList() {
+  async function readSnapshot() {
     const result = await request({ action: "list" });
     if (
       !isObject(result) ||
@@ -184,10 +190,22 @@ export function createDownloadService({
     if (nextQueue === undefined) nextQueue = await readQueue();
     else if (!validQueue(nextQueue)) throw error("SERVICE_INVALID_RECEIPT", "下载队列结果不完整。");
     await current();
+    return { ...result, queue: nextQueue };
+  }
+
+  function failedRead(failure) {
+    // Invalidate before the serialized command behind this read can start.
+    stale = true;
+    throw failure;
+  }
+
+  async function readList() {
+    const result = await readSnapshot().catch(failedRead);
+    stale = false;
     records = result.jobs.slice();
-    queue = nextQueue;
-    publish({ ...result, queue });
-    return { ...result, queue };
+    queue = result.queue;
+    publish(result);
+    return result;
   }
 
   function report(failure) {
@@ -196,7 +214,7 @@ export function createDownloadService({
       invalidated = true;
       pauseObserving();
     }
-    if (!closed) onError(failure);
+    if (!closed && failure.code !== "SERVICE_STALE") onError(failure);
     return failure;
   }
 
@@ -238,7 +256,12 @@ export function createDownloadService({
   }
 
   function mutate(input, { queueResult = false } = {}) {
+    // A click made against stale data must not wait for a refresh and then
+    // mutate the newer attempt. Also check after earlier reads have settled.
+    const staleError = () => error("SERVICE_STALE", "任务同步已中断，请先刷新核对最新状态。");
+    if (stale && !closed && !invalidated) return Promise.reject(staleError());
     return serialize(async () => {
+      if (stale && !closed && !invalidated) throw staleError();
       let dispatched = false,
         validated = false;
       try {
@@ -290,6 +313,9 @@ export function createDownloadService({
   }
 
   return {
+    get stale() {
+      return stale;
+    },
     get records() {
       return records.slice();
     },
@@ -319,7 +345,7 @@ export function createDownloadService({
     },
     getQueue() {
       return serialize(async () => {
-        const result = await readQueue();
+        const result = await readQueue().catch(failedRead);
         publish(result);
         return result;
       }).catch((failure) => {

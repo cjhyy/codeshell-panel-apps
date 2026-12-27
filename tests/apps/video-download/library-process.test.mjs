@@ -407,6 +407,27 @@ test("file checks reuse only the reviewed entry handles and parse the native JSO
   );
 });
 
+test("a rejected file helper grant is discarded without repeating the open action", async () => {
+  let generation = 1;
+  const app = fixture({
+    "process.resolveEntry": () => ({ handle: `entry-${generation}` }),
+    "process.spawn": ({ entryHandle }) => {
+      if (entryHandle !== `entry-${generation}`) throw new Error("expired grant");
+      return { processId: "helper-1" };
+    },
+    "process.get": () => receipt([event(1, "stdout", JSON.stringify({
+      files: [{ path: "video.mp4", status: "present", bytes: 10, modifiedAt: 100 }],
+    }))]),
+  });
+  const open = () => app.process.files({ handle: "dir" }, "open", [{ path: "video.mp4" }]);
+  await open();
+  generation++;
+  await assert.rejects(open(), /expired grant/);
+  assert.equal(app.calls.filter(({ method }) => method === "process.spawn").length, 2);
+  await open();
+  assert.equal(app.calls.filter(({ method }) => method === "process.write").length, 2);
+});
+
 test("video search runs only the reviewed native entry with bounded query input", async () => {
   const response = {
     candidates: [{ title: "Blender AI", url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ" }],

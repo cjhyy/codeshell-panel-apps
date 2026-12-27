@@ -52,6 +52,11 @@ selects the last explicitly viewed shared task, even when it has since moved to
 History. Only its ID is saved as a view preference. If a partial list omits that
 ID, the panel displays it for verification and waits for a matching record.
 
+After a failed list or queue read, shared controls pause and the last known records
+remain visible. A successful refresh restores controls. Reconnecting never
+replays pending commands. If a terminal changes the queue while the panel is
+saving, the panel shows the newer settings and identifies the rejected change.
+
 ## AI search accounts
 
 AI search defaults to anonymous lookup. Its YouTube and Bilibili account selectors

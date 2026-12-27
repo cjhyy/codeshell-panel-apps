@@ -140,6 +140,55 @@ test("an empty project keeps discovering tasks submitted by Chat without panel-c
   assert(app.runs.every(({ input }) => input.action === "list"));
 });
 
+test("a disconnected list drops waiting commands and the next read reacquires service handles", async (t) => {
+  const lost = deferred();
+  let generation = 1;
+  const app = fixture({
+    call(method) {
+      if (method === "process.find") return { available: true, handle: `node-${generation}` };
+      if (method === "process.resolveEntry") return { handle: `service-${generation}` };
+    },
+    run({ executableHandle, entryHandle, input }, count) {
+      if (count === 2) return lost.promise;
+      if (executableHandle !== `node-${generation}` || entryHandle !== `service-${generation}`)
+        throw new Error("expired grant");
+      if (input.action !== "list") return response(job());
+      return response({ jobs: [job({ attempt: generation })], queue: queue() });
+    },
+  });
+  t.after(() => app.service.destroy());
+  await app.service.refresh();
+  const reading = app.service.refresh();
+  await until(() => app.runs.length === 2);
+  const cancelling = app.service.cancel(id);
+  generation++;
+  lost.reject(Object.assign(new Error("disconnected"), { code: "OPERATION_FAILED" }));
+  await assert.rejects(reading, /disconnected/);
+  await assert.rejects(cancelling, { code: "SERVICE_STALE" });
+  assert.equal(app.service.records[0].attempt, 1);
+  await app.service.refresh();
+  assert.equal(app.service.records[0].attempt, 2);
+  assert.deepEqual(app.runs.map(({ input }) => input.action), ["list", "list", "list"]);
+  assert.equal(app.calls.filter(({ method }) => method === "process.resolveEntry").length, 2);
+});
+
+test("a missed queue update blocks actions until the full list and queue are fresh together", async (t) => {
+  const app = fixture({
+    run({ input }, count) {
+      if (count === 2) throw new Error("lost the queue read");
+      return response(input.action === "list" ? { jobs: [job()], queue: queue() } : queue());
+    },
+  });
+  t.after(() => app.service.destroy());
+  await app.service.refresh();
+  await assert.rejects(app.service.getQueue(), /lost the queue read/);
+  await app.service.getQueue();
+  await assert.rejects(app.service.pump(), { code: "SERVICE_STALE" });
+  await app.service.refresh();
+  assert.equal(app.service.stale, false);
+  assert.deepEqual(app.runs.map(({ input }) => input.action), ["list", "queue", "queue", "list"]);
+});
+
 test("concurrent refresh requests coalesce and never overlap service calls", async (t) => {
   const read = deferred();
   const app = fixture({ run: () => read.promise });
