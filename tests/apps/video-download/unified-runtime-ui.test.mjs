@@ -593,6 +593,81 @@ test("a trusted click can activate a preloaded page before the visible event arr
   assert.deepEqual(await hostCalls(page, "tasks.start"), []);
 });
 
+test("IME cancellation restores selected text and direction without undoing replacement or deletion", async (t) => {
+  const page = await openPanel(t, { width: 390 });
+  await page.evaluate(() => window.__addChatJob({
+    source: "cli", title: "前旧文本后", status: "failed", finishedAt: 300,
+  }));
+  await page.waitForFunction(() => document.querySelector(".history-item"));
+  const ime = await page.context().newCDPSession(page);
+  const compose = (text) => ime.send("Input.imeSetComposition", {
+    text, selectionStart: text.length, selectionEnd: text.length,
+  });
+  for (const [tab, selector] of [
+    ["download", "#url-input"], ["task", "#task-search"], ["history", "#history-search"],
+    ["search", "[data-search-query]"], ["search", "[data-search-library-query]"],
+  ]) {
+    await page.locator("#tab-" + tab).click();
+    const field = page.locator(selector);
+    for (const direction of ["forward", "backward"]) {
+      await field.fill("前旧文本后");
+      await field.evaluate((el, direction) => el.setSelectionRange(1, 4, direction), direction);
+      await compose("pin");
+      await compose("pinyin");
+      assert.equal(await field.inputValue(), "前pinyin后");
+      await compose("");
+      assert.deepEqual(await field.evaluate((el) => [
+        el.value, el.selectionStart, el.selectionEnd, el.selectionDirection, document.activeElement === el,
+      ]), ["前旧文本后", 1, 4, direction, true], selector);
+      if (tab === "history") assert.equal(await page.locator(".history-item:visible").count(), 1);
+      if (direction === "backward") await compose("pin");
+      await ime.send("Input.insertText", { text: "拼音" });
+      assert.equal(await field.inputValue(), "前拼音后");
+      await field.evaluate((el) => el.setSelectionRange(1, 3));
+      await page.keyboard.press("Backspace");
+      assert.equal(await field.inputValue(), "前后");
+    }
+  }
+  assert.deepEqual(await page.evaluate(() => window.__serviceCalls.filter((call) => call.action !== "list")), []);
+  assert.deepEqual(await hostCalls(page, "agent.task.start"), []);
+});
+
+test("IME cancellation restores download readiness only for an untouched URL selection", async (t) => {
+  const page = await openPanel(t);
+  const field = page.locator("#url-input");
+  const button = page.locator("#download-button");
+  const ime = await page.context().newCDPSession(page);
+  await field.fill(videoUrl);
+  for (const deleted of [false, true]) {
+    await field.selectText();
+    await ime.send("Input.imeSetComposition", { text: "pin", selectionStart: 3, selectionEnd: 3 });
+    assert.equal(await button.isEnabled(), false);
+    if (deleted) await page.keyboard.press("Backspace");
+    await ime.send("Input.imeSetComposition", { text: "", selectionStart: 0, selectionEnd: 0 });
+    assert.equal(await field.inputValue(), deleted ? "" : videoUrl);
+    assert.equal(await button.isEnabled(), !deleted);
+  }
+  assert.deepEqual(await sharedCalls(page, "submit"), []);
+});
+
+test("IME cancellation cannot restore a URL after a project change, even on return", async (t) => {
+  const page = await openPanel(t);
+  const field = page.locator("#url-input");
+  const ime = await page.context().newCDPSession(page);
+  await field.fill(videoUrl);
+  await field.selectText();
+  await ime.send("Input.imeSetComposition", { text: "pin", selectionStart: 3, selectionEnd: 3 });
+  await page.evaluate(() => {
+    window.__emit("context.changed", { cwd: "/fixture/other-project" });
+    window.__emit("context.changed", { cwd: "/fixture/project" });
+  });
+  await page.locator("#project-binding-notice").waitFor();
+  await ime.send("Input.imeSetComposition", { text: "", selectionStart: 0, selectionEnd: 0 });
+  assert.equal(await field.inputValue(), "");
+  assert.equal(await page.locator("#download-button").isEnabled(), false);
+  assert.deepEqual(await sharedCalls(page, "submit"), []);
+});
+
 test("IME confirmation in the URL editor never submits a download", async (t) => {
   const page = await openPanel(t);
   const input = page.locator("#url-input");

@@ -2479,6 +2479,7 @@ function currentConfiguration() {
 }
 
 function closeProjectRuntime() {
+  panelComposition = null;
   requestFirstUse();
   downloadService?.destroy();
   environmentClient?.destroy();
@@ -2518,10 +2519,10 @@ function updateDurableTimer(refreshNow = false) {
 // Only discard the interrupted gestures. Chat requests and admitted jobs remain independent.
 const pressedKeys = new Set();
 let interruptedPointer = false;
-let composingField = null;
+let panelComposition = null;
 function interruptPanelInput() {
   pressedKeys.clear();
-  composingField = null;
+  panelComposition = null;
   interruptedPointer = true;
 }
 
@@ -7797,11 +7798,42 @@ if (panel) {
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) interruptPanelInput();
   });
-  document.addEventListener("compositionstart", (event) => {
-    if (!background()) composingField = event.target;
+  document.addEventListener("compositionstart", ({ target: field }) => {
+    if (background() || projectBinding.invalidated) return;
+    panelComposition = { field };
+    const { selectionStart: start, selectionEnd: end } = field;
+    if (start < end && field.matches("textarea, input[type=search]"))
+      panelComposition.selection = { start, end, direction: field.selectionDirection, value: field.value };
   });
+  document.addEventListener("input", (event) => {
+    const selection = panelComposition?.selection;
+    if (!selection || event.target !== panelComposition.field) return;
+    if (!event.isComposing || event.inputType !== "insertCompositionText") {
+      // An independent edit supersedes the original selection, including a deletion.
+      panelComposition.selection = null;
+      return;
+    }
+    if (event.data) selection.hadCandidate = true;
+    selection.emptied = selection.hadCandidate && !event.data;
+  }, true);
   const endComposition = (event) => {
-    if (event.target === composingField) composingField = null;
+    if (event.target !== panelComposition?.field) return;
+    const { field, selection } = panelComposition;
+    panelComposition = null;
+    // Chromium can delete the selected text along with the abandoned candidate.
+    // Restore only the exact gap left by that cancellation in the same editor.
+    if (
+      event.type !== "compositionend" || event.data !== "" || !selection?.emptied ||
+      projectBinding.invalidated || background() || document.activeElement !== field
+    ) return;
+    const { start, end, direction, value } = selection;
+    if (
+      field.selectionStart !== start || field.selectionEnd !== start ||
+      field.value !== value.slice(0, start) + value.slice(end)
+    ) return;
+    field.setRangeText(value.slice(start, end), start, start);
+    field.setSelectionRange(start, end, direction);
+    field.dispatchEvent(new Event("input", { bubbles: true }));
   };
   document.addEventListener("compositionend", endComposition);
   document.addEventListener("focusout", endComposition);
@@ -7811,7 +7843,7 @@ if (panel) {
       ((event.ctrlKey && !pressedKeys.has("Control")) || (event.metaKey && !pressedKeys.has("Meta")));
     if (background() || staleShortcut || (event.repeat && !pressedKeys.has(key))) return discard(event);
     pressedKeys.add(key);
-    if (event.isComposing || event.keyCode === 229 || event.target === composingField) {
+    if (event.isComposing || event.keyCode === 229 || event.target === panelComposition?.field) {
       // Leave candidate selection to the IME, outside the panel's keyboard shortcuts.
       event.stopPropagation();
       // Chromium otherwise clears even the committed part of a search field on Escape.
