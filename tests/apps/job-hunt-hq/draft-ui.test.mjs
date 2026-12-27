@@ -89,6 +89,12 @@ async function fixture(t, options = {}) {
       failRead: options.failRead, failSnapshotBackup: options.failSnapshotBackup, hold: null, release: null,
       readOffline: options.readOffline, contextOffline: options.contextOffline, getContextCalls: 0 };
     if (options.lifecycle) {
+      window.__fixture.setVisible = visible => {
+        options.hostContext ??= {};
+        if (visible === undefined) delete options.hostContext.visible;
+        else options.hostContext.visible = visible;
+        window.__fixture.switch(current);
+      };
       const watches = new Map(), schedule = window.setInterval, cancel = window.clearInterval;
       const polls = new Map(), scheduleOnce = window.setTimeout, cancelOnce = window.clearTimeout;
       let sequence = 0;
@@ -2623,6 +2629,162 @@ test("idle task polling does not replay a failed PDF receipt until a manual retr
     undefined, { timeout: 2500 });
   assert.equal(await writes(), 2);
   assert.equal(await page.evaluate(() => window.__fixture.calls.some(c => c.method === "tasks.retry")), false);
+});
+
+test("Host visibility pauses snapshot and task polling independently from the document", async t => {
+  const page = await fixture(t, { lifecycle: true, scoped: true, hostContext: { visible: false },
+    audioTasks: true, pdfTasks: true, runningTasks: true });
+  await ready(page);
+  const counts = () => page.evaluate(() => {
+    const host = window.__fixture;
+    return [host.watchCount(), host.pollCount(),
+      host.calls.filter(c => c.method === "workspace.readText" && c.params.path === "job-hunt-panel.json").length,
+      host.calls.filter(c => c.method === "tasks.list").length];
+  });
+  assert.deepEqual(await page.evaluate(() => [document.hidden, document.hasFocus()]), [false, true]);
+  assert.deepEqual(await counts(), [0, 0, 1, 0], "load initial data without starting background polling");
+  await page.evaluate(() => {
+    const host = window.__fixture;
+    host.setVisible(false);
+    host.tick(); host.poll();
+    window.dispatchEvent(new Event("focus"));
+    window.dispatchEvent(new Event("online"));
+    host.projects.a.files["job-hunt-panel.json"].profile.name = "CLI while hidden";
+    host.hide(true);
+    host.setVisible(true);
+  });
+  assert.deepEqual(await counts(), [0, 0, 1, 0], "a hidden document still blocks host resume");
+  await page.evaluate(() => window.__fixture.hide(false));
+  await page.waitForFunction(() => document.querySelector("#profile-name").value === "CLI while hidden" &&
+    window.__fixture.pollCount() === 1, undefined, { timeout: 2500 });
+  assert.deepEqual(await counts(), [1, 1, 3, 1]);
+  await page.evaluate(() => { window.__fixture.setVisible(true); window.__fixture.setVisible(true); });
+  assert.deepEqual(await counts(), [1, 1, 3, 1], "duplicate context snapshots have no polling cost");
+  await page.evaluate(() => {
+    const host = window.__fixture;
+    host.setVisible(false);
+    host.hide(true); host.hide(false);
+    host.tick(); host.poll();
+  });
+  assert.deepEqual(await counts(), [0, 0, 3, 1], "document visibility never overrides a hidden Host");
+  await page.evaluate(() => {
+    const host = window.__fixture;
+    host.setVisible(); host.setVisible();
+    host.poll();
+  });
+  assert.deepEqual(await counts(), [1, 1, 4, 2], "legacy contexts omit visible and resume once");
+  assert.equal(await page.evaluate(() => window.__fixture.calls.some(c =>
+    ["workspace.writeText", "tasks.start", "tasks.cancel", "tasks.retry"].includes(c.method))), false);
+});
+
+test("Host visibility restored during startup triggers just one check after activation", async t => {
+  const page = await fixture(t, { lifecycle: true, scoped: true, deferInitial: true });
+  await page.waitForFunction(() => Boolean(window.__fixture.releaseInitial), undefined, { timeout: 2500 });
+  await page.evaluate(() => {
+    const host = window.__fixture;
+    const call = window.codeshellPanel.call;
+    window.codeshellPanel.call = async (method, params) => {
+      const result = await call(method, params);
+      if (method === "workspace.readText" && params.path === "job-hunt-panel.json") {
+        window.codeshellPanel.call = call;
+        await new Promise(resolve => { host.release = resolve; });
+      }
+      return result;
+    };
+    host.setVisible(false);
+    host.releaseInitial();
+  });
+  await page.waitForFunction(() => Boolean(window.__fixture.release), undefined, { timeout: 2500 });
+  await page.evaluate(() => {
+    const host = window.__fixture;
+    host.projects.a.files["job-hunt-panel.json"].profile.name = "CLI during startup";
+    host.setVisible(true); host.setVisible(true); host.release();
+  });
+  await ready(page);
+  await page.waitForFunction(() => document.querySelector("#profile-name").value === "CLI during startup",
+    undefined, { timeout: 2500 });
+  assert.deepEqual(await page.evaluate(() => {
+    const host = window.__fixture;
+    return [host.listenerCount(), host.watchCount(), host.calls.filter(c =>
+      c.method === "workspace.readText" && c.params.path === "job-hunt-panel.json").length];
+  }), [1, 1, 3]);
+});
+
+test("a rapid Host hide and show skips remaining stale shards and adopts only the newest CLI snapshot", async t => {
+  const page = await fixture(t, { lifecycle: true, scoped: true });
+  await ready(page);
+  const { root, shards } = prepareProjectSnapshotDocuments({
+    schemaVersion: 2, careerLibraryMigrationVersion: 1, profile: { name: "old CLI change" },
+    jobs: Array.from({ length: 4 }, (_, index) => ({
+      id: "job-" + index, title: "模拟岗位", status: "saved", description: "x".repeat(10000),
+    })),
+  }, {}, { safeBytes: 32768, shardTargetBytes: 16384 });
+  assert.ok(shards.length > 1);
+  await page.evaluate(({ root, shards }) => {
+    const host = window.__fixture;
+    const files = host.projects.a.files;
+    files["job-hunt-panel.json"] = root;
+    for (const shard of shards) files[shard.path] = shard.content;
+    const call = window.codeshellPanel.call;
+    window.codeshellPanel.call = async (method, params) => {
+      const result = await call(method, params);
+      if (method === "workspace.readText" && params.path === shards[0].path)
+        await new Promise(resolve => { host.release = resolve; });
+      return result;
+    };
+    host.tick();
+  }, { root, shards });
+  await page.waitForFunction(() => Boolean(window.__fixture.release), undefined, { timeout: 2500 });
+  await page.evaluate(() => {
+    const host = window.__fixture;
+    host.setVisible(false);
+    host.projects.a.files["job-hunt-panel.json"] = {
+      schemaVersion: 2, careerLibraryMigrationVersion: 1, profile: { name: "latest CLI change" }, jobs: [],
+    };
+    host.setVisible(true); host.setVisible(true); host.release();
+  });
+  await page.waitForFunction(() => document.querySelector("#profile-name").value === "latest CLI change",
+    undefined, { timeout: 2500 });
+  assert.deepEqual(await page.evaluate(() => {
+    const host = window.__fixture;
+    const reads = host.calls.filter(c => c.method === "workspace.readText");
+    return [host.watchCount(), reads.filter(c => c.params.path?.includes("panel-shards")).length,
+      reads.filter(c => c.params.path === "job-hunt-panel.json").length];
+  }), [1, 1, 5]);
+});
+
+test("Host-hidden shortcuts leave the focused draft intact and a foreground save can finish while hidden", async t => {
+  const page = await fixture(t, { lifecycle: true, scoped: true });
+  await ready(page);
+  await page.locator('.side-nav [data-view-target="materials"]').click();
+  await page.locator("#edit-candidate-profile").click();
+  await page.locator("#profile-role").fill("模拟岗位");
+  const name = page.locator("#profile-name");
+  await name.fill("我的未提交草稿");
+  await name.evaluate(input => {
+    input.setSelectionRange(1, 4, "backward");
+    window.__fixture.setVisible(false);
+  });
+  assert.deepEqual(await name.evaluate(input => [document.hidden, document.hasFocus(), document.activeElement === input]),
+    [false, true, true]);
+  assert.equal(await name.evaluate(input => input.dispatchEvent(new KeyboardEvent("keydown", {
+    key: "s", metaKey: true, bubbles: true, cancelable: true,
+  }))), true);
+  await page.evaluate(() => { window.__fixture.setVisible(true); window.__fixture.setVisible(true); });
+  assert.deepEqual(await name.evaluate(input => [input.value, input.selectionStart, input.selectionEnd,
+    input.selectionDirection, document.activeElement === input]), ["我的未提交草稿", 1, 4, "backward", true]);
+  const writes = () => page.evaluate(() => window.__fixture.calls.filter(c => c.method === "workspace.writeText").length);
+  assert.equal(await writes(), 0);
+  await page.evaluate(() => { window.__fixture.hold = "workspace.writeText"; });
+  await name.press("Control+s");
+  await page.waitForFunction(() => Boolean(window.__fixture.release), undefined, { timeout: 2500 });
+  await page.evaluate(() => {
+    const host = window.__fixture;
+    host.setVisible(false); host.hold = null; host.release();
+  });
+  await page.waitForFunction(() => window.__fixture.projects.a.files["job-hunt-panel.json"].profile.name === "我的未提交草稿",
+    undefined, { timeout: 2500 });
+  assert.equal(await writes(), 1);
 });
 
 test("resident panel ignores forwarded saves outside focus, while hidden and in the page cache", async t => {

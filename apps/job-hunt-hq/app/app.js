@@ -1538,6 +1538,7 @@ let projectSnapshotRequestedVersion = 0;
 let projectSnapshotCommittedVersion = 0;
 let activeSnapshotCheck = null;
 let projectSnapshotWatchTimer = null;
+let projectWatchResumeVersion = 0;
 let pageSuspended = false;
 let projectReadInterrupted = false;
 let sessionSubmissionPending = false;
@@ -4037,7 +4038,16 @@ async function syncProjectContext({
   beforeAdopt = null,
   readActive = () => true,
 } = {}) {
-  const scope = currentProject();
+  const project = currentProject();
+  // A hidden or superseded refresh must not issue more shard reads or retries.
+  // Initial loads, explicit reads and project writes have their own lifetimes.
+  const scope = {
+    ...project,
+    call(method, params) {
+      if (!readActive()) throw new Error("当前快照刷新已暂停");
+      return project.call(method, params);
+    },
+  };
   const retry = !quiet && projectContext.snapshotReloading;
   const confirmedEdits = retry ? pendingEditorKey() : null;
   let localState = compactPanelLocalState(localStateSource);
@@ -4245,6 +4255,11 @@ function refreshOpenProject({ quiet, readActive }) {
   });
 }
 
+function panelHidden() {
+  // A host can keep the document focused and visible when it hides this panel.
+  return context.visible === false || document.hidden || pageSuspended;
+}
+
 async function checkProjectSnapshotRevision({ notifyOnReload = true } = {}) {
   const scope = currentProject();
   if (
@@ -4255,14 +4270,14 @@ async function checkProjectSnapshotRevision({ notifyOnReload = true } = {}) {
     projectSnapshotSaveInFlight ||
     !window.codeshellPanel?.call ||
     !context.cwd ||
-    document.hidden ||
+    panelHidden() ||
     projectContext.snapshotConflict ||
     (projectContext.snapshotUnreadable && !projectReadInterrupted)
   ) {
     return;
   }
   // A suspended page can return before a previous Host read has settled.
-  const readActive = () => scope.active() && activeSnapshotCheck === readActive && !document.hidden;
+  const readActive = () => scope.active() && activeSnapshotCheck === readActive && !panelHidden();
   activeSnapshotCheck = readActive;
   try {
     const snapshot = await scope.call("workspace.readText", { path: PROJECT_STATE_PATH });
@@ -4330,7 +4345,7 @@ function pauseProjectSnapshotWatch() {
 }
 
 function startProjectSnapshotWatch() {
-  if (projectSnapshotWatchTimer !== null || document.hidden || pageSuspended || !projectReady ||
+  if (projectSnapshotWatchTimer !== null || panelHidden() || !projectReady ||
       document.querySelector(".app-shell").inert || !window.codeshellPanel?.call || !context.cwd) return;
   projectSnapshotWatchTimer = setInterval(() => {
     void checkProjectSnapshotRevision();
@@ -4338,8 +4353,9 @@ function startProjectSnapshotWatch() {
 }
 
 function resumeProjectSnapshotWatch() {
-  if (document.hidden || pageSuspended) return;
+  if (panelHidden()) return;
   if (projectEpoch === 0) return void connectInitialProject();
+  projectWatchResumeVersion++;
   startProjectSnapshotWatch();
   projectTaskPolling?.resume();
   void checkProjectSnapshotRevision();
@@ -15516,7 +15532,7 @@ function registerAgentTools(ready) {
 function bindPanelKeydown(target, handler) {
   target.addEventListener("keydown", event => {
     // A forwarded shortcut can arrive after focus moved to the host or the page was suspended.
-    if (pageSuspended || document.hidden || !document.hasFocus()) return;
+    if (panelHidden() || !document.hasFocus()) return;
     handler(event);
   });
 }
@@ -17027,7 +17043,7 @@ function bindEvents() {
     if (event.persisted) resumeProjectSnapshotWatch();
   });
   document.addEventListener("visibilitychange", () => {
-    if (document.hidden) pauseProjectSnapshotWatch();
+    if (panelHidden()) pauseProjectSnapshotWatch();
     else resumeProjectSnapshotWatch();
   });
   window.addEventListener("beforeunload", (event) => {
@@ -17122,6 +17138,7 @@ async function activateProject(next, { restoreBrowserDrafts = true, keepSnapshot
     const recoveredLocalState = restoreBrowserDrafts ? loadCriticalDraftRecovery(saved, recovery) : saved;
     state = mergeState(recoveredLocalState);
     projectReady = true;
+    const resumeVersion = projectWatchResumeVersion;
     await syncProjectContext({
       quiet: true,
       localStateSource: saved || compactPanelLocalState(state),
@@ -17153,7 +17170,9 @@ async function activateProject(next, { restoreBrowserDrafts = true, keepSnapshot
       revealJobSelection({ fromList: true, focus: false });
     }
     startProjectSnapshotWatch();
-    projectTaskPolling = createProjectTaskPolling(scope, document.hidden || pageSuspended);
+    // Resume events during the initial read could not check an inert panel.
+    if (resumeVersion !== projectWatchResumeVersion) void checkProjectSnapshotRevision();
+    projectTaskPolling = createProjectTaskPolling(scope, panelHidden());
     if (supportsInterviewAudioTasks(context)) {
       const audioSource = () => panelInterviewStage && !panelInterviewStage.saving ? {
         questionId: panelInterviewStage.currentQuestionId,
@@ -17233,8 +17252,13 @@ function initialize() {
       if (projectEpoch === 0 || projectContextChanged(context, next))
         void activateProject(next);
       else {
+        const wasHidden = panelHidden();
         updateContext(next);
-        if (projectReadInterrupted) resumeProjectSnapshotWatch();
+        if (panelHidden()) {
+          if (!wasHidden) pauseProjectSnapshotWatch();
+        } else if (wasHidden || projectReadInterrupted) {
+          resumeProjectSnapshotWatch();
+        }
       }
     });
   }
