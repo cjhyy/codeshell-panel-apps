@@ -66,6 +66,7 @@ export function createVoiceoverUI(production: ProductionController, context: Voi
   let disposed = false;
   let modelChosen = false;
   let referenceAssetId = "",
+    referenceMediaId: string | undefined,
     referenceText = "",
     referenceProjectId = context.projectId();
   let previewStartTimer: ReturnType<typeof setTimeout> | undefined;
@@ -164,14 +165,22 @@ export function createVoiceoverUI(production: ProductionController, context: Voi
   function referenceAssets(): Asset[] {
     return (context.assets?.() ?? []).filter((asset) => asset.kind === "audio" && asset.mediaId);
   }
+  const reference = () => context.assets?.().find((asset) =>
+    asset.kind === "audio" && asset.id === referenceAssetId && asset.mediaId);
+  function setReference(id: string, transcript = ""): void {
+    referenceProjectId = context.projectId();
+    referenceAssetId = id;
+    referenceMediaId = id ? reference()?.mediaId : undefined;
+    referenceText = transcript;
+  }
   function referenceValid(): boolean {
     return !referenceError();
   }
   function referenceError(): string {
     if (!model()?.supportsVoiceCloning) return "";
-    const asset = referenceAssets().find((item) => item.id === referenceAssetId);
+    const asset = reference();
     const seconds = asset ? asset.durationFrames / (context.fps?.() ?? 30) : 0;
-    if (referenceProjectId !== context.projectId() || !asset)
+    if (referenceProjectId !== context.projectId() || !asset || asset.mediaId !== referenceMediaId)
       return "请选择当前工程中已保存的本人录音。";
     if (seconds < 3 || seconds > 30)
       return `这段录音长 ${seconds.toFixed(1)} 秒，请使用 3–30 秒的参考录音。`;
@@ -302,11 +311,10 @@ export function createVoiceoverUI(production: ProductionController, context: Voi
       modelChosen = true;
       modelId = speech.modelId ?? (speech.engine === "macos-say" ? "macos-say" : speech.engine);
       instructions = speech.instructions ?? "";
-      referenceProjectId = context.projectId();
-      referenceAssetId =
-        (context.assets?.() ?? []).find((item) => item.mediaId === speech.referenceAssetId)?.id ??
-        "";
-      referenceText = speech.referenceText ?? "";
+      setReference(
+        referenceAssets().find((item) => item.mediaId === speech.referenceAssetId)?.id ?? "",
+        speech.referenceText,
+      );
       language = "";
       textBeforeImport = undefined;
       replacement = target
@@ -392,9 +400,7 @@ export function createVoiceoverUI(production: ProductionController, context: Voi
     modelChosen = true;
     voiceId = "reference";
     language = "";
-    referenceAssetId = value.referenceAssetId ?? "";
-    referenceText = value.referenceText ?? "";
-    referenceProjectId = context.projectId();
+    setReference(value.referenceAssetId ?? "", value.referenceText);
     replacement = undefined;
     notice = "已载入本人声音参考。可先生成短试听，确认后再配全文。";
     await retry();
@@ -408,9 +414,7 @@ export function createVoiceoverUI(production: ProductionController, context: Voi
       instructions = target.value;
       syncDraftUI();
     } else if (target.id === "voiceover-reference") {
-      referenceAssetId = target.value;
-      referenceText = "";
-      referenceProjectId = context.projectId();
+      setReference(target.value);
       context.changed();
     } else if (target.id === "voiceover-reference-text") {
       // Removing a focused transcript can emit change after the source already changed.
@@ -570,11 +574,9 @@ export function createVoiceoverUI(production: ProductionController, context: Voi
     }
   }
   function render(): string {
-    if (referenceProjectId !== context.projectId()) {
-      referenceAssetId = "";
-      referenceText = "";
-      referenceProjectId = context.projectId();
-    }
+    if (referenceProjectId !== context.projectId() ||
+        (referenceAssetId && reference()?.mediaId !== referenceMediaId))
+      setReference("");
     selectDefault();
     const current = model(),
       all = models(),

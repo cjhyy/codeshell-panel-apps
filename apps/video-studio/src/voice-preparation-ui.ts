@@ -24,6 +24,8 @@ interface Document {
   scope: string;
   projectId: string;
   selection: VoicePreparation | null;
+  /** Only stored with the draft. Project-local asset IDs can be reused on import. */
+  referenceMediaId?: string;
   recipes: Recipe[];
   sampleJobId?: string;
   pending?: { kind: "extract" | "sample" | "setup"; jobId: string };
@@ -78,6 +80,7 @@ export function validateVoiceRecipes(value: unknown, scope: string, projectId: s
           "scope",
           "projectId",
           "selection",
+          "referenceMediaId",
           "recipes",
           "pending",
           "sampleJobId",
@@ -88,6 +91,8 @@ export function validateVoiceRecipes(value: unknown, scope: string, projectId: s
   if (data.sampleJobId !== undefined && (!shortText(data.sampleJobId, 256) || !data.sampleJobId))
     bad();
   const selected = data.selection;
+  if (data.referenceMediaId !== undefined &&
+      (!managedId(data.referenceMediaId) || !selected?.referenceAssetId)) bad();
   if (
     selected !== null &&
     (!selected ||
@@ -142,15 +147,26 @@ export function createVoicePreparationUI(production: ProductionController, conte
     document.scope === context.scope() && document.projectId === context.project().id;
   const key = (id: string) => `video-studio-voice-preparation-${id}`;
   const selected = () => (current() ? document.selection : null);
-  const reference = () =>
+  const reference = (id = selected()?.referenceAssetId) =>
     context
       .project()
       .assets.find(
         (asset) =>
-          asset.id === selected()?.referenceAssetId &&
+          asset.id === id &&
           asset.kind === "audio" &&
           managedId(asset.mediaId),
       );
+  function reconcileReference(): void {
+    const value = selected();
+    if (!value || !document.referenceMediaId || reference()?.mediaId === document.referenceMediaId)
+      return;
+    // Leave the stored draft intact so reopening the original recording restores it.
+    delete value.referenceAssetId;
+    delete value.referenceText;
+    delete document.referenceMediaId;
+    confirmed = false;
+    message = "原逐字稿对应的录音已变化，请重新选择录音并填写逐字稿。";
+  }
   const model = () => catalog.find((item) => item.id === selected()?.modelId);
   const engineReason = () => {
     if (!production.enabled || !catalogLoaded || !selected()) return "";
@@ -295,6 +311,9 @@ export function createVoicePreparationUI(production: ProductionController, conte
   }
   async function persist(next = document): Promise<void> {
     if (!loaded || locked || !current()) throw new Error("声音设置尚未安全恢复，不能覆盖原记录。");
+    const mediaId = next.selection?.referenceAssetId && reference(next.selection.referenceAssetId)?.mediaId;
+    if (mediaId) next.referenceMediaId = mediaId;
+    else delete next.referenceMediaId;
     const snapshot = validateVoiceRecipes(next, context.scope(), context.project().id);
     const ownVersion = version;
     const operation = saveQueue
@@ -389,6 +408,14 @@ export function createVoicePreparationUI(production: ProductionController, conte
       if (ownVersion === version) report(reason);
     });
   }
+  /** Bind older drafts to their current media before a same-ID replacement. */
+  async function rememberReference(): Promise<void> {
+    if (!loaded || locked || document.referenceMediaId || !reference()) return;
+    const previous = document, annotated = structuredClone(previous);
+    await persist(annotated);
+    if (document === previous && reference()?.mediaId === annotated.referenceMediaId)
+      document.referenceMediaId = annotated.referenceMediaId;
+  }
   async function load(options: { runtime?: boolean } = {}): Promise<void> {
     const ownVersion = ++version,
       projectId = context.project().id,
@@ -420,6 +447,7 @@ export function createVoicePreparationUI(production: ProductionController, conte
         return;
       document =
         stored == null ? empty(scope, projectId) : validateVoiceRecipes(stored, scope, projectId);
+      reconcileReference();
       library =
         storedLibrary == null
           ? emptyVoiceLibrary(scope)
@@ -648,6 +676,7 @@ export function createVoicePreparationUI(production: ProductionController, conte
     }, true);
   }
   async function initialization(): Promise<VoicePreparation | undefined> {
+    reconcileReference();
     if (!selected()) return undefined;
     if (working()) throw new Error("声音准备任务正在进行，请等待完成后再初始化制作单。");
     const ownVersion = version;
@@ -948,6 +977,7 @@ export function createVoicePreparationUI(production: ProductionController, conte
     return true;
   }
   function render(compact = false): string {
+    reconcileReference();
     const value = selected(),
       source = reference(),
       preview = sample(),
@@ -1202,6 +1232,7 @@ ${esc(sampleText())}</textarea
     extract,
     initialization,
     selectReference,
+    rememberReference,
     preparing,
   };
 }

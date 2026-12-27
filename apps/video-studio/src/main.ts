@@ -2097,6 +2097,7 @@ async function replace(next: unknown, expectedIdentity?: SessionIdentity): Promi
     editorWorkspace?.setVisible(false);
     if ((next as { schemaVersion?: number })?.schemaVersion === 1)
       await editorStorage.backupLegacy(next);
+    if (sameProjectId) await voicePreparation.rememberReference();
     await editorSession.replace(validated, { identity: expectedIdentity });
     clearToast();
     synchronizeLegacyView();
