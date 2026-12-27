@@ -35,7 +35,10 @@
           展开路径
         </button>
         <button id="retry" type="button" hidden>重新连接</button>
-        <p id="terminal" hidden>点选命令，复制到此目录的终端运行<code></code></p>
+        <p id="terminal" hidden>
+          <span id="terminal-hint">点击或按 Tab 选中命令，复制到此目录的终端运行。</span>
+          <code tabindex="0" aria-describedby="terminal-hint"></code>
+        </p>
       </section>
 
       <section class="card action-card" aria-labelledby="count-title">

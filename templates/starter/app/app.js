@@ -87,20 +87,29 @@ document.querySelector(".actions").addEventListener("keydown", (event) => {
   action.click();
 });
 
-function showContextButton(button, visible) {
-  if (button.hidden === !visible) return;
-  if (!visible && document.activeElement === button) {
+command.addEventListener("focus", () => {
+  if (acceptsInput()) window.getSelection()?.selectAllChildren(command);
+});
+command.addEventListener("blur", () => {
+  const selection = window.getSelection();
+  if (selection && command.contains(selection.anchorNode) && command.contains(selection.focusNode))
+    selection.removeAllRanges();
+});
+
+function showContextControl(control, visible) {
+  if (control.hidden === !visible) return;
+  if (!visible && control.contains(document.activeElement)) {
     if (acceptsInput()) contextTitle.focus({ preventScroll: true });
     else restoreContextFocus = true;
   }
-  button.hidden = !visible;
+  control.hidden = !visible;
 }
 
 function updatePath(expanded) {
   workspace.classList.toggle("expanded", expanded);
   togglePath.setAttribute("aria-expanded", String(expanded));
   togglePath.textContent = expanded ? "收起路径" : "展开路径";
-  showContextButton(
+  showContextControl(
     togglePath,
     expanded ||
       (workspace.title !== "" &&
@@ -130,11 +139,11 @@ function showWorkspace(text, label, { path = "", trusted = false, action = "", a
     status.dataset.ready = String(trusted);
   }
   if (action && retry.textContent !== action) retry.textContent = action;
-  showContextButton(retry, Boolean(action));
+  showContextControl(retry, Boolean(action));
   const launch = appId ? `code-shell panel console ${appId}` : "";
   if (command.textContent !== launch) {
     command.textContent = launch;
-    terminal.hidden = !launch;
+    showContextControl(terminal, Boolean(launch));
     document.title = appId || initialTitle;
   }
 }

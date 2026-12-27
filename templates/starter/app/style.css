@@ -132,6 +132,7 @@ kbd {
 
 #terminal code {
   display: block;
+  scroll-margin-block: 6px;
   font-size: 12px;
   overflow-wrap: anywhere;
   text-wrap: balance;

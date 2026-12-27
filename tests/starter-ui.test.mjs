@@ -367,6 +367,33 @@ test("standalone preview remains available without the Host bridge", async (t) =
 
 const focusId = (page) => page.evaluate(() => document.activeElement.id);
 
+test("Tab reveals and selects the entire renamed console command on a narrow desktop", async (t) => {
+  const page = await fixture(t, "pending", 280);
+  await page.setViewportSize({ width: 280, height: 350 });
+  const appId = "team-" + "x".repeat(59);
+  const current = { appId, host: "desktop", trusted: true, cwd: "/project".repeat(12) };
+  await page.evaluate((value) => window.__initialContext(value), current);
+  const command = page.locator("#terminal code");
+  const selection = () => page.evaluate(() => window.getSelection().toString());
+  await page.keyboard.press("Tab");
+  assert.equal(await focusId(page), "toggle-path");
+  await page.keyboard.press("Tab");
+  assert.equal(await selection(), "code-shell panel console " + appId);
+  const box = await command.boundingBox();
+  assert.ok(box.y >= 4 && box.y + box.height <= 346); // Include the focus outline.
+  await page.keyboard.press("Tab");
+  assert.equal(await focusId(page), "increment");
+  assert.equal(await selection(), "");
+  await page.keyboard.press("Shift+Tab");
+  await page.evaluate((value) => window.__listeners["context.changed"](value), {
+    ...current,
+    trusted: false,
+  });
+  assert.equal(await command.isVisible(), false);
+  assert.equal(await selection(), "");
+  assert.equal(await focusId(page), "context-title");
+});
+
 test("hidden panels ignore shortcuts and Space releases across a tab switch", async (t) => {
   const page = await fixture(t);
   const show = (visible) =>
