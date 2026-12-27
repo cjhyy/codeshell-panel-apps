@@ -10,6 +10,63 @@ const savedName = (f, path = initialPath, scope = "/project/A") => JSON.parse(f.
 const panelReads = f => f.calls.filter(call => call.method === "workspace.readText" && call.path === initialPath).length;
 const repaint = page => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
 
+test("resident panel keeps an empty hidden project off both canvases and ignores resize work", { timeout: 12000 }, async t => {
+  const f = await fixture(t, { blank: true, gpu: true, visible: false });
+  const { page } = f;
+  await page.waitForFunction(() => document.querySelector("#repo-files-list .files-empty"));
+  await repaint(page);
+  const hidden = await page.evaluate(() => {
+    const raf = window.requestAnimationFrame;
+    let scheduled = 0;
+    window.requestAnimationFrame = fn => { scheduled++; return raf(fn); };
+    try {
+      window.dispatchEvent(new Event("resize"));
+      return {
+        sized: [...document.querySelectorAll("#stage, #gpu-canvas")].filter(canvas =>
+          canvas.hasAttribute("width") || canvas.hasAttribute("height")).map(canvas => canvas.id),
+        scheduled,
+        loaded: performance.getEntriesByType("resource").some(entry => /canvaskit|\.wasm$/u.test(entry.name)),
+      };
+    } finally {
+      window.requestAnimationFrame = raf;
+    }
+  });
+  assert.deepEqual(hidden, { sized: [], scheduled: 0, loaded: false });
+  assert.equal(f.calls.filter(call => call.method === "workspace.info").length, 1);
+  assert.equal(f.calls.filter(call => call.method === "workspace.list").length, 1);
+  assert.equal(f.calls.some(call => call.method === "workspace.writeText"), false);
+  assert.deepEqual(f.errors, []);
+});
+
+test("resident panel waits for a measurable first viewport before fitting a hidden startup canvas", { timeout: 12000 }, async t => {
+  const f = await fixture(t, { blank: true, gpu: true, visible: false });
+  const { page } = f;
+  await repaint(page);
+  await page.evaluate(() => {
+    document.querySelector("#stage-wrap").style.display = "none";
+    window.showPanel(true);
+  });
+  await repaint(page);
+  assert.equal(await page.locator("#stage-wrap").getAttribute("data-gpu-active"), "false");
+  await page.evaluate(() => { document.querySelector("#stage-wrap").style.display = ""; });
+  await page.waitForFunction(() => document.querySelector("#stage-wrap").dataset.gpuActive === "true");
+  const zoom = await page.locator("#zoom-value").textContent();
+  const stage = page.locator("#stage");
+  await stage.focus();
+  await page.keyboard.press("Shift+1");
+  assert.equal(await page.locator("#zoom-value").textContent(), zoom, "the first frame must already fit");
+  await page.keyboard.press("Control+o");
+  assert.equal(await page.evaluate(() => document.activeElement.id), "design-file-search");
+  await page.keyboard.press("Escape");
+  assert.equal(await page.evaluate(() => document.activeElement.id), "stage");
+  await page.keyboard.press("r");
+  assert.equal(await page.locator('[data-tool="rectangle"]').getAttribute("aria-pressed"), "true");
+  await page.keyboard.press("v");
+  assert.equal(await page.locator('[data-tool="select"]').getAttribute("aria-pressed"), "true");
+  assert.equal(f.calls.some(call => call.method === "workspace.writeText"), false);
+  assert.deepEqual(f.errors, []);
+});
+
 test("resident panel keeps GPU assets and file polling idle until the hidden panel first becomes visible", { timeout: 15000 }, async t => {
   const f = await fixture(t, { gpu: true, visible: false });
   const { page } = f;

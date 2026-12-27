@@ -616,7 +616,8 @@ function rendererResources() {
 }
 
 function panelVisible() {
-  return context.visible !== false && !document.hidden && !fontPageHidden;
+  // The Host can mount a hidden webview before getContext() resolves.
+  return contextInitialized && context.visible !== false && !document.hidden && !fontPageHidden;
 }
 
 function syncGpuRenderer() {
@@ -1831,16 +1832,19 @@ let interactionRenderFrame = 0;
 let viewportGesture = false;
 
 function scheduleViewportRender() {
-  if (viewportRenderFrame) return;
-  viewportRenderFrame = requestAnimationFrame(() => renderViewport());
+  if (!panelVisible() || viewportRenderFrame) return;
+  viewportRenderFrame = requestAnimationFrame(() => {
+    viewportRenderFrame = 0;
+    resumeViewport();
+  });
 }
 
 function renderViewport() {
   if (viewportRenderFrame) cancelAnimationFrame(viewportRenderFrame);
   viewportRenderFrame = 0;
+  if (!panelVisible()) return;
   renderSceneOverlays();
   elements.zoomValue.textContent = zoomLabel();
-  renderWorkspaceBackground();
   updateInlineTextEditorPosition();
   syncGpuRenderer();
 }
@@ -3782,10 +3786,26 @@ function setZoom(next, focalClient) {
 }
 
 let pendingBrowserFit = null;
+function scheduleInitialFit() {
+  if (panelVisible()) requestAnimationFrame(fitCanvas);
+  else pendingBrowserFit = { kind: "canvas" };
+}
+
+function resumeViewport() {
+  const pending = pendingBrowserFit;
+  if (!pending || pending.frame) return renderViewport();
+  // The visible event can precede layout. Keep the request for ResizeObserver
+  // instead of fitting a zero-size stage or polling for its dimensions.
+  if (!panelVisible() || !elements.stage.clientWidth || !elements.stage.clientHeight) return;
+  if (rendererMode === "browser") renderViewport(); // Start asynchronous geometry preparation.
+  if (pending.kind === "selection") fitSelection();
+  else fitCanvas();
+}
+
 function fitDesignWhenReady(kind) {
   if (pendingBrowserFit?.frame) cancelAnimationFrame(pendingBrowserFit.frame);
   pendingBrowserFit = null;
-  if (!panelVisible()) {
+  if (!panelVisible() || !elements.stage.clientWidth || !elements.stage.clientHeight) {
     pendingBrowserFit = { kind };
     return null;
   }
@@ -4552,7 +4572,7 @@ async function openDocument(path, { discardChanges = false, onOpened = () => {},
     assertOpenedDocument();
     setRepoLinkState("Repo · 已打开", "linked");
     renderAll();
-    requestAnimationFrame(fitCanvas);
+    scheduleInitialFit();
     await hostCall("storage.set", {
       key: scopedStorageKey("lastPath", operationWorkspaceRoot),
       value: { workspaceRoot: operationWorkspaceIdentity, path },
@@ -4958,8 +4978,9 @@ async function loadDesignFileInventory({ force = false } = {}) {
     fileDiscoveryCachedAt = 0;
   }
   const operationWorkspaceEpoch = workspaceEpoch;
+  const cachedWorkspace = !force && elements.repoFilesTab.hidden ? workspaceInfo : null;
   const [workspace, discovery] = await Promise.all([
-    hostCall("workspace.info", {}),
+    cachedWorkspace ?? hostCall("workspace.info", {}),
     discoverDesignFiles(),
   ]);
   assertWorkspaceEpoch(operationWorkspaceEpoch);
@@ -7753,7 +7774,12 @@ window.addEventListener("blur", () => {
 window.addEventListener("resize", () => scheduleViewportRender(true));
 new ResizeObserver(() => scheduleViewportRender(true)).observe(elements.stageWrap);
 function pausePanelWork() {
-  if (pendingBrowserFit?.frame) cancelAnimationFrame(pendingBrowserFit.frame);
+  if (viewportRenderFrame) cancelAnimationFrame(viewportRenderFrame);
+  viewportRenderFrame = 0;
+  if (pendingBrowserFit?.frame) {
+    cancelAnimationFrame(pendingBrowserFit.frame);
+    pendingBrowserFit = { kind: pendingBrowserFit.kind };
+  }
   if (auditStatusTimer !== undefined) window.clearTimeout(auditStatusTimer);
   auditStatusTimer = undefined;
   scheduleExternalSync({ reset: true });
@@ -7768,11 +7794,7 @@ function refreshPanelVisibility() {
   }
   // Refresh only the drawing surface. Rebuilding inspector controls would
   // discard uncommitted field values and their caret or selection.
-  renderViewport();
-  if (pendingBrowserFit) {
-    if (pendingBrowserFit.kind === "selection") fitSelection();
-    else fitCanvas();
-  }
+  resumeViewport();
   renderAuditStatus();
   scheduleExternalSync({ reset: true, immediate: true });
 }
@@ -7864,6 +7886,7 @@ function updateContext(next) {
     fileDiscoveryCachedAt = 0;
     fileDialogInventory = null;
     repoFileInventory = null;
+    workspaceInfo = null;
     fileSwitchPending = null;
     checkingExternalChange = null;
     lastExternalCheckAt = 0;
@@ -8167,7 +8190,7 @@ async function restoreRecovery(
   checkRecoveryScope();
   updateDirtyState();
   renderAll();
-  requestAnimationFrame(fitCanvas);
+  scheduleInitialFit();
   if (dirty) {
     notify(
       recoveryBaseChanged
@@ -8224,7 +8247,7 @@ function resetToRepoBlankDocument() {
   updateDirtyState();
   pristineBlankSnapshot = { documentEpoch, path: elements.path.value, source: serializeDesign() };
   renderAll();
-  requestAnimationFrame(fitCanvas);
+  scheduleInitialFit();
 }
 
 function setWorkspaceLoading(loading) {
@@ -10713,7 +10736,6 @@ async function initialize() {
   setWorkspaceLoading(true);
   resetHistory();
   renderAll();
-  requestAnimationFrame(fitCanvas);
   // Subscribe before the asynchronous initial read. A newer event always wins
   // over that read, including two cloud projects mounted at the same cwd.
   let receivedContextEvent = false;
