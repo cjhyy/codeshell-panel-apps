@@ -176,6 +176,31 @@ for (const [source, id, executable, skillId] of packages) {
   });
 }
 
+test("a renamed Starter console reports the installed manifest id and refuses terminal controls", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "console-template-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const installed = join(root, "app copy");
+  await cp(new URL("../templates/starter", import.meta.url), installed, { recursive: true });
+  const manifest = join(installed, ".codeshell-panel/panel.json");
+  const template = JSON.parse(await readFile(manifest, "utf8"));
+  const run = () => {
+    const request = execute(process.execPath, [join(installed, "app/tools/console.mjs")], {
+      cwd: root,
+      env: { HOME: root, PATH: "" },
+      timeout: 10000,
+    });
+    request.child.stdin.end(":status\n:quit\n");
+    return request;
+  };
+  await writeFile(manifest, JSON.stringify({ ...template, id: "demo-counter" }));
+  assert.equal(JSON.parse((await run()).stdout).result.panel, "demo-counter");
+  await writeFile(manifest, JSON.stringify({ ...template, id: "broken\u001b[31m" }));
+  await assert.rejects(
+    run(),
+    (error) => JSON.parse(error.stdout).error.code === "INVALID_PANEL_ID",
+  );
+});
+
 test("the resident console preserves paths with spaces, CRLF and final commands without a newline", async (t) => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "console project ")));
   t.after(() => rm(root, { recursive: true, force: true }));
