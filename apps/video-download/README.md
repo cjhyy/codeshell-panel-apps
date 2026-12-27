@@ -185,13 +185,19 @@ URL or filename. Verify the full ID and attempt with
 `status --summary --job "<full-uuid>"` before acting.
 
 `--summary` keeps the full ID, attempt, status, source, update time and any
-cancellation time or error code. It omits links, titles, request keys, file
-details and messages. The default full records and replies to actions such
-as `retry` may contain sensitive URLs. Keep those replies private.
+cancellation time, archive time or error code. It omits links, titles, request
+keys, file details and messages. The default full records and replies to
+actions such as `retry` may contain sensitive URLs. Keep those replies private.
 
-`jobs` returns up to 100 unarchived records. Copy a full ID from
-`result.jobs[].id` or the `result.id` field of `status` into **任务**. If the task
-has already finished, **在下载记录中查找** carries the same ID into History.
+`jobs` returns up to 100 unarchived records. If a known ID is missing, check
+the project with `:status` in the resident console, then run
+`status --summary --job "<full-uuid>"`. A result with `archivedAt` is archived
+and hidden from the list even though it still reports its last download status.
+Use `:commands 归档` or `:help status` to find this lookup.
+
+For an unarchived task, copy a full ID from `result.jobs[].id` or the
+`result.id` field of `status` into **任务**. If the task has already finished,
+**在下载记录中查找** carries the same ID into History.
 If `result.truncated` is true or
 `result.warnings` contains unreadable records, verify a known ID with `status`
 before resubmitting. An empty list creates no project state. Account-backed Host

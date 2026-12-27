@@ -246,6 +246,36 @@ test("unreadable CLI records keep a safe ID and warning, then recover on the nex
   assert.doesNotMatch(stdout, /PRIVATE_MARKER|media\.invalid/);
 });
 
+test("status summary identifies archived tasks hidden from the current project's jobs", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "video-projects-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const id = "12345678-1234-4567-8901-123456789abc";
+  const record = {
+    id, schemaVersion: 1, status: "failed", attempt: 2, source: "cli", createdAt: 100, updatedAt: 300,
+    request: {}, url: "https://media.invalid/?token=PRIVATE_MARKER", outputDirectory: "/fixture/downloads",
+  };
+  const a = join(root, "项目 A"), b = join(root, "项目 B");
+  for (const project of [a, b]) {
+    const directory = join(project, ".mimi-download-cli", "jobs", id);
+    await mkdir(directory, { recursive: true, mode: 0o700 });
+    const value = project === a ? record : { ...record, archivedAt: 300 };
+    await writeFile(join(directory, "task.json"), JSON.stringify(value), { mode: 0o600 });
+  }
+  const lookup = async (project) =>
+    (await main(["status", "--summary", "--project", project, "--job", id])).result;
+  const active = await lookup(a);
+  assert.equal(Object.hasOwn(active, "archivedAt"), false);
+  assert.deepEqual((await main(["jobs", "--project", b, "--summary"])).result.jobs, []);
+  const archived = await lookup(b);
+  assert.deepEqual(archived, { ...active, archivedAt: 300 });
+  assert.doesNotMatch(JSON.stringify(archived), /PRIVATE_MARKER|media\.invalid/);
+  assert.deepEqual(await lookup(a), active);
+  const { inputSchemas, inputExamples } = (await main(["ops"])).result;
+  assert.match(inputSchemas.jobs.description, /任务.*未归档|未归档.*任务/);
+  assert.match(inputSchemas.status.description, /归档.*archivedAt/);
+  assert.equal(inputExamples.status, "status --summary --job <full-uuid>");
+});
+
 test("jobs read batches preserve warning order and see external repairs without a new process", async (t) => {
   const project = await realpath(await mkdtemp(join(tmpdir(), "video-list-")));
   t.after(() => rm(project, { recursive: true, force: true }));

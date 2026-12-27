@@ -1145,13 +1145,14 @@ export async function handleServiceRequest(
 
 function jobSummary(job) {
   // Titles, request keys and even progress or error messages can contain signed links.
-  const { id, attempt, status, source, updatedAt, cancelRequestedAt, error } = job;
+  const { id, attempt, status, source, updatedAt, cancelRequestedAt, archivedAt, error } = job;
   const code = typeof error?.code === "string" && /^[A-Z][A-Z0-9_]{0,63}$/u.test(error.code)
     ? error.code
     : "UNKNOWN";
   return {
     id, attempt, status, source, updatedAt,
     ...(Number.isFinite(cancelRequestedAt) ? { cancelRequestedAt } : {}),
+    ...(Number.isFinite(archivedAt) && archivedAt > 0 ? { archivedAt } : {}),
     ...(error ? { error: { code } } : {}),
   };
 }
@@ -1199,6 +1200,10 @@ export async function main(
         schemaVersion: 1,
         commands: COMMANDS,
         readOnlyCommands: ["help", "ops", "jobs", "status"],
+        inputSchemas: {
+          jobs: { description: "列出当前项目未归档的下载任务和历史记录，可按状态（如失败）或 ID 末六位筛选。" },
+          status: { description: "用完整任务 ID 查询状态和轮次。已归档记录带有 archivedAt，不再出现在 jobs 中。" },
+        },
         inputExamples: {
           jobs: { failed: "jobs --summary --status failed", bySuffix: "jobs --summary --id-suffix 789abc" },
           status: "status --summary --job <full-uuid>",
