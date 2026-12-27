@@ -13,6 +13,24 @@ export const REVOKED_MESSAGE =
 const sessionMethod = (method) =>
   method === "agent.submitPrompt" || method.startsWith("automations.");
 
+const processLifecycle = new Set(["process.spawn", "process.write", "process.end", "process.cancel"]);
+async function callProcess(host, method, params) {
+  // Error cloning across the preload boundary can drop code and retryAfterMs.
+  // Preserve the structured refusal so the runner can retry an undispatched
+  // EOF or cancellation. Never fall back to another call after dispatch.
+  const result = await host.callResult(method, params);
+  if (result?.ok === true) return result.value;
+  const error = result?.error;
+  if (result?.ok !== false || typeof error?.code !== "string" || typeof error.message !== "string")
+    throw Object.assign(new Error("本地进程未返回有效回执，请刷新后核对。"), {
+      code: "INVALID_PROCESS_RECEIPT",
+    });
+  throw Object.assign(new Error(error.message), {
+    code: error.code,
+    ...(Number.isFinite(error.retryAfterMs) ? { retryAfterMs: error.retryAfterMs } : {}),
+  });
+}
+
 export function projectIdentity(scope) {
   if (!scope || typeof scope !== "object" || Array.isArray(scope) || scope.version !== 1)
     return undefined;
@@ -121,7 +139,10 @@ export function createProjectBinding(host, { onInvalidated = () => {} } = {}) {
         if (sessionMethod(method)) await readContext();
         assertCurrent(method);
         try {
-          const result = await host.call(method, params);
+          const result =
+            processLifecycle.has(method) && typeof host.callResult === "function"
+              ? await callProcess(host, method, params)
+              : await host.call(method, params);
           assertCurrent(method);
           return result;
         } catch (error) {

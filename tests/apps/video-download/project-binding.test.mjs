@@ -297,6 +297,27 @@ for (const outcome of ["resolve", "reject"]) {
   });
 }
 
+test("structured process receipts stay scoped and cannot fall through to a second invocation", async () => {
+  const f = fixture(stableContext());
+  const initial = await f.binding.panel.getContext();
+  const pending = deferred(), methods = [];
+  f.host.callResult = async (method) => {
+    methods.push(method);
+    if (method === "process.cancel")
+      return { ok: false, error: { code: "REVOKED", message: "revoked" } };
+    if (method === "process.end") return { error: { code: "RATE_LIMITED", retryAfterMs: 0 } };
+    return pending.promise;
+  };
+  await assert.rejects(f.binding.panel.call("process.cancel", {}), { code: "REVOKED", message: REVOKED_MESSAGE });
+  await assert.rejects(f.binding.panel.call("process.end", {}), { code: "INVALID_PROCESS_RECEIPT" });
+  const result = f.binding.panel.call("process.spawn", {});
+  f.emit("context.changed", { projectScope: { ...initial.projectScope, rootId: "root-b" } });
+  pending.resolve({ ok: true, value: { processId: "stale" } });
+  await assert.rejects(result, { code: "PROJECT_CHANGED" });
+  assert.deepEqual(methods, ["process.cancel", "process.end", "process.spawn"]);
+  assert.deepEqual(f.calls, []);
+});
+
 test("Host REVOKED errors keep their code but explain trust and binding in Chinese", async () => {
   const f = fixture();
   await f.binding.panel.getContext();
