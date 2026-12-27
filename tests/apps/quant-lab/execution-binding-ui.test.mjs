@@ -12,7 +12,7 @@ import { runQuantLab } from "../../../apps/quant-lab/app/tools/quant-lab.mjs";
 const root = fileURLToPath(new URL("../../../apps/quant-lab/app/", import.meta.url));
 const manifest = JSON.parse(await readFile(new URL("../../../apps/quant-lab/.codeshell-panel/panel.json", import.meta.url)));
 
-async function fixture(t, { offline = false, deferInitial = false, width = 390, holdModuleRestore, scoped = false, markets = {} } = {}) {
+async function fixture(t, { offline = false, visible = false, deferInitial = false, width = 390, holdModuleRestore, scoped = false, markets = {} } = {}) {
   let browser;
   const server = createServer(async (request, response) => {
     const path = resolve(root, `.${new URL(request.url, "http://test").pathname}`);
@@ -39,6 +39,8 @@ async function fixture(t, { offline = false, deferInitial = false, width = 390, 
   const context = await browser.newContext({ viewport: { width, height: 844 }, hasTouch: true, isMobile: true });
   await context.route("**/*", route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
   const page = await context.newPage(), errors = [], calls = [], projects = new Map();
+  if (visible) t.after(() => assert.equal(calls.some(call => call.method === "process.spawn"), false,
+    "foreground editing must not start a collector"));
   page.setDefaultTimeout(10000);
   page.on("pageerror", error => errors.push(error.message));
   let revision = 0, holdWrite, holdRead;
@@ -53,6 +55,10 @@ async function fixture(t, { offline = false, deferInitial = false, width = 390, 
     await page.exposeFunction("testHost", async (binding, method, params = {}) => {
       calls.push({ ...binding, method, params });
       const records = project(binding.project);
+      // Foreground edits can persist, but each synthetic project stays offline.
+      if (visible && params.key?.startsWith("selectionAutoRefresh.") && !records.has(params.key)) records.set(params.key, {
+        value: { format: "quant.selection-refresh/1", enabled: false }, revision: `sha256:${(++revision).toString(16).padStart(64, "0")}`,
+      });
       if (params.key?.startsWith("configuration.") && !records.has(params.key)) records.set(params.key, {
         value: { workspaceRoot: "/workspace", strategy: { type: "sma-cross", fast: binding.project === "A" ? 17 : 9, slow: 50 }, future: binding.project }, revision: `sha256:${(++revision).toString(16).padStart(64, "0")}`,
       });
@@ -91,9 +97,9 @@ async function fixture(t, { offline = false, deferInitial = false, width = 390, 
       if (method === "automations.list" || method === "agent.task.list") return [];
       throw Error(`Fixture does not provide ${method}`);
     });
-    await page.addInitScript(({ permissions, deferInitial, scoped }) => {
+    await page.addInitScript(({ permissions, deferInitial, scoped, visible }) => {
       let binding = { project: "A", sessionId: "chat-A" }, listener;
-      const projectedContext = () => ({ busy: false, visible: false,
+      const projectedContext = () => ({ busy: false, visible,
         ...(permissions.includes("context.workspace") ? { cwd: "/workspace", trusted: true } : {}),
         ...(permissions.includes("context.session") && binding.sessionId ? { sessionId: binding.sessionId } : {}),
         ...(scoped ? { projectScope: { version: 1, environmentId: "fixture", projectId: binding.project, rootId: "root-" + binding.project } } : {}),
@@ -107,7 +113,7 @@ async function fixture(t, { offline = false, deferInitial = false, width = 390, 
         registerTool() {},
       };
       window.switchExecution = (sessionId, project = "A") => { binding = { sessionId, project }; listener?.(projectedContext()); };
-    }, { permissions: manifest.permissions, deferInitial, scoped });
+    }, { permissions: manifest.permissions, deferInitial, scoped, visible });
   }
   await page.goto(`${origin}/index.html`);
   // Research is intentionally lazy: enter it through the real tab before
@@ -154,7 +160,7 @@ test("missing fixture assets return 404 and leave subsequent browser requests us
 });
 
 test("Host project identity isolates same-path same-session parameters and their retained backups", { timeout: 20000 }, async t => {
-  const f = await fixture(t, { scoped: true });
+  const f = await fixture(t, { scoped: true, visible: true });
   await f.page.locator('[data-module-tab="research"]').tap();
   const pending = f.hold("write");
   await f.page.locator("#fast-period").fill("18");
@@ -186,7 +192,7 @@ test("Host project identity isolates same-path same-session parameters and their
 
 test("same-path execution switches detach queued writes and retain downloadable drafts without changing project storage keys", { timeout: 20000 }, async t => {
   assert.ok(manifest.permissions.includes("context.session"), "fixture must use the actual granted context projection");
-  const f = await fixture(t);
+  const f = await fixture(t, { visible: true });
   await f.page.locator('[data-module-tab="research"]').tap();
   const pending = f.hold("write");
   await f.page.locator("#fast-period").fill("18");
@@ -372,7 +378,7 @@ test("new context events win over a stale initial getContext even when cwd is id
 });
 
 test("a late same-path execution tab restore cannot hide the user's research draft backup", { timeout: 20000 }, async t => {
-  const f = await fixture(t, { holdModuleRestore: "B" });
+  const f = await fixture(t, { holdModuleRestore: "B", visible: true });
   await f.page.locator('[data-module-tab="research"]').tap();
   const write = f.hold("write");
   await f.page.locator("#fast-period").fill("18");
