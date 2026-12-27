@@ -56,6 +56,16 @@ test("deferred transactions are rescheduled and never publish intermediate data"
   const f = fixture(); f.defer(true); f.edit(1); await f.tick(); assert.equal(f.writes.length, 0);
   assert.equal(f.timers.size, 1); f.defer(false); await f.tick(); assert.equal(f.writes.length, 1);
 });
+test("cancelling reports only a queued save that can be resumed after editing", async () => {
+  const f = fixture();
+  assert.equal(f.autosave.cancel(), false);
+  f.defer(true); f.edit(1);
+  assert.equal(f.autosave.cancel(), true);
+  assert.equal(f.autosave.cancel(), false);
+  await f.tick();
+  assert.equal(f.timers.size, 0);
+  assert.deepEqual(f.writes, []);
+});
 test("an explicit destination change stays blocked until the publisher establishes it", async () => {
   const f = fixture(); f.block("Confirm Save As"); f.edit(1);
   assert.deepEqual(f.blocked, ["Confirm Save As"]); assert.equal(f.timers.size, 0);

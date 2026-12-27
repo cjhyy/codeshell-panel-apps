@@ -1983,6 +1983,9 @@ function finishInlineTextEdit({ cancel = false, focusStage = false } = {}) {
   const value = elements.inlineTextEditor.value;
   inlineTextEdit = null;
   elements.inlineTextEditor.hidden = true;
+  // Cancelling unchanged text must still publish edits queued before typing.
+  if (edit.pausedAutosaveScope && edit.pausedAutosaveScope === currentAutosaveState().scope)
+    documentAutosave.schedule();
   if (
     !cancel &&
     interactionIsCurrent(edit) &&
@@ -2069,8 +2072,9 @@ function beginInlineTextEdit(node) {
   if (window.matchMedia("(max-width: 680px)").matches) setResponsivePanel("inspector", false);
   renderAll();
   requestAnimationFrame(() => {
-    if (inlineTextEdit !== edit || !interactionIsCurrent(edit)) return;
+    if (!panelVisible() || inlineTextEdit !== edit || !interactionIsCurrent(edit)) return;
     updateInlineTextEditorPosition();
+    if (document.activeElement === elements.inlineTextEditor) return;
     elements.inlineTextEditor.focus({ preventScroll: true });
     elements.inlineTextEditor.select();
   });
@@ -2928,7 +2932,7 @@ function documentPoint(event) {
 }
 
 function pointerDown(event) {
-  if (interaction || !selectedRenderer().state().active || (event.button !== 0 && event.button !== 1))
+  if (!panelVisible() || interaction || !selectedRenderer().state().active || (event.button !== 0 && event.button !== 1))
     return;
   const before = {
     selectedId,
@@ -7161,7 +7165,7 @@ elements.layerFilter.addEventListener("keydown", (event) => {
 elements.locateLayer.addEventListener("click", clearLayerSearch);
 elements.layersList.addEventListener("dragstart", (event) => {
   const row = event.target.closest(".layer-row");
-  if (!row?.draggable || interaction || workspaceLoading || agentMutationActive) {
+  if (!panelVisible() || !row?.draggable || interaction || workspaceLoading || agentMutationActive) {
     event.preventDefault();
     return;
   }
@@ -7204,7 +7208,7 @@ elements.stage.addEventListener("lostpointercapture", (event) =>
   cancelInteraction(event.pointerId),
 );
 elements.stage.addEventListener("dblclick", (event) => {
-  if (activeTool !== "select") return;
+  if (!panelVisible() || activeTool !== "select") return;
   const point = documentPoint(event);
   let id = canvasHit(point)?.id;
   if (
@@ -7249,6 +7253,7 @@ elements.stage.addEventListener(
   "wheel",
   (event) => {
     event.preventDefault();
+    if (!panelVisible()) return;
     viewportGesture = true;
     if (event.ctrlKey || event.metaKey) {
       setZoom(zoom * Math.exp(-event.deltaY * 0.006), { x: event.clientX, y: event.clientY });
@@ -7573,6 +7578,23 @@ elements.path.addEventListener("change", () => {
   void refreshRepoFilesPanel();
 });
 
+// A mounted Host panel can be hidden while the browser still has focus.
+// Capture before layer shortcuts, native text insertion and Space activation.
+const pressedPanelKeys = new Set();
+function guardPanelInput(event) {
+  if (panelVisible()) {
+    if (event.type === "beforeinput") return;
+    if (event.type === "keydown" && !event.repeat) pressedPanelKeys.add(event.code);
+    const pressed = pressedPanelKeys.has(event.code);
+    if (event.type === "keyup") pressedPanelKeys.delete(event.code);
+    if (pressed) return;
+  }
+  event.preventDefault();
+  event.stopImmediatePropagation();
+}
+for (const type of ["keydown", "keyup", "beforeinput"])
+  window.addEventListener(type, guardPanelInput, true);
+
 window.addEventListener("keydown", (event) => {
   if (event.defaultPrevented) return;
   if (agentMutationActive || workspaceLoading) {
@@ -7741,15 +7763,27 @@ window.addEventListener("keyup", (event) => {
   }
 });
 
-window.addEventListener("blur", () => {
-  finishInlineTextEdit();
+function cancelPanelGestures() {
+  pressedPanelKeys.clear();
   spacePressed = false;
+  lastTextPointer = null;
+  clearLayerDrag();
   cancelInteraction();
   updateCursor();
+}
+
+window.addEventListener("blur", () => {
+  finishInlineTextEdit();
+  cancelPanelGestures();
 });
 window.addEventListener("resize", () => scheduleViewportRender(true));
 new ResizeObserver(() => scheduleViewportRender(true)).observe(elements.stageWrap);
 function pausePanelWork() {
+  cancelPanelGestures();
+  // Keep unfinished text and its caret intact without retrying a deferred save
+  // throughout the hidden period. Leave ordinary and in-flight saves alone.
+  if (inlineTextEdit && documentAutosave.cancel())
+    inlineTextEdit.pausedAutosaveScope = currentAutosaveState().scope;
   if (viewportRenderFrame) cancelAnimationFrame(viewportRenderFrame);
   viewportRenderFrame = 0;
   if (pendingBrowserFit?.frame) {

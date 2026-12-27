@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createHash } from "node:crypto";
 import { fixture, initialPath, secondPath, source } from "./autosave-ui.fixture.mjs";
+import { canvasNode, canvasPoint, waitForCanvas } from "./canvas-ui-fixture.mjs";
 import { normalizeDesignDocument, serializeDesignDocument } from "../../../apps/design-studio/app/document.mjs";
 import { createDesignResourcePersistencePlan } from "../../../apps/design-studio/app/resource-store.mjs";
 
@@ -9,6 +10,136 @@ const savedName = (f, path = initialPath, scope = "/project/A") => JSON.parse(f.
 
 const panelReads = f => f.calls.filter(call => call.method === "workspace.readText" && call.path === initialPath).length;
 const repaint = page => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+
+async function residentLayers(t, options) {
+  const design = JSON.parse(source("First"));
+  const shape = { type: "rectangle", x: 120, y: 200, width: 130, height: 90, fill: "#333333", stroke: "transparent",
+    strokeWidth: 0, opacity: 1, rotation: 0, cornerRadius: 0, visible: true, locked: false };
+  design.pages[0].children.push({ ...shape, id: "back", name: "Back" },
+    { ...shape, id: "title", name: "Title", type: "text", x: 420, text: "Original", fontSize: 18,
+      fontWeight: 400, lineHeight: 1.2, textAlign: "left" });
+  return fixture(t, { ...options, initialSource: JSON.stringify(design) });
+}
+
+test("resident panel blocks hidden shortcuts before focused layers or the window can edit and autosave", async t => {
+  const f = await residentLayers(t, { clock: true });
+  const { page } = f;
+  const back = page.locator('.layer-row[data-id="back"]');
+  await back.click();
+  await page.evaluate(() => window.showPanel(false));
+  assert.equal(await page.evaluate(() => document.hidden), false);
+  assert.equal(await back.evaluate(row => document.activeElement === row), true);
+  for (const key of ["v", "Alt+ArrowUp", "Control+d", "Delete", "r", "Control+o"]) {
+    await page.keyboard.press(key);
+    assert.equal(await back.getAttribute("data-hidden"), "false", key);
+    assert.deepEqual(await page.locator(".layer-row").evaluateAll(rows => rows.map(row => row.dataset.id)), ["title", "back"], key);
+  }
+  assert.equal(await page.locator("#files-dialog").isVisible(), false);
+  assert.equal(await page.locator("#stage").getAttribute("data-cursor"), "select");
+  await page.clock.fastForward(2000);
+  assert.equal(f.calls.filter(call => call.method === "workspace.writeText").length, 0);
+  await page.evaluate(() => window.showPanel(true));
+  await page.keyboard.press("v");
+  await page.evaluate(() => window.showPanel(false));
+  await page.keyboard.press("Control+z");
+  assert.equal(await back.getAttribute("data-hidden"), "true");
+  await page.evaluate(() => window.showPanel(true));
+  await page.keyboard.press("Control+z");
+  assert.equal(await back.getAttribute("data-hidden"), "false");
+  assert.deepEqual(f.errors, []);
+});
+
+test("resident panel discards a button's Space release across a hide, then accepts a new press", async t => {
+  const { page, errors } = await residentLayers(t);
+  await page.locator('.layer-row[data-id="back"]').click();
+  await page.locator("#duplicate-layer").focus();
+  for (const restored of [false, true]) {
+    await page.keyboard.down("Space");
+    await page.evaluate(() => window.showPanel(false));
+    if (restored) await page.evaluate(() => window.showPanel(true));
+    await page.keyboard.up("Space");
+    if (!restored) await page.evaluate(() => window.showPanel(true));
+    assert.equal(await page.locator(".layer-row").count(), 2);
+  }
+  await page.keyboard.press("Space");
+  assert.equal(await page.locator(".layer-row").count(), 3);
+  assert.deepEqual(errors, []);
+});
+
+test("resident panel keeps unfinished text, then resumes the earlier edit's autosave on cancel", async t => {
+  const f = await residentLayers(t, { clock: true });
+  const { page } = f;
+  // Deliver the first editor activation frame after the Host hides the panel.
+  await page.clock.pauseAt(new Date("2026-01-01T00:00:05Z"));
+  await f.rename("Earlier edit");
+  await page.locator('.layer-row[data-id="title"]').click();
+  await page.locator("#stage").press("Enter");
+  const editor = page.locator("#inline-text-editor");
+  await editor.fill("未完成");
+  await page.evaluate(() => window.showPanel(false));
+  await page.keyboard.press("Backspace");
+  await page.keyboard.insertText("X");
+  await page.keyboard.press("Escape");
+  await page.clock.runFor(8000);
+  assert.equal(f.calls.filter(call => call.method === "workspace.writeText").length, 0);
+  await page.evaluate(() => window.showPanel(true));
+  assert.equal(await editor.inputValue(), "未完成");
+  assert.equal(await editor.evaluate(el => document.activeElement === el && el.selectionStart === 3), true);
+  await page.keyboard.press("Escape");
+  await page.clock.fastForward(1200);
+  await page.clock.resume();
+  await page.waitForFunction(() => document.querySelector("#save-state").textContent === "已保存", undefined, {timeout: 2400});
+  assert.equal(savedName(f), "Earlier edit");
+  assert.equal((await canvasNode(page, "title")).text, "Original");
+  assert.deepEqual(f.errors, []);
+});
+
+test("resident panel cancels captured moves, panning and layer drops before late release", async t => {
+  const f = await residentLayers(t, { gpu: true });
+  const { page } = f;
+  await waitForCanvas(page);
+  const stage = page.locator("#stage");
+  await stage.focus();
+  const start = await canvasPoint(page, 182, 243);
+  const title = await canvasPoint(page, 438, 214);
+  for (const pan of [false, true]) {
+    if (pan) await page.keyboard.down("Space");
+    await page.mouse.move(start.x, start.y);
+    await page.mouse.down();
+    await page.mouse.move(start.x + 50, start.y + 25, { steps: 3 });
+    assert.equal(await stage.evaluate(el => el.hasPointerCapture(1)), true);
+    await page.evaluate(() => window.showPanel(false));
+    assert.equal(await stage.evaluate(el => el.hasPointerCapture(1)), false);
+    await page.mouse.up();
+    if (!pan) {
+      await page.mouse.dblclick(title.x, title.y);
+      assert.equal(await page.locator("#inline-text-editor").isVisible(), false);
+      await page.mouse.wheel(40, 100);
+      await repaint(page);
+    }
+    await page.evaluate(() => window.showPanel(true));
+    await waitForCanvas(page);
+    assert.equal(await stage.getAttribute("data-cursor"), "select");
+    if (pan) await page.keyboard.up("Space");
+    assert.deepEqual(await canvasPoint(page, 182, 243), start);
+    assert.equal((await canvasNode(page, "back")).x, 120);
+  }
+  const from = await page.locator('[data-id="back"] .layer-title').boundingBox();
+  const to = await page.locator('[data-id="title"] .layer-title').boundingBox();
+  await page.mouse.move(from.x + 8, from.y + 5);
+  await page.mouse.down();
+  await page.mouse.move(to.x + 8, to.y + 2, { steps: 6 });
+  await page.mouse.move(to.x + 9, to.y + 2);
+  const target = page.locator(".layer-row[data-drop]");
+  assert.equal(await target.count(), 1);
+  await page.evaluate(() => window.showPanel(false));
+  assert.equal(await target.count(), 0);
+  await page.mouse.up();
+  await page.evaluate(() => window.showPanel(true));
+  assert.equal(await page.locator(".layer-row").first().getAttribute("data-id"), "title");
+  assert.equal(await page.locator("#save-state").textContent(), "已保存");
+  assert.deepEqual(f.errors, []);
+});
 
 test("resident panel keeps an empty hidden project off both canvases and ignores resize work", { timeout: 12000 }, async t => {
   const f = await fixture(t, { blank: true, gpu: true, visible: false });

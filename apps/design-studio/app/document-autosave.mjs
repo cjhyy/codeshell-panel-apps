@@ -13,8 +13,10 @@ export function createDocumentAutosave({
   let timer = null, pending = null;
 
   function cancel() {
-    if (timer !== null) clearTimer(timer);
+    if (timer === null) return false;
+    clearTimer(timer);
     timer = null;
+    return true;
   }
 
   function assertScope(scope) {
