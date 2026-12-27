@@ -80,7 +80,7 @@ const ranges = object(
   ),
 );
 const primitiveRule = {
-  type: choice("price-below", "rsi-oversold", "drawdown-from-high", "signal-entry", "compound"),
+  type: choice("price-below", "rsi-oversold", "drawdown-from-high", "signal-entry"),
   price: number,
   period: integer(2, MAX_BARS),
   threshold: number,
@@ -88,18 +88,48 @@ const primitiveRule = {
   pct: number,
   strategy,
 };
-const rule = object(
-  {
+const priceThreshold = {
+  if: { properties: { type: { const: "price-below" } } },
+  then: { required: ["price"], properties: { price: { type: "number", exclusiveMinimum: 0 } } },
+};
+const rule = {
+  ...object({
     ...primitiveRule,
+    type: choice(...primitiveRule.type.enum, "compound"),
     operator: choice("and", "or"),
-    conditions: { ...array(object(primitiveRule, ["type"]), 4), minItems: 2 },
-  },
-  ["type"],
-);
+    conditions: { ...array({ ...object(primitiveRule, ["type"]), ...priceThreshold }, 4), minItems: 2 },
+  }, ["type"]),
+  allOf: [
+    priceThreshold,
+    { if: { properties: { type: { const: "compound" } } }, then: { required: ["operator", "conditions"] } },
+  ],
+};
+// Publish the same cross-field constraints enforced by research and observe.
+const experiment = {
+  oneOf: [{ required: ["preset"] }, { required: ["configuration"] }],
+  not: { required: ["preset", "ranges"] },
+};
+const preset = choice(...RESEARCH_PRESETS.map(item => item.id));
 const schemas = {
-  presets: object({}),
-  research: object({ csv: string, demo: { type: "boolean" }, preset: choice(...RESEARCH_PRESETS.map(item => item.id)), configuration, ranges,
-    market: choice("cn", "us"), format: choice("json", "markdown"), options: object({ inSampleBars: integer(30, MAX_BARS), outOfSampleBars: integer(10, MAX_BARS), warmupBars: integer(0, MAX_BARS) }) }),
+  presets: {
+    description: "直接输入 presets 即可列出本地研究预设，无需项目数据。把预设 id 填入 research 请求的 preset 字段。",
+    ...object({}),
+  },
+  research: {
+    description: "用 --input-file 指定项目内的 JSON 文件。数据选 csv 或 demo=true 合成样本，规则选 preset 或完整 configuration。只有自定义规则可指定 ranges。",
+    ...object({
+      csv: string,
+      demo: { type: "boolean", const: true },
+      preset, configuration, ranges,
+      market: choice("cn", "us"),
+      format: {
+        ...choice("json", "markdown"),
+        description: "两种取值均返回 JSON，Markdown 报告在 result.markdown 中。",
+      },
+      options: object({ inSampleBars: integer(30, MAX_BARS), outOfSampleBars: integer(10, MAX_BARS), warmupBars: integer(0, MAX_BARS) }),
+    }),
+    allOf: [{ oneOf: [{ required: ["csv"] }, { required: ["demo"] }] }, experiment],
+  },
   dataset: object({ csv: string }, ["csv"]),
   backtest: object({ csv: string, configuration, includeSeries: { type: "boolean" } }, [
     "csv",
@@ -127,20 +157,35 @@ const schemas = {
     },
     ["csv", "configuration", "ranges"],
   ),
-  watch: object(
-    {
+  watch: {
+    description: "根据本地 CSV 检查一次，不启动持续监控。price-below 需要正数 price，signal-entry 需要规则或 item 中的 strategy。compound 用 and 或 or 组合 2 到 4 条简单规则，不能嵌套。",
+    ...object({
       csv: string,
       item: object({ symbol: { ...string, maxLength: 32 }, rule, strategy }, ["symbol", "rule"]),
-    },
-    ["csv", "item"],
-  ),
+    }, ["csv", "item"]),
+  },
   portfolio: object({ ledger: string }),
   notes: object({ path: string, ledger: string }),
 };
-schemas.observe = observationInputSchema(object({
-  csv: string, preset: choice(...RESEARCH_PRESETS.map(item => item.id)), configuration, ranges,
-  market: choice("cn", "us"), options: schemas.research.properties.options,
-}, ["csv"]));
+const observation = observationInputSchema({
+  ...object({
+    csv: string, preset, configuration, ranges,
+    market: choice("cn", "us"), options: schemas.research.properties.options,
+  }, ["csv"]),
+  ...experiment,
+});
+schemas.observe = {
+  description: "plan 会写入项目，需要 task 指定本地 csv 和 preset 或完整 configuration。tick、status、stop 只接受 action 和 runId。每次 tick 执行一轮，控制台不会定时运行。",
+  ...observation,
+  properties: {
+    ...observation.properties,
+    runId: { ...observation.properties.runId, pattern: "^[a-z0-9][a-z0-9-]{0,47}$" },
+  },
+  oneOf: [
+    { properties: { action: { const: "plan" } }, required: ["task"] },
+    { properties: { action: choice("tick", "status", "stop") }, maxProperties: 2 },
+  ],
+};
 const aliases = {
   analyze: "dataset",
   "dataset/analyze": "dataset",
@@ -387,7 +432,7 @@ export async function runQuantLab(command, input, { project = process.cwd() } = 
         readOnly: false,
         readOnlyCommands: Object.keys(schemas).filter(name => name !== "observe"),
         input:
-          "--input-file <project-relative.json> or one JSON object on stdin; --project defaults to cwd",
+          "Use --input-file <project-relative.json>. Only the standalone CLI accepts one JSON object on stdin. The console reads one command per line. --project defaults to cwd and is fixed at launch.",
       },
     };
   if (!Object.hasOwn(schemas, command))

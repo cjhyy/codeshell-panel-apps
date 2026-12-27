@@ -428,6 +428,49 @@ test("bar count, data byte size and parameter workload have independent limits",
   assert.equal(f.invoke("dataset", { csv: name }, { expected: 2 }).error.code, "INPUT_TOO_LARGE");
 });
 
+test("focused help describes preset selection, watch rules and observation controls", async t => {
+  const { default: Ajv } = await import("ajv/dist/2020.js");
+  const f = await fixture(t);
+  const { inputSchemas, inputExamples, input } = f.invoke("ops").result;
+  const ajv = new Ajv({ strict: false });
+  const research = ajv.compile(inputSchemas.research);
+  const observe = ajv.compile(inputSchemas.observe);
+  const watch = ajv.compile(inputSchemas.watch);
+  const task = inputExamples.observe.task;
+  assert.match(inputSchemas.presets.description, /research/u);
+  assert.match(input, /--input-file.*stdin/u);
+  assert.equal(research(inputExamples.research), true);
+  assert.equal(research({ csv: "data/example.csv", configuration }), true);
+  assert.equal(observe(inputExamples.observe), true);
+  assert.equal(watch(inputExamples.watch), true);
+  const simple = { type: "price-below", price: 10 };
+  const combined = { type: "compound", operator: "and", conditions: [simple, { type: "rsi-oversold" }] };
+  const checkRule = rule => watch({ csv: task.csv, item: { symbol: "TEST", rule } });
+  assert.equal(checkRule(combined), true);
+  assert.equal(checkRule({ type: "price-below" }), false);
+  assert.equal(checkRule({ type: "compound" }), false);
+  assert.equal(checkRule({ ...combined, conditions: [simple, { type: "compound" }] }), false);
+  for (const action of ["tick", "status", "stop"])
+    assert.equal(observe({ action, runId: "run-1" }), true);
+  for (const request of [
+    {}, { demo: true }, { preset: "trend-sma" }, { ...task, demo: false },
+    { ...task, demo: true }, { ...task, configuration }, { ...task, ranges: { fast: [5] } },
+  ]) assert.equal(research(request), false, JSON.stringify(request));
+  for (const request of [
+    { action: "plan", runId: "run-1" },
+    { action: "plan", runId: "run-1", task: { csv: task.csv } },
+    { action: "plan", runId: "run-1", task: { ...task, ranges: { fast: [5] } } },
+    { action: "status", runId: "run-1", task },
+    { action: "tick", runId: "run-1", intervalSeconds: 2 },
+    { action: "stop", runId: "invalid id" },
+  ]) assert.equal(observe(request), false, JSON.stringify(request));
+  const sample = f.invoke("research", { ...inputExamples.research, format: "markdown" });
+  assert.equal(sample.result.data.synthetic, true);
+  assert.equal(typeof sample.result.markdown, "string");
+  assert.match(inputSchemas.research.properties.format.description, /result\.markdown/u);
+  assert.deepEqual(await readdir(f.project), []);
+});
+
 test("installed research is offline/read-only and rejects ambiguous input and unsafe metadata", async t => {
   const f = await fixture(t), before = await snapshot(f.project);
   assert.equal(f.invoke("presets").result.presets.length, 3);
