@@ -105,7 +105,8 @@ node -- "<selected-package>/app/tools/console.mjs" --project .
 `:help run brief`，在 Starter 输入 `:help counter`。查帮助不会执行该操作。部分命令只提供名称，更多用法见面板文档。
 在交互式终端可用 Tab 补全命令名，↑ 和 ↓ 查找本次输入。历史记录仅在当前进程内存中保留最多 32 条。
 每条命令单独一行。按 Ctrl+C 会取消排队的输入并退出，已提交的写入不会自动撤销。
-以下示例均在自己的面板终端里运行。指定的文件应先按操作要求准备好。
+下面每个面板的第一条命令都可以在空项目里直接试用，不需要准备文件或连接模型。
+它们只读，不会创建项目数据。输入 `:help` 可再次查看当前面板的示例。
 
 | 面板 | 示例 | 数据范围 |
 | --- | --- | --- |
@@ -113,7 +114,7 @@ node -- "<selected-package>/app/tools/console.mjs" --project .
 | Job Hunt HQ | `run get_job_search_context --counts` | 仅读取初始化状态和记录数量，隐藏个人资料 |
 | Quant Lab | `presets` | 查看本地研究预设，结构化输入走文件 |
 | Video Download | `jobs` | 项目中的下载队列，列出任务不会主动启动下载 |
-| Video Studio | `inspect` | 独立 CLI 工程，需已有工程，另有显式导入导出 |
+| Video Studio | `overview` | 检查独立 CLI 工程是否存在，已有工程显示素材数和时间线摘要 |
 | Starter | `context` | 当前项目路径，计数示例不会持久化 |
 
 参数含空格时，用一对单引号或双引号包住整个参数，例如

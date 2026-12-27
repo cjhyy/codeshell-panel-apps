@@ -37,7 +37,7 @@ const workflows = {
   ],
   "quant-lab": ["presets"],
   "video-download": ["jobs"],
-  "video-studio": ["init", "inspect"],
+  "video-studio": ["overview", "init", "overview", "inspect"],
   "starter-panel": ["context"],
 };
 
@@ -200,7 +200,18 @@ for (const [source, id, executable, skillId] of packages) {
     assert.deepEqual(receipts[14], receipts[7]);
     assert.ok(commands.every((name) => !name.startsWith("_")));
     assert.ok(commands.includes(example[0] === "run" ? example.slice(0, 2).join(" ") : example[0]));
-    assert.ok(workflows[id].includes(example.join(" ")));
+    assert.equal(workflows[id][0], example.join(" "));
+    // The very first example must work offline, before any request files,
+    // snapshots or project directories have been created by a workflow.
+    const first = execute(process.execPath, ["--require", guard, consolePath], {
+      cwd: project,
+      env: { HOME: root, PATH: "" },
+      timeout: 10000,
+    });
+    first.child.stdin.end(example.join(" ") + "\n:quit\n");
+    const initial = JSON.parse((await first).stdout);
+    assert.equal(initial.ok, true, JSON.stringify(initial.error));
+    assert.deepEqual(await readdir(project), [], id + " welcome example must not write");
 
     // Actual package operations run only in this disposable project. No credentials or network.
     if (id === "design-studio") {
@@ -234,7 +245,12 @@ for (const [source, id, executable, skillId] of packages) {
       assert.equal(replies[0].result.initialized, false);
       assert.equal(last.project.hasSnapshot, true);
     }
-    if (id === "video-studio") assert.equal(last.revision, replies[0].result.revision);
+    if (id === "video-studio") {
+      assert.equal(initial.result.exists, false);
+      assert.equal(replies[2].result.exists, true);
+      assert.equal(replies[2].result.revision, replies[1].result.revision);
+      assert.equal(last.revision, replies[1].result.revision);
+    }
     if (id === "quant-lab") assert.ok(last.presets.length);
     if (id === "video-download") assert.deepEqual(last.jobs, []);
     if (id === "starter-panel") assert.equal(last.root, await realpath(project));

@@ -111,6 +111,7 @@ test("relocated installed CLI discovers commands and Skill without a project, cr
   assert.deepEqual(
     result.result.commands.map((item) => item.name),
     [
+      "overview",
       "init",
       "inspect",
       "validate",
@@ -127,6 +128,10 @@ test("relocated installed CLI discovers commands and Skill without a project, cr
       "frames",
     ],
   );
+  const overview = result.result.commands.find(({ name }) => name === "overview");
+  assert.equal(overview.readOnly, true);
+  assert.match(overview.description, /CLI.*桌面/);
+  assert.deepEqual(overview.inputSchema.required, []);
   assert.deepEqual(await readdir(f.project), []);
   const manifest = JSON.parse(
     await readFile(join(f.installed, ".codeshell-panel/panel.json"), "utf8"),
@@ -135,6 +140,45 @@ test("relocated installed CLI discovers commands and Skill without a project, cr
   const skill = await readFile(join(f.installed, "agent/skills/project-runtime/SKILL.md"), "utf8");
   assert.match(skill, /app\/tools\/video-studio\.mjs/);
   assert.match(skill, /bundled-video-studio-cli-not-found/);
+});
+
+test("overview guides an empty CLI project and summarizes a saved timeline without writing", async (t) => {
+  const f = await fixture(t);
+  const empty = await f.run("overview");
+  assert.equal(empty.status, 0);
+  assert.equal(empty.projectFile, "video-studio-cli.json");
+  assert.equal(empty.result.exists, false);
+  assert.equal("revision" in empty.result, false);
+  assert.match(empty.result.note, /CLI.*桌面/);
+  assert.match(empty.result.next, /init/);
+  assert.deepEqual(await readdir(f.project), []);
+  assert.deepEqual(await readdir(f.env.HOME), []);
+  assert.equal((await f.run("overview", {})).error.code, "INVALID_ARGUMENT");
+  assert.equal((await f.run("inspect")).error.code, "PROJECT_NOT_INITIALIZED");
+
+  const frameRate = { numerator: 30000, denominator: 1001 };
+  const created = await f.run("init", { name: "CLI 副本", width: 1280, height: 720, frameRate });
+  const original = await f.bytes();
+  // A read-only overview should not take a writer lock or touch the media registry.
+  await mkdir(join(f.project, ".video-studio-cli-write.lock"));
+  await writeFile(join(f.project, "video-studio-media.json"), "not a registry");
+  const before = await readdir(f.project);
+  const current = await f.run("overview");
+  assert.equal(current.status, 0);
+  assert.equal(current.result.exists, true);
+  assert.equal(current.result.revision, created.result.revision);
+  assert.equal(current.result.name, "CLI 副本");
+  assert.equal(current.result.assetCount, 0);
+  assert.equal(current.result.sequenceCount, 1);
+  assert.deepEqual(current.result.activeSequence, {
+    name: "主序列", width: 1280, height: 720, frameRate, clipCount: 0, durationSeconds: 0,
+  });
+  assert.equal(current.result.mediaChecked, false);
+  assert.equal(current.result.note, empty.result.note);
+  assert.match(current.result.next, /inspect/);
+  assert.deepEqual(await readdir(f.project), before);
+  assert.deepEqual(await f.bytes(), original);
+  assert.deepEqual(await readdir(f.env.HOME), []);
 });
 
 test("init preserves existing documents and inspect uses exact bounded editor-domain pages", async (t) => {
@@ -224,6 +268,10 @@ test("edit shares the planner domain, commits once, rolls back invalid batches a
   assert.equal(changed.result.documentRevision, 1);
   assert.equal((await f.document()).sequences[0].clips.length, 2);
   const before = await f.bytes();
+  const overview = await f.run("overview");
+  assert.equal(overview.result.revision, changed.result.revision);
+  assert.equal(overview.result.activeSequence.clipCount, 2);
+  assert.equal(overview.result.activeSequence.durationSeconds, 2);
   const invalid = await f.run("edit", {
     expectedRevision: changed.result.revision,
     label: "原子失败",
@@ -448,11 +496,13 @@ test("symlinked state, output parents, malformed and oversized inputs preserve e
   await rm(state);
   await symlink(target, state);
   assert.equal((await f.run("init")).error.code, "UNSAFE_PATH");
+  assert.equal((await f.run("overview")).error.code, "UNSAFE_PATH");
   assert.deepEqual(await readFile(target), before);
   await rm(state);
   const malformed = "{ invalid project";
   await writeFile(state, malformed);
   assert.equal((await f.run("init")).error.code, "INVALID_INPUT");
+  assert.equal((await f.run("overview")).error.code, "INVALID_INPUT");
   assert.equal(await readFile(state, "utf8"), malformed);
 });
 

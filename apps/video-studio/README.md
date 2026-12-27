@@ -573,7 +573,7 @@ Host 提供 `resources.recordAudio`、`resources.list/get/open` 时，录制页�
 
 安装包自带 `app/tools/video-studio.mjs`，Node.js 20.10+ 可直接执行。
 `project-runtime` Runtime Skill 从当前项目所选的安装包解析入口，支持
-`ops`、`init`、`inspect`、`validate`、`edit`（别名 `apply`）、`plan`、`import`、`export`，
+`ops`、`overview`、`init`、`inspect`、`validate`、`edit`（别名 `apply`）、`plan`、`import`、`export`，
 以及出片相关的 `add-media`、`render`、`voices`、`setup-voice`、`voiceover`、`transcribe`、`frames`。
 命令输出一行 JSON，耗时命令在 stderr 输出进度；`ops` 提供当前输入契约。源码维护于
 `native/project-cli.ts`、`native/project-media.ts` 和 `native/project-store.ts`，构建时随其他
@@ -581,16 +581,23 @@ Host 提供 `resources.recordAudio`、`resources.list/get/open` 时，录制页�
 
 ```sh
 node "<package>/app/tools/video-studio.mjs" ops
+node "<package>/app/tools/video-studio.mjs" overview --project "<project>"
 node "<package>/app/tools/video-studio.mjs" init --project "<project>"
 node "<package>/app/tools/video-studio.mjs" inspect --project "<project>"
 node "<package>/app/tools/video-studio.mjs" edit --project "<project>" --input-file "<request.json>"
 ```
 
+在空目录里也可以直接执行 `overview`。它只读指定目录的 CLI 工程，无需请求文件、
+素材或模型。`result.exists` 为 `false` 时，可按需执行 `init` 新建工程。已有工程时，
+`overview` 返回版本、素材数和活动序列的画幅、帧率、片段数与时长，可用 `inspect`
+分页查看详情。此处只统计工程记录，不检查原素材能否读取。
+
 CLI 使用项目内独立的 `video-studio-cli.json`，不会自动读取、替换面板当前工程或
 Host 私有任务。文件是正式 schema-2 编辑文档，时间为每秒 240000 ticks 与有理帧率。
 初始化仅创建缺失工程；分页读取、字幕、磁吸/自由时间线、分组、多机位与剪辑批次
-复用编辑器领域模块。编辑需要最近 `inspect` 返回的 `expectedRevision` 和
-`{label,steps}`，一次成功批次仅增加一个文档修订。已审批旁白依赖改变时撤销旧审批。
+复用编辑器领域模块。使用 `edit` 时提交 `{expectedRevision,label,steps}`，
+其中 `expectedRevision` 取自最近一次 `inspect` 返回的 `result.revision`。
+一次成功批次仅增加一个文档修订。已审批旁白依赖改变时撤销旧审批。
 
 `validate` 可验证当前槽位或显式 `documentFile`。`import` 接受
 `{expectedRevision,documentFile}`，将明确指定的 schema-2 JSON 导入 CLI 槽位。

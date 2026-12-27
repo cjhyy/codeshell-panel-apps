@@ -21,12 +21,19 @@ absolute `--project`. Write structured arguments to a properly quoted
 
 ```sh
 node "<package>/app/tools/video-studio.mjs" ops
+node "<package>/app/tools/video-studio.mjs" overview --project "<project>"
 node "<package>/app/tools/video-studio.mjs" init --project "<project>"
 node "<package>/app/tools/video-studio.mjs" inspect --project "<project>"
 node "<package>/app/tools/video-studio.mjs" edit --project "<project>" --input-file "<request.json>"
 node "<package>/app/tools/video-studio.mjs" plan --project "<project>" --input-file "<request.json>"
 node "<package>/app/tools/video-studio.mjs" render --project "<project>" --input-file "<request.json>"
 ```
+
+Use `overview` for a read-only check of the CLI project, even in an empty
+directory. It takes no request file and does not open the desktop panel's
+document, media or models. If `result.exists` is false, `init` can create a new
+CLI project. Otherwise `overview` returns the revision and active timeline
+summary. Use `inspect` for details.
 
 ## Making a video
 
