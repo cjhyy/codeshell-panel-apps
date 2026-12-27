@@ -27,8 +27,12 @@
 
 ## 常驻 CLI
 
-安装了支持面板命令的 CodeShell CLI 后，在目标项目目录里运行以下命令即可查找并打开面板。
-将示例里的 `starter-panel` 换成列表中的面板 ID。两条命令都可加 `--project "<目录>"`。
+安装了支持面板命令的 CodeShell CLI 后，在目标项目目录运行 `code-shell panel console`。
+输入序号或面板 ID，按 Tab 补全，空行回车可取消。此次选择不会更改启动页。
+列表打开后若安装包发生变化，需要重新选择。
+
+也可以先查看清单，再指定面板。将下面的 `starter-panel` 换成面板 ID。
+使用管道时需要指定 ID。所有命令都可加 `--project "<目录>"`。
 
 ```sh
 code-shell panel list
@@ -86,7 +90,7 @@ node -- "<selected-package>/app/tools/console.mjs" --project .
 | Video Studio | `inspect` | 独立 CLI 工程，需已有工程，另有显式导入导出 |
 | Starter | `context` | 当前项目路径，计数示例不会持久化 |
 
-不带参数的 `:help` 返回用法。参数含空格时，整行改用 JSON 数组，例如
+参数含空格时，整行改用 JSON 数组，例如
 `["run","brief","--input-file","request files/brief.json"]`。不支持 shell 展开。每行至多 16 KiB，
 最多 64 个参数。CLI 按顺序处理，标准输出每条请求一行 JSON，提示和进度走标准错误。
 单条操作失败后可继续输入。收到错误或丢失回执时先读取现状，谨慎核对后再决定是否重试写入。
