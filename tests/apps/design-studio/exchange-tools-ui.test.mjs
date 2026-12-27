@@ -532,6 +532,7 @@ for (const action of ["edit", "new-document"])
         selectedId: null,
         selectedIds: new Set(),
         collapsedLayerIds: new Set(),
+        layerFilter: "",
         lastAgentTransaction: null,
         currentPageCache: null,
         currentResourceCache: null,
@@ -579,7 +580,7 @@ for (const action of ["edit", "new-document"])
         requestAnimationFrame() {},
         gpuRenderer: renderer("gpu"),
         browserRenderer: renderer("browser"),
-        elements: { path: { value: designPath } },
+        elements: { path: { value: designPath }, layerFilter: { value: "" }, layersList: { scrollTop: 0 } },
       };
       state.serializeDesign = () => JSON.stringify(state.design);
       state.allDesignNodes = (value = state.design) => value.nodes;
