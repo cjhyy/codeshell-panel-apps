@@ -43,13 +43,19 @@ code-shell panel console starter-panel
 | 操作 | 命令 |
 | --- | --- |
 | 选择当前目录的终端启动页 | `code-shell panel startup starter-panel` |
-| 查看本机保存的选择 | `code-shell panel startup` |
+| 检查本机选择和可用性 | `code-shell panel startup` |
 | 这次进入普通聊天 | `code-shell repl` |
 | 关闭当前目录的终端自启动 | `code-shell panel startup --off` |
 
 该选择保存在本机 CodeShell 用户目录，绑定工作目录和已核对的安装包。安装包更新、目录被替换、
 面板解绑或停用后不会自动执行新版本。核对后可再次选择。终端一次只能交给一个面板，
 桌面端的多个自动打开标签和后台服务仍由各自的开关管理。
+
+需要脚本读取状态时，可以运行 `code-shell panel startup --json`。只有 `ready` 会在交互启动时打开面板。
+`off` 表示未开启，`needs-review` 表示目录或安装版本已变化，`unavailable` 表示当前无法使用该面板，
+`invalid` 表示本机设置无法读取。可用 `--off` 关闭，或核对后重新选择。
+
+### 直接运行已安装的包
 
 在安装包中找到 `app/tools/console.mjs`。在当前项目目录运行以下命令，或使用桌面端复制的绝对路径。
 终端命令使用本机 Node.js 和当前用户权限，运行前请核对安装包和项目。关闭面板不影响该终端。
@@ -60,7 +66,7 @@ node -- "<selected-package>/app/tools/console.mjs" --project .
 
 输入 `:status` 确认项目。`:commands` 只列出命令名，`ops` 返回完整操作和输入结构。
 在交互式终端可用 Tab 补全命令名，↑ 和 ↓ 查找本次输入。历史记录仅在当前进程内存中保留最多 32 条。
-每条命令单独一行。
+每条命令单独一行。按 Ctrl+C 会取消排队的输入并退出，已提交的写入不会自动撤销。
 以下示例均在自己的面板终端里运行。指定的文件应先按操作要求准备好。
 
 | 面板 | 示例 | 数据范围 |

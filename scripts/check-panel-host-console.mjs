@@ -70,7 +70,7 @@ if (!process.env.PANEL_CONSOLE_FIXTURE) {
   await mkdir(join(project, ".code-shell"), { recursive: true });
   const settings = join(project, ".code-shell/settings.json");
   await writeFile(settings, JSON.stringify({ panelAppBindings: ids }));
-  function cli(args, input) {
+  function run(args, input) {
     const child = spawnSync(process.execPath, [entry, "panel", ...args, "--project", project], {
       input,
       encoding: "utf8",
@@ -79,23 +79,33 @@ if (!process.env.PANEL_CONSOLE_FIXTURE) {
     });
     if (child.error) throw child.error;
     assert.equal(child.status, 0, child.stderr);
-    return child.stdout
+    return child.stdout;
+  }
+  function cli(args, input) {
+    return run(args, input)
       .trim()
       .split("\n")
       .map((line) => JSON.parse(line));
   }
   const [catalog] = cli(["list", "--json"]);
   assert.deepEqual(catalog.panels.map((item) => item.id).sort(), ids.sort());
+  const status = () => cli(["startup", "--json"])[0];
+  assert.deepEqual(status(), { project, state: "off" });
   for (const { id, version, console: available } of catalog.panels) {
     assert.equal(available, true, id);
+    run(["startup", id]);
+    assert.deepEqual(status(), { project, state: "ready", appId: id, version });
     const receipts = cli(["console", id], ":status\nops\n:quit\n");
     assert.equal(receipts.length, 2);
     assert.deepEqual(receipts[0], { ok: true, result: { panel: id, project } });
     assert.equal(receipts[1].ok, true);
-    console.log("PASS", id, version, "reviewed install, binding, foreground console, ops and exit");
+    console.log("PASS", id, version, "reviewed install, startup, foreground console, ops and exit");
   }
   assert.deepEqual(await readdir(project), [".code-shell"]);
   await writeFile(settings, JSON.stringify({ panelAppBindings: [] }));
   assert.deepEqual(cli(["list", "--json"])[0].panels, []);
-  console.log("PASS removed bindings disappear from the terminal catalog");
+  assert.equal(status().state, "unavailable");
+  run(["startup", "--off"]);
+  assert.deepEqual(status(), { project, state: "off" });
+  console.log("PASS removed bindings cannot autostart and existing choices can be cleared");
 }
