@@ -45,7 +45,7 @@ function source(scope, imported = false, largeLayers = false) {
         justifyContent: "start", gridColumns: 1, clipContent: false,
         children: Array.from({ length: 996 }, (_, index) =>
           node(`bulk-${index}`, "rectangle", `Bulk ${index}`, 110, 110, 10, 10,
-            index === 0 ? { notes: "Search-only note" } : {})),
+            index === 0 ? { notes: "Search-only note · 结算按钮" } : {})),
       })] : [])] }, { id: "page-2", name: "Details", children: [] },
     ],
   }));
@@ -521,6 +521,38 @@ test("layer browser touch scroll keeps the filter visible and explicit controls 
   await page.locator("#layer-filter").fill("bulk-980");
   assert.equal(await up.isDisabled(), true);
   assert.equal(await down.isDisabled(), true);
+  assert.deepEqual(f.errors, []);
+});
+
+test("layer browser opens with the filter tappable on a short screen and locates a Chinese search result", async t => {
+  const f = await fixture(t, { mobile: true, largeLayers: true });
+  const { page } = f;
+  await page.setViewportSize({ width: 320, height: 320 });
+  await page.locator("#toggle-layers").tap();
+  const filter = page.locator("#layer-filter");
+  const up = page.locator("#move-layer-up"), down = page.locator("#move-layer-down");
+  // Check the very first touch. Locator.tap() alone could wait for an overlay to expire.
+  const box = await filter.boundingBox();
+  await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2);
+  assert.equal(await page.evaluate(() => document.activeElement.id), "layer-filter");
+  await page.keyboard.insertText("结算");
+  assert.equal(await page.locator("#layers-list .layer-row").count(), 1);
+  await layerRow(page, "bulk-0").tap();
+  assert.equal(await up.isDisabled(), true);
+  assert.equal(await down.isDisabled(), true);
+  await page.locator("#locate-layer").tap();
+  assert.equal(await filter.inputValue(), "");
+  const selected = layerRow(page, "bulk-0");
+  assert.equal(await selected.getAttribute("aria-selected"), "true");
+  assert.equal(await selected.evaluate(row => {
+    const list = row.parentElement.getBoundingClientRect(), item = row.getBoundingClientRect();
+    return item.top >= list.top && item.bottom <= list.bottom;
+  }), true);
+  assert.equal(await down.isDisabled(), true);
+  await up.tap();
+  assert.equal(await selected.evaluate(row => row.nextElementSibling?.dataset.id), "bulk-1");
+  await down.tap();
+  assert.equal(await selected.evaluate(row => row.previousElementSibling?.dataset.id), "bulk-1");
   assert.deepEqual(f.errors, []);
 });
 

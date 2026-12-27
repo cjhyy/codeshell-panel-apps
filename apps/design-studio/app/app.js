@@ -7467,9 +7467,13 @@ document.addEventListener("pointerdown", (event) => {
   if (!elements.compactActions.contains(event.target)) elements.compactActions.open = false;
 });
 
-function showRepoFilesPanel() {
-  // A preceding open confirmation can cover the only visible row in landscape.
+function dismissIdleToast() {
+  // An earlier open confirmation can intercept the drawer's first tap or scroll.
   if (elements.toast.dataset.kind === "idle") elements.toast.hidden = true;
+}
+
+function showRepoFilesPanel() {
+  dismissIdleToast();
   void refreshRepoFilesPanel({ force: true });
 }
 
@@ -7490,7 +7494,10 @@ function setResponsivePanel(panel, open) {
     button.title = `${expanded ? "关闭" : "打开"}${label}`;
     button.setAttribute("aria-label", button.title);
   }
-  if (open && panel === "layers") renderLayers(true);
+  if (open && panel === "layers") {
+    dismissIdleToast();
+    renderLayers(true);
+  }
 }
 elements.submitAi.addEventListener("click", () => void submitToAgent());
 document
