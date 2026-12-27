@@ -380,6 +380,25 @@ test("task mutations route IDs and attempts without inferring worker completion"
   assert.equal(app.calls.filter(({ method }) => method === "process.find").length, 1);
 });
 
+test("an attempt conflict refreshes once without applying the stale command to the new attempt", async (t) => {
+  const app = fixture({
+    run: ({ input }) => input.action === "list"
+      ? response({ jobs: [job({ attempt: 2 })], queue: queue({ active: 1 }) })
+      : { ...failure("ATTEMPT_CONFLICT"), code: 1 },
+  });
+  t.after(() => app.service.destroy());
+  for (const action of ["cancel", "archive", "check"]) {
+    const before = app.runs.length;
+    await assert.rejects(app.service[action](id, 0), { code: "INVALID_ARGUMENT" });
+    await assert.rejects(app.service[action](id, 1), { code: "ATTEMPT_CONFLICT" });
+    assert.deepEqual(app.runs.slice(before).map(({ input }) => input), [
+      { action, id, expectedAttempt: 1 },
+      { action: "list" },
+    ]);
+    assert.equal(app.service.records[0].attempt, 2);
+  }
+});
+
 test("panel submission snapshots media fields and retains save-only and copy settings", async (t) => {
   const gate = deferred();
   const app = fixture({

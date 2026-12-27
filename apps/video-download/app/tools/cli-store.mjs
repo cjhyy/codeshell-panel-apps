@@ -860,19 +860,26 @@ export async function getCliJob(project, id) {
   return publicCliRecord(await (await createCliStore(project)).read(cliJobId(id)));
 }
 
-export async function requestCliCancellation(project, id) {
+// A retry reuses the ID. Check inside store.update so the same write lock
+// protects the attempt comparison and the mutation.
+export function assertCliAttempt(record, expectedAttempt) {
+  if (expectedAttempt !== undefined && record.attempt !== expectedAttempt)
+    throw cliError("ATTEMPT_CONFLICT", "任务轮次已变化，本次操作未执行。请核对最新任务。");
+}
+
+export async function requestCliCancellation(project, id, expectedAttempt) {
   const store = await createCliStore(project);
-  await store.update(cliJobId(id), (record) =>
-    TERMINAL_STATUSES.has(record.status)
-      ? null
-      : {
-          ...record,
-          ...(!record.workerToken && ["pending", "queued"].includes(record.status)
-            ? { status: "cancelled", finishedAt: Date.now() }
-            : {}),
-          cancelRequestedAt: Date.now(),
-          updatedAt: Date.now(),
-        },
-  );
-  return getCliJob(project, id);
+  const result = await store.update(cliJobId(id), (record) => {
+    assertCliAttempt(record, expectedAttempt);
+    if (TERMINAL_STATUSES.has(record.status)) return null;
+    return {
+      ...record,
+      ...(!record.workerToken && ["pending", "queued"].includes(record.status)
+        ? { status: "cancelled", finishedAt: Date.now() }
+        : {}),
+      cancelRequestedAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+  });
+  return publicCliRecord(result);
 }

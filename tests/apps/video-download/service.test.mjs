@@ -184,6 +184,45 @@ test("CLI and panel hand off same-title tasks by ID while paused without spawnin
   assert.deepEqual(await f.log(), []);
 });
 
+test("late panel and CLI actions cannot cancel, check or archive a newer attempt", async (t) => {
+  const f = await fixture(t);
+  const cli = async (command, ...args) =>
+    (await main([command, "--project", f.project, ...args], { env: f.env })).result;
+  const paused = await f.call({
+    action: "configure", expectedRevision: 0, paused: true, maxConcurrent: 1,
+  });
+  assert.equal(paused.result.paused, true);
+  const { id, attempt } = (await f.call(f.request("paused-attempt"))).result;
+  assert.equal((await cli("cancel", "--job", id)).status, "cancelled");
+  const [fromCli, fromPanel] = await Promise.all([
+    cli("retry", "--job", id, "--expected-attempt", String(attempt)),
+    f.invoke({ action: "retry", id, expectedAttempt: attempt }),
+  ]);
+  assert.equal(fromCli.attempt, 2);
+  assert.equal(fromPanel.result.attempt, 2);
+  const assertConflict = async (action) => {
+    const result = await f.call({ action, id, expectedAttempt: attempt });
+    assert.equal(result.error?.code, "ATTEMPT_CONFLICT");
+    await assert.rejects(cli(action, "--job", id, "--expected-attempt", String(attempt)), {
+      code: "ATTEMPT_CONFLICT",
+    });
+    assert.equal((await f.call({ action, id, expectedAttempt: 0 })).error.code, "INVALID_ARGUMENT");
+  };
+  await assertConflict("cancel");
+  assert.equal((await cli("status", "--job", id)).status, "queued");
+  const cancelled = await cli("cancel", "--job", id, "--expected-attempt", "2");
+  assert.equal(cancelled.status, "cancelled");
+  await assertConflict("check");
+  await assertConflict("archive");
+  const listed = (await f.call({ action: "list" })).result;
+  assert.deepEqual(listed.jobs, [cancelled]);
+  assert.equal(listed.queue.active, 0);
+  assert.equal(listed.queue.paused, true);
+  assert.equal((await f.call({ action: "archive", id, expectedAttempt: 2 })).ok, true);
+  assert.deepEqual((await cli("jobs")).jobs, []);
+  assert.deepEqual(await f.log(), []);
+});
+
 test("service validates complete input before state changes and read-only calls create nothing", async (t) => {
   const f = await fixture(t);
   assert.deepEqual((await f.call({ action: "list" })).result.jobs, []);

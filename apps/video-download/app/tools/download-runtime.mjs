@@ -16,6 +16,8 @@ import {
   createCliStore,
   getCliJob,
   listCliJobs,
+  assertCliAttempt,
+  publicCliRecord,
   requestCliCancellation,
   TERMINAL_STATUSES,
   HEARTBEAT_TIMEOUT_MS,
@@ -100,7 +102,7 @@ function argumentsFor(argv) {
   if (["status", "cancel", "retry", "check", "archive", "start", "recover-slot", "_worker"].includes(command))
     allowed.add("job");
   if (["download", "retry", "start"].includes(command)) allowed.add("background");
-  if (["retry", "start"].includes(command)) allowed.add("expected-attempt");
+  if (["retry", "start", "cancel", "archive", "check"].includes(command)) allowed.add("expected-attempt");
   if (command === "download") {
     allowed.add("request-key");
     allowed.add("source");
@@ -873,16 +875,15 @@ function validateTaskInput(input, { requireAttempt = false } = {}) {
     fields(input, [
       "action",
       "id",
-      ...(["retry", "start"].includes(action) ? ["expectedAttempt"] : []),
+      ...(action === "status" ? [] : ["expectedAttempt"]),
     ]);
     cliJobId(input.id);
     if (
-      ["retry", "start"].includes(action) &&
-      ((requireAttempt && input.expectedAttempt === undefined) ||
-        (input.expectedAttempt !== undefined &&
-          (!Number.isSafeInteger(input.expectedAttempt) || input.expectedAttempt < 1)))
+      (requireAttempt && ["retry", "start"].includes(action) && input.expectedAttempt === undefined) ||
+      (input.expectedAttempt !== undefined &&
+        (!Number.isSafeInteger(input.expectedAttempt) || input.expectedAttempt < 1))
     )
-      throw cliError("INVALID_ARGUMENT", "start/retry 需要任务当前的 expectedAttempt。");
+      throw cliError("INVALID_ARGUMENT", "expectedAttempt 需要是任务当前的正整数轮次。");
     return input;
   }
   throw cliError("INVALID_ARGUMENT", "未知下载服务操作。");
@@ -950,7 +951,7 @@ export async function runTaskOperation(
   }
   if (operation.action === "status") return getCliJob(root, operation.id);
   if (operation.action === "cancel") {
-    const result = await requestCliCancellation(root, operation.id);
+    const result = await requestCliCancellation(root, operation.id, operation.expectedAttempt);
     await pump(await createCliStore(root), { ...options, background: true, restrictedOutput }, { env });
     return result;
   }
@@ -988,7 +989,8 @@ export async function runTaskOperation(
   }
   const store = await createCliStore(root);
   if (operation.action === "archive") {
-    await store.update(operation.id, async (record) => {
+    const result = await store.update(operation.id, async (record) => {
+      assertCliAttempt(record, operation.expectedAttempt);
       if (!TERMINAL_STATUSES.has(record.status) && record.status !== "pending")
         throw cliError("JOB_BUSY", "请先取消并等待任务结束，再归档。");
       await store.verifyNoWorker(record.id);
@@ -996,10 +998,11 @@ export async function runTaskOperation(
         ? null
         : { ...record, archivedAt: Date.now(), updatedAt: Date.now() };
     });
-    return getCliJob(root, operation.id);
+    return publicCliRecord(result);
   }
   if (operation.action === "check") {
-    await store.update(operation.id, async (record) => {
+    const result = await store.update(operation.id, async (record) => {
+      assertCliAttempt(record, operation.expectedAttempt);
       await validateOutputDirectory(root, record.outputDirectory, restrictedOutput);
       if (!TERMINAL_STATUSES.has(record.status))
         throw cliError("JOB_BUSY", "下载结束后才能核查结果文件。");
@@ -1035,7 +1038,7 @@ export async function runTaskOperation(
       }
       return { ...record, files, checkedAt: now, updatedAt: now };
     });
-    return getCliJob(root, operation.id);
+    return publicCliRecord(result);
   }
   const current = await store.read(operation.id);
   const expectedAttempt = operation.expectedAttempt ?? current.attempt;
@@ -1154,6 +1157,7 @@ export async function main(
           defaultMaxConcurrent: 2,
           maxConcurrent: "1–4",
           configureInput: { expectedRevision: 0, paused: false, maxConcurrent: 2 },
+          expectedAttempt: "Use --expected-attempt N with start, retry, cancel, check or archive to target the observed attempt.",
           pump: "Explicitly continue queued work; read commands never spawn workers; external outputs require reviewed CLI --allow-outside-project",
           recovery: "doctor --slots; recover-slot requires exact id/attempt/token and --confirm; then retry",
         },

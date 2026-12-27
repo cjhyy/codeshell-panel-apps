@@ -237,6 +237,13 @@ A retry retains its task ID and original request and increments its attempt.
 Provide the observed attempt when automating retries so a lost reply cannot
 restart a later completed attempt.
 
+When working alongside another terminal or a panel, pass the attempt from
+`status` to `cancel`, `check` and `archive` as well. For example,
+`cancel --job <id> --expected-attempt 2` affects only attempt 2. If another
+client has already retried the job, the command returns `ATTEMPT_CONFLICT`.
+Read `status` before deciding what to do next. Without this option these
+commands target the current attempt. Panel actions include the displayed attempt.
+
 The same request key atomically returns the original submission. Reusing a key
 with different content is rejected. Keep the frozen request and key while its
 receipt is uncertain; query before creating a different operation. A start

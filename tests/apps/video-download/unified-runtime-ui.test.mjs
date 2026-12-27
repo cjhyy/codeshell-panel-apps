@@ -238,6 +238,12 @@ async function openPanel(
         if (!record) throw new Error("Unknown shared task");
         if (["retry", "start"].includes(input.action) && input.expectedAttempt !== record.attempt)
           throw new Error("Attempt conflict");
+        if (input.expectedAttempt !== undefined && input.expectedAttempt !== record.attempt)
+          return {
+            ...envelope(null),
+            ok: false,
+            error: { code: "ATTEMPT_CONFLICT", message: "任务轮次已变化，本次操作未执行。" },
+          };
         if (input.action === "cancel") record.cancelRequestedAt = Date.now();
         else if (input.action === "retry") {
           record.attempt++;
@@ -804,6 +810,24 @@ test("panel public downloads and save-only drafts use the same service store wit
   );
 });
 
+test("a stale task button cannot cancel a CLI retry while scheduled observations are paused", async (t) => {
+  const page = await openPanel(t);
+  await page.evaluate(() => window.__addChatJob({ source: "cli" }));
+  await page.locator("#tab-task").click();
+  const row = page.locator(`[data-task-id="cli:${chatId}"]`);
+  await row.waitFor();
+  await page.evaluate(() => {
+    window.__emit("context.changed", { visible: false });
+    window.__addChatJob({ source: "cli", status: "queued", attempt: 2 });
+  });
+  await row.locator('[data-task-action="cancel"]').click();
+  await page.waitForFunction(() => window.__serviceCalls.some((call) => call.action === "cancel"));
+  assert.deepEqual(await sharedCalls(page, "cancel"), [{ action: "cancel", id: chatId, expectedAttempt: 1 }]);
+  await page.waitForFunction(() => document.querySelector("#shared-queue-feedback").textContent.includes("轮次已变化"));
+  assert.equal(await row.getAttribute("data-state"), "queued");
+  assert.equal(await page.evaluate((id) => window.__jobs[id].cancelRequestedAt, chatId), undefined);
+});
+
 test("cancel waits for worker truth and retry/check/archive target the shared record", async (t) => {
   const page = await openPanel(t);
   await page.evaluate(() => window.__addChatJob());
@@ -865,6 +889,8 @@ test("cancel waits for worker truth and retry/check/archive target the shared re
   await history.locator('[data-history-action="delete"]').click();
   await history.waitFor({ state: "detached" });
   assert.equal((await sharedCalls(page, "archive"))[0].id, chatId);
+  assert.equal((await sharedCalls(page, "archive"))[0].expectedAttempt, 2);
+  assert.equal((await sharedCalls(page, "check"))[0].expectedAttempt, 2);
   assert.equal(
     await page.evaluate(() => window.__jobs[Object.keys(window.__jobs)[0]].files.length),
     1,
@@ -1015,6 +1041,7 @@ test("Chat can cancel a shared task by ID without selecting its details", async 
   assert.equal(result.error, undefined, JSON.stringify(result));
   assert.equal(result.queueId, `cli:${chatId}`);
   assert.equal((await sharedCalls(page, "cancel"))[0].id, chatId);
+  assert.equal((await sharedCalls(page, "cancel"))[0].expectedAttempt, 1);
   assert.equal((await hostCalls(page, "tasks.cancel")).length, 0);
 });
 
@@ -1874,6 +1901,32 @@ for (const width of [320, 1280])
     assert.equal(await row.getAttribute("data-history-id"), `cli:${hostId}`);
     assert.deepEqual(await page.evaluate(() => window.__serviceCalls.filter((call) => call.action !== "list")), []);
   });
+
+test("bulk history actions leave newer CLI attempts intact and report the conflict in History", async (t) => {
+  const page = await openPanel(t);
+  await page.evaluate(() => window.__addChatJob({
+    source: "cli", status: "completed", finishedAt: 300,
+    files: [{ path: "/fixture/project/downloads/test.mp4", bytes: 123, status: "present" }],
+  }));
+  await page.locator("#tab-history").click();
+  await page.locator(".history-item").waitFor();
+  await page.evaluate(() => window.__emit("context.changed", { visible: false }));
+  for (const [button, action, attempt] of [
+    ["#history-check", "check", 1],
+    ["#clear-history", "archive", 2],
+  ]) {
+    await page.evaluate(({ id, attempt }) => {
+      Object.assign(window.__jobs[id], { attempt: attempt + 1, title: `Attempt ${attempt + 1}` });
+    }, { id: chatId, attempt });
+    await page.locator(button).click();
+    await page.getByText(`Attempt ${attempt + 1}`, { exact: true }).first().waitFor();
+    assert.deepEqual(await sharedCalls(page, action), [{ action, id: chatId, expectedAttempt: attempt }]);
+    assert.match(await page.locator("#history-action-status").textContent(), /轮次已变化/);
+  }
+  const final = await page.evaluate((id) => window.__jobs[id], chatId);
+  assert.equal(final.checkedAt, undefined);
+  assert.equal(final.archivedAt, undefined);
+});
 
 test("history bulk check and archive operate on matches only, with a keyboard-accessible reset", async (t) => {
   const page = await openPanel(t, { width: 320 });

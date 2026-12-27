@@ -578,8 +578,8 @@ async function sharedTaskAction(item, action) {
   try {
     if (action === "start") await downloadService.start(item.cliJobId, item.attempt);
     else if (action === "retry") await downloadService.retry(item.cliJobId, item.attempt);
-    else if (action === "cancel") await downloadService.cancel(item.cliJobId);
-    else if (action === "archive") await downloadService.archive(item.cliJobId);
+    else if (action === "cancel") await downloadService.cancel(item.cliJobId, item.attempt);
+    else if (action === "archive") await downloadService.archive(item.cliJobId, item.attempt);
     await refreshSharedQueue();
   } catch (error) {
     showSharedQueueFeedback(sanitizeDiagnosticText(error.message, 500));
@@ -4870,9 +4870,10 @@ async function handleHistoryAction(event) {
     const menu = button.closest(".history-menu");
     if (menu) menu.open = false;
     if (item.backend === "cli" && ["delete", "retry", "check"].includes(action)) {
-      if (action === "delete") await downloadService.archive(item.cliJobId);
+      if (action === "delete") await downloadService.archive(item.cliJobId, item.attempt);
       else if (action === "retry") await downloadService.retry(item.cliJobId, item.attempt);
-      else if (projectContains(item.directory?.path)) await downloadService.check(item.cliJobId);
+      else if (projectContains(item.directory?.path))
+        await downloadService.check(item.cliJobId, item.attempt);
       else await checkFiles(item, true);
       if (
         action === "retry" &&
@@ -5473,7 +5474,7 @@ async function cancelDownloadForAgent({ queueId } = {}) {
     : cancellable.find((item) => item.queueId === currentJob?.queueId) || cancellable[0];
   if (!job) throw new Error("当前没有对应的运行中下载任务");
   if (job.backend === "cli") {
-    const result = await downloadService.cancel(job.cliJobId);
+    const result = await downloadService.cancel(job.cliJobId, job.attempt);
     return {
       cancelRequested:
         Boolean(result.cancelRequestedAt) || ["cancelling", "cancelled"].includes(result.status),
@@ -7484,7 +7485,7 @@ elements.clearHistory.addEventListener("click", async () => {
   renderHistory();
   try {
     for (const item of entries.filter((item) => item.backend === "cli")) {
-      await downloadService.archive(item.cliJobId);
+      await downloadService.archive(item.cliJobId, item.attempt);
       if (projectBinding?.invalidated) return;
     }
     // Only remove the host records present at click time. Other jobs can finish
@@ -7598,12 +7599,14 @@ document.querySelector("#history-check").addEventListener("click", async () => {
       if (item.files?.length) {
         if (projectBinding?.invalidated) return;
         if (item.backend === "cli" && projectContains(item.directory?.path))
-          await downloadService.check(item.cliJobId);
+          await downloadService.check(item.cliJobId, item.attempt);
         else await checkFiles(item);
       }
     await saveLibrary();
   } catch (error) {
-    reportLibraryError(error);
+    if (error.code === "ATTEMPT_CONFLICT")
+      document.querySelector("#history-action-status").textContent = error.message;
+    else reportLibraryError(error);
   } finally {
     releaseAuxiliaryGroup();
     historyBulkAction = null;

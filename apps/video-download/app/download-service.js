@@ -327,6 +327,12 @@ export function createDownloadService({
         publish(result);
         return result;
       } catch (failure) {
+        if (failure.code === "ATTEMPT_CONFLICT" && !closed && !invalidated) {
+          // A different client retried this ID. Show the new attempt without
+          // ever replaying the old action against it.
+          await readList();
+          throw failure;
+        }
         if (
           dispatched &&
           !validated &&
@@ -356,6 +362,19 @@ export function createDownloadService({
     }).catch((failure) => {
       throw report(failure);
     });
+  }
+
+  function mutateTask(action, id, expectedAttempt) {
+    try {
+      validId(id);
+      if (expectedAttempt === undefined && !["retry", "start"].includes(action))
+        return mutate({ action, id });
+      if (!Number.isSafeInteger(expectedAttempt) || expectedAttempt < 1)
+        throw error("INVALID_ARGUMENT", "请先刷新并核对任务轮次。");
+      return mutate({ action, id, expectedAttempt });
+    } catch (failure) {
+      return Promise.reject(failure);
+    }
   }
 
   return {
@@ -463,46 +482,20 @@ export function createDownloadService({
         },
       });
     },
-    cancel(id) {
-      try {
-        return mutate({ action: "cancel", id: validId(id) });
-      } catch (failure) {
-        return Promise.reject(failure);
-      }
+    cancel(id, expectedAttempt) {
+      return mutateTask("cancel", id, expectedAttempt);
     },
     retry(id, expectedAttempt) {
-      try {
-        validId(id);
-        if (!Number.isSafeInteger(expectedAttempt) || expectedAttempt < 1)
-          throw error("INVALID_ARGUMENT", "重试前请刷新任务版本。");
-        return mutate({ action: "retry", id, expectedAttempt });
-      } catch (failure) {
-        return Promise.reject(failure);
-      }
+      return mutateTask("retry", id, expectedAttempt);
     },
     start(id, expectedAttempt) {
-      try {
-        validId(id);
-        if (!Number.isSafeInteger(expectedAttempt) || expectedAttempt < 1)
-          throw error("INVALID_ARGUMENT", "开始前请刷新任务版本。");
-        return mutate({ action: "start", id, expectedAttempt });
-      } catch (failure) {
-        return Promise.reject(failure);
-      }
+      return mutateTask("start", id, expectedAttempt);
     },
-    check(id) {
-      try {
-        return mutate({ action: "check", id: validId(id) });
-      } catch (failure) {
-        return Promise.reject(failure);
-      }
+    check(id, expectedAttempt) {
+      return mutateTask("check", id, expectedAttempt);
     },
-    archive(id) {
-      try {
-        return mutate({ action: "archive", id: validId(id) });
-      } catch (failure) {
-        return Promise.reject(failure);
-      }
+    archive(id, expectedAttempt) {
+      return mutateTask("archive", id, expectedAttempt);
     },
     destroy() {
       closed = true;
