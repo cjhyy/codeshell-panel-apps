@@ -3232,6 +3232,92 @@ async function interviewFixture(t) {
   return { page, answer, start, waitForAnswer };
 }
 
+for (const change of ["replace question", "remove question", "replace answer", "remove session", "reorder"]) {
+  test("resident interview protects the active answer on CLI " + change, async t => {
+    const { page, answer, start, waitForAnswer } = await interviewFixture(t);
+    await start(change === "remove session" ? "#quick-ten-minute-interview" : "#quick-practice-interview-question");
+    await waitForAnswer();
+    if (change === "replace answer") {
+      await answer.fill("本地已保存的回答");
+      await answer.press("Control+Enter");
+      await page.locator("#panel-interview-next-question").waitFor({ timeout: 2500 });
+      await waitForAnswer();
+    }
+    const draft = "仅针对原题的未提交回答";
+    await answer.fill(draft);
+    await answer.evaluate(input => input.setSelectionRange(2, 6, "backward"));
+    const writes = () => page.evaluate(() => window.__fixture.calls.filter(c => c.method === "workspace.writeText").length);
+    const before = await writes();
+    await page.evaluate(change => {
+      const host = window.__fixture;
+      host.setVisible(false);
+      const root = host.projects.a.files["job-hunt-panel.json"];
+      const question = root.questionBank[0];
+      root.profile.name = "外部更新";
+      if (change === "replace question") question.question = "设计一个完全不同的业务流程，需要注意哪些问题？";
+      if (change === "remove question") root.questionBank = [];
+      if (change === "replace answer") question.practiceAttempts[0].answer = "其他窗口的新回答";
+      if (change === "remove session") root.mockInterviewSessions = [];
+      if (change === "reorder") root.questionBank.unshift({ ...question, id: "other", question: "请描述另一种业务流程的设计思路？" });
+      host.setVisible(true);
+    }, change);
+    await page.waitForFunction(() => document.querySelector("#profile-name").value === "外部更新" ||
+      !document.querySelector("#project-sync-conflict").hidden, undefined, { timeout: 2500 });
+    assert.equal(await answer.isVisible(), true);
+    assert.deepEqual(await answer.evaluate(input => [input.value, document.activeElement === input,
+      input.selectionStart, input.selectionEnd, input.selectionDirection]), [draft, true, 2, 6, "backward"]);
+    assert.equal(await page.locator("#panel-interview-question").textContent(), "请说明项目数据的完整恢复策略？");
+    assert.equal(await page.locator("#submit-panel-interview-answer").isDisabled(), change !== "reorder");
+    await answer.press("Control+Enter");
+    if (change === "reorder") {
+      await page.waitForFunction(() => window.__fixture.projects.a.files["job-hunt-panel.json"].questionBank[1].practiceAttempts?.length,
+        undefined, { timeout: 2500 });
+      assert.deepEqual(await page.evaluate(() => window.__fixture.projects.a.files["job-hunt-panel.json"].questionBank.map(
+        item => [item.id, item.practiceAttempts?.[0]?.answer || ""])), [["other", ""], ["question-a", draft]]);
+      return;
+    }
+    assert.match(await page.locator("#panel-interview-hint").textContent(), /重新读取/);
+    assert.equal(await writes(), before);
+    await answer.press("Escape");
+    page.once("dialog", dialog => dialog.accept());
+    await page.locator("#reload-project-conflict").click();
+    await page.waitForFunction(expected => {
+      const saved = window.__fixture.projects.a.storage["job-hunt-state-v1"].interviewDraft;
+      return document.querySelector("#profile-name").value === "外部更新" &&
+        saved?.answer === expected && !saved.questionId && !saved.practiceSessionId;
+    }, draft, { timeout: 2500 });
+    assert.equal(await writes(), before);
+    if (change !== "remove question") {
+      await page.locator("#quick-practice-interview-question").click();
+      assert.equal(await answer.inputValue(), change === "replace answer" ? "其他窗口的新回答" : "");
+    }
+  });
+}
+
+test("resident interview keeps a switched project's draft separate from a reused question ID", async t => {
+  const { page, start, answer } = await interviewFixture(t);
+  await start("#quick-practice-interview-question");
+  await answer.fill("甲原题的未提交回答");
+  await page.evaluate(() => window.__fixture.switch("b"));
+  await ready(page);
+  await page.evaluate(() => window.__fixture.switch("a"));
+  await start("#quick-practice-interview-question");
+  assert.equal(await answer.inputValue(), "甲原题的未提交回答");
+  await page.evaluate(() => window.__fixture.switch("b"));
+  await ready(page);
+  await page.evaluate(() => {
+    const host = window.__fixture;
+    host.projects.a.files["job-hunt-panel.json"].questionBank[0].question = "另一道题需要怎样分析新的业务案例？";
+    host.switch("a");
+  });
+  await start("#quick-practice-interview-question");
+  assert.equal(await answer.inputValue(), "");
+  assert.match(await page.locator("#draft-storage-status").textContent(), /草稿备份/);
+  await page.waitForFunction(() => window.__fixture.projects.a.storage["job-hunt-state-v1"].interviewDraft?.answer === "甲原题的未提交回答",
+    undefined, { timeout: 2500 });
+  assert.equal(await page.evaluate(() => window.__fixture.calls.some(c => c.method === "workspace.writeText")), false);
+});
+
 test("resident interview resumes the first draft after Escape but still removes a truly empty session", async t => {
   const { page, start, answer, waitForAnswer } = await interviewFixture(t);
   await start();

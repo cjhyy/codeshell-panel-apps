@@ -1480,6 +1480,7 @@ const projectContext = {
   snapshotError: "",
   snapshotUnreadable: false,
   snapshotRestoreNotice: false,
+  detachedAnswer: false,
   snapshotConflict: false,
   snapshotReloading: false,
   externalSnapshotRevision: "",
@@ -1495,6 +1496,10 @@ let draftImportBusy = false;
 let draftStorage = null;
 let lastDraftRecovery = null;
 const detachedDrafts = [];
+// Remember only the last draft target per Host owner during this panel's lifetime.
+// Keep project records and the on-disk draft format unchanged.
+const switchedInterviewTargets = new Map();
+const detachedAnswerNotice = "原题、场次或已保存的回答已变化。旧回答未自动填入，可下载草稿备份找回。";
 function currentProject() {
   const epoch = projectEpoch;
   const check = () => {
@@ -3718,6 +3723,7 @@ function markProjectSnapshotConflict(
   projectContext.snapshotDirty = true;
   projectContext.snapshotError = message;
   renderMaterials();
+  if (panelInterviewStage) renderPanelInterviewStage();
 }
 
 function clearProjectSnapshotConflict() {
@@ -4109,6 +4115,14 @@ async function syncProjectContext({
       }
       projectContext.snapshotRestoreNotice = selectedDrafts.retired.length > 0;
       const migrated = mergeState({ ...parsed, ...localState });
+      const stage = panelInterviewStage;
+      if (beforeAdopt && stage) {
+        const target = source => interviewAnswerTarget(source, stage.currentQuestionId, stage.mockSessionId, stage.lastAttemptId);
+        if (target(state) !== target(migrated)) {
+          markProjectSnapshotConflict(snapshot, "练习的题目、场次或已保存的回答在外部发生变化。原输入仍保留，重新读取后可从草稿备份找回");
+          return false;
+        }
+      }
       if (beforeAdopt && !canCarryCareerDraft(migrated)) {
         markProjectSnapshotConflict(snapshot, "正在编辑的经历库记录已在外部更新。重新读取后可核对改动，当前输入仍保留");
         return false;
@@ -4125,6 +4139,7 @@ async function syncProjectContext({
       if (!Array.isArray(parsed.workflowRuns)) migrated.workflowRuns = [];
       if (!Array.isArray(parsed.preparationPlans)) migrated.preparationPlans = [];
       if (!Array.isArray(parsed.interviewDebriefs)) migrated.interviewDebriefs = [];
+      projectContext.detachedAnswer = detachChangedInterviewDraft(migrated);
       state = migrated;
       if (state.activeView === "dashboard") {
         renderSourceFilter();
@@ -4163,7 +4178,8 @@ async function syncProjectContext({
           recoverySaved ? "success" : "error",
         );
       }
-      if (allowLegacyMigration || projectSnapshotNeedsMigration) persist();
+      if (allowLegacyMigration || projectSnapshotNeedsMigration || projectContext.detachedAnswer) persist();
+      if (projectContext.detachedAnswer) draftStatus(detachedAnswerNotice);
       if (projectSnapshotNeedsMigration || projectStorageNeedsMigration) {
         const migratedProject = await writeProjectSnapshot();
         scope.check();
@@ -7978,6 +7994,46 @@ function runResumePipelineNextAction() {
   }
 }
 
+// List order, scoring updates and edits to other answers don't change the
+// record this form would overwrite. A reused ID alone is not a match.
+function interviewAnswerTarget(source, questionId, sessionId, attemptId) {
+  const question = source.questionBank.find(item => item.id === questionId);
+  if (!question) return null;
+  const session = sessionId && source.mockInterviewSessions.find(item => item.id === sessionId);
+  const attempt = attemptId === undefined && !sessionId
+    ? latestQuestionPracticeAttempt(question)
+    : question.practiceAttempts.find(item => item.id === attemptId);
+  return JSON.stringify([
+    snapshotRestoreId(source), question.question, ["ready", "mastered"].includes(question.status),
+    session && [session.startedAt, session.status, session.interviewSetId,
+      session.questionIds.includes(questionId), session.answeredQuestionIds.includes(questionId),
+      session.reviewedQuestionIds.includes(questionId)],
+    attempt && [attempt.id, attempt.answer, attempt.practiceSessionId, attempt.interviewSetId],
+  ]);
+}
+
+function detachChangedInterviewDraft(next) {
+  const owner = draftStorage?.owner;
+  const remembered = switchedInterviewTargets.get(owner);
+  switchedInterviewTargets.delete(owner);
+  const draft = next.interviewDraft;
+  if (!draft.questionId || !draft.answer.trim()) return false;
+  // An open editor already checked its exact attempt above. An unrelated,
+  // newer practice attempt must not detach that editor's in-progress draft.
+  if (panelInterviewStage?.currentQuestionId === draft.questionId &&
+      panelInterviewStage.mockSessionId === draft.practiceSessionId) return false;
+  const previous = projectContext.hasSnapshot
+    ? interviewAnswerTarget(state, draft.questionId, draft.practiceSessionId)
+    : remembered?.updatedAt === draft.updatedAt && remembered.questionId === draft.questionId &&
+        remembered.sessionId === draft.practiceSessionId ? remembered.target : undefined;
+  if (previous === undefined || previous === interviewAnswerTarget(next, draft.questionId, draft.practiceSessionId)) return false;
+  detachedDrafts.push({ cwd: context.cwd, owner, drafts: criticalDraftRecoverySnapshot({ interviewDraft: draft }) });
+  next.interviewDraft = normalizeInterviewAnswerDraft({
+    ...draft, questionId: "", practiceSessionId: "", updatedAt: new Date().toISOString(),
+  });
+  return true;
+}
+
 function panelInterviewSession() {
   return panelInterviewStage?.mockSessionId
     ? state.mockInterviewSessions.find((item) => item.id === panelInterviewStage.mockSessionId) ||
@@ -8432,7 +8488,10 @@ function renderPanelInterviewStage() {
   elements.panelInterviewAnswerCount.textContent = `${answerLength} / 6000`;
   elements.panelInterviewAnswer.disabled = stage.saving;
   elements.closePanelInterview.disabled = stage.saving;
-  elements.submitPanelInterviewAnswer.disabled = stage.saving || answerLength < 5;
+  if (projectContext.snapshotConflict) {
+    elements.panelInterviewHint.textContent = "项目已在外部更新，已暂停保存。请退出练习并重新读取项目，旧稿可从草稿备份找回。";
+  }
+  elements.submitPanelInterviewAnswer.disabled = stage.saving || projectContext.snapshotConflict || answerLength < 5;
   elements.submitPanelInterviewAnswer.textContent = stage.saving
     ? "正在保存…"
     : attempt
@@ -8525,11 +8584,11 @@ function renderPanelInterviewStage() {
     elements.panelInterviewFlowImprove.dataset.state = review ? "current" : "pending";
     elements.panelInterviewFlowImprove.textContent = review ? "3 · 优化并重练" : "3 · 等待评分结果";
     elements.panelInterviewScoreAnswer.disabled =
-      stage.saving || hasUnsavedAnswer || scorePending || (Boolean(context.busy) && !scoreTrace);
+      stage.saving || projectContext.snapshotConflict || hasUnsavedAnswer || scorePending || (Boolean(context.busy) && !scoreTrace);
     elements.panelInterviewScoreAnswer.title = hasUnsavedAnswer
       ? "先保存当前修改，再评分这一次回答"
       : "";
-    elements.panelInterviewNextQuestion.disabled = stage.saving || hasUnsavedAnswer;
+    elements.panelInterviewNextQuestion.disabled = stage.saving || hasUnsavedAnswer || projectContext.snapshotConflict;
     elements.panelInterviewNextQuestion.title = hasUnsavedAnswer
       ? "先保存当前修改，再进入下一题"
       : "";
@@ -9160,7 +9219,7 @@ async function togglePanelAudioRecording() {
 async function submitPanelInterviewAnswer() {
   const stage = panelInterviewStage;
   const question = panelInterviewQuestion();
-  if (!stage || !question || stage.saving) return;
+  if (!stage || !question || stage.saving || projectContext.snapshotConflict) return;
   const answer = elements.panelInterviewAnswer.value.trim();
   if (answer.length < 5) return notify("先回答至少 5 个字，再保存", "error");
   const { set } = panelInterviewSetEntry(question.id);
@@ -17234,6 +17293,13 @@ async function activateProject(next, { restoreBrowserDrafts = true, keepSnapshot
     const { cwd, sessionId } = context;
     const { owner } = draftStorage;
     const drafts = criticalDraftRecoverySnapshot();
+    const draft = drafts.interviewDraft;
+    if (owner && projectContext.hasSnapshot && draft.questionId) {
+      switchedInterviewTargets.set(owner, {
+        questionId: draft.questionId, sessionId: draft.practiceSessionId, updatedAt: draft.updatedAt,
+        target: interviewAnswerTarget(state, draft.questionId, draft.practiceSessionId),
+      });
+    } else if (owner) switchedInterviewTargets.delete(owner);
     const key = JSON.stringify(drafts);
     if (!detachedDrafts.some(item => item.owner === owner && item.cwd === cwd &&
         item.sessionId === sessionId && JSON.stringify(item.drafts) === key)) {
@@ -17333,7 +17399,8 @@ async function activateProject(next, { restoreBrowserDrafts = true, keepSnapshot
     // A visit is not an edit. Switching away must not mint another browser
     // writer record for a draft already read from the Host or local recovery.
     lastDraftRecovery = JSON.stringify(loadedDrafts);
-    draftStatus(projectContext.snapshotRestoreNotice
+    if (projectContext.detachedAnswer) draftStatus(detachedAnswerNotice);
+    else draftStatus(projectContext.snapshotRestoreNotice
       ? "项目已恢复；旧草稿未自动覆盖，仍可下载草稿备份。"
       : store.backup().legacyRaw
       ? "发现旧版未标明项目的草稿，未自动导入；可下载备份。"
