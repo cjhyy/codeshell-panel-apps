@@ -110,8 +110,19 @@ export async function runConsole(name, invoke, { extra = [], example = ["ops"] }
   };
   try {
     const args = process.argv.slice(2);
+    const launch = "node console.mjs [--project 项目目录]";
+    const help = {
+      usage:
+        ":commands 列出命令，ops 查看参数，:status 查看项目，:quit 退出。含空格的参数请用 JSON 数组。",
+      example,
+      maxLineBytes: lineLimit,
+    };
+    if (args.length === 1 && ["--help", "-h", "help"].includes(args[0])) {
+      await write({ ok: true, result: { panel: name, launch, ...help } });
+      return;
+    }
     if (args.length && (args.length !== 2 || args[0] !== "--project" || !args[1]))
-      throw invalid("用法：node console.mjs [--project 项目目录]");
+      throw invalid("用法：" + launch);
     const project = await realpath(args[1] ?? process.cwd());
     process.chdir(project);
     const initial = await identity(project);
@@ -120,12 +131,6 @@ export async function runConsole(name, invoke, { extra = [], example = ["ops"] }
     let commands;
     const discover = async () =>
       (commands ??= publicCommands(await invoke(["ops"], project), extra));
-    const help = {
-      usage:
-        ":commands 列出命令，ops 查看参数，:status 查看项目，:quit 退出。含空格的参数请用 JSON 数组。",
-      example,
-      maxLineBytes: lineLimit,
-    };
     if (interactive) {
       const choices = [...(await discover()), ":commands", ":status", ":help", ":quit"];
       process.stderr.write(
@@ -172,7 +177,7 @@ export async function runConsole(name, invoke, { extra = [], example = ["ops"] }
       try {
         if (error) throw error;
         if (text === ":status") await write({ ok: true, result: { panel: name, project } });
-        else if (text === ":help") await write({ ok: true, result: help });
+        else if ([":help", "-h", "--help"].includes(text)) await write({ ok: true, result: help });
         else if (text === ":commands")
           await write({ ok: true, result: { commands: await discover() } });
         else if (text) await write(await invoke(argumentsFor(text), project));

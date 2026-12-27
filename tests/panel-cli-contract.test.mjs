@@ -91,6 +91,17 @@ for (const [source, id, executable, skillId] of packages) {
     assert.equal(result.ok, true);
     assert.ok(result.result && typeof result.result === "object");
     const consolePath = join(installed, "app/tools/console.mjs");
+    const help = await execute(process.execPath, ["--require", guard, consolePath, "--help"], {
+      cwd: project,
+      env: { HOME: root, PATH: "" },
+      timeout: 5000,
+    });
+    assert.equal(help.stderr, "");
+    const welcome = JSON.parse(help.stdout);
+    assert.equal(welcome.ok, true);
+    assert.equal(welcome.result.panel, id);
+    assert.match(welcome.result.launch, /--project/);
+    assert.match(welcome.result.usage, /:commands.*:quit/);
     const session = execute(
       process.execPath,
       ["--require", guard, consolePath, "--project", project],
@@ -112,6 +123,8 @@ for (const [source, id, executable, skillId] of packages) {
         '["ops"]',
         ":commands",
         ":help",
+        "--help",
+        "-h",
         ":quit",
         "ops",
       ].join("\n"),
@@ -122,7 +135,7 @@ for (const [source, id, executable, skillId] of packages) {
       .trim()
       .split("\n")
       .map((line) => JSON.parse(line));
-    assert.equal(receipts.length, 9);
+    assert.equal(receipts.length, 11);
     assert.deepEqual(receipts[0], {
       ok: true,
       result: { panel: id, project: await realpath(project) },
@@ -137,6 +150,11 @@ for (const [source, id, executable, skillId] of packages) {
     assert.deepEqual(await readdir(project), [], "ops must not initialize project state");
     const { commands } = receipts[7].result;
     const example = receipts[8].result.example;
+    assert.deepEqual(example, welcome.result.example);
+    assert.equal(receipts[8].result.usage, welcome.result.usage);
+    assert.equal(receipts[8].result.launch, undefined, "switching projects requires a new console");
+    assert.deepEqual(receipts[9], receipts[8]);
+    assert.deepEqual(receipts[10], receipts[8]);
     assert.ok(commands.every((name) => !name.startsWith("_")));
     assert.ok(commands.includes(example[0] === "run" ? example.slice(0, 2).join(" ") : example[0]));
     assert.ok(workflows[id].includes(example.join(" ")));

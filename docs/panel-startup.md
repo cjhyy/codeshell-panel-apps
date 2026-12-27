@@ -71,7 +71,8 @@ code-shell panel console starter-panel
 node -- "<selected-package>/app/tools/console.mjs" --project .
 ```
 
-输入 `:status` 确认项目。`:commands` 只列出命令名，`ops` 返回完整操作和输入结构。
+在启动前，可在安装包的 `app/tools` 目录运行 `node console.mjs --help` 查看用法和该面板的示例，命令会直接返回。
+进入后输入 `:status` 确认项目，`:help` 或 `--help` 查看当前控制台用法。`:commands` 只列出命令名，`ops` 返回完整操作和输入结构。
 在交互式终端可用 Tab 补全命令名，↑ 和 ↓ 查找本次输入。历史记录仅在当前进程内存中保留最多 32 条。
 每条命令单独一行。按 Ctrl+C 会取消排队的输入并退出，已提交的写入不会自动撤销。
 以下示例均在自己的面板终端里运行。指定的文件应先按操作要求准备好。
