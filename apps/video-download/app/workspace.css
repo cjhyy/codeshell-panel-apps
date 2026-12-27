@@ -1341,6 +1341,23 @@ button {
   background: var(--surface-muted);
   border-color: transparent;
 }
+.download-filter-info {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 12px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.6;
+}
+.download-filter-info .text-button {
+  flex: none;
+  min-height: 36px;
+}
+.task-overview .history-tools {
+  margin: 12px 0 6px;
+}
 .history-visually-hidden {
   position: absolute;
   width: 1px;

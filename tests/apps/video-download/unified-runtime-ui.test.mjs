@@ -1422,6 +1422,11 @@ test("declining startup Node confirmation pauses all automatic shared checks unt
     () => document.querySelector("#shared-refresh").textContent === "手动重试",
   );
   const stopped = (await hostCalls(page, "process.spawn")).length;
+  await page.evaluate(async () => {
+    window.__emit("context.changed", { visible: false });
+    await window.__tools.get_video_download_context();
+    window.__emit("context.changed", { visible: true });
+  });
   await page.waitForTimeout(700);
   assert.equal((await hostCalls(page, "process.spawn")).length, stopped);
   assert.match(await page.locator("#task-overview-list").innerText(), /Chat fixture video/);
@@ -1431,4 +1436,97 @@ test("declining startup Node confirmation pauses all automatic shared checks unt
   );
   assert.equal((await hostCalls(page, "process.spawn")).length, 1);
   assert.equal(await page.evaluate((id) => window.__jobs[id].status, chatId), "pending");
+});
+
+test("task search filters cards and details without changing admission; reopening restores the project selection", async (t) => {
+  const page = await openPanel(t, { width: 390 });
+  await page.evaluate((second) => {
+    window.__jobs[second] = window.__chatJob({ id: second, title: "Terminal demo", source: "cli" });
+    window.__addChatJob({ title: "Chat demo", status: "pending" });
+  }, hostId);
+  await page.locator("#tab-task").click();
+  const chat = page.locator(`[data-task-id="cli:${chatId}"]`);
+  await chat.waitFor();
+  const search = page.locator("#task-search");
+  await search.fill("聊天  DEMO");
+  await page.selectOption("#task-filter", "waiting");
+  assert.equal(await page.locator(".task-overview-item:visible").count(), 1);
+  assert.equal(await page.locator("#task-overview-count").textContent(), "1 / 2 项");
+  assert.equal(await page.locator("#task-tab-indicator").textContent(), "1");
+  await openDetails(page, "queue-settings");
+  assert.equal(await page.locator("#queue-list .queue-item:visible").count(), 1);
+  await chat.locator(".task-overview-open").click();
+  assert.equal(await page.locator("#task-title").innerText(), "Chat demo");
+  await search.fill(hostId);
+  assert.equal(await page.locator(".task-overview-item:visible").count(), 0);
+  assert.equal(await page.locator("#task-card").isVisible(), false);
+  assert.match(await page.locator("#task-filter-status").innerText(), /没有匹配/);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  await page.locator("#task-reset").click();
+  assert.equal(await page.locator(".task-overview-item:visible").count(), 2);
+  assert.equal(await page.locator("#task-filter").inputValue(), "all");
+  assert.equal(await search.evaluate((field) => field === document.activeElement), true);
+  await page.reload();
+  await ready(page);
+  await page.locator("#page-task").waitFor();
+  assert.equal(await page.locator("#task-title").innerText(), "Chat demo");
+  assert.equal(await chat.locator(".task-overview-open").getAttribute("aria-pressed"), "true");
+  assert.deepEqual(await page.evaluate(() => window.__serviceCalls.filter((call) => call.action !== "list")), []);
+});
+
+test("history bulk check and archive operate on matches only, with a keyboard-accessible reset", async (t) => {
+  const page = await openPanel(t, { width: 320 });
+  await page.evaluate((second) => {
+    const file = { path: "/fixture/project/downloads/test.mp4", bytes: 123, status: "present" };
+    const done = { status: "completed", finishedAt: 300, files: [file] };
+    window.__jobs[second] = window.__chatJob({ ...done, id: second, source: "cli", title: "Terminal" });
+    window.__addChatJob(done);
+  }, hostId);
+  await page.locator("#tab-history").click();
+  await page.locator(".history-item").first().waitFor();
+  const search = page.locator("#history-search");
+  await page.selectOption("#history-filter", "completed");
+  await search.fill("聊天 TEST.mp4");
+  assert.equal(await page.locator(".history-item").count(), 1);
+  await page.locator("#history-check").click();
+  await page.waitForFunction(() => !document.querySelector("#history-check").disabled);
+  assert.deepEqual((await sharedCalls(page, "check")).map(({id}) => id), [chatId]);
+  assert.equal(await page.locator("#clear-history").textContent(), "清除结果");
+  await page.locator("#clear-history").click();
+  await page.locator(".empty-history").waitFor();
+  assert.deepEqual((await sharedCalls(page, "archive")).map(({id}) => id), [chatId]);
+  assert.equal(await page.locator("#clear-history").isDisabled(), true);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  await page.locator("#history-reset").press("Enter");
+  assert.equal(await page.locator("#history-filter").inputValue(), "all");
+  assert.equal(await search.evaluate((field) => field === document.activeElement), true);
+  assert.equal(await page.locator(".history-item").count(), 1);
+  assert.match(await page.locator(".history-item").innerText(), /Terminal/);
+});
+
+test("hiding and reopening observes the worker without replaying it or inferring archival on a missing list row", async (t) => {
+  const page = await openPanel(t);
+  await page.evaluate(() => window.__addChatJob());
+  await page.locator("#tab-task").click();
+  await page.locator(".task-overview-item").waitFor();
+  await page.evaluate(() => {
+    window.__emit("context.changed", { visible: false });
+    window.__addChatJob({ progress: { fraction: 0.68 } });
+  });
+  const count = (await sharedCalls(page, "list")).length;
+  await page.waitForTimeout(650);
+  assert.equal((await sharedCalls(page, "list")).length, count);
+  const snapshot = await page.evaluate(() => window.__tools.get_video_download_context());
+  assert.equal(snapshot.download.percent, 68);
+  assert.equal((await sharedCalls(page, "list")).length, count + 1);
+  await page.evaluate(() => {
+    window.__listTruncated = true;
+    window.__hideJobsReads = 1;
+    window.__emit("context.changed", { visible: true });
+  });
+  await page.waitForFunction(() => document.querySelector("#shared-service-status").textContent.includes("未找到所选任务"));
+  assert.doesNotMatch(await page.locator("#task-status").textContent(), /归档/);
+  await page.locator(".task-overview-item").waitFor();
+  assert.equal(await page.locator("#task-title").innerText(), "Chat fixture video");
+  assert.deepEqual(await page.evaluate(() => window.__serviceCalls.filter((call) => call.action !== "list")), []);
 });

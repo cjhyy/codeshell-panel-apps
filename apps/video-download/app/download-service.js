@@ -56,6 +56,8 @@ export function createDownloadService({
     queue = null;
   let tail = Promise.resolve(),
     refreshPromise = null,
+    observingInterval = null,
+    visible = true,
     observingTimer;
 
   async function current() {
@@ -192,16 +194,25 @@ export function createDownloadService({
     if (failure.code === "EXECUTION_NOT_CONFIRMED") pauseObserving();
     if (failure.code === "PROJECT_CHANGED") {
       invalidated = true;
-      clearInterval(observingTimer);
-      observingTimer = undefined;
+      pauseObserving();
     }
     if (!closed) onError(failure);
     return failure;
   }
 
-  function pauseObserving() {
+  function updateTimer() {
     clearInterval(observingTimer);
     observingTimer = undefined;
+    if (!observingInterval || !visible || closed || invalidated) return;
+    observingTimer = setInterval(() => {
+      void refresh().catch(() => {});
+    }, observingInterval);
+    observingTimer.unref?.();
+  }
+
+  function pauseObserving() {
+    observingInterval = null;
+    updateTimer();
   }
 
   function refresh() {
@@ -287,16 +298,20 @@ export function createDownloadService({
     },
     refresh,
     pauseObserving,
+    setVisible(next) {
+      if (closed || invalidated || visible === next) return;
+      visible = next;
+      updateTimer();
+      // A hidden view owns no recurring helper. Reopening only reads the
+      // project, and must not undo an explicit execution refusal.
+      if (visible && observingInterval) void refresh().catch(() => {});
+    },
     startObserving({ intervalMs = 5000 } = {}) {
       if (!Number.isFinite(intervalMs) || intervalMs < 1)
         return Promise.reject(error("INVALID_ARGUMENT", "刷新间隔无效。"));
       if (closed) return Promise.reject(error("SERVICE_CLOSED", "下载面板已关闭。"));
-      if (!observingTimer) {
-        observingTimer = setInterval(() => {
-          void refresh().catch(() => {});
-        }, intervalMs);
-        observingTimer.unref?.();
-      }
+      observingInterval = intervalMs;
+      updateTimer();
       return refresh();
     },
     pump() {
@@ -412,8 +427,7 @@ export function createDownloadService({
     },
     destroy() {
       closed = true;
-      clearInterval(observingTimer);
-      observingTimer = undefined;
+      pauseObserving();
     },
   };
 }

@@ -36,6 +36,19 @@ File opening and playback recheck actual files and use an authorized directory;
 a path in task JSON is never a directory grant. External CLI outputs require the
 original directory to be selected before panel file actions.
 
+Use space-separated words to find downloads by title, source (聊天 / 终端 / 面板),
+task ID, URL, directory or output filename. Task filters apply to both the cards
+and queue details. Queue controls and Chat queries still cover the entire
+project. In History, **Check files** and **Clear results** apply only to matching
+records at click time. **Clear filters** restores the full list.
+
+When the Host hides the panel, periodic shared worker queries stop. Chat can
+still request a current snapshot on demand. Showing the panel refreshes the
+list without starting downloads. Refused execution stays paused until a manual
+retry. With a Host project scope and browser storage, reopening the panel
+selects the last explicitly viewed shared task if it remains active. Only its
+ID is saved as a view preference, never the query, URL or account details.
+
 ## AI search accounts
 
 AI search defaults to anonymous lookup. Its YouTube and Bilibili account selectors

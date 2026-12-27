@@ -487,7 +487,27 @@
           <p id="shared-service-status" class="task-guidance" role="status">
             正在连接当前项目的下载任务…
           </p>
-          <div id="task-overview-list" class="task-overview-list" aria-label="全部下载任务"></div>
+          <div id="task-tools" class="history-tools" hidden>
+            <label>
+              <span class="history-visually-hidden">搜索下载任务</span>
+              <input id="task-search" type="search" maxlength="300" placeholder="标题、来源或任务 ID" />
+            </label>
+            <label>
+              <span class="history-visually-hidden">筛选任务状态</span>
+              <select id="task-filter">
+                <option value="all">全部状态</option>
+                <option value="active">下载中</option>
+                <option value="waiting">等待开始</option>
+                <option value="paused">暂停或中断</option>
+                <option value="finished">已结束</option>
+              </select>
+            </label>
+          </div>
+          <div id="task-filter-info" class="download-filter-info" hidden>
+            <span id="task-filter-status" role="status"></span>
+            <button id="task-reset" class="text-button" type="button">清除筛选</button>
+          </div>
+          <div id="task-overview-list" class="task-overview-list" aria-label="下载任务列表"></div>
           <div id="task-overview-empty" class="task-empty">
             <span class="empty-state-icon" aria-hidden="true">↓</span>
             <strong>从链接或聊天开始下载</strong>
@@ -598,6 +618,9 @@
             <button id="queue-clear" class="text-button" type="button" disabled>清除已结束</button>
           </div>
           <p id="library-status" class="library-status" role="status" aria-live="polite"></p>
+          <p id="queue-filter-note" class="queue-resume-note" hidden>
+            明细只显示筛选结果。队列设置和批量操作仍作用于整个队列。
+          </p>
           <div id="shared-queue-controls" class="shared-queue-controls" hidden>
             <p id="shared-queue-state" class="queue-summary" role="status"></p>
             <div id="shared-queue-actions" class="queue-toolbar-actions" hidden>
@@ -693,7 +716,7 @@
                 id="history-search"
                 type="search"
                 maxlength="300"
-                placeholder="搜索标题或文件名…"
+                placeholder="标题、文件名、来源或任务 ID"
               />
             </label>
             <label class="history-filter-field">
@@ -707,6 +730,10 @@
                 <option value="missing">文件已缺失</option>
               </select>
             </label>
+          </div>
+          <div id="history-filter-info" class="download-filter-info" hidden>
+            <span>检查和清除仅作用于筛选结果</span>
+            <button id="history-reset" class="text-button" type="button">清除筛选</button>
           </div>
           <p id="history-jump-status" class="history-jump-status" role="status"></p>
           <p

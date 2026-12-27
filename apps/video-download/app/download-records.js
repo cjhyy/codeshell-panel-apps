@@ -27,6 +27,25 @@ export function downloadSourceLabel(record) {
   return record?.backend === "cli" ? sourceNames[record.source] || "终端" : "面板";
 }
 
+// Query the display model only. Never index credentials, request keys or native handles.
+export function downloadSearch(query) {
+  const terms = query.trim().toLowerCase().split(/\s+/u).filter(Boolean);
+  return (record) => {
+    if (!terms.length) return true;
+    const searchable = [
+      record.title,
+      record.queueId,
+      record.url,
+      record.directory?.name,
+      record.directory?.path,
+      downloadSourceLabel(record),
+      record.backend === "cli" ? record.source : "panel",
+      ...(record.files || []).map((file) => file.path),
+    ].join(" ").toLowerCase();
+    return terms.every((term) => searchable.includes(term));
+  };
+}
+
 // This is a display model, never a persisted Host queue item. In particular, a
 // CLI task cannot obtain a Host task, resource or Cookie grant by naming one.
 export function normalizeCliRecord(record) {

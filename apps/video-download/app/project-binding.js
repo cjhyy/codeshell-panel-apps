@@ -13,7 +13,7 @@ export const REVOKED_MESSAGE =
 const sessionMethod = (method) =>
   method === "agent.submitPrompt" || method.startsWith("automations.");
 
-function projectIdentity(scope) {
+export function projectIdentity(scope) {
   if (!scope || typeof scope !== "object" || Array.isArray(scope) || scope.version !== 1)
     return undefined;
   const fields = [scope.environmentId, scope.projectId, scope.rootId];

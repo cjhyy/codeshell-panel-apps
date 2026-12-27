@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   downloadSourceLabel,
+  downloadSearch,
   getHistoryRecords,
   getTaskRecords,
   normalizeCliRecord,
@@ -22,6 +23,21 @@ const cli = (overrides = {}) => ({
   attempt: 1,
   source: "chat",
   ...overrides,
+});
+
+test("download search combines terms across display fields but never includes private handles or credentials", () => {
+  const item = {
+    ...normalizeCliRecord(cli({ files: [{ path: "/project/downloads/guide.mp4" }] })),
+    cookieCredentialId: "private-account",
+    requestKey: "operation-key",
+    workerToken: "private-worker",
+    handle: "private-handle",
+  };
+  assert.equal(downloadSearch("  CHAT\tguide.MP4 12345678  ")(item), true);
+  assert.equal(downloadSearch("聊天 fixture  downloads")(item), true);
+  assert.equal(downloadSearch("面板")({ title: "local task" }), true);
+  for (const query of ["private-account", "private-worker", "private-handle", "operation-key", "聊天 unknown"])
+    assert.equal(downloadSearch(query)(item), false, query);
 });
 
 test("CLI records adapt to the shared display shape without inheriting Host grants", () => {
