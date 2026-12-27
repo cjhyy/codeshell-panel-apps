@@ -28,10 +28,14 @@
 ```text
 run get_job_search_context --summary
 run get_job_search_context --summary --search "北岸 前端"
+run get_job_search_context --summary --search 已投递
 ```
 
+查看申请进度时，可用桌面上的阶段名称搜索，例如“已投递”或“面试中”。关键词也会匹配
+公司和职位等索引字段，核对阶段时看返回的 `status`，它仍使用 `applied`、`interviewing` 等代码。
+
 `--summary` 每次各显示最多 5 个岗位和 5 份简历。要继续翻页，把任一非空的 `nextCursor`
-作为 `--cursor` 加在原命令末尾，例如 `--cursor 5`。搜索只匹配显示的字段，包括编号、
+作为 `--cursor` 加在原命令末尾，例如 `--cursor 5`。搜索范围包括编号、
 公司、职位、阶段、简历标题、类型及关联岗位编号，忽略英文大小写。标题可能含姓名，共享屏幕时
 可只用 `--counts`。两种方式都不需要请求文件，独立终端省略 `--project` 时只读当前目录。
 

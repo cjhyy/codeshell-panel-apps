@@ -156,6 +156,42 @@ test("CLI summary searches across sharded job and resume history without exposin
   assert.deepEqual(await fileInventory(project), before);
 });
 
+test("CLI summary finds desktop application stages without exposing free-form status text", async t => {
+  const project = await tempProject(t);
+  const jobs = [
+    { id: "old", status: "PRIVATE_MARKER-status" },
+    { id: "agent-job-1", status: "saved" },
+    { id: "agent-job-2", status: "saved", statusUpdatedAt: "2026-01-01T00:00:00Z" },
+    { id: "interview", status: "interviewing", application: { nextAction: "PRIVATE_MARKER 已撤回" } },
+    ...Array.from({ length: 6 }, (_, i) => ({ id: "job-" + i, status: "applied" })),
+  ].map(job => ({ company: "北岸", title: "Frontend", ...job }));
+  await writeFile(join(project, snapshotPath), JSON.stringify({ schemaVersion: 2, jobs }));
+  const before = await fileInventory(project);
+  const invoke = args => invokeCli(args, { cwd: project });
+  const query = async (...args) => {
+    const receipt = await invoke([...summaryCommand, ...args]);
+    assert.doesNotMatch(JSON.stringify(receipt), /PRIVATE_MARKER/);
+    return receipt.result.jobs;
+  };
+  const { description, readOnly } = (await invoke(["ops"])).result.find(op => op.name === summaryCommand[1]);
+  assert.equal(readOnly, true);
+  assert.match(description, /申请进度/);
+  assert.ok(description.includes(summaryCommand.join(" ") + " --search 已投递"));
+  await assert.rejects(query("--cursor", "PRIVATE_MARKER"), { code: "INVALID_ARGUMENT" });
+  assert.deepEqual((await query()).items.map(item => item.status), ["inbox", "inbox", "saved", "interviewing", "applied"]);
+  assert.deepEqual((await query("--search", "待筛选")).items.map(item => item.id), ["old", "agent-job-1"]);
+  assert.equal((await query("--search", "感兴趣")).items[0].id, "agent-job-2");
+  assert.equal((await query("--search", "面试中")).items[0].id, "interview");
+  const applied = await query("--search", "已投递");
+  assert.deepEqual(applied, await query("--search", "applied"));
+  assert.equal(applied.total, 6);
+  assert.equal(applied.nextCursor, 5);
+  const next = await query("--search", "北岸 FRONTEND 已投递", "--cursor", String(applied.nextCursor));
+  assert.deepEqual(next.items, [{ id: "job-5", company: "北岸", title: "Frontend", status: "applied" }]);
+  for (const keyword of ["PRIVATE_MARKER", "已撤回"]) assert.equal((await query("--search", keyword)).total, 0);
+  assert.deepEqual(await fileInventory(project), before);
+});
+
 test("CLI summary options cannot change a file request, a write command or the counts projection", async t => {
   const project = await tempProject(t);
   for (const args of [

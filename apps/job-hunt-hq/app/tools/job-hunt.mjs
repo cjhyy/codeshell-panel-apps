@@ -4,6 +4,7 @@ import { readFile, realpath } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { APPLICATION_STAGE_LABELS, normalizeJobApplication } from "../application-model.mjs";
 import { jobHuntOperations } from "../ops/index.mjs";
 import { collectResumeRecords, resumeRecordId } from "../resume-model.mjs";
 import {
@@ -22,13 +23,14 @@ const observationSchema = observationInputSchema(observationTaskSchema);
 
 const invalid = (message) => Object.assign(new Error(message), { code: "INVALID_ARGUMENT" });
 const countsCommand = "run get_job_search_context --counts";
-const summaryCommand = "run get_job_search_context --summary [--search 关键词] [--cursor N]";
-const contextDescription = `${countsCommand} 只读初始化状态和数量。${summaryCommand} 仅搜索并显示岗位和简历索引，每类最多 5 条，下一页使用 nextCursor。两种方式都无需输入文件。改用 --input-file req.json 读取详情，可能包含私人资料。`;
+const summaryCommand = "run get_job_search_context --summary";
+const summaryUsage = `${summaryCommand} [--search 关键词] [--cursor N]`;
+const contextDescription = `${countsCommand} 只读初始化状态和数量。${summaryUsage} 仅搜索并显示岗位和简历索引，每类最多 5 条，下一页使用 nextCursor。查看申请进度可用桌面的投递阶段名称，例如 ${summaryCommand} --search 已投递，也可将“已投递”换成“面试中”。两种方式都无需输入文件。改用 --input-file req.json 读取详情，可能包含私人资料。`;
 const readDescriptions = {
   get_job_search_context: contextDescription,
   get_job_research_digest: "使用 --input-file req.json 读取已保存岗位和调研摘要，结果可能包含私人经历及问答原文。",
 };
-const usage = `job-hunt.mjs ops | ${countsCommand} [--project dir] | ${summaryCommand} [--project dir] | run <op> --input-file req.json [--project dir] [--session id] [--trace id] | init [--project dir] | observe --input-file req.json [--project dir]`;
+const usage = `job-hunt.mjs ops | ${countsCommand} [--project dir] | ${summaryUsage} [--project dir] | run <op> --input-file req.json [--project dir] [--session id] [--trace id] | init [--project dir] | observe --input-file req.json [--project dir]`;
 
 // Panel write operations reuse the manifest contract; CLI-only read operations declare their schema in the registry.
 export function validateToolInput(value, schema, path = "arguments") {
@@ -109,7 +111,9 @@ function catalogSummary(snapshot, { search = "", cursor = "0" }) {
     let total = 0;
     for (const record of records) {
       const item = project(record);
-      const text = Object.values(item).join(" ").toLowerCase();
+      const fields = Object.values(item);
+      if (item.status) fields.push(APPLICATION_STAGE_LABELS[item.status]);
+      const text = fields.join(" ").toLowerCase();
       if (!terms.every(term => text.includes(term))) continue;
       if (total >= start && items.length < limit) items.push(item);
       total++;
@@ -120,7 +124,7 @@ function catalogSummary(snapshot, { search = "", cursor = "0" }) {
   return {
     jobs: page(snapshot.jobs, job => ({
       id: label(job.id, 100), company: label(job.company, 80),
-      title: label(job.title, 120), status: label(job.status, 40),
+      title: label(job.title, 120), status: normalizeJobApplication(job).status,
     })),
     resumes: page(collectResumeRecords(snapshot.resume, snapshot.versions), resume => ({
       id: resumeRecordId(resume), title: resume.title, kind: resume.kind, jobId: resume.jobId,
