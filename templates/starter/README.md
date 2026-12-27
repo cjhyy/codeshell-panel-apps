@@ -5,14 +5,17 @@
 ## 创建自己的面板
 
 1. 将整个 `starter` 文件夹复制到新目录，例如 `apps/demo-counter/`。保留隐藏目录 `.codeshell-panel/`。
-2. 将 `.codeshell-panel/panel.json` 里的 `id` 改为 `demo-counter`，更新标题、版本和所需权限。
+2. 将 `.codeshell-panel/panel.json` 里的 `id` 改为 `demo-counter`，更新版本和所需权限。
+   终端菜单显示 `title.default`，桌面优先显示 `title.en` 或 `title["zh-CN"]`。请同步改名，
+   或将整个标题字段替换为 `"title": { "default": "Demo Counter" }`，让各处共用同一名称。
 3. 在 `agent/skills/project-runtime/SKILL.md` 里将 `starter-panel` 换成同一个 ID，并更新功能说明。
 4. 在 `app/` 中修改界面与业务逻辑。保留 `app/tools/` 下的脚本即可继续使用模板 CLI。
 5. 在 CodeShell 切到目标项目，在 **扩展 → Panel Apps → 选择源码文件夹** 选择 `apps/demo-counter/`，
    审查并安装。桌面端会绑定当前项目。切换到其他项目时，在该面板的项目列表中启用它。
 
-从右侧面板的 `+` 菜单打开面板。新版桌面端的 **＋ → 启动设置** 可按项目设置自动打开，
-也能复制常驻 CLI 命令。桌面标签和终端启动页可分别设置。
+在本地对话右侧的 **＋** 菜单打开面板。进入 **＋ → 启动设置**，按 ID 找到面板，
+可设置自动打开或复制常驻 CLI 命令。
+还没有对话时，可从 **扩展 → Panel Apps → 终端启动页** 选择终端启动面板。桌面标签和终端启动页可分别设置。
 
 这个模板无需构建。制作 ZIP 时，将 `.codeshell-panel/`、`app/`、`agent/` 和 `README.md`
 放在压缩包根目录。只打包 `app/` 会丢失清单和 Runtime Skill。
@@ -45,8 +48,9 @@ MCP 或普通 Plugin manifest。完整格式和 Host API 见
 
 ## 常驻 CLI
 
-可信桌面项目中，可点选工作区路径下方的命令，复制到该目录的终端执行。
-也可以运行以下命令。将 `demo-counter` 换成列表中的面板 ID。
+在项目目录的交互终端运行 `code-shell panel console`，输入序号或面板 ID（如 `demo-counter`），
+空行回车取消。菜单不接受显示名称。可信桌面项目中可复制工作区路径下方的命令，按 ID 直接打开。
+也可以先列出面板，再将下面的 `demo-counter` 换成目标 ID。
 列表为空时，先确认当前目录，再到 **扩展 → Panel Apps** 检查项目绑定。
 
 ```sh
@@ -57,10 +61,15 @@ code-shell panel console demo-counter
 进入后输入 `:help` 查看控制台用法，输入 `:status` 核对面板和项目，输入 `context` 试运行。
 `:commands` 列出命令，`:help counter` 查看计数参数，`ops` 查看全部参数。按 Tab 补全。每行一条命令，含空格的参数用单引号、双引号或 JSON 数组传入。
 
-控制台启动后项目固定。切换时输入 `:quit` 退出，在终端运行
+如果 `:help` 列出 `:switch`，单独输入 `:switch` 即可关闭当前控制台，返回同一项目的菜单。
+临时选择或切换面板不会修改终端启动页。直接用 Node 启动、通过管道调用或使用旧版控制台时，
+请用 `:quit` 退出，再指定面板 ID 或对应的 Node 入口。
+
+要切换项目，输入 `:quit` 退出，在终端运行
 `code-shell panel console demo-counter --project "/path/to/另一个项目"`。更新安装包后也要重新启动。
 
-想在当前目录直接输入 `code-shell` 就进入面板，可在交互式终端运行 `code-shell panel startup demo-counter`。
+想在当前目录直接输入 `code-shell` 就进入面板，可在交互终端运行 `code-shell panel startup --choose`，
+输入序号或面板 ID 保存，输入 `0` 恢复普通聊天。也可用 `code-shell panel startup demo-counter` 直接指定。
 用 `code-shell panel startup` 查看状态，`code-shell repl` 临时进入聊天，`code-shell panel startup --off` 关闭。
 
 旧版 CodeShell CLI 若不支持 `panel` 命令，可用 `node -- "<package>/app/tools/console.mjs" --project .`。

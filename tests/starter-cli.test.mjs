@@ -121,6 +121,7 @@ test("the console's imported command handler never suggests changing a fixed pro
 test("renamed ZIPs run the selected package's own counter after an upgrade", async (t) => {
   const { root, run, project, packageRoot } = await fixture(t);
   const id = "demo-counter";
+  const title = { default: "Demo Counter" };
   const paths = [];
   for (const version of ["1.0.0", "1.1.0"]) {
     const path = join(root, `打包 #${version}.zip`);
@@ -128,7 +129,7 @@ test("renamed ZIPs run the selected package's own counter after an upgrade", asy
     for (const file of await listFiles(packageRoot)) {
       let bytes = await readFile(join(packageRoot, file));
       if (file === ".codeshell-panel/panel.json")
-        bytes = Buffer.from(JSON.stringify({ ...JSON.parse(bytes), id, version }));
+        bytes = Buffer.from(JSON.stringify({ ...JSON.parse(bytes), id, title, version }));
       if (file === "agent/skills/project-runtime/SKILL.md")
         bytes = Buffer.from(bytes.toString().replaceAll("starter-panel", id));
       // A distinct result exposes accidental fallback to the newest package.
@@ -159,8 +160,8 @@ test("renamed ZIPs run the selected package's own counter after an upgrade", asy
     }
     const snapshots = [];
     for (const app of apps) {
-      const { id, installPath } = await core.resolvePanelAppPackage(app.id, app.packageDigest);
-      snapshots.push({ id, installPath });
+      const { id, title, installPath } = await core.resolvePanelAppPackage(app.id, app.packageDigest);
+      snapshots.push({ id, title, installPath });
     }
     console.log(JSON.stringify(snapshots));
   `;
@@ -187,6 +188,7 @@ test("renamed ZIPs run the selected package's own counter after an upgrade", asy
     [second, 109],
   ]) {
     assert.equal(selected.id, id);
+    assert.deepEqual(selected.title, title);
     const cli = join(selected.installPath, "app/tools/starter.mjs");
     assert.equal(
       (await run(["context", "--project", "."], cli)).result.root,
