@@ -4062,6 +4062,7 @@ async function syncProjectContext({
     },
   };
   const retry = !quiet && projectContext.snapshotReloading;
+  const previousState = state;
   const confirmedEdits = retry ? pendingEditorKey() : null;
   let localState = compactPanelLocalState(localStateSource);
   try {
@@ -4140,6 +4141,7 @@ async function syncProjectContext({
       if (!Array.isArray(parsed.preparationPlans)) migrated.preparationPlans = [];
       if (!Array.isArray(parsed.interviewDebriefs)) migrated.interviewDebriefs = [];
       projectContext.detachedAnswer = detachChangedInterviewDraft(migrated);
+      checkPendingJobRemoval(migrated);
       state = migrated;
       if (state.activeView === "dashboard") {
         renderSourceFilter();
@@ -4224,7 +4226,7 @@ async function syncProjectContext({
         state = mergeState({ ...emptyProjectState(), ...localState });
       }
     }
-    const restoreFocus = beforeAdopt ? rememberRecordFocus() : null;
+    const restoreFocus = beforeAdopt ? rememberRecordFocus(previousState) : null;
     renderAll();
     restoreFocus?.();
     void importScheduledDiscoveryRuns();
@@ -7581,9 +7583,31 @@ async function saveCandidateProfileEdit() {
   notify("个人资料已保存到当前项目；相关简历的旧导出已标记为待更新", "success");
 }
 
-function rememberRecordFocus() {
+function rememberRecordFocus(previous) {
   const active = document.activeElement;
-  if (panelHidden() || !document.hasFocus() || !active) return;
+  if (panelHidden() || !active) return;
+  const reader = active.closest(".job-reader-panel");
+  if (reader || elements.jobList.contains(active)) {
+    const id = reader ? elements.jobDetailContent.dataset.readerJobId : active.dataset.jobId;
+    const original = previous.jobs.find(job => job.id === id);
+    const current = reader ? selectedJob() : state.jobs.find(job => job.id === id);
+    const sameJob = original && current?.id === id && snapshotRestoreId(previous) === snapshotRestoreId(state) &&
+      jobDedupeKey(original) === jobDedupeKey(current) && jobMetadataKey(original) === jobMetadataKey(current);
+    // Reader controls are reused. Never leave Enter or the next keystroke
+    // attached to the job that silently took the old one's place.
+    if (reader && sameJob) return;
+    return () => {
+      // Blur can fire change. First render the new job's own fields so that
+      // change cannot attach the previous job's unsaved note to its neighbour.
+      if (reader && document.activeElement === active) active.blur();
+      if (panelHidden() || !document.hasFocus() || document.activeElement !== document.body) return;
+      const card = sameJob && elements.jobList.querySelector(`.job-card[data-job-id="${CSS.escape(id)}"]`);
+      const target = card || elements.jobSearchQuery;
+      target.focus({ preventScroll: true });
+      target.scrollIntoView({ block: "center" });
+    };
+  }
+  if (!document.hasFocus()) return;
   const resume = elements.resumeVersionList.contains(active);
   const list = resume ? elements.resumeVersionList : elements.questionBankList;
   if (!list.contains(active)) return;
@@ -12818,10 +12842,22 @@ function closeDialog(id) {
   if (dialog instanceof HTMLDialogElement) dialog.close();
 }
 
+function checkPendingJobRemoval(next) {
+  if (!pendingDeleteJobId || !document.querySelector("#delete-job-dialog").open) return;
+  const preview = source => JSON.stringify([snapshotRestoreId(source), jobRemovalPreview(source, pendingDeleteJobId)]);
+  if (preview(state) === preview(next)) return;
+  const confirming = document.activeElement === elements.confirmDeleteJob;
+  pendingDeleteJobId = "";
+  elements.confirmDeleteJob.disabled = true;
+  elements.deleteJobImpactSummary.textContent = "岗位或关联内容已在其他窗口变化。请取消后重新核对，再决定是否删除。";
+  if (confirming && !panelHidden() && document.hasFocus()) elements.deleteJobImpactSummary.focus();
+}
+
 function openDeleteJobDialog(job) {
   const preview = jobRemovalPreview(state, job?.id);
   if (!preview) return notify("先选择要删除的 JD", "error");
   pendingDeleteJobId = preview.job.id;
+  elements.confirmDeleteJob.disabled = false;
   elements.deleteJobTarget.textContent = `${preview.job.company || "公司待核验"} · ${preview.job.title || "职位待核验"}`;
   const impact = [
     [preview.counts.research, "份公司情报"],
@@ -12848,6 +12884,7 @@ function openDeleteJobDialog(job) {
 }
 
 async function confirmDeleteJob() {
+  if (!pendingDeleteJobId) return;
   const scope = currentProject();
   if (context.busy) return notify("当前 Session 正在执行，请稍后再删除", "error");
   if (projectContext.snapshotUnreadable) {

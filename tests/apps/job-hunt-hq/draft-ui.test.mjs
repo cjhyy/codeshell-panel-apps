@@ -2162,6 +2162,80 @@ for (const action of ["triage", "progress", "delete", "lead", "reset"]) {
   });
 }
 
+async function refreshResidentJob(page, change) {
+  await page.evaluate(change => {
+    const host = window.__fixture;
+    const root = host.projects.a.files["job-hunt-panel.json"];
+    const index = root.jobs.findIndex(job => job.id === "second");
+    if (change === "remove") root.jobs.splice(index, 1);
+    if (change === "replace") root.jobs[index].title = "同一编号的另一岗位";
+    if (change === "link") root.jobResearch = [{ id: "linked", jobId: "second" }];
+    root.jobs.reverse();
+    root.profile.name = change;
+    host.tick();
+  }, change);
+  await page.waitForFunction(change => document.querySelector("#profile-name").value === change,
+    change, { timeout: 2500 });
+}
+
+for (const [width, change] of [[320, "remove"], [390, "replace"]]) {
+  test("resident job reader disarms Enter when the focused job changes at " + width + "px", async t => {
+    const page = await applicationFixture(t, "inbox", { lifecycle: true });
+    await page.setViewportSize({ width, height: 640 });
+    const search = page.locator("#job-search-query");
+    await search.fill("Alpha");
+    await page.locator('#job-list [data-job-id="second"]').press("Enter");
+    await page.locator("#job-detail-ignore").press("Tab");
+    assert.equal(await page.locator("#job-detail-interest:focus").count(), 1);
+    await refreshResidentJob(page, "reorder");
+    assert.equal(await page.locator("#job-detail-interest:focus").count(), 1);
+    await refreshResidentJob(page, change);
+    await page.keyboard.press("Enter");
+    assert.equal(await page.locator("#job-search-query:focus").count(), 1);
+    assert.equal(await search.inputValue(), "Alpha");
+    await inWorkspaceViewport(page, "#job-search-query");
+    assert.equal(await page.evaluate(() => window.__fixture.calls.some(c => c.method === "workspace.writeText")), false);
+  });
+}
+
+test("resident job list follows keyboard focus by ID through reorder and removal", async t => {
+  const page = await applicationFixture(t, "inbox", { lifecycle: true });
+  await page.setViewportSize({ width: 320, height: 640 });
+  await page.locator('#job-list [data-job-id="first"]').press("Tab");
+  const second = '#job-list [data-job-id="second"]';
+  assert.equal(await page.locator(second + ":focus").count(), 1);
+  await refreshResidentJob(page, "reorder");
+  assert.equal(await page.locator(second + ":focus").count(), 1);
+  await inWorkspaceViewport(page, second);
+  assert.equal(await page.locator("#job-detail-id").textContent(), "first");
+  await refreshResidentJob(page, "remove");
+  assert.equal(await page.locator("#job-search-query:focus").count(), 1);
+  assert.equal(await page.evaluate(() => window.__fixture.calls.some(c => c.method === "workspace.writeText")), false);
+});
+
+for (const change of ["replace", "link"]) {
+  test("resident job confirmation blocks a stale delete after CLI " + change, async t => {
+    const page = await applicationFixture(t, "saved", { lifecycle: true });
+    await page.setViewportSize({ width: 390, height: 640 });
+    await page.locator('#job-list [data-job-id="second"]').press("Enter");
+    await page.locator("#delete-job").press("Enter");
+    const confirm = page.locator("#confirm-delete-job");
+    await confirm.focus();
+    await refreshResidentJob(page, "reorder");
+    assert.equal(await confirm.isEnabled(), true);
+    await refreshResidentJob(page, change);
+    await page.keyboard.press("Enter");
+    assert.equal(await confirm.isDisabled(), true);
+    assert.match(await page.locator("#delete-job-impact-summary:focus").textContent({ timeout: 1500 }), /重新核对/);
+    await page.keyboard.press("Escape");
+    await page.locator("#delete-job").press("Enter");
+    assert.equal(await confirm.isEnabled(), true);
+    assert.match(await page.locator(change === "replace" ? "#delete-job-target" : "#delete-job-impact-summary").textContent(),
+      change === "replace" ? /另一岗位/ : /1 份公司情报/);
+    assert.equal(await page.evaluate(() => window.__fixture.calls.some(c => c.method === "workspace.writeText")), false);
+  });
+}
+
 test("switching projects closes the pending job deletion even if both projects use the same job ID", async t => {
   const page = await applicationFixture(t);
   await page.locator("#delete-job").click();
@@ -2340,6 +2414,7 @@ test("live project refresh keeps per-job notes alongside new CLI progress and re
   assert.equal(await page.locator("#project-sync-conflict").isVisible(), false);
   assert.equal(await page.locator("#job-status-filter").inputValue(), "saved");
   assert.equal(await page.locator("#job-detail-title").textContent(), "岗位 second");
+  assert.equal(await page.locator("#job-search-query:focus").count(), 1);
   assert.equal(await note.inputValue(), "");
   await page.locator("#job-status-filter").selectOption("interviewing");
   assert.equal(await page.locator("#job-detail-title").textContent(), "岗位 first");
@@ -3209,13 +3284,24 @@ test("resident ID lookups and a CLI refresh leave focus in the host input", asyn
     host.hide(true);
     const root = host.projects.a.files["job-hunt-panel.json"];
     root.profile.name = "CLI 更新";
-    root.jobs = [{ id: "job-example", title: "合成岗位", company: "示例", status: "saved" }];
+    root.jobs = [{ id: "job-example", title: "合成岗位", company: "示例", status: "saved",
+      description: "岗位职责：负责示例功能，改善日常使用体验。任职要求：熟悉协作与测试。".repeat(8) }];
     host.hide(false);
   });
   await panel.waitForFunction(() => document.querySelector("#profile-name").value === "CLI 更新", undefined, { timeout: 2500 });
   assert.equal(await host.locator("#host-input:focus").count(), 1);
   await panel.locator('.side-nav [data-view-target="dashboard"]').click();
   await checkEnter("#job-search-query", "job-example");
+  await panel.locator("#delete-job").focus();
+  await outside.focus();
+  await panel.evaluate(() => {
+    const host = window.__fixture;
+    host.projects.a.files["job-hunt-panel.json"].jobs = [];
+    host.tick();
+  });
+  await panel.waitForFunction(() => document.querySelector("#delete-job").disabled, undefined, { timeout: 2500 });
+  assert.equal(await host.locator("#host-input:focus").count(), 1);
+  assert.equal(await panel.evaluate(() => window.__fixture.calls.some(c => c.method === "workspace.writeText")), false);
 });
 
 async function interviewFixture(t) {
