@@ -105,6 +105,9 @@ test("installed package discovers CLI schemas without a webview, dependencies or
   );
   const list = result.value.result.find((op) => op.name === "list");
   assert.equal(list.readOnly, true);
+  assert.match(list.description, /--filter/u);
+  for (const name of ["inspect", "brief"])
+    assert.match(result.value.result.find((op) => op.name === name).description, /--path/u);
   assert.deepEqual(list.inputSchema.required, []);
   assert.equal(list.inputSchema.additionalProperties, false);
   assert.deepEqual(await readdir(f.project), []);
@@ -159,12 +162,72 @@ test("run list refuses a linked designs root and skips linked files and director
   assert.deepEqual(listing.files.map((file) => file.path), [path]);
 });
 
+test("run list --filter matches literal path fragments without reading designs or suggesting unrelated files", async t => {
+  const f = await fixture(t);
+  const target = "designs/方案 [B]/Checkout 桌面端.codesign.json";
+  await f.put(path, JSON.stringify(document()));
+  await f.put("designs/方案 A/Checkout 桌面端.codesign.json", "{}");
+  await f.put(target, "incomplete");
+  const filter = async query => (await f.invoke(["run", "list", "--filter", query])).value.result;
+  const hit = await filter("方案 [b]/checkout 桌面");
+  assert.deepEqual(hit.files.map(file => file.path), [target]);
+  assert.equal(hit.suggestedPath, target);
+  assert.equal(hit.truncated, false);
+  const miss = await filter(".*");
+  assert.deepEqual(miss.files, []);
+  assert.equal(miss.suggestedPath, null);
+  assert.match(miss.nextStep, /匹配/u);
+  assert.equal((await f.invoke(["run", "list"])).value.result.files.length, 3);
+});
+
+test("run inspect and brief --path are read-only shorthands for the existing JSON requests", async t => {
+  const f = await fixture(t);
+  const design = "designs/迭代 05/Checkout 桌面端.codesign.json";
+  const prd = "需求 草稿/订单 录入 PRD.md";
+  await f.put(design, JSON.stringify(document("Checkout")));
+  await f.put(prd, "# 下单\n## 需求\n- [id:req-checkout] 预填配送地址\n");
+  const before = await readdir(f.project, { recursive: true });
+  for (const [operation, file] of [["inspect", design], ["brief", prd]]) {
+    const direct = await f.invoke(["run", operation, "--path", file, "--project", f.project], { cwd: f.root });
+    assert.equal(direct.code, 0);
+    assert.deepEqual(direct.value, (await f.run(operation, { path: file })).value);
+    const mistaken = await f.invoke(["run", operation, "--input-file", file]);
+    assert.equal(mistaken.value.error.code, "INVALID_ARGUMENT");
+    assert.match(mistaken.value.error.message, /--path/u);
+  }
+  assert.deepEqual(await readdir(f.project, { recursive: true }), before);
+  const wrongKind = await f.invoke(["run", "brief", "--path", design]);
+  assert.equal(wrongKind.value.error.code, "UNSAFE_PATH");
+  assert.match(wrongKind.value.error.message, /run inspect --path/u);
+  await symlink(join(f.project, prd), join(f.project, "alias.md"));
+  assert.equal((await f.invoke(["run", "brief", "--path", "alias.md"])).value.error.code, "UNSAFE_PATH");
+  assert.equal((await f.invoke(["run", "inspect", "--path", "../outside.codesign.json"])).value.error.code, "UNSAFE_PATH");
+});
+
+test("read-only CLI shortcuts reject ambiguous or unsupported arguments before opening files", async t => {
+  const f = await fixture(t);
+  for (const args of [
+    ["list", "--input-file", "missing.json", "--filter", "A"],
+    ["list", "--filter", "  "],
+    ["brief", "--path", "PRD.md", "--input-file", "missing.json"],
+    ["inspect", "--path", path, "--path", path],
+    ["edit", "--path", path],
+    ["svg", "--path", path],
+  ]) assert.equal((await f.invoke(["run", ...args])).value.error.code, "INVALID_ARGUMENT", args.join(" "));
+  assert.deepEqual(await readdir(f.project), []);
+});
+
 test("run list marks partial results when the desktop discovery budgets are exhausted", async (t) => {
   const f = await fixture(t);
   for (let i = 0; i < 16; i++) await f.put(`designs/group-${i}/a.codesign.json`, "{}");
   const nested = (await f.invoke(["run", "list"])).value.result;
   assert.equal(nested.files.length, 15);
   assert.equal(nested.truncated, true);
+  const omitted = (await f.invoke(["run", "list", "--filter", "group-99"])).value.result;
+  assert.equal(omitted.truncated, true);
+  assert.deepEqual(omitted.files, []);
+  assert.match(omitted.nextStep, /部分/u);
+  assert.doesNotMatch(omitted.nextStep, /保存/u);
   const flat = await fixture(t);
   for (let i = 0; i < 201; i++) await flat.put(`designs/design-${i}.codesign.json`, "{}");
   const many = (await flat.invoke(["run", "list"])).value.result;

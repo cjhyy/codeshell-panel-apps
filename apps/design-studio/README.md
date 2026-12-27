@@ -543,6 +543,22 @@ and leaves an empty project untouched. In the resident console, enter
 project and repeat the command to see the new path. To open a listed design,
 press **Ctrl+O** or **⌘O** in Design Studio, paste its path and press Enter.
 
+In the resident console, you can narrow a long list and read a chosen file
+directly. Quote paths that contain spaces.
+
+```text
+run list --filter "迭代 05/Checkout"
+run inspect --path "designs/迭代 05/Checkout 桌面端.codesign.json"
+run brief --path "需求 草稿/订单录入.md"
+```
+
+`--filter` matches a literal path fragment, ignoring case, within the same
+discovery limits as `run list`. Matches appear in most recently modified order.
+`inspect` reads a saved design. `brief` parses a separate Markdown, MDX or text
+requirements document. Each accepts a project-relative `--path` as shorthand
+for a JSON request with the same `path`. Reserve `--input-file` for the JSON
+request itself. Use it separately from `--path` and `--filter`.
+
 Discovery checks up to 16 directories and returns up to 200 design paths under
 `designs/`. The desktop listing limit of 200 entries per directory also counts
 subdirectories and other supported text files. Check `truncated` for partial results.

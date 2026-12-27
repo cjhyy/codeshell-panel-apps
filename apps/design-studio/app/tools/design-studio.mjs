@@ -25,6 +25,7 @@ import { readSavedPrototype } from "./prototype-source.mjs";
 import { parseProductBrief, isSafeProductBriefPath } from "../product-brief.mjs";
 import { compareDesignDocuments } from "../design-compare.mjs";
 import { chooseRepoDesignFile, discoverRepoDesignFiles } from "../repository.mjs";
+import { visibleDesignFiles } from "../file-navigation.mjs";
 import { svgExportWarnings } from "../svg-export-warnings.mjs";
 import {
   createNodeProject,
@@ -42,6 +43,12 @@ const designPath = {
   ...text,
   description: "Portable project-relative designs/*.codesign.json path.",
 };
+const pathExamples = new Map([
+  ["inspect", 'run inspect --path "designs/首页.codesign.json"'],
+  ["brief", 'run brief --path "docs/产品需求.md"'],
+]);
+const requestHint = (name) =>
+  `--input-file 需要 JSON 请求文件。直接读取项目文件时可用 --path，例如 ${pathExamples.get(name)}。`;
 const pageId = { type: "string", pattern: "^[a-z][a-z0-9-]{0,63}$" };
 const revision = {
   type: "string",
@@ -64,7 +71,7 @@ export const operations = [
   {
     name: "inspect",
     readOnly: true,
-    description: "Read saved revision, page catalog and document metadata.",
+    description: `Read saved revision, page catalog and document metadata. Use ${pathExamples.get("inspect")} or --input-file request.json.`,
     inputSchema: schema({ path: designPath }, ["path"]),
   },
   {
@@ -110,7 +117,7 @@ export const operations = [
     name: "brief",
     readOnly: true,
     description:
-      "Parse a project-local Markdown, MDX or text PRD. A leading [id:req-name] preserves an authored requirement ID; unannotated requirements keep legacy positional IDs.",
+      `Parse a Markdown, MDX or text PRD. Use ${pathExamples.get("brief")} or --input-file request.json. A leading [id:req-name] preserves an authored requirement ID. Other requirements keep legacy positional IDs.`,
     inputSchema: schema({ path: text }, ["path"]),
   },
   {
@@ -144,7 +151,7 @@ export const operations = [
     name: "list",
     readOnly: true,
     description:
-      "List saved design paths and metadata under designs/. Use 'run list' without --input-file. The suggested path can be pasted into the desktop file picker.",
+      'List saved design paths and metadata under designs/. Use run list without a request file, or run list --filter "首页" to match a path fragment in the same listing. Use run inspect --path to inspect a design.',
     inputSchema: schema({}, []),
   },
 ];
@@ -192,7 +199,9 @@ function validateInput(operation, input) {
       "Output must be a new designs/ artifact with the required extension.",
     );
   if (operation.name === "brief" && !isSafeProductBriefPath(input.path))
-    throw fail("UNSAFE_PATH", "Brief must be a portable project-relative .md, .mdx or .txt path.");
+    throw fail("UNSAFE_PATH", isSafeDesignPath(input.path)
+      ? "run brief 用于 .md、.mdx 或 .txt 需求文档。查看此设计文件请用 run inspect --path。"
+      : "Brief must be a portable project-relative .md, .mdx or .txt path.");
   if (input.max_depth !== undefined && input.node_id === undefined)
     throw fail("INVALID_ARGUMENT", "max_depth requires node_id.");
   if (input.prototype === true && input.page_id !== undefined)
@@ -393,21 +402,28 @@ async function saveDesign(project, name, input) {
   });
 }
 
-export async function runOperation(project, name, input) {
+export async function runOperation(project, name, input, { filter } = {}) {
   const operation = operations.find((item) => item.name === name);
   if (!operation) throw fail("INVALID_ARGUMENT", `Unsupported operation: ${name}. Use ops.`);
   validateInput(operation, input);
   if (name === "list") {
-    const { files, truncated } = await discoverRepoDesignFiles(project.listDesignDirectory);
+    const { files: discovered, truncated } = await discoverRepoDesignFiles(project.listDesignDirectory);
+    const files = filter ? visibleDesignFiles(discovered, { query: filter }) : discovered;
+    let nextStep;
+    if (files.length)
+      nextStep = (truncated ? "仅列出部分文件。" : "") + "在同一项目的 Design Studio 按 Ctrl+O 或 ⌘O，粘贴文件路径并按回车。";
+    else if (filter)
+      nextStep = truncated
+        ? "已列出的部分路径中没有匹配项。若知道完整设计路径，可用 run inspect --path 指定文件。"
+        : "没有匹配的设计路径。请缩短关键词或运行 run list 查看未筛选的列表。";
+    else nextStep = truncated
+      ? "未能完整列出 designs/，请检查子目录和读取权限。"
+      : "在同一项目的 Design Studio 编辑并保存画布，然后再次运行 run list。";
     return {
       files: files.map(({ path, size, modifiedAt }) => ({ path, size, modifiedAt })),
       suggestedPath: chooseRepoDesignFile(files)?.path ?? null,
       truncated,
-      nextStep: files.length
-        ? (truncated ? "仅列出部分文件。" : "") + "在同一项目的 Design Studio 按 Ctrl+O 或 ⌘O，粘贴文件路径并按回车。"
-        : truncated
-          ? "未能完整列出 designs/，请检查子目录和读取权限。"
-          : "在同一项目的 Design Studio 编辑并保存画布，然后再次运行 run list。",
+      nextStep,
     };
   }
   if (["create", "edit"].includes(name)) return saveDesign(project, name, input);
@@ -504,14 +520,17 @@ function parse(argv) {
   if (command !== "run" || !name || name.startsWith("--"))
     throw fail(
       "INVALID_ARGUMENT",
-      "Usage: design-studio.mjs ops | run list [--project directory] | run <operation> --input-file request.json [--project directory]",
+      "Usage: design-studio.mjs ops | run list [--filter text] | run <inspect|brief> --path relative-file | run <operation> --input-file request.json. Add --project directory to run commands.",
     );
   const options = {};
+  const flags = ["--input-file", "--project"];
+  if (pathExamples.has(name)) flags.push("--path");
+  if (name === "list") flags.push("--filter");
   while (rest.length) {
     const flag = rest.shift(),
       value = rest.shift();
     if (
-      !["--input-file", "--project"].includes(flag) ||
+      !flags.includes(flag) ||
       !value ||
       value.startsWith("--") ||
       Object.hasOwn(options, flag)
@@ -519,25 +538,32 @@ function parse(argv) {
       throw fail("INVALID_ARGUMENT", `Invalid option: ${flag}.`);
     options[flag] = value;
   }
-  if (name !== "list" && !options["--input-file"])
-    throw fail("INVALID_ARGUMENT", "run requires --input-file.");
+  if (options["--input-file"] && (options["--path"] || options["--filter"]))
+    throw fail("INVALID_ARGUMENT", "--input-file 不能与 --path 或 --filter 同时使用。");
+  const filter = options["--filter"];
+  if (filter && (!filter.trim() || filter.length > 512 || /[\u0000-\u001f\u007f]/u.test(filter)))
+    throw fail("INVALID_ARGUMENT", "--filter 需要 1–512 个字符的路径片段。");
+  if (name !== "list" && !options["--input-file"] && !options["--path"])
+    throw fail("INVALID_ARGUMENT", pathExamples.has(name) ? requestHint(name) : "run requires --input-file.");
   return { command, name, options };
 }
 
 export async function main(argv, { cwd = process.cwd() } = {}) {
   const parsed = parse(argv);
   if (parsed.command === "ops") return { ok: true, result: operations };
-  let input = {};
+  let input = parsed.options["--path"] ? { path: parsed.options["--path"] } : {};
   try {
     if (parsed.options["--input-file"])
       input = JSON.parse(readTextFile(resolve(cwd, parsed.options["--input-file"])).content);
   } catch (error) {
     if (error instanceof SyntaxError)
-      throw fail("INVALID_ARGUMENT", "input-file is not valid JSON.");
+      throw fail("INVALID_ARGUMENT", pathExamples.has(parsed.name) ? requestHint(parsed.name) : "input-file is not valid JSON.");
     throw error;
   }
+  if (pathExamples.has(parsed.name) && typeof input?.format === "string" && /^codeshell\.design(?:\.|$)/u.test(input.format))
+    throw fail("INVALID_ARGUMENT", `这是设计文档。${requestHint("inspect")}`);
   const project = createNodeProject(resolve(cwd, parsed.options["--project"] ?? "."));
-  const result = await runOperation(project, parsed.name, input);
+  const result = await runOperation(project, parsed.name, input, { filter: parsed.options["--filter"] });
   const response = { ok: true, result };
   if (Buffer.byteLength(JSON.stringify(response)) > MAX_RESULT_BYTES)
     throw fail(
