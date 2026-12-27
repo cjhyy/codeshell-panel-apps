@@ -3938,12 +3938,12 @@ async function cyclePanelVisibility(page, count = 1) {
   await settle(page);
 }
 
-async function showResidentStudio(page) {
-  await page.evaluate(() => {
-    window.__projectContext.visible = true;
+async function setResidentVisibility(page, visible) {
+  await page.evaluate((visible) => {
+    window.__projectContext.visible = visible;
     for (const listener of window.__mainHost.events["context.changed"] ?? [])
-      listener({ visible: true });
-  });
+      listener({ visible });
+  }, visible);
 }
 
 async function verifyFirstSpace(page) {
@@ -3969,7 +3969,7 @@ test("hidden resident studio honors a show event while video capabilities are pe
     },
   });
   await page.waitForFunction(() => !!window.__releaseVideoCapabilities);
-  await showResidentStudio(page);
+  await setResidentVisibility(page, true);
   await page.evaluate(() => window.__releaseVideoCapabilities());
   await waitSaved(page);
   await page.waitForFunction(() => window.__mainHost.calls.some(({ method, args }) =>
@@ -3987,11 +3987,61 @@ test("hidden resident studio accepts the first Space while production tasks are 
   assert.equal(await page.locator("#editor-workspace").isVisible(), false);
   assert.deepEqual(await page.evaluate(() => window.__mainHost.calls.filter(({ method }) =>
     ["tasks.start", "process.spawn", "resources.recordVideo", "resources.recordAudio"].includes(method))), []);
-  await showResidentStudio(page);
+  await setResidentVisibility(page, true);
   await verifyFirstSpace(page);
   await page.evaluate(() => window.__releaseProductionInitialize());
   await page.waitForFunction(() => window.__productionTaskLists >= 1);
   assert.deepEqual(await saved(page), before);
+});
+
+test("hidden resident studio ignores source shortcuts without playing or undoing a saved edit", async (t) => {
+  const page = await openPage(t);
+  const original = await saved(page);
+  const name = page.locator("#project-name");
+  await name.fill("已保存的新名字");
+  await name.press("Tab");
+  const renamed = await waitSaved(page);
+  assert.equal(renamed.name, "已保存的新名字");
+  await page.locator('[data-asset="demo"] .asset-thumbnail').click();
+  const position = page.locator("[data-source-scrub]");
+  await position.waitFor();
+  await page.evaluate(() => {
+    document.activeElement.blur();
+    window.__handledKeys = [];
+    window.addEventListener("keydown", (event) => {
+      if (event.defaultPrevented) window.__handledKeys.push(event.code);
+    });
+  });
+  await setResidentVisibility(page, false);
+  // A Host tab switch can precede browser visibility and focus changes.
+  assert.equal(await page.evaluate(() => document.hidden), false);
+  await page.keyboard.press("ArrowRight");
+  await page.keyboard.press("Space");
+  await page.keyboard.press("Control+z");
+  await page.evaluate(() => window.__mainReadAudit.session().flush());
+  assert.deepEqual(await saved(page), renamed);
+  assert.equal(await position.inputValue(), "0");
+  assert.deepEqual(await page.evaluate(() => window.__handledKeys), []);
+  await setResidentVisibility(page, true);
+  await cyclePanelVisibility(page, 3);
+  await page.keyboard.press("ArrowRight");
+  assert.equal(await position.inputValue(), "1");
+  await page.keyboard.press("Control+z");
+  const undone = await waitSaved(page);
+  assert.equal(undone.name, original.name);
+  assert.equal(undone.revision, renamed.revision + 1);
+});
+
+test("hidden resident studio leaves focus alone until the first visible library shortcut", async (t) => {
+  const page = await openPage(t, { records: { "video-studio-current": null } });
+  await setResidentVisibility(page, false);
+  await page.keyboard.press("?");
+  assert.equal(await page.locator("dialog[open]").count(), 0);
+  await page.keyboard.press("/");
+  assert.equal(await page.locator("#asset-search:focus").count(), 0);
+  await setResidentVisibility(page, true);
+  await page.keyboard.press("/");
+  assert.equal(await page.locator("#asset-search:focus").count(), 1);
 });
 
 test("resident studio preserves an unfinished rename and commits it once after repeated visibility changes", async (t) => {

@@ -5227,7 +5227,8 @@ projectInput.addEventListener("change", async () => {
   }
 });
 document.addEventListener("keydown", (event) => {
-  if (mediaMenu.active || timelineMenu.active) return;
+  // The Host can hide a resident panel before the browser updates visibility or focus.
+  if (!panelVisible || document.hidden || mediaMenu.active || timelineMenu.active) return;
   if (
     event.target instanceof HTMLElement &&
     (event.key === "/" || event.target.matches("#asset-search, .asset-list [data-asset]")) &&
