@@ -110,8 +110,8 @@ kbd {
 }
 
 .context-card {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
+  display: flex;
+  flex-wrap: wrap;
   gap: 8px;
 }
 
@@ -119,8 +119,10 @@ kbd {
   margin: 0;
 }
 
-.context-card button {
-  justify-self: start;
+.context-heading,
+#workspace {
+  flex-basis: 100%;
+  min-width: 0;
 }
 
 #workspace.expanded {

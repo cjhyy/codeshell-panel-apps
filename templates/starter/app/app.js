@@ -46,6 +46,7 @@ document.querySelector(".actions").addEventListener("keydown", (event) => {
 });
 
 function showContextButton(button, visible) {
+  if (button.hidden === !visible) return;
   if (!visible && document.activeElement === button) contextTitle.focus({ preventScroll: true });
   button.hidden = !visible;
 }
@@ -65,25 +66,33 @@ togglePath.addEventListener("click", (event) => {
   updatePath(expanded);
   if (expanded && event.detail === 0) workspace.focus();
 });
-new ResizeObserver(() => {
+const pathObserver = new ResizeObserver(() => {
   if (!workspace.classList.contains("expanded")) updatePath(false);
-}).observe(workspace);
+});
 
-function showWorkspace(text, label, { path = "", trusted = false, canRetry = false } = {}) {
+function showWorkspace(text, label, { path = "", trusted = false, action = "" } = {}) {
   if (workspace.textContent !== text || workspace.title !== path) {
     workspace.textContent = text;
     workspace.title = path;
     updatePath(false);
   }
-  status.textContent = label;
-  status.dataset.ready = String(trusted);
-  showContextButton(retry, canRetry);
+  // Visibility and theme events can repeat unchanged workspace information.
+  if (status.textContent !== label) {
+    status.textContent = label;
+    status.dataset.ready = String(trusted);
+  }
+  if (action && retry.textContent !== action) retry.textContent = action;
+  showContextButton(retry, Boolean(action));
 }
 
 function renderContext(context) {
   const path = typeof context?.cwd === "string" ? context.cwd : "";
   const trusted = Boolean(path) && context?.trusted === true;
-  showWorkspace(path || "未绑定项目", trusted ? "可信工作区" : "只读上下文", { path, trusted });
+  showWorkspace(path || "未绑定项目", trusted ? "可信工作区" : "只读上下文", {
+    path,
+    trusted,
+    action: trusted ? "" : "刷新工作区",
+  });
 }
 
 // Retire both pending reads and queued callbacks when the page or connection changes.
@@ -94,6 +103,7 @@ let slowTimer;
 function disconnect() {
   generation++;
   clearTimeout(slowTimer);
+  pathObserver.disconnect();
   unsubscribe?.();
   unsubscribe = undefined;
 }
@@ -108,9 +118,10 @@ async function connect() {
 
   const current = generation;
   let changed = false;
+  pathObserver.observe(workspace);
   showWorkspace("正在读取项目…", "连接中");
   slowTimer = setTimeout(() => {
-    showWorkspace("仍在等待工作区信息", "连接较慢", { canRetry: true });
+    showWorkspace("仍在等待工作区信息", "连接较慢", { action: "重新连接" });
   }, 10000);
   try {
     unsubscribe = bridge.on("context.changed", (context) => {
@@ -124,7 +135,7 @@ async function connect() {
     if (current === generation && !changed) renderContext(context);
   } catch {
     if (current === generation && !changed) {
-      showWorkspace("无法读取当前项目", "连接失败", { canRetry: true });
+      showWorkspace("无法读取当前项目", "连接失败", { action: "重新连接" });
     }
   } finally {
     if (current === generation) clearTimeout(slowTimer);

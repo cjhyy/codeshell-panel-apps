@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { before, after, test } from "node:test";
-import { readFile } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { chromium } from "playwright";
 
 let browser;
@@ -40,6 +45,19 @@ async function fixture(t, mode = "pending", width = 390) {
   page.setDefaultTimeout(3000);
   if (mode !== "preview")
     await page.addInitScript((mode) => {
+      if (mode === "slow") {
+        const active = (window.__observers = new Set());
+        window.ResizeObserver = class extends ResizeObserver {
+          observe(...args) {
+            active.add(this);
+            super.observe(...args);
+          }
+          disconnect() {
+            active.delete(this);
+            super.disconnect();
+          }
+        };
+      }
       window.__listeners = {};
       window.__subscriptions = 0;
       window.__requests = [];
@@ -112,6 +130,94 @@ test("manual retry keeps local count and a context change wins over late failure
   assert.equal(await page.locator("#workspace").textContent(), "/new");
   assert.equal(await page.locator("#status").getAttribute("data-ready"), "true");
   assert.equal(await page.locator("#count").textContent(), "1 次点击");
+});
+
+test("an unbound or read-only panel can refresh, retry a failed read and recover without polling", async (t) => {
+  const page = await fixture(t, "slow", 320);
+  await page.evaluate(() => window.__initialContext({}));
+  const refresh = page.getByRole("button", { name: "刷新工作区" });
+  assert.equal(await refresh.isVisible(), true);
+  await refresh.click();
+  await page.evaluate(() =>
+    window.__initialContext({ cwd: "/project".repeat(20), trusted: false }),
+  );
+  assert.equal(await page.locator("#status").textContent(), "只读上下文");
+  const expand = await page.locator("#toggle-path").boundingBox();
+  const reload = await refresh.boundingBox();
+  assert.equal(reload.y, expand.y);
+  assert.ok(reload.x >= expand.x + expand.width && reload.x + reload.width <= 320);
+  await page.locator("#increment").click();
+  await page.clock.fastForward(3600000);
+  assert.equal(await page.evaluate(() => window.__requests.length), 2);
+  await refresh.press("Enter");
+  assert.equal(await page.locator("#workspace").getAttribute("title"), "");
+  await page.evaluate(() => window.__requests.at(-1).reject(Error("disconnected")));
+  await page.getByRole("button", { name: "重新连接" }).click();
+  await page.evaluate(() => window.__initialContext({ cwd: "/project", trusted: true }));
+  assert.equal(await page.locator("#status").textContent(), "可信工作区");
+  assert.equal(await page.locator("#count").textContent(), "1 次点击");
+  assert.equal(await page.locator("#retry").isVisible(), false);
+  assert.equal(await page.evaluate(() => window.__subscriptions), 1);
+});
+
+test("repeated context notifications leave the status live region quiet until trust changes", async (t) => {
+  const page = await fixture(t);
+  await page.evaluate(() => window.__initialContext({ cwd: "/project", trusted: true }));
+  const changes = await page.evaluate(() => {
+    const observer = new MutationObserver(() => {});
+    observer.observe(document.querySelector("#status"), { childList: true });
+    const notify = window.__listeners["context.changed"];
+    for (let i = 0; i < 20; i++) notify({ cwd: "/project", trusted: true, visible: i % 2 === 0 });
+    const duplicates = observer.takeRecords().length;
+    notify({ cwd: "/project", trusted: false });
+    const changed = observer.takeRecords().length;
+    observer.disconnect();
+    return [duplicates, changed];
+  });
+  assert.deepEqual(changes, [0, 1]);
+  assert.equal(await page.locator("#status").textContent(), "只读上下文");
+});
+
+test("pagehide releases workspace observers, subscriptions and slow timers across restores", async (t) => {
+  const page = await fixture(t, "slow");
+  const active = () => page.evaluate(() => [window.__observers.size, window.__subscriptions]);
+  for (let i = 0; i < 3; i++) {
+    assert.deepEqual(await active(), [1, 1]);
+    await page.evaluate(() =>
+      window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true })),
+    );
+    assert.deepEqual(await active(), [0, 0]);
+    await page.clock.fastForward(60000);
+    assert.equal(await page.locator("#retry").isVisible(), false);
+    await page.evaluate(() =>
+      window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true })),
+    );
+  }
+  assert.deepEqual(await active(), [1, 1]);
+  assert.equal(await page.evaluate(() => window.__requests.length), 4);
+});
+
+test("alternating CLI and read-only GUI operations never write or merge counters", async (t) => {
+  const project = await mkdtemp(join(tmpdir(), "starter-project-"));
+  t.after(() => rm(project, { recursive: true, force: true }));
+  const page = await fixture(t);
+  await page.evaluate((cwd) => window.__initialContext({ cwd, trusted: false }), project);
+  const request = '{"value":5,"amount":4}';
+  await writeFile(join(project, "request.json"), request);
+  const cli = fileURLToPath(new URL("../templates/starter/app/tools/starter.mjs", import.meta.url));
+  for (let i = 1; i <= 2; i++) {
+    await page.locator("#increment").click();
+    const { stdout } = await promisify(execFile)(
+      process.execPath,
+      ["--", cli, "counter", "--input-file", "request.json"],
+      { cwd: project, env: { HOME: project, PATH: "" }, timeout: 5000 },
+    );
+    assert.deepEqual(JSON.parse(stdout), { ok: true, result: { value: 9 } });
+    assert.equal(await page.locator("#count").textContent(), `${i} 次点击`);
+  }
+  assert.equal(await readFile(join(project, "request.json"), "utf8"), request);
+  assert.deepEqual(await readdir(project), ["request.json"]);
+  assert.match(await page.locator("#count-title").textContent(), /本页计数/);
 });
 
 test("slow reads offer manual retry without polling, replay or stale project disclosure", async (t) => {
@@ -242,6 +348,9 @@ test("keyboard path expansion scrolls the path, keeps the tab order and handles 
   assert.equal(await page.locator("#toggle-path").getAttribute("aria-expanded"), "false");
   await page.evaluate(() => window.__listeners["context.changed"]({ cwd: "/short" }));
   assert.equal(await focusId(page), "context-title");
+  await page.keyboard.press("Tab");
+  assert.equal(await focusId(page), "retry");
+  assert.equal(await page.locator("#retry").textContent(), "刷新工作区");
   await page.keyboard.press("Tab");
   assert.equal(await focusId(page), "increment");
 });
