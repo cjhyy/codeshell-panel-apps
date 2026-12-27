@@ -169,10 +169,22 @@ expanded History row into `--job`. The internal
 ```sh
 tool="<package>/app/tools/video-download.mjs"
 project="/absolute/path/to/project"
-node "$tool" jobs --project "$project"
+node "$tool" jobs --project "$project" --summary --status failed
+node "$tool" jobs --project "$project" --summary --id-suffix 789abc
 node "$tool" queue --project "$project"
-node "$tool" status --project "$project" --job "<full-uuid>"
+node "$tool" status --project "$project" --summary --job "<full-uuid>"
 ```
+
+In the resident console, use `jobs --summary --status failed` or
+`jobs --summary --id-suffix "#789abc"`. Both filters can be combined.
+Matching happens within the first 1,000 scanned entries before the 100-record
+limit. A suffix can match multiple jobs. Verify the full ID and attempt with
+`status --summary --job "<full-uuid>"` before acting.
+
+`--summary` keeps the full ID, attempt, status, source, update time and any
+cancellation time or error code. It omits links, titles, request keys, file
+details and messages. The default full records and replies to actions such
+as `retry` may contain sensitive URLs. Keep those replies private.
 
 `jobs` returns up to 100 unarchived records. Copy a full ID from
 `result.jobs[].id` or the `result.id` field of `status` into **任务**. If the task

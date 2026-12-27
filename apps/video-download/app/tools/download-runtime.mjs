@@ -59,7 +59,7 @@ function argumentsFor(argv) {
   const options = {};
   for (let i = 0; i < rest.length; i++) {
     const flag = rest[i];
-    if (["--background", "--refresh", "--latest", "--slots", "--confirm", "--allow-outside-project"].includes(flag)) {
+    if (["--background", "--refresh", "--latest", "--slots", "--confirm", "--allow-outside-project", "--summary"].includes(flag)) {
       const name = flag.slice(2);
       if (options[name]) throw cliError("INVALID_ARGUMENT", "参数重复。");
       options[name] = true;
@@ -73,6 +73,8 @@ function argumentsFor(argv) {
         "project",
         "input-file",
         "job",
+        "status",
+        "id-suffix",
         "bin-dir",
         "attempt",
         "token",
@@ -96,6 +98,15 @@ function argumentsFor(argv) {
   if (!options.project || !isAbsolute(options.project))
     throw cliError("INVALID_ARGUMENT", "必须显式提供 --project 完整项目目录。");
   const allowed = new Set(["project"]);
+  if (["jobs", "status"].includes(command)) allowed.add("summary");
+  if (command === "jobs") {
+    allowed.add("status");
+    allowed.add("id-suffix");
+    if (options.status && !["pending", "queued", "running", ...TERMINAL_STATUSES].includes(options.status))
+      throw cliError("INVALID_ARGUMENT", "请使用 pending、queued、running、completed、failed、cancelled 或 interrupted。");
+    if (options["id-suffix"] && !/^#?[0-9a-f]{6}$/iu.test(options["id-suffix"]))
+      throw cliError("INVALID_ARGUMENT", "请使用面板中任务 ID 的末六位，例如 #789abc。");
+  }
   if (["doctor", "inspect", "search", "download", "retry", "start", "pump", "resume", "recover-slot", "_worker"].includes(command))
     allowed.add("bin-dir");
   if (["inspect", "search", "download"].includes(command)) allowed.add("input-file");
@@ -1132,6 +1143,35 @@ export async function handleServiceRequest(
   }
 }
 
+function jobSummary(job) {
+  // Titles, request keys and even progress or error messages can contain signed links.
+  const { id, attempt, status, source, updatedAt, cancelRequestedAt, error } = job;
+  const code = typeof error?.code === "string" && /^[A-Z][A-Z0-9_]{0,63}$/u.test(error.code)
+    ? error.code
+    : "UNKNOWN";
+  return {
+    id, attempt, status, source, updatedAt,
+    ...(Number.isFinite(cancelRequestedAt) ? { cancelRequestedAt } : {}),
+    ...(error ? { error: { code } } : {}),
+  };
+}
+
+async function listCommand(project, options, signal) {
+  const suffix = options["id-suffix"]?.replace(/^#/u, "").toLowerCase();
+  // Match within the store's bounded scan before applying the CLI's 100-row window.
+  const limit = options.status || suffix ? 1000 : 100;
+  const result = await runTaskOperation({ action: "list", limit }, { project, signal });
+  const matches = result.jobs.filter((job) =>
+    (!options.status || job.status === options.status) && (!suffix || job.id.endsWith(suffix)),
+  );
+  const page = matches.slice(0, 100);
+  return {
+    ...result,
+    jobs: options.summary ? page.map(jobSummary) : page,
+    truncated: result.truncated || matches.length > page.length,
+  };
+}
+
 export async function main(
   argv,
   { cwd = process.cwd(), env = process.env, signal, fetcher = fetch, onProgress = () => {} } = {},
@@ -1144,8 +1184,13 @@ export async function main(
         format: "mimi-download.cli",
         schemaVersion: 1,
         commands: COMMANDS,
+        readOnlyCommands: ["help", "ops", "jobs", "status"],
+        inputExamples: {
+          jobs: { failed: "jobs --summary --status failed", bySuffix: "jobs --summary --id-suffix 789abc" },
+          status: "status --summary --job <full-uuid>",
+        },
         usage:
-          "node video-download.mjs <command> --project /absolute/project [--input-file request.json] [--job UUID] [--background] [--bin-dir /absolute/bin] [--request-key stable-key] [--source cli|chat|panel] [--expected-attempt N] [doctor: --refresh --latest | --slots] [recover-slot: --attempt N --token UUID --confirm] [pump/resume: --allow-outside-project]",
+          "node video-download.mjs <command> --project /absolute/project [--input-file request.json] [--job UUID] [--background] [--bin-dir /absolute/bin] [--request-key stable-key] [--source cli|chat|panel] [--expected-attempt N] [jobs/status: --summary] [jobs: --status STATE --id-suffix HEX6] [doctor: --refresh --latest | --slots] [recover-slot: --attempt N --token UUID --confirm] [pump/resume: --allow-outside-project]",
         inputs: {
           inspect: { url: "HTTP(S) URL", playlist: false },
           search: { query: "keywords", platform: "both", limit: 8 },
@@ -1228,7 +1273,7 @@ export async function main(
   } else if (["pump", "resume"].includes(command)) operation = { action: command };
   else if (command === "recover-slot") operation = { action: command, id: options.job,
     attempt: Number(options.attempt), token: options.token, confirmed: options.confirm === true };
-  else if (command === "jobs") operation = { action: "list" };
+  else if (command === "jobs") return { ok: true, result: await listCommand(project, options, signal) };
   else
     operation = {
       action: command,
@@ -1237,15 +1282,13 @@ export async function main(
         ? {}
         : { expectedAttempt: Number(options["expected-attempt"]) }),
     };
-  return {
-    ok: true,
-    result: await runTaskOperation(operation, {
-      project,
-      env,
-      signal,
-      onProgress,
-      options,
-      background: options.background === true,
-    }),
-  };
+  const result = await runTaskOperation(operation, {
+    project,
+    env,
+    signal,
+    onProgress,
+    options,
+    background: options.background === true,
+  });
+  return { ok: true, result: command === "status" && options.summary ? jobSummary(result) : result };
 }

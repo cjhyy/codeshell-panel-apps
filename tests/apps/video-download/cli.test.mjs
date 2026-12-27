@@ -147,6 +147,16 @@ test("ops and read-only empty listing do not create project state; explicit proj
   const f = await fixture(t);
   assert.ok((await main(["ops"])).result.commands.includes("download"));
   assert.deepEqual((await listCliJobs(f.project)).jobs, []);
+  const jobs = ["jobs", "--project", f.project, "--summary"];
+  assert.deepEqual((await main([...jobs, "--status", "failed"])).result.jobs, []);
+  for (const args of [
+    [...jobs, "--summary"],
+    [...jobs, "--status", "unknown"],
+    [...jobs, "--id-suffix", "abc"],
+    ["retry", "--project", f.project, "--summary"],
+    ["cancel", "--project", f.project, "--id-suffix", "789abc"],
+  ])
+    await assert.rejects(main(args), (error) => error.code === "INVALID_ARGUMENT");
   assert.deepEqual(await readdir(f.project), []);
   await assert.rejects(
     main([
@@ -171,6 +181,53 @@ test("ops and read-only empty listing do not create project state; explicit proj
     (error) => error.code === "INVALID_INPUT",
   );
   assert.deepEqual(await readdir(f.project), []);
+});
+
+test("jobs summary narrows duplicate names before truncation and omits private task fields", async (t) => {
+  const f = await fixture(t);
+  const store = await createCliStore(f.project, { create: true });
+  const id = "12345678-1234-4567-8901-123456789abc";
+  const other = "87654321-1234-4567-8901-123456789abc";
+  const url = "https://media.invalid/video?token=private-token";
+  const create = (id) => store.create(
+    { action: "download", url, configuration: {} },
+    join(f.project, "downloads"),
+    { id, title: url, source: "panel", pending: true, requestKey: "private-key" },
+  );
+  await create(id);
+  await store.update(id, (record) => ({
+    ...record, status: "failed", attempt: 3, files: [{ path: "private-file" }],
+    error: { code: "NETWORK_ERROR", message: url },
+  }));
+  await create(other);
+  for (let i = 0; i < 99; i++)
+    await create(`12345678-1234-4567-8901-${String(i).padStart(12, "0")}`);
+  const jobs = ["jobs", "--project", f.project];
+  const full = (await main(jobs)).result;
+  assert.equal(full.truncated, true);
+  assert.equal(full.jobs.length, 100);
+  assert.equal(full.jobs[0].url, url);
+  assert.ok(!full.jobs.some((job) => job.id === id));
+  const summary = [...jobs, "--summary"];
+  const found = (await main([...summary, "--status", "failed"])).result;
+  assert.equal(found.truncated, false);
+  assert.equal(found.jobs.length, 1);
+  assert.equal(found.jobs[0].id, id);
+  assert.equal(found.jobs[0].attempt, 3);
+  assert.equal(found.jobs[0].error.code, "NETWORK_ERROR");
+  assert.doesNotMatch(JSON.stringify(found), /media\.invalid|private-/);
+  const status = ["status", "--job", id, "--project", f.project];
+  assert.equal((await main(status)).result.url, url);
+  const receipt = await f.invoke([...status, "--summary"], { expected: 1 });
+  assert.deepEqual(receipt.json.result, found.jobs[0]);
+  const bySuffix = (await main([...summary, "--id-suffix", "#789ABC"])).result;
+  assert.deepEqual(bySuffix.jobs.map((job) => job.id), [other, id]);
+  assert.doesNotMatch(JSON.stringify(bySuffix), /media\.invalid|private-/);
+  assert.deepEqual(
+    (await main([...summary, "--id-suffix", "789abc", "--status", "failed"])).result,
+    found,
+  );
+  assert.deepEqual((await main(jobs)).result, full);
 });
 
 test(
