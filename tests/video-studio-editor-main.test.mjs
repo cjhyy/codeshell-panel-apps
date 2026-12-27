@@ -4354,6 +4354,74 @@ test("resident studio never commits an old rename to a replacement with the same
   assert.equal(await name.evaluate((el) => el === document.activeElement), false);
 });
 
+async function holdProjectDialogRead(page, action) {
+  await page.evaluate((key) => {
+    const call = window.codeshellPanel.call;
+    window.codeshellPanel.call = async (method, args) => {
+      if (method !== "media.document.get" || args.key !== key) return call(method, args);
+      window.codeshellPanel.call = call;
+      const response = await call(method, args);
+      await new Promise((resolve) => { window.__releaseDialogRead = resolve; });
+      return response;
+    };
+  }, action === "projects" ? "video-studio-recent-v2" : "video-studio-upgrade-backups");
+  await oldAction(page, action).first().click();
+  await page.waitForFunction(() => !!window.__releaseDialogRead);
+}
+
+for (const action of ["projects", "versions"]) {
+  test(`a delayed ${action} read cannot replace an active plan draft after resume`, async (t) => {
+    const page = await openPage(t);
+    await production(page);
+    await holdProjectDialogRead(page, action);
+    await oldAction(page, "paste-plan").click();
+    const input = page.locator("#plan-json");
+    const text = '{"title": "还在编辑"';
+    await input.fill(text);
+    await input.evaluate((el) => el.setSelectionRange(2, 7, "backward"));
+    const editor = await input.elementHandle();
+    await cyclePanelVisibility(page);
+    await page.evaluate(() => window.__releaseDialogRead());
+    await settle(page);
+    assert.equal(await page.locator("#plan-dialog[open] h2").textContent(), "导入剪辑方案");
+    assert.deepEqual(await editor.evaluate((el) => [
+      el === document.activeElement, el.value, el.selectionStart, el.selectionEnd, el.selectionDirection,
+    ]), [true, text, 2, 7, "backward"]);
+  });
+}
+
+test("closing newer history cancels a delayed recent projects dialog but permits retry", async (t) => {
+  const page = await openPage(t);
+  await holdProjectDialogRead(page, "projects");
+  await oldAction(page, "versions").first().click();
+  const dialog = page.locator("#plan-dialog[open]");
+  await dialog.getByRole("heading", { name: "工程历史版本" }).waitFor();
+  await page.keyboard.press("Escape");
+  await dialog.waitFor({ state: "hidden" });
+  await page.evaluate(() => window.__releaseDialogRead());
+  await settle(page);
+  assert.equal(await dialog.count(), 0);
+  await oldAction(page, "projects").click();
+  await dialog.getByRole("heading", { name: "最近工程" }).waitFor();
+});
+
+test("a delayed recent projects read cannot reopen over a same-id replacement", async (t) => {
+  const page = await openPage(t);
+  await holdProjectDialogRead(page, "projects");
+  await page.locator("#project-input").setInputFiles({
+    name: "replacement.json",
+    mimeType: "application/json",
+    buffer: Buffer.from(JSON.stringify({ ...seed, name: "新工程" })),
+  });
+  await page.waitForFunction(() => document.querySelector("#project-name")?.value === "新工程");
+  const current = await waitSaved(page);
+  assert.equal(current.id, seed.id);
+  await page.evaluate(() => window.__releaseDialogRead());
+  await settle(page);
+  assert.equal(await page.locator("#plan-dialog[open]").count(), 0);
+  assert.deepEqual(await saved(page), current);
+});
+
 test("resident studio keeps a live plan import dialog across tab and host visibility changes", async (t) => {
   const page = await openPage(t);
   const original = await saved(page);

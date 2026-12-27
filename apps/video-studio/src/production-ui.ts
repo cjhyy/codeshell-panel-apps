@@ -7,6 +7,8 @@ import { type Project, validateProject } from "./model";
 import type { EditorUpgradeBackup } from "./editor/host-storage";
 interface ProductionUIContext {
   project(): Project;
+  claimPlanDialog(): HTMLDialogElement;
+  beginPlanDialogRead(): { current(): boolean; onError(error: unknown): void };
   commit(project: Project): void;
   replace(project: unknown): Promise<void>;
   versions?(): Promise<ProjectVersion[]>;
@@ -20,10 +22,8 @@ interface ProductionUIContext {
 }
 export function createProductionUI(production: ProductionController, context: ProductionUIContext) {
   let versionRequest = 0;
-  const $ = <T extends HTMLElement = HTMLElement>(selector: string) =>
-    document.querySelector<T>(selector)!;
   function sceneDialog(): void {
-    const dialog = $<HTMLDialogElement>("#plan-dialog");
+    const dialog = context.claimPlanDialog();
     dialog.innerHTML = html`<div class="dialog-heading">
         <div>
           <span class="eyebrow">制作场景</span>
@@ -58,7 +58,9 @@ export function createProductionUI(production: ProductionController, context: Pr
   async function versionsDialog(): Promise<void> {
     const request = ++versionRequest;
     const original = context.project();
-    const versions = await (context.versions?.() ?? listProjectVersions());
+    const read = context.beginPlanDialogRead();
+    const versions = await (context.versions?.() ?? listProjectVersions()).catch(read.onError);
+    if (!versions || !read.current()) return;
     let backups: EditorUpgradeBackup[] = [],
       backupError = "";
     try {
@@ -66,9 +68,10 @@ export function createProductionUI(production: ProductionController, context: Pr
     } catch (error) {
       backupError = userFacingError(error);
     }
+    if (!read.current()) return;
     if (request !== versionRequest || context.project() !== original)
       throw new Error("读取期间工程已变化，请重新打开历史版本");
-    const dialog = $<HTMLDialogElement>("#plan-dialog");
+    const dialog = context.claimPlanDialog();
     dialog.innerHTML = html`<div class="dialog-heading">
         <h2>工程历史版本</h2>
         ${tool("close-dialog", "关闭", "close")}
@@ -205,7 +208,7 @@ export function createProductionUI(production: ProductionController, context: Pr
       const audio = ["tts", "tts-online", "tts-managed", "tts-clone", "audio-enhance"].includes(
         production.jobs.find((job) => job.id === id)?.type ?? "",
       );
-      const dialog = $<HTMLDialogElement>("#plan-dialog");
+      const dialog = context.claimPlanDialog();
       dialog.innerHTML = html`<div class="dialog-heading">
           <h2>制作结果</h2>
           ${tool("close-dialog", "关闭", "close")}

@@ -479,6 +479,7 @@ let taskProjectId = "";
 let taskRequestToken = "";
 let taskStarting = false;
 let generation = 0;
+let planDialogRequest = 0;
 let inspectorDraftKey = "";
 let renderedProjectId = "";
 let renderedGeneration = -1;
@@ -1393,6 +1394,8 @@ const { sceneDialog, versionsDialog, handleJobAction } = createProductionUI(
   production,
   {
     project: () => project,
+    claimPlanDialog,
+    beginPlanDialogRead,
     commit,
     replace,
     restoreMedia: restoreManagedMedia,
@@ -1968,6 +1971,27 @@ function newProjectRisks(): { blocking: string[]; warnings: string[] } {
     blocking.push("录制还没有结束或保存，请先保存或丢弃这次录制。");
   return { blocking, warnings: risks };
 }
+// Plans, recent projects, history and production previews share one dialog. A newer
+// request owns it even if the user has already closed that newer dialog.
+function claimPlanDialog(): HTMLDialogElement {
+  planDialogRequest++;
+  return $<HTMLDialogElement>("#plan-dialog");
+}
+function beginPlanDialogRead() {
+  const request = ++planDialogRequest;
+  const owner = generation;
+  const current = () =>
+    request === planDialogRequest &&
+    owner === generation &&
+    !projectSwitching &&
+    !document.querySelector("dialog[open]");
+  return {
+    current,
+    onError(error: unknown) {
+      if (current()) throw error;
+    },
+  };
+}
 /** Name an in-page dialog by its first heading, open it, and focus the safe choice. */
 function openDialog(dialog: HTMLDialogElement, focus?: string): void {
   const heading = dialog.querySelector("h2");
@@ -2020,7 +2044,7 @@ async function requestNewProject(): Promise<void> {
     await replace(createProject());
     return;
   }
-  const dialog = $<HTMLDialogElement>("#plan-dialog");
+  const dialog = claimPlanDialog();
   const blocked = blocking.length > 0;
   dialog.innerHTML = html`<div class="dialog-heading">
       <h2>${blocked ? "暂时不能新建工程" : "新建工程？"}</h2>
@@ -4201,8 +4225,10 @@ async function action(name: string, id?: string): Promise<void> {
       break;
     case "projects": {
       if (!editorStorage) throw new Error("工程存储尚未恢复");
-      const items = await editorStorage.listArchived();
-      const dialog = $<HTMLDialogElement>("#plan-dialog");
+      const read = beginPlanDialogRead();
+      const items = await editorStorage.listArchived().catch(read.onError);
+      if (!items || !read.current()) break;
+      const dialog = claimPlanDialog();
       dialog.innerHTML = html`<div class="dialog-heading">
           <h2>最近工程 ${items.length ? `<span class="count-badge" aria-hidden="true">${items.length}</span>` : ""}</h2>
           ${tool("close-dialog", "关闭", "close")}
@@ -4343,7 +4369,7 @@ async function action(name: string, id?: string): Promise<void> {
         await handleTask((await panel.call("agent.task.cancel", { id: task.id })) as PanelTask);
       break;
     case "paste-plan": {
-      const dialog = $<HTMLDialogElement>("#plan-dialog");
+      const dialog = claimPlanDialog();
       dialog.innerHTML = html`<div class="dialog-heading">
           <h2>导入剪辑方案</h2>
           ${tool("close-dialog", "关闭", "close")}
