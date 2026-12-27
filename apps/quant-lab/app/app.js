@@ -746,6 +746,7 @@ function syncSelectionActivity() {
   // Host and document visibility can arrive in either order. Read once at
   // the combined visible edge, before either controller checks freshness.
   if (resumed && context.trusted) void selectionRefresh.resume();
+  checkVisibleConfiguration(resumed);
   if (resumed && current.ready && !bootstrap.has(current.module)) {
     void ensureActiveModule().then(scheduleBackgroundWatchRestore).catch(error => notify(error.message, "error"));
   }
@@ -782,7 +783,10 @@ document.addEventListener("visibilitychange", () => {
 
 window.addEventListener("pageshow", event => {
   // A cached document may have an older preference than a newly opened panel.
-  if (event.persisted && context.trusted && bootstrap.isOpen()) void selectionRefresh.resume();
+  if (event.persisted && context.trusted && bootstrap.isOpen()) {
+    void selectionRefresh.resume();
+    checkVisibleConfiguration(true);
+  }
 });
 
 function currentInstant() {
@@ -3894,9 +3898,10 @@ function renderConfigurationStorage() {
   const session = configurationSession;
   const status = document.getElementById("backtest-storage-status");
   status.textContent = session?.loading ? "正在读取项目回测参数…"
+    : session?.checking ? "正在核对项目回测参数，暂不保存修改。"
     : session?.error || (session?.dirty ? "参数尚未保存到项目。"
       : session?.exists ? "回测参数已与项目记录一致。" : "项目尚无已保存参数，修改后将保存。")
-      + (session?.store.versioned ? "" : " 当前执行环境不支持冲突检查，请避免同时编辑。");
+      + (session?.store.versioned ? "" : " 当前执行环境无法在写入时检查冲突，请避免同时编辑。");
   status.dataset.tone = session?.error ? "error" : "idle";
   const retainedCount = [...configurationDrafts.keys()].filter(key => key !== session?.bindingKey).length;
   if (retainedCount) status.textContent += ` 另有 ${retainedCount} 份其他会话暂存参数，可一起备份下载。`;
@@ -3910,7 +3915,7 @@ function renderConfigurationStorage() {
   if (configurationDrafts.has(selectedDraft) && selectedDraft !== session?.bindingKey)
     draftChoice.value = selectedDraft;
   document.getElementById("backtest-storage-draft-choice").hidden = retainedCount === 0;
-  document.getElementById("backtest-storage-reload").disabled = !session || session.loading;
+  document.getElementById("backtest-storage-reload").disabled = !session || session.loading || Boolean(session.checking);
   document.getElementById("backtest-storage-backup").disabled = !session || session.loading;
   for (const name of configurationFieldNames) elements[name].disabled = Boolean(session?.loading);
   document.getElementById("backtest-storage-import").disabled = !session || session.loading;
@@ -3953,6 +3958,31 @@ function backupConfigurationDraft() {
   setTimeout(() => URL.revokeObjectURL(url), 60_000);
 }
 
+function checkVisibleConfiguration(resumed = false) {
+  const session = configurationSession;
+  if (!session) return;
+  if (resumed) session.needsCheck = true;
+  if (!session.needsCheck || session.checking || !session.ready || !context.trusted ||
+      !selectionVisible || activeModule !== "research") return;
+  // Do not reapply a configuration over unfinished fields or rerun research.
+  // The store serializes this check behind writes already sent before hiding.
+  session.checking = (async () => {
+    do {
+      session.needsCheck = false;
+      await session.store.assertCurrent();
+    } while (session === configurationSession && session.needsCheck);
+  })().catch(error => {
+    if (session !== configurationSession) return;
+    session.ready = false;
+    session.error = error?.code === "STORAGE_CONFLICT" ? error.message
+      : "无法核对项目回测参数，已暂停保存。请备份后重新读取。";
+  }).finally(() => {
+    session.checking = null;
+    if (session === configurationSession) renderConfigurationStorage();
+  });
+  renderConfigurationStorage();
+}
+
 async function saveUiState() {
   const session = configurationSession;
   if (!session || session.loading) return;
@@ -3979,6 +4009,8 @@ async function saveUiState() {
     return;
   }
   renderConfigurationStorage();
+  while (session.checking) await session.checking;
+  if (session !== configurationSession || !session.ready || sequence !== session.sequence) return;
   try {
     await session.store.save(value);
     if (session !== configurationSession) return;
@@ -4003,7 +4035,7 @@ async function loadConfiguration(workspaceRoot, storageRoot, epoch, { reload = f
     workspaceRoot, epoch, loading: true, ready: false, error: "", dirty: false, sequence: 0,
     sessionId: context.sessionId ?? null, bindingKey: configurationBindingKey(),
     projectIdentity: projectIdentity(context.projectScope),
-    store: createProjectSetting({ hostCall, key: scopedStorageKey("configuration", storageRoot),
+    store: createProjectSetting({ hostCall, key: scopedStorageKey("configuration", storageRoot), compareLegacyValue: true,
       currentEpoch: () => workspaceEpoch, getContext: () => context, label: "回测参数" }),
   };
   configurationSession = session;
@@ -4042,6 +4074,7 @@ async function loadConfiguration(workspaceRoot, storageRoot, epoch, { reload = f
     if (session === configurationSession && epoch === workspaceEpoch) {
       session.loading = false;
       renderConfigurationStorage();
+      checkVisibleConfiguration();
     }
   }
 }

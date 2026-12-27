@@ -4893,6 +4893,79 @@ for (const tab of ["today", "watch", "research"]) {
   await scenarioContext.close();
 }
 
+// Check a loaded research page once on return, including older Hosts without
+// compare-and-set. A slow check must never authorize a stale edit.
+for (const versionedStorage of [false, true]) {
+  const { scenarioContext, scenarioPage: p } = await openScenario(
+    [...seededStorage, [activeTabKey, "research"]], { versionedStorage });
+  await p.waitForFunction(() => document.querySelector("#run-state").textContent === "已完成" &&
+    !document.querySelector("#history-refresh").disabled);
+  const visible = next => p.evaluate(next => {
+    window.__panelContext.visible = next;
+    for (const handler of window.__contextChangedHandlers) handler(structuredClone(window.__panelContext));
+  }, next);
+  const methods = () => p.evaluate(key => window.__hostCalls
+    .filter(call => call.params.key === key || ["process.spawn", "tasks.start"].includes(call.method))
+    .map(call => call.method), configurationKey);
+  const read = versionedStorage ? "storage.getSnapshot" : "storage.get";
+  await visible(false);
+  await p.evaluate(key => {
+    window.__hostCalls.length = 0;
+    const other = structuredClone(window.__storage.get(key));
+    other.strategy.fast = 23;
+    other.futureConfigurationField = "other-window";
+    window.__storage.set(key, other);
+    const invoke = window.codeshellPanel.call.bind(window.codeshellPanel);
+    window.codeshellPanel.call = async (method, params) => {
+      const answer = await invoke(method, params);
+      if (params?.key === key && window.rejectCheck) throw Error("offline");
+      if (params?.key === key && ["storage.getSnapshot", "storage.get"].includes(method) && !window.releaseCheck)
+        await new Promise(resolve => { window.releaseCheck = resolve; });
+      return answer;
+    };
+  }, configurationKey);
+  await visible(true);
+  await visible(true);
+  await p.waitForFunction(() => Boolean(window.releaseCheck));
+  await p.fill("#fee-bps", "7");
+  assert.deepEqual(await methods(), [read]);
+  await p.evaluate(() => window.releaseCheck());
+  await p.waitForFunction(() => document.querySelector("#backtest-storage-status").textContent.includes("其他页面或设备"));
+  assert.equal(await p.inputValue("#fast-period"), "17");
+  assert.equal(await p.inputValue("#fee-bps"), "7");
+  assert.equal(await p.evaluate(key => window.__storage.get(key).strategy.fast, configurationKey), 23);
+  assert.deepEqual(await methods(), [read], "no stale write, background collection or automatic retry");
+  const backup = p.waitForEvent("download");
+  await p.click("#backtest-storage-reload");
+  const draft = JSON.parse(await readFile(await (await backup).path(), "utf8"));
+  assert.equal(draft.fields.feeBps, "7");
+  await p.waitForFunction(() => document.querySelector("#fast-period").value === "23");
+  assert.deepEqual(await methods(), [read, read]);
+  await p.fill("#fast-period", "24");
+  await p.waitForFunction(key => window.__storage.get(key).strategy.fast === 24, configurationKey);
+  assert.equal(await p.evaluate(key => window.__storage.get(key).futureConfigurationField, configurationKey), "other-window");
+  await visible(false);
+  await visible(true);
+  await p.waitForFunction(() => document.querySelector("#backtest-storage-status").textContent.includes("一致"));
+  const checked = [read, read, versionedStorage ? "storage.compareAndSet" : "storage.set", read];
+  assert.deepEqual(await methods(), checked);
+  await p.click('[data-module-tab="stock"]');
+  await p.evaluate(() => {
+    window.rejectCheck = true;
+    for (const value of ["hidden", "visible"]) {
+      Object.defineProperty(document, "visibilityState", { value, configurable: true });
+      document.dispatchEvent(new Event("visibilitychange"));
+    }
+  });
+  assert.deepEqual(await methods(), checked, "an inactive Research tab should not be polled");
+  await p.click('[data-module-tab="research"]');
+  await p.waitForFunction(() => document.querySelector("#backtest-storage-status").textContent.includes("无法核对"));
+  await p.fill("#fast-period", "25");
+  assert.deepEqual(await methods(), [...checked, read], "failed checks must not permit blind writes");
+  assert.equal(await p.evaluate(key => window.__storage.get(key).strategy.fast, configurationKey), 24);
+  await scenarioContext.close();
+}
+
 // Backtest settings use the project's conditional storage without rewriting on open.
 {
   const { scenarioContext, scenarioPage: p } = await openScenario(seededStorage, { versionedStorage: true });
@@ -5018,7 +5091,7 @@ for (const versionedStorage of [true, false]) {
   });
   await p.click('[data-module-tab="research"]');
   await p.waitForFunction(() => !document.querySelector("#fast-period").disabled);
-  if (!versionedStorage) assert.match(await p.locator("#backtest-storage-status").textContent(), /不支持冲突检查/u);
+  if (!versionedStorage) assert.match(await p.locator("#backtest-storage-status").textContent(), /无法在写入时检查冲突/u);
   await p.fill("#fast-period", "18");
   await p.waitForFunction(() => document.querySelector("#backtest-storage-status").textContent.includes("未确认保存"));
   await p.fill("#fast-period", "19");

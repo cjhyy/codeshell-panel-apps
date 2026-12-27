@@ -24,6 +24,7 @@ export function createProjectSetting({
   currentEpoch,
   getContext,
   label = "数据源配置",
+  compareLegacyValue = false,
 }) {
   const epoch = currentEpoch();
   const methods = getContext().availableMethods;
@@ -32,6 +33,7 @@ export function createProjectSetting({
     ["storage.getSnapshot", "storage.compareAndSet"].every((method) => methods.includes(method));
   let loaded = false;
   let revision = null;
+  let legacyValue;
   let blocked;
   let tail = Promise.resolve();
 
@@ -86,6 +88,7 @@ export function createProjectSetting({
         }
         const value = await hostCall("storage.get", { key });
         check();
+        if (compareLegacyValue) legacyValue = JSON.stringify(value ?? null);
         loaded = true;
         blocked = undefined;
         return value;
@@ -95,9 +98,14 @@ export function createProjectSetting({
       return serial(async () => {
         if (blocked) throw blocked;
         if (!loaded) throw failure(`${label}尚未成功读取，请先重新读取。`, "STORAGE_NOT_LOADED");
-        if (!versioned) return;
-        const record = await readSnapshot();
-        if (record.revision !== revision) {
+        if (!versioned && !compareLegacyValue) return;
+        // Older Hosts cannot make a conditional write. This check only catches
+        // changes already present at the explicit read, never a later race.
+        const changed = versioned
+          ? (await readSnapshot()).revision !== revision
+          : JSON.stringify((await hostCall("storage.get", { key })) ?? null) !== legacyValue;
+        check();
+        if (changed) {
           blocked = failure(
             `其他页面或设备已修改${label}。请先备份当前内容，再读取最新记录。`,
             "STORAGE_CONFLICT",
@@ -115,6 +123,7 @@ export function createProjectSetting({
         if (!versioned) {
           await hostCall("storage.set", { key, value: copy });
           check();
+          if (compareLegacyValue) legacyValue = JSON.stringify(copy);
           return;
         }
         let result;
