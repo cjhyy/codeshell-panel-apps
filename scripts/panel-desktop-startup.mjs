@@ -187,9 +187,14 @@ async function verifyPanelTerminals(win, cwd, ids) {
     const search = launcher.getByRole("searchbox");
     await cards.first().waitFor({ timeout: 5000 });
     assert.equal(await cards.count(), 2);
+    const previousId = ids[(index + ids.length - 1) % ids.length];
+    await cards.filter({ hasText: previousId }).getByText(/^(运行中|Running)$/).waitFor({
+      timeout: 5000,
+    });
     if (!index) {
       await launcher.getByRole("button", { name: /查看全部 6 个|View all 6/ }).click();
       assert.equal(await cards.count(), ids.length);
+      assert.equal(await cards.getByText(/^(运行中|Running)$/).count(), ids.length);
       assert.equal(await search.evaluate((node) => document.activeElement === node), true);
     }
     await search.fill("CLI " + id + " #" + (index + 2));
@@ -323,6 +328,14 @@ export async function verifyLauncherStartup({ win, cwd, cases, ipc, harness, rec
       await center.locator("[data-panel-startup-settings]").click();
     }
     await center.locator("[data-panel-startup-overview]").waitFor();
+    const totals = center.locator("[data-startup-total]");
+    const verifyTotals = async (count) => {
+      await totals.nth(1).filter({ hasText: new RegExp("^" + count + "$") }).waitFor({
+        timeout: 15000,
+      });
+      assert.deepEqual(await totals.allTextContents(), [String(wanted.length), String(count)]);
+    };
+    await verifyTotals(enabled ? 0 : wanted.length);
     assert.equal(await center.getByRole("article").count(), wanted.length);
     assert.equal(await center.getByRole("switch").count(), wanted.length * 2);
     const toggles = center.getByRole("switch", {
@@ -353,6 +366,7 @@ export async function verifyLauncherStartup({ win, cwd, cases, ipc, harness, rec
         .waitFor({ timeout: 15000 });
       assert.equal(await control.isChecked(), enabled);
       assert.equal(await autoOpen.isChecked(), true, "CLI opt-in must not change the panel view");
+      await verifyTotals(enabled ? i + 1 : wanted.length - i - 1);
     }
     await win.getByRole("button", { name: /^(关闭标签|Close tab): (新标签页|New tab)$/ }).click();
     assert.equal((await ipc("panelConsolePreference", cwd)).selection, null);
