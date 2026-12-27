@@ -952,7 +952,6 @@ const elements = {
   resumeFilesWorkspace: document.querySelector("#resume-files-workspace"),
   resumeFileList: document.querySelector("#resume-file-list"),
   resumeOpenContent: document.querySelector("#resume-open-content"),
-  resumeOpenFiles: document.querySelector("#resume-open-files"),
   allCount: document.querySelector("#all-count"),
   inboxCount: document.querySelector("#inbox-count"),
   savedCount: document.querySelector("#saved-count"),
@@ -2451,17 +2450,20 @@ function renderCareerFlow(bootstrap) {
   );
 }
 
-function nextApplicationItem() {
-  return workflowEligibleJobs()
+function applicationItemsByDate(jobs) {
+  return jobs
     .map((job) => ({ job, application: normalizeJobApplication(job).application }))
-    .filter((item) => item.application.nextAction)
     .sort((left, right) => {
       const leftParsed = new Date(left.application.nextActionAt || "").getTime();
       const rightParsed = new Date(right.application.nextActionAt || "").getTime();
       const leftTime = Number.isFinite(leftParsed) ? leftParsed : Number.MAX_SAFE_INTEGER;
       const rightTime = Number.isFinite(rightParsed) ? rightParsed : Number.MAX_SAFE_INTEGER;
-      return leftTime - rightTime;
-    })[0];
+      return leftTime - rightTime || Number(Boolean(right.application.nextAction)) - Number(Boolean(left.application.nextAction));
+    });
+}
+
+function nextApplicationItem() {
+  return applicationItemsByDate(workflowEligibleJobs()).find((item) => item.application.nextAction);
 }
 
 function renderDashboardFocus(bootstrap) {
@@ -4355,77 +4357,92 @@ function calculateMatch(job) {
   return Math.round((evidenceScore * 0.75 + Number(job.match || 70) * 0.25) / 1);
 }
 
-function todayNextAction() {
-  const pendingIntake = (state.jdIntakeItems || []).filter((item) =>
-    ["staged", "processing", "needs_review", "failed"].includes(item.status),
-  ).length;
-  const inboxJobs = state.jobs.filter((job) => job.status === "inbox").length;
-  const activeApplications = state.jobs.filter((job) =>
-    ["applied", "screening", "interviewing", "offer"].includes(job.status),
-  ).length;
-  const readyQuestions = questionBankStats(state.questionBank).ready;
+function isOngoingApplication(job) {
+  return ["applied", "screening", "interviewing", "offer"].includes(job.status);
+}
+
+function todayActions() {
   if (!context.cwd || !projectContext.hasSnapshot) {
-    return {
+    return [{
       action: "data",
       title: "先确认求职数据项目",
       detail: "绑定个人资料、经历和长期文件后，面板里的修改才能稳定写回项目。",
       label: "检查数据",
-    };
+    }];
   }
+  const actions = [];
+  const pendingIntake = (state.jdIntakeItems || []).filter((item) =>
+    ["staged", "processing", "needs_review", "failed"].includes(item.status),
+  ).length;
   if (pendingIntake) {
-    return {
+    actions.push({
       action: "inbox",
       title: `处理 ${pendingIntake} 个 JD 来源`,
       detail: "确认截图、文件或聊天文字的识别结果，再把完整 JD 放进岗位池。",
       label: "打开收件箱",
-    };
+    });
   }
-  if (inboxJobs) {
-    return {
+  const applications = applicationItemsByDate(state.jobs.filter(isOngoingApplication));
+  for (const { job, application } of applications) {
+    actions.push({
+      action: "applications",
+      jobId: job.id,
+      title: `${job.company} · ${job.title}`,
+      detail: [APPLICATION_STAGE_LABELS[job.status], application.nextActionAt?.slice(0, 10),
+        application.nextAction || "记录下一步安排"].filter(Boolean).join(" · "),
+      label: "更新投递进展",
+    });
+  }
+  const inbox = state.jobs.filter((job) => job.status === "inbox");
+  if (inbox.length) {
+    actions.push({
       action: "triage",
-      title: `筛选 ${inboxJobs} 个新岗位`,
-      detail: "先决定是否感兴趣；未确认的岗位不会触发简历或面试任务。",
+      jobId: inbox[0].id,
+      title: `筛选 ${inbox.length} 个新岗位`,
+      detail: "先决定是否感兴趣。未确认的岗位不会触发简历或面试任务。",
       label: "开始筛选",
-    };
+    });
   }
   if (!state.jobs.length) {
-    return {
+    actions.push({
       action: "channels",
       title: "获取第一份完整 JD",
       detail: "可以从招聘渠道、聊天转发或项目文件开始。",
       label: "获取岗位",
-    };
+    });
   }
   if (!baseResumes().length) {
-    return {
+    actions.push({
       action: "resume",
-      title: "建立第一份方向级 Base Resume",
-      detail: "先沉淀稳定母版，之后的岗位定制版才不会覆盖真实事实。",
+      title: "建立第一份基础简历",
+      detail: "先保存基础简历，之后再针对具体岗位调整。",
       label: "打开简历",
-    };
+    });
   }
+  const readyQuestions = questionBankStats(state.questionBank).ready;
   if (readyQuestions) {
-    return {
+    actions.push({
       action: "interview",
       title: `练习一道题（${readyQuestions} 道可用）`,
       detail: "单题作答、保存和评分都可以直接在面板完成。",
       label: "开始练习",
-    };
+    });
   }
-  if (activeApplications) {
-    return {
-      action: "applications",
-      title: `跟进 ${activeApplications} 个进行中的投递`,
-      detail: "更新沟通、面试或 Offer 阶段，让后续建议保持准确。",
-      label: "查看投递",
-    };
+  if (!actions.length) {
+    actions.push({
+      action: "jobs",
+      title: "从关注岗位中选择今天的目标",
+      detail: "打开岗位池，查看详情并决定下一步准备动作。",
+      label: "查看岗位",
+    });
   }
-  return {
-    action: "jobs",
-    title: "从关注岗位中选择今天的目标",
-    detail: "打开岗位池，查看详情并决定下一步准备动作。",
-    label: "查看岗位",
-  };
+  return actions;
+}
+
+function setTodayAction(button, item) {
+  button.dataset.todayAction = item.action;
+  if (item.jobId) button.dataset.todayJobId = item.jobId;
+  else delete button.dataset.todayJobId;
 }
 
 function renderToday() {
@@ -4433,7 +4450,7 @@ function renderToday() {
   const digest = buildJobResearchDigest(state);
   document.querySelector("#today-research-overview").textContent = `正式岗位 ${digest.counts.formal} · 线索 ${digest.counts.leads} · 公司调研 ${digest.counts.companyResearch} · 未核验 ${digest.counts.unverified}`;
   document.querySelector("#today-job-digest").textContent = digest.markdown;
-  const next = todayNextAction();
+  const [next, ...tasks] = todayActions();
   const date = new Date();
   elements.todayDate.textContent = new Intl.DateTimeFormat("zh-CN", {
     month: "long",
@@ -4444,34 +4461,20 @@ function renderToday() {
   elements.todayFocusTitle.textContent = next.title;
   elements.todayFocusDetail.textContent = next.detail;
   elements.todayFocusAction.textContent = next.label;
-  elements.todayFocusAction.dataset.todayAction = next.action;
+  setTodayAction(elements.todayFocusAction, next);
 
-  const tasks = [];
-  const pendingIntake = state.jdIntakeItems.filter((item) =>
-    ["staged", "processing", "needs_review", "failed"].includes(item.status),
-  ).length;
-  const inboxJobs = state.jobs.filter((job) => job.status === "inbox").length;
-  const activeApplications = state.jobs.filter((job) =>
-    ["applied", "screening", "interviewing", "offer"].includes(job.status),
-  ).length;
-  if (pendingIntake) tasks.push(["inbox", "确认 JD 收件箱", `${pendingIntake} 个来源等待处理`]);
-  if (inboxJobs) tasks.push(["triage", "筛选新岗位", `${inboxJobs} 个岗位等待决定`]);
-  if (!baseResumes().length) tasks.push(["resume", "建立 Base Resume", "沉淀可复用的简历母版"]);
-  if (questionBankStats(state.questionBank).ready) {
-    tasks.push(["interview", "完成一次单题练习", `${questionBankStats(state.questionBank).ready} 道题可直接开始`]);
-  }
-  if (activeApplications) tasks.push(["applications", "更新投递进展", `${activeApplications} 个进行中`]);
-  if (!tasks.length) tasks.push(["jobs", "查看关注岗位", "选择下一项准备工作"]);
-  elements.todayTaskCount.textContent = `${tasks.length} 项`;
+  elements.todayTaskCount.textContent = tasks.length > 3 ? `前 3 项 · 共 ${tasks.length} 项` : `${tasks.length} 项`;
   elements.todayTaskList.replaceChildren();
-  for (const [action, title, detail] of tasks.slice(0, 4)) {
+  for (const item of tasks.slice(0, 3)) {
     const button = document.createElement("button");
     button.type = "button";
-    button.dataset.todayAction = action;
-    button.append(makeTextElement("strong", "", title), makeTextElement("small", "", detail));
+    setTodayAction(button, item);
+    button.append(makeTextElement("strong", "", item.title), makeTextElement("small", "", item.detail));
     button.append(makeTextElement("span", "", "→"));
     elements.todayTaskList.append(button);
   }
+
+  if (!tasks.length) elements.todayTaskList.append(makeTextElement("p", "today-empty", "暂无其他待办。"));
 
   elements.todayActivityList.replaceChildren();
   const recent = [...(state.sessionActivity || [])]
@@ -4496,6 +4499,7 @@ function renderToday() {
 }
 
 function renderView() {
+  const changed = !document.querySelector(`#view-${state.activeView}.active`);
   document.querySelectorAll(".view").forEach((view) => {
     const active = view.id === `view-${state.activeView}`;
     view.classList.toggle("active", active);
@@ -4508,7 +4512,28 @@ function renderView() {
       button.dataset.viewTarget === state.activeView ||
         (button.dataset.navGroup === "jobs" && jobsActive),
     );
+    if (button.classList.contains("nav-item")) {
+      if (button.classList.contains("active")) button.setAttribute("aria-current", "page");
+      else button.removeAttribute("aria-current");
+    }
   });
+  if (changed) resetViewPosition();
+}
+
+function resetViewPosition() {
+  // Narrow layouts scroll the body while desktop workspaces scroll their content pane.
+  document.body.scrollTop = 0;
+  document.querySelector(".content").scrollTop = 0;
+  revealActiveNavigation();
+}
+
+function revealActiveNavigation() {
+  const nav = document.querySelector(".side-nav");
+  const active = nav.querySelector(".active");
+  if (active && nav.scrollWidth > nav.clientWidth) {
+    const left = active.getBoundingClientRect().left - nav.getBoundingClientRect().left;
+    nav.scrollLeft += left - (nav.clientWidth - active.offsetWidth) / 2;
+  }
 }
 
 function renderDataWorkspace() {
@@ -4737,17 +4762,17 @@ function alignSelectedJobToCurrentFilter() {
   }
 }
 
-function revealJobSelection({ fromList = false } = {}) {
+function revealJobSelection({ fromList = false, focus = true } = {}) {
   const card = elements.jobList.querySelector(".job-card.active");
   if (!card) return;
   const narrow = window.matchMedia("(max-width: 820px)").matches;
   card.scrollIntoView({ block: "nearest" });
   if (fromList && !narrow) {
-    card.focus({ preventScroll: true });
+    if (focus) card.focus({ preventScroll: true });
     return;
   }
   elements.jobDetailContent.scrollTop = 0;
-  elements.jobDetailTitle.focus({ preventScroll: true });
+  if (focus) elements.jobDetailTitle.focus({ preventScroll: true });
   elements.jobDetailTitle.closest(".job-reader-panel").scrollIntoView({ block: "start" });
 }
 
@@ -5822,6 +5847,7 @@ function renderResume() {
   elements.jdPreview.hidden = !showingJd;
   document.querySelectorAll("[data-resume-mode]").forEach((button) => {
     button.classList.toggle("active", button.dataset.resumeMode === resumeMode);
+    button.setAttribute("aria-pressed", String(button.dataset.resumeMode === resumeMode));
   });
   const originTrace = hasResume
     ? latestTraceForArtifact("resume", resumeRecordId(state.resume))
@@ -7568,8 +7594,13 @@ function renderResumeWorkspace() {
   elements.resumeContentWorkspace.hidden = mode !== "content";
   elements.resumeVersionsWorkspace.hidden = mode !== "versions";
   elements.resumeFilesWorkspace.hidden = mode !== "files";
+  // Keep the current document before the setup steps once a resume exists.
+  const content = elements.resumeContentWorkspace;
+  if (state.resume.markdown && content.firstElementChild !== resumeWorkspaceSlot) content.prepend(resumeWorkspaceSlot);
+  if (!state.resume.markdown && content.lastElementChild !== resumeWorkspaceSlot) content.append(resumeWorkspaceSlot);
   document.querySelectorAll("[data-resume-workspace]").forEach((button) => {
     button.classList.toggle("active", button.dataset.resumeWorkspace === mode);
+    button.setAttribute("aria-pressed", String(button.dataset.resumeWorkspace === mode));
   });
   if (mode === "files") void refreshResumeMarkdownFiles();
   elements.resumeFileList.replaceChildren();
@@ -12796,16 +12827,27 @@ function showDashboardSection(target) {
 }
 
 function focusActiveViewHeading() {
-  requestAnimationFrame(() => {
-    const heading = document.querySelector(`#view-${state.activeView} h1`);
-    if (!(heading instanceof HTMLElement)) return;
-    heading.tabIndex = -1;
-    heading.focus({ preventScroll: true });
-  });
+  const heading = document.querySelector(`#view-${state.activeView} h1`);
+  if (!(heading instanceof HTMLElement)) return;
+  resetViewPosition();
+  heading.tabIndex = -1;
+  heading.focus({ preventScroll: true });
 }
 
-function runTodayAction(action) {
+function runTodayAction(action, jobId) {
   if (action === "activity") return openSessionBridge(currentSessionTarget());
+  if (jobId) {
+    const job = state.jobs.find((item) => item.id === jobId);
+    if (!job) return renderToday();
+    openJobInPool(job, action === "triage" ? "inbox" : "active");
+    if (action === "applications") {
+      const input = elements.applicationNextAction;
+      input.closest("details").open = true;
+      input.focus({ preventScroll: true });
+      input.scrollIntoView({ block: "center" });
+    }
+    return;
+  }
   if (action === "data") state.activeView = "materials";
   else if (action === "inbox") state.activeView = "job-inbox";
   else if (action === "channels") state.activeView = "channels";
@@ -12815,9 +12857,7 @@ function runTodayAction(action) {
     state.interviewWorkspaceMode = "practice";
   } else {
     state.activeView = "dashboard";
-    if (action === "triage") state.statusFilter = "inbox";
-    else if (action === "applications") state.statusFilter = "active";
-    else state.statusFilter = "all";
+    state.statusFilter = "all";
     alignSelectedJobToCurrentFilter();
   }
   persist();
@@ -15400,6 +15440,8 @@ function registerAgentTools(ready) {
 }
 
 function bindEvents() {
+  document.querySelector("#skip-to-active-view").addEventListener("click", focusActiveViewHeading);
+  window.addEventListener("resize", revealActiveNavigation);
   document.querySelector("#open-session-bridge").addEventListener("click", () => {
     openSessionBridge(currentSessionTarget());
   });
@@ -15520,7 +15562,7 @@ function bindEvents() {
 
   document.addEventListener("click", (event) => {
     const button = event.target.closest("[data-today-action]");
-    if (button) runTodayAction(button.dataset.todayAction);
+    if (button) runTodayAction(button.dataset.todayAction, button.dataset.todayJobId);
   });
 
   elements.jobStatusFilter?.addEventListener("change", () => {
@@ -16182,11 +16224,6 @@ function bindEvents() {
     persist();
     renderResumeWorkspace();
   });
-  elements.resumeOpenFiles?.addEventListener("click", () => {
-    state.resumeWorkspaceMode = "files";
-    persist();
-    renderResumeWorkspace();
-  });
   elements.resumeFileList?.addEventListener("click", (event) => {
     const open = event.target.closest("[data-open-resume-file-path]");
     if (open) {
@@ -16458,6 +16495,10 @@ function bindEvents() {
       resumeMode = button.dataset.resumeMode;
       renderResume();
       renderVersions();
+      if (resumeMode === "edit") {
+        elements.resumeEditor.focus({ preventScroll: true });
+        elements.resumeEditor.scrollIntoView({ block: "start" });
+      }
     });
   });
 
@@ -16965,6 +17006,11 @@ async function activateProject(next, { restoreBrowserDrafts = true, keepSnapshot
       allowLegacyMigration: Boolean(saved && saved.localStateVersion !== 2),
     });
     scope.check();
+    const hasView = snapshotRestoreId(saved) === snapshotRestoreId(state) && PANEL_VIEWS.has(saved?.activeView);
+    if (!hasView && projectContext.hasSnapshot && !state.careerDraft && state.activeView === "career") {
+      if (state.jobs.some(isOngoingApplication)) state.activeView = "today";
+      else if (state.resume.source === "cli" && state.resume.markdown) state.activeView = "resumes";
+    }
     if (!restoreBrowserDrafts) store.retain(criticalDraftRecoverySnapshot());
     draftStatus(projectContext.snapshotRestoreNotice
       ? "项目已恢复；旧草稿未自动覆盖，仍可下载草稿备份。"
@@ -16975,6 +17021,10 @@ async function activateProject(next, { restoreBrowserDrafts = true, keepSnapshot
         : "草稿按项目保存；当前页面仅有临时副本，请等待保存完成后关闭。" : "当前主程序不支持草稿并发保护；浏览器跨项目恢复已停用，可下载备份。");
     document.querySelector(".app-shell").inert = false;
     renderAll();
+    if (hasView && state.activeView === "dashboard" && saved.selectedJobId === state.selectedJobId) {
+      // Restore the reader position without taking keyboard focus from the terminal.
+      revealJobSelection({ fromList: true, focus: false });
+    }
     startProjectSnapshotWatch();
     if (supportsInterviewAudioTasks(context)) {
       const audioSource = () => panelInterviewStage && !panelInterviewStage.saving ? {
@@ -17396,8 +17446,10 @@ bindEvents();
 const ready = initialize();
 registerAgentTools(ready);
 
-document.querySelector("#open-job-digest").addEventListener("click", () => {
+document.querySelector("#open-job-digest").addEventListener("click", (event) => {
   const view = document.querySelector("#today-job-digest");
   view.textContent = buildJobResearchDigest(state).markdown;
   view.hidden = !view.hidden;
+  event.currentTarget.setAttribute("aria-expanded", String(!view.hidden));
+  event.currentTarget.textContent = view.hidden ? "查看研究日报" : "收起研究日报";
 });

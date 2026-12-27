@@ -18,6 +18,7 @@
     <script defer src="./panel-select.js"></script>
   </head>
   <body>
+    <button id="skip-to-active-view" class="button button-primary" type="button">跳到当前页面</button>
     <aside class="draft-storage-bar" aria-label="草稿恢复">
       <span id="draft-storage-status" role="status">正在连接草稿存储…</span>
       <button id="download-draft-backup" type="button">下载草稿备份</button>
@@ -176,11 +177,11 @@
         <section class="view active" id="view-career" aria-label="个人经历与问答库">
           <div id="career-library-root"></div>
         </section>
-        <section id="view-today" class="view active" aria-labelledby="today-title">
+        <section id="view-today" class="view" aria-labelledby="today-title" hidden>
           <header class="page-heading today-heading">
             <div>
               <span class="eyebrow">TODAY</span>
-              <h1 id="today-title">今天只推进一件最重要的事</h1>
+              <h1 id="today-title">今日安排</h1>
               <p id="today-summary">正在根据岗位、简历和面试记录整理下一步。</p>
             </div>
             <span id="today-date" class="meta-chip">今天</span>
@@ -197,18 +198,12 @@
             </button>
           </section>
 
-          <section class="today-panel" aria-label="岗位研究日报">
-            <h2>岗位研究概览</h2>
-            <p id="today-research-overview"></p>
-            <button type="button" class="button button-primary" id="open-job-digest">查看研究日报</button>
-            <pre id="today-job-digest" class="research-readable" hidden></pre>
-          </section>
           <div class="today-grid">
             <section class="today-panel" aria-labelledby="today-tasks-title">
               <header>
                 <div>
                   <span class="panel-kicker">QUEUE</span>
-                  <h2 id="today-tasks-title">待办</h2>
+                  <h2 id="today-tasks-title">其他待办</h2>
                 </div>
                 <span id="today-task-count" class="tiny-badge">0 项</span>
               </header>
@@ -227,6 +222,12 @@
               <div id="today-activity-list" class="today-activity-list"></div>
             </section>
           </div>
+          <section class="today-panel today-research" aria-label="岗位研究日报">
+            <h2>岗位研究概览</h2>
+            <p id="today-research-overview"></p>
+            <button type="button" class="button button-quiet" id="open-job-digest" aria-controls="today-job-digest" aria-expanded="false">查看研究日报</button>
+            <pre id="today-job-digest" class="research-readable" hidden></pre>
+          </section>
         </section>
 
         <section id="view-dashboard" class="view" aria-labelledby="dashboard-title" hidden>
@@ -1609,9 +1610,6 @@
               <button class="button button-quiet" type="button" data-view-target="materials">
                 检查基础资料
               </button>
-              <button id="resume-open-files" class="button button-primary" type="button">
-                打开已保存文件
-              </button>
             </div>
           </header>
           <nav class="interview-workspace-tabs resume-workspace-tabs" aria-label="简历工作区">
@@ -1624,7 +1622,7 @@
               <small>Base 与岗位定制关系</small>
             </button>
             <button type="button" data-resume-workspace="files">
-              <span>文件与打开</span>
+              <span>文件</span>
               <small>Markdown、PDF 与文件夹</small>
             </button>
           </nav>

@@ -15,9 +15,9 @@ const titleOf = (kind, record) => record.title || record.question || record.url 
 
 export function mountCareerLibrary({ root, getState, getScopeKey, setDraft, mutate, reviewPending, requestAgent, openSource, versionActions }) {
   let scopeKey, kind = "sources", search = "", status = "active", cursor = 0, selectedId = "", editor = null, dirty = false, busy = false, draftStamp = "";
-  root.innerHTML = `<header class="career-heading"><h1>经历与问答库</h1></header><div id="career-session-workspace"></div>
+  root.innerHTML = `<header class="career-heading"><h1>经历与问答库</h1><button class="button button-primary" id="career-add" type="button">＋ 添加材料</button></header><div id="career-session-workspace"></div>
     <div class="career-stats" id="career-stats"></div>
-    <div class="career-toolbar"><div class="career-tabs" aria-label="经历库分类">${Object.entries(TITLES).map(([key, title]) => `<button type="button" data-career-kind="${key}" aria-pressed="false">${title}</button>`).join("")}</div><input id="career-search" type="search" maxlength="200" aria-label="搜索材料、经历与问答" placeholder="搜索项目、决策、关键词…" /><select id="career-filter" aria-label="核验状态">${options({ active: "未归档", draft: "待确认", confirmed: "已确认", needs_review: "来源已更新", archived: "已归档", all: "全部" }, status)}</select><button class="button button-primary" id="career-add" type="button">＋ 添加材料</button></div>
+    <div class="career-toolbar"><div class="career-tabs" aria-label="经历库分类">${Object.entries(TITLES).map(([key, title]) => `<button type="button" data-career-kind="${key}" aria-pressed="false">${title}</button>`).join("")}</div><input id="career-search" type="search" maxlength="200" aria-label="搜索材料、经历与问答" placeholder="搜索项目、决策、关键词…" /><select id="career-filter" aria-label="核验状态">${options({ active: "未归档", draft: "待确认", confirmed: "已确认", needs_review: "来源已更新", archived: "已归档", all: "全部" }, status)}</select></div>
     <p class="career-library-message" id="career-message" role="status" aria-live="polite"></p>
     <div class="career-layout"><div><div class="career-list" id="career-list"></div><div class="career-pagination" id="career-pagination"></div></div><section class="career-editor" id="career-editor" aria-label="经历库详情"></section></div>`;
   const el = id => root.querySelector(`#career-${id}`);
@@ -27,16 +27,23 @@ export function mountCareerLibrary({ root, getState, getScopeKey, setDraft, muta
     if (!editor) return;
     draftStamp = new Date().toISOString();
     setDraft({ kind, id: selectedId, record: structuredClone(editor), dirty, updatedAt: draftStamp });
+    renderToolbar();
+  }
+  function focusEditor() {
+    const first = el("editor").querySelector('[data-career-field="title"], [data-career-field="question"]');
+    if (!first) return;
+    first.focus({ preventScroll: true });
+    first.scrollIntoView({ block: "center" });
   }
   function selectRecord(record, nextKind = kind, newRecord = false) {
     kind = nextKind; cursor = 0; selectedId = newRecord ? "" : record?.id || "";
     editor = structuredClone(record || {}); dirty = newRecord;
-    keepDraft(); renderEditor(); renderList(); renderToolbar();
-    el("editor").scrollIntoView({ block: "nearest", behavior: "smooth" });
+    keepDraft(); renderEditor(); renderList();
+    focusEditor();
   }
   function renderToolbar() {
     root.querySelectorAll("[data-career-kind]").forEach(button => button.setAttribute("aria-pressed", String(button.dataset.careerKind === kind)));
-    el("add").textContent = `＋ ${kind === "sources" ? "添加材料" : kind === "episodes" ? "记录经历" : "添加问答"}`;
+    el("add").textContent = dirty ? "继续编辑" : `＋ ${kind === "sources" ? "添加材料" : kind === "episodes" ? "记录经历" : "添加问答"}`;
   }
   function renderList() {
     const result = searchCareerLibrary(getState(), { kind, search, status, cursor, limit: 12 });
@@ -74,7 +81,14 @@ export function mountCareerLibrary({ root, getState, getScopeKey, setDraft, muta
     const expectedScope = getScopeKey();
     busy = true; updateBusy();
     try {
-      if (name === "cancel") { editor = null; selectedId = ""; dirty = false; setDraft(null); renderList(); renderEditor(); message("已退出编辑，已保存的记录仍保留。"); return; }
+      if (name === "cancel") {
+        editor = null; selectedId = ""; dirty = false; setDraft(null);
+        renderToolbar(); renderList(); renderEditor();
+        message("已退出编辑，已保存的记录仍保留。");
+        el("add").focus({ preventScroll: true });
+        el("add").scrollIntoView({ block: "center" });
+        return;
+      }
       if (dirty && ["episode", "question", "open"].includes(name)) throw Error("请先保存当前编辑，再继续操作。");
       if (["save", "confirm", "archive"].includes(name)) {
         const record = { ...editor, status: name === "archive" ? "archived" : name === "confirm" ? "confirmed" : "draft" };
@@ -127,7 +141,8 @@ export function mountCareerLibrary({ root, getState, getScopeKey, setDraft, muta
   root.addEventListener("submit", event => { if (event.target.id === "career-form") { event.preventDefault(); void action("save"); } });
   root.addEventListener("click", event => {
     const button = event.target.closest("button"); if (!button || busy) return;
-    if (dirty && (button.dataset.careerKind || button.dataset.careerRecord || button.id === "career-add")) { message("请先保存当前编辑，再切换记录。输入已保留在当前项目草稿中。", true); return; }
+    if (dirty && button.id === "career-add") return focusEditor();
+    if (dirty && (button.dataset.careerKind || button.dataset.careerRecord)) { message("请先保存当前编辑，再切换记录。输入已保留在当前项目草稿中。", true); return; }
     if (button.dataset.careerKind) { kind = button.dataset.careerKind; selectedId = ""; editor = null; cursor = 0; setDraft(null); renderToolbar(); renderList(); renderEditor(); }
     else if (button.dataset.careerRecord) selectRecord(records().find(record => record.id === button.dataset.careerRecord));
     else if (button.dataset.careerPage) { cursor = button.dataset.careerPage === "next" ? cursor + 12 : Math.max(0, cursor - 12); renderList(); }

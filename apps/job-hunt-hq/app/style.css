@@ -113,6 +113,31 @@ select:focus-visible {
   height: 100%;
 }
 
+@media screen and (min-width: 821px) {
+  body {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .app-shell {
+    min-height: 0;
+    height: auto;
+    flex: 1;
+  }
+}
+
+#skip-to-active-view {
+  position: fixed;
+  z-index: 100;
+  top: 6px;
+  left: 8px;
+  transform: translateY(-150%);
+}
+
+#skip-to-active-view:focus {
+  transform: none;
+}
+
 .topbar {
   z-index: 20;
   grid-area: topbar;
@@ -661,6 +686,8 @@ select:focus-visible {
 
 .today-focus > div {
   position: relative;
+  min-width: 0;
+  overflow-wrap: anywhere;
   max-width: 670px;
 }
 
@@ -669,6 +696,16 @@ select:focus-visible {
   font-size: clamp(22px, 2.5vw, 34px);
   letter-spacing: -0.04em;
   line-height: 1.15;
+}
+
+.today-focus h2,
+.today-focus p,
+.today-task-list strong,
+.today-task-list small {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
 }
 
 .today-focus p {
@@ -698,6 +735,14 @@ select:focus-visible {
   background: var(--surface-1, #ffffff);
 }
 
+#view-today .today-panel {
+  min-height: auto;
+}
+
+.today-research {
+  margin-top: 16px;
+}
+
 .today-panel > header {
   display: flex;
   align-items: center;
@@ -719,6 +764,8 @@ select:focus-visible {
 
 .today-task-list button {
   display: grid;
+  min-width: 0;
+  overflow-wrap: anywhere;
   min-height: 54px;
   grid-template-columns: minmax(0, 1fr) auto;
   grid-template-rows: auto auto;
@@ -738,13 +785,13 @@ select:focus-visible {
 }
 
 .today-task-list strong {
-  font-size: 11px;
+  font-size: 13px;
 }
 
 .today-task-list small {
   grid-column: 1;
   color: var(--muted);
-  font-size: 9px;
+  font-size: 12px;
 }
 
 .today-task-list span {
@@ -9420,7 +9467,15 @@ body.panel-interview-focus-active .toast {
   }
 
   .resume-toolbar > .segmented {
-    margin-left: auto;
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    width: 100%;
+  }
+
+  .resume-toolbar > .segmented button {
+    min-height: 36px;
+    color: var(--muted);
+    font-size: 12px;
   }
 
   .resume-qa-panel > summary,
@@ -9470,6 +9525,11 @@ body.panel-interview-focus-active .toast {
   .resume-editor {
     min-height: 680px;
     padding: 28px 25px;
+  }
+
+  .resume-editor {
+    scroll-margin-top: calc(var(--topbar-height) + 60px);
+    font-size: 13px;
   }
 
   .resume-paper h1,
@@ -9944,6 +10004,10 @@ body.panel-interview-focus-active .toast {
 
 .interview-workspace-tabs small {
   color: var(--faint);
+}
+
+.resume-workspace-tabs {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 
 .question-bank-header,
@@ -10686,7 +10750,17 @@ body.panel-interview-focus-active .toast {
 
   .today-focus {
     min-height: 0;
-    padding: 24px 20px;
+    gap: 16px;
+    padding: 18px;
+  }
+
+  .resume-workspace-tabs button {
+    min-width: 0;
+    text-align: center;
+  }
+
+  .resume-workspace-tabs small {
+    display: none;
   }
 
   .today-focus .button,

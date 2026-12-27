@@ -1,4 +1,4 @@
-.career-heading { display: flex; justify-content: space-between; gap: 18px; align-items: start; margin-bottom: 20px; }
+.career-heading { display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 16px; }
 .career-heading h1 { font-size: 26px; margin: 5px 0 8px; letter-spacing: -.6px; }
 .career-heading p { color: var(--muted); max-width: 650px; line-height: 1.7; margin: 0; }
 .career-eyebrow { color: var(--accent, #a5b4fc); font-size: 11px; letter-spacing: 1.7px; }
@@ -69,6 +69,11 @@
 }
 @media (max-width: 480px) {
   .career-list, .career-fields-row { grid-template-columns: 1fr; }
+  .career-chat-entry { padding: 14px; }
+  .career-chat-entry h2 { font-size: 18px; text-wrap: balance; }
+  .career-chat-entry blockquote { display: none; }
+  .career-tabs { width: 100%; }
+  .career-tabs button { flex: 1; padding: 8px 4px; }
   .career-toolbar input { flex-basis: 100%; }
   .career-toolbar select { width: auto; flex: 1; }
   .career-actions .button { flex: 1; }

@@ -158,6 +158,10 @@ test("CLI updates reload a clean Panel and preserve a dirty Panel through confli
   await run(project, "save_candidate_context", candidateInput);
   await run(project, "save_resume_draft", resumeInput);
   const { page, host } = await panel(t, project);
+  assert.equal(await page.locator(".view.active").getAttribute("id"), "view-resumes");
+  assert.equal(await page.locator("#resume-title").innerText(), resumeInput.title);
+  const edit = await page.locator('[data-resume-mode="edit"]').boundingBox();
+  assert.ok(edit && edit.y > 0 && edit.y + edit.height <= page.viewportSize().height);
   const updatedCandidate = { ...candidateInput, profile: { ...candidateInput.profile, name: "Externally Updated Candidate" } };
   await run(project, "save_candidate_context", updatedCandidate);
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));

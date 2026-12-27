@@ -1716,6 +1716,141 @@ test("job pool combines search terms, distinguishes filtered results and keeps p
   assert.equal(await page.evaluate(() => window.__fixture.calls.filter(call => call.method === "workspace.writeText").length), 0);
 });
 
+async function inWorkspaceViewport(page, selector) {
+  const bounds = await page.locator(selector).boundingBox();
+  const bar = await page.locator(".side-nav").boundingBox();
+  assert.ok(bounds && bounds.x >= 0 && bounds.y >= bar.y + bar.height &&
+    bounds.y + bounds.height <= page.viewportSize().height && bounds.x + bounds.width <= page.viewportSize().width,
+    JSON.stringify({ selector, bounds, bar }));
+}
+
+test("workspace entry keeps keyboard editing and the recovered career draft reachable at 320px", async t => {
+  const page = await fixture(t, { scoped: true, missingSnapshots: ["a"] });
+  await page.setViewportSize({ width: 320, height: 640 });
+  await ready(page);
+  await inWorkspaceViewport(page, "#career-add");
+  await page.keyboard.press("Tab");
+  assert.equal(await page.locator(":focus").getAttribute("id"), "skip-to-active-view");
+  await page.keyboard.press("Enter");
+  await page.waitForSelector("#view-career h1:focus", { timeout: 2000 });
+  await page.keyboard.press("Tab");
+  assert.equal(await page.locator(":focus").getAttribute("id"), "career-add");
+  await page.keyboard.press("Enter");
+  const title = '[data-career-field="title"]';
+  await page.waitForSelector(title + ":focus", { timeout: 2000 });
+  await inWorkspaceViewport(page, title);
+  await page.keyboard.insertText("示例项目复盘");
+  await page.waitForFunction(() => window.__fixture.projects.a.storage["job-hunt-state-v1"].careerDraft?.record.title === "示例项目复盘", null, { timeout: 2500 });
+  await page.locator('.side-nav [data-view-target="today"]').click();
+  await page.waitForSelector("#today-title:focus", { timeout: 2000 });
+  await inWorkspaceViewport(page, "#today-title");
+  await page.locator('.side-nav [data-view-target="career"]').click();
+  await page.waitForFunction(() => window.__fixture.projects.a.storage["job-hunt-state-v1"].activeView === "career", null, { timeout: 2500 });
+  await page.evaluate(() => window.__fixture.switch("b"));
+  await ready(page);
+  await page.evaluate(() => window.__fixture.switch("a"));
+  await ready(page);
+  await inWorkspaceViewport(page, "#career-add");
+  assert.match(await page.locator("#career-add").innerText(), /继续编辑/);
+  await page.locator("#career-add").press("Enter");
+  assert.equal(await page.locator(title + ":focus").inputValue({ timeout: 2000 }), "示例项目复盘");
+  await page.locator('[data-career-action="cancel"]').press("Enter");
+  assert.equal(await page.locator(":focus").getAttribute("id"), "career-add");
+  await inWorkspaceViewport(page, "#career-add");
+});
+
+function terminalSnapshot(jobs = []) {
+  const updatedAt = "2026-01-01T00:00:00Z";
+  return {
+    schemaVersion: 2, updatedAt, careerLibraryMigrationVersion: 1, jobs, versions: [],
+    resume: { versionId: "resume-example", kind: "base", title: "示例简历", source: "cli",
+      markdown: "# 示例简历正文", updatedAt },
+  };
+}
+
+test("workspace entry shows a CLI resume immediately and respects the user's previous view", async t => {
+  const page = await fixture(t, { scoped: true, projectSnapshots: { a: terminalSnapshot() } });
+  await page.setViewportSize({ width: 320, height: 640 });
+  await ready(page);
+  assert.equal(await page.locator(".view.active").getAttribute("id"), "view-resumes");
+  assert.equal(await page.locator('.side-nav [aria-current="page"]').getAttribute("data-view-target"), "resumes");
+  await page.waitForFunction(() => {
+    const nav = document.querySelector(".side-nav .active").getBoundingClientRect();
+    return nav.x >= 0 && nav.right <= window.innerWidth;
+  }, null, { timeout: 2000 });
+  await inWorkspaceViewport(page, "#resume-title");
+  await inWorkspaceViewport(page, '[data-resume-mode="edit"]');
+  await page.locator('[data-resume-mode="edit"]').press("Enter");
+  assert.equal(await page.locator("#resume-editor:focus").inputValue({ timeout: 2000 }), "# 示例简历正文");
+  const editor = await page.locator("#resume-editor").boundingBox();
+  const bar = await page.locator(".side-nav").boundingBox();
+  assert.ok(editor.y >= bar.y + bar.height && editor.y < page.viewportSize().height,
+    JSON.stringify({ editor, bar }));
+  await page.locator('.side-nav [data-view-target="career"]').click();
+  await page.waitForFunction(() => window.__fixture.projects.a.storage["job-hunt-state-v1"].activeView === "career", null, { timeout: 2500 });
+  await page.evaluate(() => window.__fixture.switch("b"));
+  await ready(page);
+  await page.evaluate(() => window.__fixture.switch("a"));
+  await ready(page);
+  assert.equal(await page.locator(".view.active").getAttribute("id"), "view-career");
+  assert.equal(await page.evaluate(() => window.__fixture.calls.some(c => c.method === "workspace.writeText")), false);
+});
+
+test("workspace entry links each pending application to its own editor despite prior filters", async t => {
+  const jobs = [
+    ["留意", "saved", "2025-12-01"], ["后续", "applied", "2026-02-02"],
+    ["优先", "interviewing", "2026-01-02"], ["结束", "withdrawn", "2025-11-01"],
+  ].map(([company, status, nextActionAt], i) => ({
+    id: "application-" + i, company, title: "岗位" + i, status,
+    description: "岗位职责：负责示例功能，改善日常使用体验。任职要求：熟悉协作与测试。".repeat(8),
+    application: { nextActionAt, nextAction: "联系" + company + (i === 2 ? "追踪时间与地点。".repeat(56) : "") },
+  }));
+  const page = await fixture(t, { scoped: true, projectSnapshots: { a: terminalSnapshot(jobs) } });
+  await page.setViewportSize({ width: 320, height: 640 });
+  await ready(page);
+  assert.equal(await page.locator(".view.active").getAttribute("id"), "view-today");
+  assert.match(await page.locator("#today-focus-title").innerText(), /优先.*岗位2/);
+  assert.match(await page.locator("#today-focus-detail").innerText(), /联系优先/);
+  await inWorkspaceViewport(page, "#today-focus-action");
+  assert.equal(await page.locator("#today-task-list button").count(), 1);
+  assert.match(await page.locator("#today-task-list").innerText(), /后续.*岗位1/);
+  await page.locator('.side-nav [data-view-target="dashboard"]').click();
+  await page.locator("#job-search-query").fill("留意");
+  for (const [selector, company] of [["#today-focus-action", "优先"], ["#today-task-list button", "后续"]]) {
+    await page.locator('.side-nav [data-view-target="today"]').click();
+    await page.locator(selector).press("Enter");
+    await page.waitForSelector("#application-next-action:focus", { timeout: 2000 });
+    assert.equal(await page.locator("#application-next-action").inputValue(), jobs.find(job => job.company === company).application.nextAction);
+    await inWorkspaceViewport(page, "#application-next-action");
+  }
+  await page.waitForFunction(() => window.__fixture.projects.a.storage["job-hunt-state-v1"].selectedJobId === "application-1", null, { timeout: 2500 });
+  await page.evaluate(() => window.__fixture.switch("b"));
+  await ready(page);
+  await page.evaluate(() => window.__fixture.switch("a"));
+  await ready(page);
+  assert.equal(await page.locator(".view.active").getAttribute("id"), "view-dashboard");
+  assert.equal(await page.locator("#application-next-action").inputValue(), "联系后续");
+  await inWorkspaceViewport(page, "#job-detail-title");
+  assert.equal(await page.locator("#job-detail-title:focus").count(), 0);
+  assert.equal(await page.evaluate(() => window.__fixture.calls.some(c => c.method === "workspace.writeText")), false);
+});
+
+test("workspace entry keeps keyboard triage usable after a search hides all incoming jobs", async t => {
+  const page = await applicationFixture(t, "inbox");
+  await page.locator("#job-search-query").fill("无匹配");
+  await page.locator("#job-status-filter").selectOption("saved");
+  assert.equal(await page.locator("#job-list .job-card").count(), 0);
+  await page.locator('.side-nav [data-view-target="today"]').press("Enter");
+  await page.keyboard.press("Tab");
+  assert.equal(await page.locator(":focus").getAttribute("id"), "today-focus-action");
+  assert.equal(await page.locator('[data-today-action="triage"]').count(), 1);
+  await page.keyboard.press("Enter");
+  assert.equal(await page.locator("#job-status-filter").inputValue(), "inbox");
+  assert.equal(await page.locator("#job-search-query").inputValue(), "");
+  assert.equal(await page.locator("#job-detail-title:focus").innerText({ timeout: 2000 }), "岗位 first");
+  assert.equal(await page.locator("#job-list .job-card").count(), 2);
+});
+
 async function jobNavigationFixture(t, width = 1280) {
   const jd = "岗位职责：负责示例功能，改善日常使用体验。任职要求：熟悉协作与测试。".repeat(18);
   const jobs = Array.from({ length: 22 }, (_, index) => ({
