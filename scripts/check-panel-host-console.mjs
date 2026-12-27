@@ -6,8 +6,9 @@ import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { discoverProjects } from "./panel-projects.mjs";
 
-if (process.argv.length !== 3)
-  throw Error("Usage: node scripts/check-panel-host-console.mjs <built-codeshell-root>");
+const checkTerminal = process.argv[3] === "--tty";
+if (process.argv.length !== (checkTerminal ? 4 : 3))
+  throw Error("Usage: node scripts/check-panel-host-console.mjs <built-codeshell-root> [--tty]");
 const host = resolve(process.argv[2]);
 const entry = join(host, "dist/cli.js");
 assert.equal(
@@ -35,11 +36,13 @@ if (!process.env.PANEL_CONSOLE_FIXTURE) {
       CODE_SHELL_DISABLE_UPDATE_CHECK: "1",
     };
     if (process.platform === "win32") env.SystemRoot = process.env.SystemRoot;
-    const child = spawnSync(process.execPath, [fileURLToPath(import.meta.url), host], {
+    const args = [fileURLToPath(import.meta.url), host];
+    if (checkTerminal) args.push("--tty");
+    const child = spawnSync(process.execPath, args, {
       cwd: home,
       env,
       stdio: "inherit",
-      timeout: 180000,
+      timeout: checkTerminal ? 300000 : 180000,
     });
     if (child.error) throw child.error;
     assert.equal(child.status, 0, "isolated Panel CLI check failed");
@@ -100,6 +103,11 @@ if (!process.env.PANEL_CONSOLE_FIXTURE) {
     assert.deepEqual(receipts[0], { ok: true, result: { panel: id, project } });
     assert.equal(receipts[1].ok, true);
     console.log("PASS", id, version, "reviewed install, startup, foreground console, ops and exit");
+  }
+  if (checkTerminal) {
+    const { verifyPanelPicker } = await import("./panel-host-console-tty.mjs");
+    run(["startup", "--off"]);
+    await verifyPanelPicker({ host, entry, project, ids, status });
   }
   assert.deepEqual(await readdir(project), [".code-shell"]);
   await writeFile(settings, JSON.stringify({ panelAppBindings: [] }));

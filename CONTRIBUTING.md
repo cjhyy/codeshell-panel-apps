@@ -265,6 +265,12 @@ The check installs into a temporary home, binds the apps to a disposable project
 executes the real `code-shell panel list` and `panel console` commands, and unbinds
 the fixtures. No provider account is required.
 
+Append `--tty` to exercise the built Host in a real terminal using Desktop's
+`node-pty` dependency. The optional gate picks Starter in a Chinese startup menu,
+launches the bare CLI, checks `:status` in every installed console, and returns
+through `:switch` and the English menu without changing the startup choice.
+Run it on a checkout with that native dependency available to the Node executable.
+
 ## System boundary
 
 This repository is exclusively for Desktop Panel Apps. Packages must not
