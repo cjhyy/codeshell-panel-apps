@@ -1031,6 +1031,7 @@ const elements = {
   jobDetailTitle: document.querySelector("#job-detail-title"),
   jobBackToList: document.querySelector("#job-back-to-list"),
   jobDetailMeta: document.querySelector("#job-detail-meta"),
+  jobDetailId: document.querySelector("#job-detail-id"),
   jobDetailBadges: document.querySelector("#job-detail-badges"),
   jobDetailLength: document.querySelector("#job-detail-length"),
   jobDetailDescription: document.querySelector("#job-detail-description"),
@@ -1216,6 +1217,7 @@ const elements = {
   runCompanyResearch: document.querySelector("#run-company-research"),
   continueResearchSession: document.querySelector("#continue-research-session"),
   resumeVersionList: document.querySelector("#resume-version-list"),
+  resumeVersionSearch: document.querySelector("#resume-version-search"),
   deleteResumeVersionTarget: document.querySelector("#delete-resume-version-target"),
   deleteResumeVersionImpact: document.querySelector("#delete-resume-version-impact"),
   confirmDeleteResumeVersion: document.querySelector("#confirm-delete-resume-version"),
@@ -1524,7 +1526,7 @@ let pendingDeleteResumeVersionId = "";
 let resumeMarkdownArtifacts = [];
 let resumeMarkdownDiscoveryCwd = "";
 let resumeMarkdownDiscoveryRequest = null;
-let jobSearchQuery = "";
+let jobSearchId = "";
 let jobSort = "added";
 let toastTimer = null;
 let lastRuntimeFailure = { key: "", at: 0 };
@@ -2203,7 +2205,8 @@ function updateContext(next) {
   // or permission must clear the previous value instead of inheriting it.
   context = { ...nextContext };
   if (bindingChanged) {
-    jobSearchQuery = elements.jobSearchQuery.value = "";
+    jobSearchId = elements.jobSearchQuery.value = "";
+    elements.resumeVersionSearch.value = "";
     jobSort = elements.jobSort.value = "added";
     channelCookieAccounts.clear();
     channelCookieAccountLoads.clear();
@@ -4731,10 +4734,11 @@ function renderSourceFilter() {
 }
 
 function jobSearchTerms() {
-  return jobSearchQuery.toLocaleLowerCase().split(/\s+/u).filter(Boolean);
+  return elements.jobSearchQuery.value.toLocaleLowerCase().split(/\s+/u).filter(Boolean);
 }
 
 function jobMatchesQuery(job, terms) {
+  if (jobSearchId) return job.id === jobSearchId;
   if (!terms.length) return true;
   const text = [job.company, job.title, job.location, job.salary, job.source, job.description]
     .join(" ")
@@ -4811,7 +4815,7 @@ function openJobInPool(job, fallbackStage = "all") {
   }
   if (!jobMatchesSource(job)) state.jobSourceFilter = "all";
   if (!jobMatchesScore(job)) state.jobFilter = "all";
-  if (!jobMatchesQuery(job, jobSearchTerms())) jobSearchQuery = elements.jobSearchQuery.value = "";
+  if (!jobMatchesQuery(job, jobSearchTerms())) jobSearchId = elements.jobSearchQuery.value = "";
   state.selectedJobId = job.id;
   state.activeView = "dashboard";
   persist();
@@ -4983,16 +4987,19 @@ function renderJobs() {
     shell.append(card);
     elements.jobList.append(shell);
   }
-  elements.jobResetFilters.hidden = !jobSearchQuery.trim() && state.jobSourceFilter === "all" &&
+  elements.jobResetFilters.hidden = !elements.jobSearchQuery.value.trim() && state.jobSourceFilter === "all" &&
     state.jobFilter === "all" && state.statusFilter === "all";
-  if (!jobs.length && state.jobs.length) {
-    const empty = makeTextElement("p", "job-filter-empty",
-      `没有符合条件的岗位。清除筛选可查看全部 ${state.jobs.length} 个岗位。`);
+  if (!jobs.length && (state.jobs.length || jobSearchId)) {
+    const message = !jobSearchId ? `没有符合条件的岗位。清除筛选可查看全部 ${state.jobs.length} 个岗位。`
+      : state.jobs.some(job => job.id === jobSearchId)
+        ? "该岗位被筛选条件隐藏。回到搜索框按 Enter 即可定位。"
+        : "未找到这个岗位 ID，请核对编号和当前项目。";
+    const empty = makeTextElement("p", "job-filter-empty", message);
     empty.setAttribute("role", "status");
     elements.jobList.append(empty);
   }
   elements.jobList.scrollTop = previousScrollTop;
-  elements.emptyAddJob.hidden = state.jobs.length > 0;
+  elements.emptyAddJob.hidden = state.jobs.length > 0 || Boolean(jobSearchId);
   elements.emptyAddJob.textContent =
     state.statusFilter === "inbox"
       ? "待筛选已清空，去找更多岗位"
@@ -6212,6 +6219,7 @@ function renderApplicationTracker(job) {
 }
 
 function renderJobPoolDetail(job) {
+  elements.jobDetailId.textContent = job?.id || "";
   if (elements.jobDetailContent.dataset.readerJobId !== (job?.id || "")) {
     elements.jobDetailContent.dataset.readerJobId = job?.id || "";
     elements.jobDetailContent.scrollTop = 0;
@@ -7526,7 +7534,16 @@ async function saveCandidateProfileEdit() {
 
 function renderVersions() {
   elements.resumeVersionList.replaceChildren();
-  const versions = resumeRecords();
+  const query = elements.resumeVersionSearch.value.trim();
+  const records = resumeRecords();
+  elements.resumeVersionSearch.hidden = !records.length && !query;
+  const versions = query ? records.filter(record => resumeRecordId(record) === query) : records;
+  if (query && !versions.length) {
+    const empty = makeTextElement("p", "job-filter-empty", "未找到这个简历 ID，请核对编号和当前项目。");
+    empty.setAttribute("role", "status");
+    elements.resumeVersionList.append(empty);
+    return;
+  }
   if (!versions.length) {
     const empty = document.createElement("article");
     empty.className = "resume-version-card";
@@ -7550,6 +7567,7 @@ function renderVersions() {
     const isRevision = Boolean(version.parentVersionId);
     const card = document.createElement("article");
     card.className = `resume-version-card${current ? " current" : ""}`;
+    card.tabIndex = -1;
     const header = document.createElement("header");
     header.append(
       makeTextElement(
@@ -7571,6 +7589,7 @@ function renderVersions() {
     );
     card.append(
       header,
+      makeTextElement("small", "record-id", id),
       makeTextElement("h2", "", version.title || "未命名简历"),
       makeTextElement(
         "p",
@@ -15609,6 +15628,7 @@ function bindEvents() {
         if (job) return openJobInPool(job, "active");
       }
       state.activeView = button.dataset.viewTarget;
+      if (state.activeView === "dashboard" && jobSearchId) alignSelectedJobToCurrentFilter();
       persist();
       renderAll();
       focusActiveViewHeading();
@@ -15676,7 +15696,7 @@ function bindEvents() {
   elements.jobResetFilters.addEventListener("click", () => {
     const filtersChanged = state.statusFilter !== "all" || state.jobFilter !== "all" || state.jobSourceFilter !== "all";
     state.statusFilter = state.jobFilter = state.jobSourceFilter = "all";
-    jobSearchQuery = elements.jobSearchQuery.value = "";
+    jobSearchId = elements.jobSearchQuery.value = "";
     elements.jobList.scrollTop = 0;
     alignSelectedJobToCurrentFilter();
     if (filtersChanged) persist();
@@ -15688,12 +15708,22 @@ function bindEvents() {
   });
 
   elements.jobSearchQuery.addEventListener("input", () => {
-    jobSearchQuery = elements.jobSearchQuery.value;
+    // Keep an ID lookup exact even if a later external edit removes its target.
+    const query = elements.jobSearchQuery.value.trim();
+    jobSearchId = state.jobs.some(job => job.id === query) || /^job-[\w-]+$/u.test(query)
+      ? query : query.match(/^id[:：]\s*(.+)$/iu)?.[1] || "";
     elements.jobList.scrollTop = 0;
     alignSelectedJobToCurrentFilter();
     renderJobs();
     renderResume();
     renderInsights();
+  });
+
+  elements.jobSearchQuery.addEventListener("keydown", event => {
+    if (event.key !== "Enter" || event.isComposing || !jobSearchId) return;
+    const job = state.jobs.find(item => item.id === jobSearchId);
+    if (job) openJobInPool(job);
+    else elements.jobList.querySelector("[role=status]")?.scrollIntoView({ block: "center" });
   });
 
   elements.jobSort.addEventListener("change", () => {
@@ -16795,6 +16825,13 @@ function bindEvents() {
         baseResumeId: state.resume.baseResumeId || "",
       },
     });
+  });
+  elements.resumeVersionSearch.addEventListener("input", renderVersions);
+  elements.resumeVersionSearch.addEventListener("keydown", event => {
+    if (event.key !== "Enter" || event.isComposing || !elements.resumeVersionSearch.value.trim()) return;
+    const target = elements.resumeVersionList.querySelector(".resume-version-card, [role=status]");
+    if (target?.matches(".resume-version-card")) target.focus({ preventScroll: true });
+    target?.scrollIntoView({ block: "center" });
   });
   elements.resumeVersionList.addEventListener("click", (event) => {
     const openButton = event.target.closest("[data-open-resume-version-id]");

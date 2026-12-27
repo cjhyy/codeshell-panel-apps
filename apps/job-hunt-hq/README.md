@@ -35,6 +35,10 @@ run get_job_search_context --summary --search "北岸 前端"
 公司、职位、阶段、简历标题、类型及关联岗位编号，忽略英文大小写。标题可能含姓名，共享屏幕时
 可只用 `--counts`。两种方式都不需要请求文件，独立终端省略 `--project` 时只读当前目录。
 
+回到桌面后，把岗位的 `id` 粘贴到“岗位”搜索框，按 Enter 打开对应详情。已有筛选挡住目标时，
+按 Enter 会取消不兼容的筛选。要严格按编号查找旧记录，可输入 `id:岗位编号`，避免命中引用该编号的 JD。
+把简历的 `id` 粘贴到“简历 → 版本”可定位原版本，按 Enter 只聚焦卡片，不会执行“恢复为新版本”。
+
 ```sh
 node "<selected-package>/app/tools/job-hunt.mjs" --help
 node "<selected-package>/app/tools/job-hunt.mjs" run get_job_search_context --counts --project "<current-project>"

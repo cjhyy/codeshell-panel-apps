@@ -2491,6 +2491,29 @@ summary:focus-visible {
   gap: 12px;
 }
 
+.job-detail-company-row .status-badge {
+  flex: none;
+}
+
+.record-id {
+  display: block;
+  margin: 6px 0;
+  color: var(--muted);
+  font: 11px/1.5 ui-monospace, monospace;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+.record-id::before {
+  content: "ID ";
+  user-select: none;
+}
+
+.job-detail-hero h1,
+.resume-version-card h2 {
+  overflow-wrap: anywhere;
+}
+
 #job-detail-company {
   overflow: hidden;
   color: #667085;
@@ -5431,6 +5454,17 @@ textarea::placeholder {
 
 .card-actions {
   gap: 7px;
+}
+
+#resume-version-search {
+  width: min(100%, 360px);
+  min-height: 40px;
+  margin-bottom: 12px;
+  font-size: 13px;
+}
+
+.resume-version-grid > [role="status"] {
+  grid-column: 1 / -1;
 }
 
 .resume-version-grid {
@@ -9650,6 +9684,19 @@ body.panel-interview-focus-active .toast {
   .materials-grid,
   .resume-version-grid {
     grid-template-columns: 1fr;
+  }
+
+  .resume-version-card .card-session-action {
+    min-height: 36px;
+    border: 1px solid var(--line);
+    border-radius: 7px;
+    padding: 6px 9px;
+    font-size: 12px;
+  }
+
+  .resume-version-card .resume-version-delete-action {
+    margin-left: auto;
+    border-color: transparent;
   }
 
   .research-shell {

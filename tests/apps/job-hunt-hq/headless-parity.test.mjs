@@ -152,6 +152,81 @@ for (const sharded of [false, true]) test(`registered Panel Tools and standalone
   assert.equal(host.calls.filter(item => item.method === "workspace.writeText").length, priorWrites);
 });
 
+test("a second-page CLI ID selects only its job or resume on a narrow panel and stays safe after removal", async t => {
+  const project = await tempProject(t);
+  const title = "平台工程师（跨团队协作与分布式系统性能优化）".repeat(3);
+  const jobs = Array.from({ length: 12 }, (_, i) => ({
+    id: "job-target-" + i, company: "北岸数字基础设施研发中心".repeat(4), title, status: "saved",
+    description: "岗位职责：优化客户端体验。任职要求：有跨团队协作经验。".repeat(18) +
+      (i === 0 ? "参考 job-target-5" : ""),
+  }));
+  const versions = Array.from({ length: 12 }, (_, i) => ({
+    versionId: "resume-" + i, title, kind: "base", markdown: "# 示例简历 " + i,
+  }));
+  const data = { schemaVersion: 2, careerLibraryMigrationVersion: 1, jobs, versions,
+    resume: versions[0], selectedJobId: jobs[0].id };
+  await writeFile(join(project, snapshotPath), JSON.stringify(data));
+  const command = ["run", "get_job_search_context", "--summary"];
+  const first = (await cli(command, { cwd: project })).json.result;
+  const second = (await cli([...command, "--cursor", String(first.jobs.nextCursor)], { cwd: project })).json.result;
+  const jobId = second.jobs.items[0].id, resumeId = second.resumes.items[0].id;
+  const { page, host } = await panel(t, project);
+  await page.setViewportSize({ width: 320, height: 680 });
+  const go = view => page.locator(`.side-nav [data-view-target="${view}"]`).click();
+  await go("dashboard");
+  const search = page.locator("#job-search-query");
+  await search.fill(jobId);
+  assert.deepEqual(await page.locator("#job-list .job-card").evaluateAll(cards => cards.map(c => c.dataset.jobId)), [jobId]);
+  await page.locator("#job-status-filter").selectOption("applied");
+  assert.equal(await page.locator("#job-list .job-card").count(), 0);
+  await search.press("Enter");
+  await page.waitForSelector("#job-detail-title:focus", { timeout: 2000 });
+  assert.equal(await page.locator("#job-detail-content").getAttribute("data-reader-job-id"), jobId);
+  assert.equal(await page.locator("#job-detail-id").textContent(), jobId);
+  assert.ok(await page.locator(".job-detail-hero").evaluate(node => node.scrollWidth <= node.clientWidth));
+
+  await go("resumes");
+  await page.locator('[data-resume-workspace="versions"]').click();
+  const versionSearch = page.locator("#resume-version-search");
+  await versionSearch.fill(resumeId);
+  await versionSearch.press("Enter");
+  const card = page.locator("#resume-version-list .resume-version-card");
+  assert.equal(await card.count(), 1);
+  assert.equal(await card.locator(".record-id").textContent(), resumeId);
+  assert.ok(await card.evaluate(node => node === document.activeElement));
+  assert.ok(await card.locator("button").evaluateAll(buttons => buttons.every(button =>
+    button.offsetHeight >= 36 && button.getBoundingClientRect().right <= window.innerWidth)));
+  assert.ok(await card.evaluate(node => node.scrollWidth <= node.clientWidth));
+  assert.equal(await card.locator("[data-open-resume-version-id]").getAttribute("data-open-resume-version-id"), resumeId);
+  assert.equal(await page.locator("#resume-editor").inputValue(), versions[0].markdown, "lookup does not restore another resume");
+
+  data.jobs = jobs.filter(job => job.id !== jobId);
+  data.versions = versions.filter(v => v.versionId !== resumeId);
+  await writeFile(join(project, snapshotPath), JSON.stringify(data));
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await page.locator("#resume-version-list [role=status]").waitFor({ timeout: 2600 });
+  assert.equal(await versionSearch.inputValue(), resumeId);
+  assert.equal(await page.locator("#resume-version-list button").count(), 0);
+  await go("dashboard");
+  assert.equal(await search.inputValue(), jobId);
+  await search.press("Enter");
+  assert.ok(await page.locator("#job-list [role=status]").evaluate(node => {
+    const rect = node.getBoundingClientRect();
+    return rect.top > document.querySelector(".side-nav").getBoundingClientRect().bottom &&
+      rect.bottom <= window.innerHeight;
+  }));
+  assert.equal(await page.locator("#job-list .job-card").count(), 0);
+  assert.equal(await page.locator("#job-detail-content").isVisible(), false);
+  assert.ok(await page.locator("#update-application").isDisabled());
+  assert.ok(await page.locator("#delete-job").isDisabled());
+  await search.fill("id:参考");
+  assert.equal(await page.locator("#job-list .job-card").count(), 0);
+  await search.fill("参考");
+  assert.equal(await page.locator("#job-list .job-card").getAttribute("data-job-id"), "job-target-0");
+  assert.equal(await readFile(join(project, snapshotPath), "utf8"), JSON.stringify(data));
+  assert.equal(host.calls.some(c => c.method === "workspace.writeText" || c.method === "agent.submitPrompt"), false);
+});
+
 test("CLI updates reload a clean Panel and preserve a dirty Panel through conflict", async t => {
   const project = await tempProject(t);
   await cli(["init", "--project", project]);

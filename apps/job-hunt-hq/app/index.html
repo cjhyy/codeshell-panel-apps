@@ -429,10 +429,10 @@
                   <span aria-hidden="true">⌕</span>
                   <input
                     id="job-search-query"
-                    aria-label="搜索公司、岗位、地点或 JD，多个关键词用空格分隔"
+                    aria-label="搜索公司、岗位、地点或 JD，也可粘贴岗位 ID 后按 Enter 定位"
                     type="search"
                     maxlength="120"
-                    placeholder="搜索公司、岗位或地点"
+                    placeholder="公司、岗位、地点或岗位 ID"
                     autocomplete="off"
                   />
                 </label>
@@ -716,6 +716,7 @@
                     <span id="job-detail-status" class="status-badge">待筛选</span>
                   </div>
                   <h1 id="job-detail-title" tabindex="-1">岗位待选择</h1>
+                  <small id="job-detail-id" class="record-id"></small>
                   <p id="job-detail-meta">地点、薪资与来源</p>
                   <div id="job-detail-badges" class="job-detail-badges"></div>
                 </section>
@@ -1691,6 +1692,8 @@
             </div>
             <small>Base 与岗位定制版都会保留来源关系；非当前历史版本可安全删除</small>
           </header>
+          <input id="resume-version-search" type="search" autocomplete="off" maxlength="120"
+            aria-label="按简历 ID 精确查找" placeholder="粘贴简历 ID 查找版本" />
           <section id="resume-version-list" class="resume-version-grid"></section>
           </div>
           <div id="resume-files-workspace" class="resume-files-workspace" hidden>
