@@ -1522,7 +1522,7 @@ let resumeMode = "preview";
 let resumeManualEditRevisionStarted = false;
 let resumeVersionRestorePending = false;
 let resumeVersionDeletePending = false;
-let pendingDeleteResumeVersionId = "";
+let pendingResumeRemoval = null;
 let resumeMarkdownArtifacts = [];
 let resumeMarkdownDiscoveryCwd = "";
 let resumeMarkdownDiscoveryRequest = null;
@@ -1564,6 +1564,7 @@ let sessionBridgeParentTraceId = "";
 let questionBankVisibleLimit = 60;
 let questionBankSavePendingId = "";
 let focusedQuestionBankId = "";
+let editingBankQuestion = null;
 let mockSessionVisibleLimit = 12;
 let panelInterviewStage = null;
 let panelInterviewReturnFocus = null;
@@ -4207,7 +4208,9 @@ async function syncProjectContext({
         state = mergeState({ ...emptyProjectState(), ...localState });
       }
     }
+    const restoreFocus = beforeAdopt ? rememberRecordFocus() : null;
     renderAll();
+    restoreFocus?.();
     void importScheduledDiscoveryRuns();
     if (!quiet) {
       notify(
@@ -7562,7 +7565,27 @@ async function saveCandidateProfileEdit() {
   notify("个人资料已保存到当前项目；相关简历的旧导出已标记为待更新", "success");
 }
 
+function rememberRecordFocus() {
+  const active = document.activeElement;
+  if (panelHidden() || !document.hasFocus() || !active) return;
+  const resume = elements.resumeVersionList.contains(active);
+  const list = resume ? elements.resumeVersionList : elements.questionBankList;
+  if (!list.contains(active)) return;
+  const action = active.getAttributeNames().find(name => name.startsWith("data-") && name.endsWith("-id"));
+  if (!action) return;
+  const selector = `[${action}="${CSS.escape(active.getAttribute(action))}"]`;
+  return () => {
+    if (panelHidden() || !document.hasFocus() || document.activeElement !== document.body) return;
+    const sameAction = list.querySelector(selector);
+    const fallback = resume ? elements.resumeVersionSearch : elements.questionBankSearch;
+    if (sameAction && !sameAction.disabled) sameAction.focus();
+    else if (!fallback.hidden) fallback.focus();
+    else document.querySelector('[data-resume-workspace="versions"]').focus();
+  };
+}
+
 function renderVersions() {
+  if (pendingResumeRemoval) checkResumeRemoval();
   elements.resumeVersionList.replaceChildren();
   const query = elements.resumeVersionSearch.value.trim();
   const records = resumeRecords();
@@ -7597,6 +7620,7 @@ function renderVersions() {
     const isRevision = Boolean(version.parentVersionId);
     const card = document.createElement("article");
     card.className = `resume-version-card${current ? " current" : ""}`;
+    card.dataset.resumeVersionId = id;
     card.tabIndex = -1;
     const header = document.createElement("header");
     header.append(
@@ -9223,6 +9247,7 @@ async function submitPanelInterviewAnswer() {
 }
 
 function renderQuestionBank() {
+  if (document.querySelector("#question-bank-dialog").open) renderQuestionBankEditorReadiness();
   const mode = ["practice", "bank", "history"].includes(state.interviewWorkspaceMode)
     ? state.interviewWorkspaceMode
     : "practice";
@@ -9768,9 +9793,43 @@ async function abandonMockInterviewSession(session) {
   notify("已停止这场模拟；此前保存的回答和评分都已保留", "success");
 }
 
+// Ignore list order, generated timestamps and practice history. Only the fields
+// this form can overwrite need to match the original record.
+function questionEditKey(item) {
+  return JSON.stringify([item.id, item.question, item.category, item.competency, item.type,
+    item.difficulty, item.priority, item.status, item.tags, item.sourceRefs, item.answerPoints,
+    item.recommendedAnswer, item.followUps, item.notes, item.origin]);
+}
+
+function questionEditorConflict() {
+  if (!editingBankQuestion) return "";
+  const current = state.questionBank.find(item => item.id === editingBankQuestion.id);
+  if (!current) return "原题已被删除";
+  return questionEditKey(current) !== editingBankQuestion.key ? "原题已在其他窗口修改" : "";
+}
+
+function setQuestionBankSaveStatus(form, status = "") {
+  const busy = Boolean(status);
+  if (busy) form.setAttribute("aria-busy", "true");
+  else form.removeAttribute("aria-busy");
+  for (const button of form.querySelectorAll("button")) button.disabled = busy;
+  form.querySelector('button[value="practice"]').textContent = status || "保存并立即练习";
+}
+
 function renderQuestionBankEditorReadiness() {
   const form = document.querySelector("#question-bank-form");
-  if (!form) return;
+  if (!form || form.hasAttribute("aria-busy")) return;
+  const conflict = questionEditorConflict();
+  const title = conflict || (editingBankQuestion ? "优化面试题" : "手动添加面试题");
+  if (elements.questionBankDialogTitle.textContent !== title) elements.questionBankDialogTitle.textContent = title;
+  form.querySelector('button[value="save"]').disabled = Boolean(conflict);
+  if (conflict) {
+    form.querySelector('button[value="practice"]').disabled = true;
+    elements.questionBankEditorReadiness.dataset.state = "pending";
+    elements.questionBankEditorReadinessTitle.textContent = "当前输入仍保留，已停止保存";
+    elements.questionBankEditorReadinessDetail.textContent = "请先保留需要的内容，再关闭编辑框并核对最新题库。";
+    return;
+  }
   const draft = {
     question: elements.questionBankQuestion.value,
     category: elements.questionBankCategory.value,
@@ -9810,7 +9869,7 @@ function renderQuestionBankEditorReadiness() {
 
 function openQuestionBankEditor(item = null) {
   const question = item || normalizeInterviewBankQuestion({ origin: "manual", status: "inbox" });
-  elements.questionBankDialogTitle.textContent = item ? "优化面试题" : "手动添加面试题";
+  editingBankQuestion = item ? { id: item.id, key: questionEditKey(item) } : null;
   elements.questionBankId.value = item?.id || "";
   elements.questionBankQuestion.value = item?.question || "";
   elements.questionBankCategory.value = item?.category === "待分类" ? "" : item?.category || "";
@@ -9818,7 +9877,7 @@ function openQuestionBankEditor(item = null) {
   elements.questionBankType.value = item?.type || "other";
   elements.questionBankDifficulty.value = item?.difficulty || "进阶";
   elements.questionBankPriority.value = item?.priority || "medium";
-  elements.questionBankStatus.value = item?.status || "inbox";
+  elements.questionBankStatus.value = question.status;
   elements.questionBankTags.value = (item?.tags || []).join(", ");
   elements.questionBankSourceRefs.value = (item?.sourceRefs || []).join("\n");
   elements.questionBankAnswerPoints.value = (item?.answerPoints || []).join("\n");
@@ -9831,8 +9890,11 @@ function openQuestionBankEditor(item = null) {
 }
 
 async function saveQuestionBankEditor(form, { practiceAfterSave = false } = {}) {
+  if (!form.closest("dialog").open || form.hasAttribute("aria-busy")) return;
+  const scope = currentProject();
   const data = new FormData(form);
   const id = cleanText(data.get("id"), 100);
+  if (id !== (editingBankQuestion?.id || "") || questionEditorConflict()) return renderQuestionBankEditorReadiness();
   const question = cleanText(data.get("question"), 1200);
   if (question.length < 8) return notify("面试题至少需要 8 个字", "error");
   const existing = id ? state.questionBank.find((item) => item.id === id) : null;
@@ -9905,24 +9967,12 @@ async function saveQuestionBankEditor(form, { practiceAfterSave = false } = {}) 
     : state.questionBank.find((item) =>
         [item.fingerprint, ...(item.fingerprintAliases || [])].includes(incomingFingerprint),
       );
-  const submitButtons = [...form.querySelectorAll('button[type="submit"]')];
-  const dialogButtons = [...form.querySelectorAll("button")];
-  const buttonLabels = submitButtons.map((button) => button.textContent);
-  dialogButtons.forEach((button) => {
-    button.disabled = true;
-  });
-  form.setAttribute("aria-busy", "true");
-  if (submitButtons.at(-1)) submitButtons.at(-1).textContent = "正在保存…";
+  setQuestionBankSaveStatus(form, "正在保存…");
   persist();
   renderAll();
   const projectSaved = await writeProjectSnapshot();
-  dialogButtons.forEach((button) => {
-    button.disabled = false;
-  });
-  form.removeAttribute("aria-busy");
-  submitButtons.forEach((button, index) => {
-    button.textContent = buttonLabels[index];
-  });
+  if (!scope.active()) return;
+  setQuestionBankSaveStatus(form);
   renderMaterials();
   if (!projectSaved) {
     state.questionBank = previousQuestionBank;
@@ -9946,6 +9996,7 @@ async function practiceBankQuestion(item, { confirmed = false, returnFocus = nul
   if (!item) return notify("这道题已经不存在", "error");
   if (item.status === "inbox") {
     if (questionBankSavePendingId) return;
+    const scope = currentProject();
     const curationGaps = questionBankCurationGaps(item);
     if (curationGaps.length) {
       openQuestionBankEditor(item);
@@ -9968,6 +10019,7 @@ async function practiceBankQuestion(item, { confirmed = false, returnFocus = nul
     persist();
     renderQuestionBank();
     const projectSaved = window.codeshellPanel?.call ? await writeProjectSnapshot() : true;
+    if (!scope.active()) return;
     questionBankSavePendingId = "";
     if (!projectSaved) {
       state.questionBank = previousQuestionBank;
@@ -9993,6 +10045,7 @@ async function practiceBankQuestion(item, { confirmed = false, returnFocus = nul
 
 async function toggleQuestionBankMastery(item) {
   if (!item || questionBankSavePendingId) return;
+  const scope = currentProject();
   if (item.status === "archived") return notify("已归档题目不能修改练习状态", "error");
   if (item.status === "inbox") {
     const curationGaps = questionBankCurationGaps(item);
@@ -10019,6 +10072,7 @@ async function toggleQuestionBankMastery(item) {
   persist();
   renderAll();
   const projectSaved = window.codeshellPanel?.call ? await writeProjectSnapshot() : true;
+  if (!scope.active()) return;
   questionBankSavePendingId = "";
   if (!projectSaved) {
     state.questionBank = previousQuestionBank;
@@ -11935,6 +11989,7 @@ async function saveResumeEditorNow({ announce = true } = {}) {
 }
 
 async function activateResumeVersion(id) {
+  const scope = currentProject();
   const record = resumeRecords().find((item) => resumeRecordId(item) === id);
   if (!record || id === resumeRecordId(state.resume) || resumeVersionRestorePending) return;
   const previousResume = clone(state.resume);
@@ -11969,6 +12024,7 @@ async function activateResumeVersion(id) {
   activeResumeVariantEditId = "";
   persist();
   const saved = await writeProjectSnapshot();
+  if (!scope.active()) return;
   resumeVersionRestorePending = false;
   if (!saved) {
     state.resume = previousResume;
@@ -11992,6 +12048,25 @@ function resumeRemovalOptions() {
   };
 }
 
+function resumeRemovalKey(preview) {
+  return JSON.stringify([preview.target, preview.current,
+    preview.dependentVariants.map(item => item.id).sort(),
+    preview.childRevisions.map(item => item.id).sort()]);
+}
+
+function checkResumeRemoval() {
+  if (!pendingResumeRemoval || !document.querySelector("#delete-resume-version-dialog").open) return false;
+  const preview = resumeVersionRemovalPreview(state.resume, state.versions, pendingResumeRemoval.id, resumeRemovalOptions());
+  if (preview && resumeRemovalKey(preview) === pendingResumeRemoval.key) return preview.removable;
+  pendingResumeRemoval = null;
+  elements.confirmDeleteResumeVersion.disabled = true;
+  elements.confirmDeleteResumeVersion.textContent = "无法删除";
+  elements.deleteResumeVersionImpact.textContent = preview
+    ? "版本内容或引用关系已变化。请关闭此窗口，重新核对版本后再删除。"
+    : "该版本已在其他窗口删除。请关闭此窗口并查看最新版本列表。";
+  return false;
+}
+
 function openDeleteResumeVersionDialog(id) {
   const preview = resumeVersionRemovalPreview(
     state.resume,
@@ -12001,7 +12076,7 @@ function openDeleteResumeVersionDialog(id) {
   );
   if (!preview) return notify("这份简历版本已经不存在");
   if (preview.current) return notify("当前正在编辑的版本不能删除；请先切换或恢复其他版本", "error");
-  pendingDeleteResumeVersionId = id;
+  pendingResumeRemoval = { id, key: resumeRemovalKey(preview) };
   const kindLabel = preview.target.kind === "base" ? "Base Resume" : "岗位定制版";
   elements.deleteResumeVersionTarget.textContent = `${kindLabel} · ${preview.target.title || preview.target.category || "未命名简历"}`;
   if (preview.reason === "base_in_use") {
@@ -12026,12 +12101,13 @@ function openDeleteResumeVersionDialog(id) {
 }
 
 async function confirmDeleteResumeVersion() {
-  if (resumeVersionDeletePending) return;
+  if (resumeVersionDeletePending || !checkResumeRemoval()) return;
+  const scope = currentProject();
   if (context.busy) return notify("当前 Session 正在执行，请稍后再删除", "error");
   if (projectContext.snapshotUnreadable) {
     return notify("项目快照当前无法读取，请先修复或备份后再删除", "error");
   }
-  const versionId = pendingDeleteResumeVersionId;
+  const versionId = pendingResumeRemoval.id;
   const previous = {
     resume: clone(state.resume),
     versions: clone(state.versions),
@@ -12048,7 +12124,7 @@ async function confirmDeleteResumeVersion() {
   );
   if (!result.removed) {
     closeDialog("delete-resume-version-dialog");
-    pendingDeleteResumeVersionId = "";
+    pendingResumeRemoval = null;
     return notify(
       result.preview?.reason === "base_in_use"
         ? "这份 Base 仍被岗位定制版引用，尚未删除"
@@ -12077,11 +12153,12 @@ async function confirmDeleteResumeVersion() {
       payload: {},
     };
   }
-  pendingDeleteResumeVersionId = "";
+  pendingResumeRemoval = null;
   closeDialog("delete-resume-version-dialog");
   persist();
   renderAll();
   const saved = await writeProjectSnapshot();
+  if (!scope.active()) return;
   resumeVersionDeletePending = false;
   if (!saved) {
     state.resume = previous.resume;
@@ -17143,6 +17220,20 @@ async function activateProject(next, { restoreBrowserDrafts = true, keepSnapshot
   projectEpoch++;
   pendingApplicationSave = null;
   pendingDeleteJobId = "";
+  pendingResumeRemoval = null;
+  resumeVersionDeletePending = false;
+  resumeVersionRestorePending = false;
+  editingBankQuestion = null;
+  questionBankSavePendingId = "";
+  focusedQuestionBankId = "";
+  closeDialog("delete-resume-version-dialog");
+  elements.deleteResumeVersionTarget.textContent = "";
+  elements.deleteResumeVersionImpact.textContent = "";
+  closeDialog("question-bank-dialog");
+  const questionForm = document.querySelector("#question-bank-form");
+  questionForm.reset();
+  elements.questionBankId.value = "";
+  setQuestionBankSaveStatus(questionForm);
   jdIntakeSubmissionPending = false;
   elements.submitJdIntake.textContent = "保存来源并识别";
   closeDialog("job-dialog");

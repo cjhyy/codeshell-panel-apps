@@ -2659,6 +2659,137 @@ test("idle task polling does not replay a failed PDF receipt until a manual retr
   assert.equal(await page.evaluate(() => window.__fixture.calls.some(c => c.method === "tasks.retry")), false);
 });
 
+async function recordEditorFixture(t, kind) {
+  const project = name => ({
+    schemaVersion: 2, careerLibraryMigrationVersion: 1, jobs: [], profile: { name },
+    resume: { versionId: "current", title: name + "当前", kind: "base", markdown: "# " + name },
+    versions: ["one", "two"].map(versionId => ({
+      versionId, title: name + "版本 " + versionId, kind: "base", markdown: "# 示例 " + versionId,
+    })),
+    questionBank: ["one", "two"].map(id => ({
+      id, question: name + "项目 " + id + " 的问题应当怎样回答？", status: "inbox", notes: name + "笔记",
+      category: "技术", competency: "沟通", sourceRefs: ["user:fixture"],
+    })),
+  });
+  const page = await fixture(t, { scoped: true, lifecycle: true, projectSnapshots: { a: project("甲"), b: project("乙") } });
+  const question = kind === "question";
+  const openList = async () => {
+    await ready(page);
+    await page.locator(question ? '.side-nav [data-view-target="interviews"]' : '.side-nav [data-view-target="resumes"]').click();
+    await page.locator(question ? '[data-interview-workspace="bank"]' : '[data-resume-workspace="versions"]').click();
+  };
+  const refresh = async change => {
+    await page.evaluate(({ question, change }) => {
+      const host = window.__fixture;
+      host.setVisible(false);
+      const root = host.projects.a.files["job-hunt-panel.json"];
+      const records = question ? root.questionBank : root.versions;
+      if (change === "reorder") records.reverse();
+      const index = records.findIndex(item => (question ? item.id : item.versionId) === "one");
+      if (change === "remove") records.splice(index, 1);
+      if (change === "rename") records[index][question ? "question" : "title"] = "其他窗口更新后的记录";
+      root.profile.name = change;
+      host.setVisible(true);
+    }, { question, change });
+    await page.waitForFunction(change => document.querySelector("#profile-name").value === change, change, { timeout: 2500 });
+  };
+  await page.setViewportSize({ width: 375, height: 720 });
+  await openList();
+  return {
+    page, openList, refresh,
+    search: page.locator(question ? "#question-bank-search" : "#resume-version-search"),
+    action: page.locator(question ? '[data-edit-bank-question-id="one"]' : '[data-delete-resume-version-id="one"]'),
+    confirm: page.locator(question ? '#question-bank-form button[value="save"]' : "#confirm-delete-resume-version"),
+    writes: () => page.evaluate(() => window.__fixture.calls.filter(c => c.method === "workspace.writeText").map(c => c.id)),
+  };
+}
+
+for (const kind of ["question", "resume"]) {
+  test("resident " + kind + " list keeps keyboard focus by ID and returns to search on removal", async t => {
+    const { action, search, refresh, writes } = await recordEditorFixture(t, kind);
+    await action.focus();
+    await refresh("reorder");
+    assert.ok(await action.evaluate(button => document.activeElement === button));
+    await search.fill("one");
+    await action.focus();
+    await refresh("remove");
+    assert.equal(await search.inputValue(), "one");
+    assert.equal(await action.count(), 0);
+    assert.ok(await search.evaluate(input => document.activeElement === input));
+    assert.deepEqual(await writes(), []);
+  });
+
+  for (const change of ["rename", "remove", "switch"]) {
+    test("resident " + kind + " dialog blocks stale confirmation after " + change, async t => {
+      const { page, action, confirm, refresh, writes } = await recordEditorFixture(t, kind);
+      await action.click();
+      const notes = page.locator("#question-bank-notes");
+      if (kind === "question") await notes.fill("本地输入仍在编辑");
+      if (change === "switch") {
+        await page.evaluate(() => window.__fixture.switch("b"));
+        await ready(page);
+        assert.equal(await page.locator("dialog[open]").count(), 0);
+      } else {
+        await refresh(change);
+        assert.equal(await confirm.isDisabled(), true);
+        if (kind === "question") {
+          assert.equal(await notes.inputValue(), "本地输入仍在编辑");
+          assert.ok(await notes.evaluate(input => document.activeElement === input));
+          assert.equal(await page.locator('#question-bank-form button[value="practice"]').isDisabled(), true);
+          assert.match(await page.locator("#question-bank-dialog-title").textContent(), /修改|删除/);
+        } else assert.match(await page.locator("#delete-resume-version-impact").textContent(), /变化|其他窗口删除/);
+      }
+      // Neither Enter nor a delayed confirmation may bypass a disabled or closed dialog.
+      if (kind === "question") await page.locator("#question-bank-form").evaluate(form => form.requestSubmit());
+      else await confirm.dispatchEvent("click");
+      assert.deepEqual(await writes(), []);
+      if (change !== "switch") assert.equal(await page.locator("dialog[open]").count(), 1);
+    });
+  }
+}
+
+test("resident question edit saves only the original ID after an unrelated reorder", async t => {
+  const { page, action, confirm, refresh, writes } = await recordEditorFixture(t, "question");
+  await action.click();
+  await page.locator("#question-bank-notes").fill("只属于第一道题");
+  await refresh("reorder");
+  await confirm.click({ timeout: 1800 });
+  await page.locator("#question-bank-dialog").waitFor({ state: "hidden", timeout: 2500 });
+  assert.deepEqual(await page.evaluate(() => window.__fixture.projects.a.files["job-hunt-panel.json"]
+    .questionBank.map(item => [item.id, item.notes])), [["two", "甲笔记"], ["one", "只属于第一道题"]]);
+  assert.deepEqual(await writes(), ["a"]);
+});
+
+for (const kind of ["question", "resume", "restore", "practice", "mastery"]) {
+  test("resident " + kind + " ignores a late save failure after a project switch", async t => {
+    const bank = ["question", "practice", "mastery"].includes(kind);
+    const { page, openList, action, confirm, writes } = await recordEditorFixture(t, bank ? "question" : "resume");
+    const direct = {
+      restore: '[data-open-resume-version-id="one"]',
+      practice: '[data-practice-bank-question-id="one"]',
+      mastery: '[data-toggle-bank-mastery-id="one"]',
+    }[kind];
+    if (!direct) await action.click();
+    if (kind === "question") await page.locator("#question-bank-notes").fill("旧项目编辑");
+    await page.evaluate(() => { window.__fixture.hold = "workspace.writeText"; });
+    await (direct ? page.locator(direct) : confirm).click();
+    await page.waitForFunction(() => Boolean(window.__fixture.release), undefined, { timeout: 2500 });
+    await page.evaluate(() => { window.__fixture.hold = null; window.__fixture.switch("b"); });
+    await ready(page);
+    assert.equal(await page.locator("dialog[open]").count(), 0);
+    await openList();
+    await page.evaluate(async () => {
+      window.__fixture.failWrites = true;
+      window.__fixture.release();
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+    const titles = await page.locator(bank ? "#question-bank-list h3" : "#resume-version-list h2").allTextContents();
+    assert.ok(titles.length && titles.every(title => title.startsWith("乙")), JSON.stringify(titles));
+    assert.equal(await action.isEnabled(), true);
+    assert.deepEqual(await writes(), ["a"]);
+  });
+}
+
 // Chromium emits real composing input events via CDP, including an input *before* compositionend.
 async function inputMethod(page) {
   const client = await page.context().newCDPSession(page);
