@@ -8053,6 +8053,24 @@ dialog::backdrop {
     grid-template-columns: 1fr;
   }
 
+  .watch-item-head {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 4px 8px;
+    overflow-wrap: anywhere;
+  }
+
+  .watch-item-head .watch-code {
+    grid-column: 1 / -1;
+  }
+
+  .watch-remove {
+    grid-area: 1 / 2;
+    justify-self: end;
+    min-width: 28px;
+    min-height: 28px;
+  }
+
   .watch-compound-editor {
     grid-template-columns: 1fr;
   }

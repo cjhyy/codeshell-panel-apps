@@ -93,6 +93,49 @@ async function withResidentNotes(check) {
   }
 }
 
+test("notes keyboard cancel returns to the matching ID after an external edit", () =>
+  withResidentNotes(async (page, resume) => {
+    const targets = [];
+    for (const [revision, width] of [[2, 320], [3, 390]]) {
+      await page.setViewportSize({ width, height: 640 });
+      await page.fill("#notes-filter-id", "beta");
+      const edit = page.locator('[data-note-id="beta"] [data-note-action="edit"]');
+      await edit.press("Enter");
+      assert.equal(await page.inputValue("#notes-edit-id"), "beta");
+      await resume(journal("同名", revision));
+      await page.locator("#notes-cancel").press("Enter");
+      assert.equal(await page.isVisible("#notes-form"), false);
+      targets.push(await page.evaluate(() => {
+        const target = document.activeElement;
+        const box = target.getBoundingClientRect();
+        const hit = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+        return [innerWidth, target.closest(".note-card")?.dataset.noteId, target.dataset.noteAction, hit === target];
+      }));
+    }
+    assert.deepEqual(targets, [[320, "beta", "edit", true], [390, "beta", "edit", true]]);
+  }));
+
+test("notes cancel keeps declined drafts and falls back safely for missing and new notes", () =>
+  withResidentNotes(async (page, resume) => {
+    await page.locator('[data-note-id="beta"] [data-note-action="edit"]').press("Enter");
+    await page.fill("#notes-body", "暂不放弃");
+    await resume(journal(null, 2));
+    const cancel = page.locator("#notes-cancel");
+    page.once("dialog", dialog => dialog.dismiss());
+    await cancel.press("Enter");
+    assert.equal(await page.isVisible("#notes-form"), true);
+    assert.equal(await page.inputValue("#notes-body"), "暂不放弃");
+    // Undo the edit, then leave without discarding a pending draft.
+    await page.fill("#notes-body", "原文");
+    await cancel.press("Enter");
+    assert.equal(await page.isVisible("#notes-form"), false);
+    assert.equal(await page.evaluate(() => document.activeElement.id), "notes-filter-id");
+    assert.equal(await page.locator(".note-card").getAttribute("data-note-id"), "alpha");
+    await page.locator("#notes-new").press("Enter");
+    await cancel.press("Enter");
+    assert.equal(await page.evaluate(() => document.activeElement.id), "notes-new");
+  }));
+
 test("notes recheck a filtered editor after external rename and deletion without replacing a draft", () =>
   withResidentNotes(async (page, resume) => {
     await page.fill("#notes-filter-id", "beta");

@@ -5249,6 +5249,7 @@ function renderWatchlist() {
       const last = item.last;
       const state = last?.error ? "error" : last?.triggered ? "hit" : last ? "idle" : "pending";
       const detail = last?.error ?? last?.detail ?? "尚未检查";
+      const ruleLabel = escapeHtml(watchRuleLabel(item.rule));
       const price = last && !last.error ? `${last.close.toFixed(2)}` : "—";
       const change =
         last && !last.error && Number.isFinite(last.changePct)
@@ -5258,9 +5259,9 @@ function renderWatchlist() {
         <div class="watch-item-head">
           <b>${escapeHtml(item.name || item.symbol)}</b>
           ${item.name ? `<span class="watch-code">${escapeHtml(item.symbol)}</span>` : ""}
-          <span class="watch-rule">${escapeHtml(watchRuleLabel(item.rule))}</span>
+          <span class="watch-rule">${ruleLabel}</span>
           <span class="watch-price">${price}${change}</span>
-          <button class="watch-remove" type="button" data-index="${index}" aria-label="移除">×</button>
+          <button class="watch-remove" type="button" data-index="${index}" aria-label="移除提醒，${escapeHtml(item.symbol)}，${ruleLabel}">×</button>
         </div>
         <p class="watch-detail">${escapeHtml(detail)}</p>
       </div>`;

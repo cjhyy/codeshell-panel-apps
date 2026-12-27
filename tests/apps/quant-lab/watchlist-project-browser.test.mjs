@@ -58,7 +58,7 @@ async function withWatchlist(check) {
               f.reads.push(label);
               if ((await f.hold) === "fail") throw Error("合成读取错误");
               const record = { symbol: "FIXTURE", name: label };
-              return { items: [{ ...record, rule: { type: "rsi-oversold" } }],
+              return { items: [{ ...record, rule: { type: "rsi-oversold", period: 14, threshold: 30 } }],
                 events: [{ ...record, state: "triggered", ruleId: "sample", asOf: "2026-10-28",
                   checkedAt: "2026-10-28T02:00:00Z", detail: "历史 " + label, ruleLabel: "模拟" }],
                 watchlistMigrationVersion: 1 };
@@ -82,6 +82,53 @@ async function withWatchlist(check) {
     await browser.close();
   }
 }
+
+test("watch keyboard reaches Add directly after the last condition", () =>
+  withWatchlist(async page => {
+    const active = () => page.evaluate(() => document.activeElement.id || document.activeElement.className);
+    for (const width of [320, 390]) {
+      await page.setViewportSize({ width, height: 640 });
+      await page.selectOption("#watch-rule", "compound");
+      await page.focus("#watch-rule");
+      await page.keyboard.press("Tab");
+      assert.equal(await active(), "watch-compound-operator");
+      await page.fill("#watch-condition-b-value", "43");
+      await page.evaluate(() => { window.fixture.show(false); window.fixture.show(true); });
+      assert.equal(await page.inputValue("#watch-condition-b-value"), "43");
+      assert.equal(await active(), "watch-condition-b-value");
+      await page.keyboard.press("Tab");
+      assert.equal(await active(), "watch-add");
+      assert.equal(await page.evaluate(() => {
+        const box = document.activeElement.getBoundingClientRect();
+        return document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2) === document.activeElement;
+      }), true);
+      for (const [rule, last] of [["price-below", "watch-threshold"], ["rsi-oversold", "watch-rule"]]) {
+        await page.selectOption("#watch-rule", rule);
+        await page.focus("#" + last);
+        await page.keyboard.press("Tab");
+        assert.equal(await active(), "watch-add");
+      }
+    }
+  }));
+
+test("watch rows keep long names and their remove button visible together", () =>
+  withWatchlist(async page => {
+    await page.evaluate(() => window.fixture.switchTo("SyntheticResearchRecord", "B"));
+    await page.waitForFunction(() => document.querySelector(".watch-item b")?.textContent === "SyntheticResearchRecord-B");
+    const rows = [];
+    for (const width of [320, 390]) {
+      await page.setViewportSize({ width, height: 640 });
+      await page.getByRole("button", { name: /移除.*FIXTURE.*RSI/u }).focus();
+      rows.push(await page.evaluate(() => {
+        const row = document.querySelector(".watch-item-head");
+        const box = document.activeElement.getBoundingClientRect();
+        const name = row.querySelector("b").getBoundingClientRect();
+        return [innerWidth, row.scrollWidth - row.clientWidth, name.left >= 0, box.right <= innerWidth,
+          document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2) === document.activeElement];
+      }));
+    }
+    assert.deepEqual(rows, [[320, 0, true, true, true], [390, 0, true, true, true]]);
+  }));
 
 test("watch history and recovery backup never mix same-path environments", () =>
   withWatchlist(async page => {

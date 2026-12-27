@@ -489,7 +489,17 @@ export function createNotesController({
 
   elements.newButton.addEventListener("click", () => openForm());
   elements.reload.addEventListener("click", () => void load(currentEpoch(), { refresh: true }));
-  elements.cancel.addEventListener("click", () => { if (canDiscardDraft()) closeForm(); });
+  elements.cancel.addEventListener("click", () => {
+    if (!canDiscardDraft()) return;
+    const id = originalNote?.id;
+    closeForm();
+    if (!active) return;
+    // The original button may have moved or disappeared during a visible check.
+    const target = id
+      ? elements.list.querySelector(`[data-note-id="${CSS.escape(id)}"] [data-note-action="edit"]`)
+      : elements.newButton;
+    (target ?? elements.filterId).focus();
+  });
   // A pointer press otherwise blurs the editor and commits unfinished pinyin
   // before the submit handler can see that the candidate is still pending.
   elements.save.addEventListener("pointerdown", event => {
