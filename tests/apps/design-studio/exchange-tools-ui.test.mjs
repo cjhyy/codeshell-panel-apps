@@ -545,6 +545,7 @@ for (const action of ["edit", "new-document"])
         currentSourcePath: designPath,
         currentSourceModifiedAt: 1,
         currentSourceRevision: "old",
+        currentSourceContent: null,
         currentDesignIndexManifest: null,
         currentPersistenceMode: "single",
         savedSnapshot: "old",

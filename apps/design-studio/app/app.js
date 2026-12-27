@@ -395,6 +395,9 @@ let currentRevision = null;
 let currentSourcePath = null;
 let currentSourceModifiedAt = null;
 let currentSourceRevision = null;
+// Figma sidecars are indexed by the exact saved principal, including its original formatting.
+// Retain only that text (or the index), so a moved source can still be saved as a copy.
+let currentSourceContent = null;
 let currentDesignIndexManifest = null;
 let currentPageCache = null;
 let currentResourceCache = null;
@@ -422,7 +425,7 @@ let copiedParentFrames = new Map();
 let documentEpoch = 0;
 let designStateSequence = 0;
 let layerFilter = "";
-let checkingExternalChange = false;
+let checkingExternalChange = null;
 let lastExternalCheckAt = 0;
 let warnedExternalVersion = null;
 let fileDiscoveryCache = null;
@@ -1320,7 +1323,11 @@ async function settleWorkspaceTransition() {
 
 function updateDirtyState() {
   dirty = serializeEditorState() !== savedSnapshot;
-  if (warnedExternalVersion) {
+  if (warnedExternalVersion === "missing") {
+    setSaveState("源文件未找到 · 请另存副本", "error");
+  } else if (warnedExternalVersion === "unreadable") {
+    setSaveState("源文件无法读取 · 请检查权限", "error");
+  } else if (warnedExternalVersion) {
     setSaveState(dirty ? "外部变更 · 本地有修改" : "源文件已在外部变更", "error");
   } else if (dirty) setSaveState("有修改", "dirty");
   else setSaveState("已保存", "saved");
@@ -1403,6 +1410,11 @@ function recoverySnapshot(workspaceRoot) {
   const hasSourceBaseline =
     typeof currentSourcePath === "string" && safeDesignPath(currentSourcePath);
   const savesToNewPath = hasSourceBaseline && recoveryPath !== currentSourcePath;
+  // When a standalone source disappears, its path no longer supplies a replay base.
+  const detachedBase = hasSourceBaseline && !savesToNewPath &&
+    ["missing", "unreadable"].includes(warnedExternalVersion) &&
+    currentPersistenceMode === "single" && currentSourceContent
+      ? JSON.parse(currentSourceContent) : null;
   const currentState = captureDesignOperationState(design);
   const record = createDesignOperationRecord(savedOperationState ?? currentState, currentState);
   const stagedBinding = activeStagedFigmaBinding();
@@ -1424,7 +1436,7 @@ function recoverySnapshot(workspaceRoot) {
     path: recoveryPath,
     ...(savesToNewPath ? { basePath: currentSourcePath } : {}),
     record,
-    baseDocument: hasSourceBaseline ? null : clone(recoveryBaseDocument ?? createBlankDocument()),
+    baseDocument: hasSourceBaseline ? detachedBase : clone(recoveryBaseDocument ?? createBlankDocument()),
     baseModifiedAt: hasSourceBaseline ? currentSourceModifiedAt : null,
     baseRevision: hasSourceBaseline ? currentSourceRevision : null,
   };
@@ -4044,6 +4056,7 @@ function captureSaveDocument({ quiet = false, automatic = false } = {}) {
           ? loadedFigmaBinding.value
           : undefined,
     sourcePath: currentSourcePath,
+    sourceContent: currentSourceContent,
     quiet,
     automatic,
   };
@@ -4136,15 +4149,12 @@ async function performSaveDocument(request) {
     assertWorkspaceEpoch(operationWorkspaceEpoch);
     let sourceBinding = request.figmaBinding;
     if (sourceBinding === undefined && request.sourcePath) {
-      const original = await saveCall(
-        "workspace.readText",
-        { path: request.sourcePath },
-        operationWorkspaceEpoch,
-      );
+      const sourceContent = request.sourceContent ??
+        (await saveCall("workspace.readText", { path: request.sourcePath })).content;
       checkSaveScope();
       sourceBinding = await readFigmaBinding({
         path: request.sourcePath,
-        sourceContent: original.content,
+        sourceContent,
         call: saveCall,
         check: checkSaveScope,
         sha256: sha256Text,
@@ -4184,11 +4194,11 @@ async function performSaveDocument(request) {
       );
     } catch (writeError) {
       assertWorkspaceEpoch(operationWorkspaceEpoch);
-      if (automatic && request.sourcePath === null &&
+      if (!replacesCurrentSource &&
         /EEXIST|exists|changed since|conflict|已存在|冲突/iu.test(`${writeError?.code ?? ""} ${writeError?.message ?? ""}`)) {
         // An explicit create-only conflict belongs to the competing creator,
         // even when its bytes happen to equal our snapshot. Do not adopt that
-        // file as a baseline for the next automatic overwrite.
+        // file as a baseline for the next automatic overwrite, even on Save As.
         throw writeError;
       }
       let observed;
@@ -4236,6 +4246,7 @@ async function performSaveDocument(request) {
       currentSourcePath = path;
       currentSourceModifiedAt = result.modifiedAt;
       currentSourceRevision = result.revision;
+      currentSourceContent = persistence.primarySource;
       currentDesignIndexManifest =
         persistence.mode === "indexed" ? clone(persistence.manifest) : null;
       const nextSavedOperationState = captureDesignOperationState(savedDesign);
@@ -4286,8 +4297,9 @@ async function performSaveDocument(request) {
       );
       savedOperationState = nextSavedOperationState;
       recoveryBaseDocument = null;
-      updateDirtyState();
-      setRepoLinkState("Repo · 已保存", "linked");
+      // Publish the new baseline immediately. Keep the in-progress status until
+      // the old recovery journal has been cleared or replaced by newer edits.
+      dirty = serializeEditorState() !== savedSnapshot;
       await hostCall("storage.set", {
         key: scopedStorageKey("lastPath", operationWorkspaceRoot),
         value: { workspaceRoot: operationWorkspaceIdentity, path },
@@ -4296,6 +4308,14 @@ async function performSaveDocument(request) {
       if (dirty) queueRecovery();
       else await clearRecovery(operationWorkspaceEpoch, operationRecoverySession);
       checkSaveScope();
+      if (documentEpoch === request.documentEpoch && elements.path.value.trim() === path) {
+        updateDirtyState();
+        setRepoLinkState("Repo · 已保存", "linked");
+      }
+      if (request.sourcePath !== path) {
+        await rememberOpenedDesign(path, operationWorkspaceEpoch).catch(() => undefined);
+        checkSaveScope();
+      }
     } else {
       updateDirtyState();
       setSaveState(dirty ? "有修改" : "另存为", dirty ? "dirty" : "idle");
@@ -4381,7 +4401,7 @@ async function settlePendingSaves() {
   }
 }
 
-async function openDocument(path, { discardChanges = false, onOpened = () => {} } = {}) {
+async function openDocument(path, { discardChanges = false, onOpened = () => {}, cancelled = () => false } = {}) {
   finishInlineTextEdit();
   cancelInteraction();
   resetPolishTargets();
@@ -4404,13 +4424,14 @@ async function openDocument(path, { discardChanges = false, onOpened = () => {} 
     await settlePendingSaves().catch(() => undefined);
   }
   assertWorkspaceEpoch(operationWorkspaceEpoch);
+  if (cancelled()) return false;
   const operationWorkspaceIdentity = context.cwd ?? null;
   const operationWorkspaceRoot = operationWorkspaceIdentity ?? "preview";
   const operationDocumentEpoch = documentEpoch;
   const operationSourcePath = currentSourcePath;
   const operationInputPath = elements.path.value;
   const operationStateRevision = currentDesignStateRevision();
-  const assertOpeningState = () => {
+  const canApplyOpen = () => {
     assertWorkspaceEpoch(operationWorkspaceEpoch);
     if (
       documentEpoch !== operationDocumentEpoch ||
@@ -4420,17 +4441,18 @@ async function openDocument(path, { discardChanges = false, onOpened = () => {} 
     ) {
       throw new Error("画布在打开文件期间发生了变化；已保留较新的本地状态");
     }
+    return !cancelled();
   };
   clearTimeout(recoveryTimer);
-  setSaveState("打开中…", "idle");
+  setSaveState("打开中…", "opening");
   const before = captureImportRollback();
   let appliedDocumentEpoch = null, appliedStateRevision = null;
   let assertOpenedDocument = null;
   try {
     const result = await hostCall("workspace.readText", { path });
-    assertOpeningState();
+    if (!canApplyOpen()) return false;
     const resolved = await resolveWorkspaceDesignSource(result, operationWorkspaceEpoch);
-    assertOpeningState();
+    if (!canApplyOpen()) return false;
     cancelInteraction();
     design = resolved.pageCache
       ? resolved.document
@@ -4449,6 +4471,7 @@ async function openDocument(path, { discardChanges = false, onOpened = () => {} 
     currentSourcePath = path;
     currentSourceModifiedAt = result.modifiedAt;
     currentSourceRevision = result.revision;
+    currentSourceContent = result.content;
     currentDesignIndexManifest = resolved.mode === "indexed" ? resolved.manifest : null;
     currentPageCache = resolved.pageCache ?? null;
     currentResourceCache = resolved.resourceCache ?? null;
@@ -4482,6 +4505,8 @@ async function openDocument(path, { discardChanges = false, onOpened = () => {} 
     return true;
   } catch (error) {
     if (workspaceEpoch !== operationWorkspaceEpoch) throw error;
+    // A completed edit, replacement or dismissed picker owns its own save status.
+    if (!assertOpenedDocument && !canApplyOpen()) return false;
     if (assertOpenedDocument) {
       try { assertOpenedDocument(); }
       catch { throw error; }
@@ -4500,8 +4525,12 @@ async function openDocument(path, { discardChanges = false, onOpened = () => {} 
 }
 
 async function checkExternalChange({ force = false } = {}) {
+  const busy = () => workspaceLoading || agentMutationActive || importPublicationDepth > 0 ||
+    saveInFlight?.workspaceEpoch === workspaceEpoch || saveAsDialog.open ||
+    Boolean(fileSwitchPending || interaction || inlineTextEdit);
   if (
     !currentSourcePath ||
+    busy() ||
     elements.path.value.trim() !== currentSourcePath ||
     checkingExternalChange
   ) {
@@ -4515,20 +4544,16 @@ async function checkExternalChange({ force = false } = {}) {
   const sourceModifiedAt = currentSourceModifiedAt;
   const now = Date.now();
   if (!force && now - lastExternalCheckAt < 1_500) return false;
-  checkingExternalChange = true;
+  const request = {};
+  checkingExternalChange = request;
   lastExternalCheckAt = now;
+  const stillCurrent = () => !busy() && operationWorkspaceEpoch === workspaceEpoch &&
+    operationDocumentEpoch === documentEpoch && currentSourcePath === sourcePath &&
+    currentSourceRevision === sourceRevision && currentSourceModifiedAt === sourceModifiedAt &&
+    currentDesignStateRevision() === operationStateRevision;
   try {
     const disk = await hostCall("workspace.readText", { path: sourcePath });
-    assertWorkspaceEpoch(operationWorkspaceEpoch);
-    if (
-      operationDocumentEpoch !== documentEpoch ||
-      currentSourcePath !== sourcePath ||
-      currentSourceRevision !== sourceRevision ||
-      currentSourceModifiedAt !== sourceModifiedAt ||
-      currentDesignStateRevision() !== operationStateRevision
-    ) {
-      return false;
-    }
+    if (!stillCurrent()) return false;
     const changed =
       sourceRevision && disk.revision
         ? sourceRevision !== disk.revision
@@ -4536,7 +4561,10 @@ async function checkExternalChange({ force = false } = {}) {
     if (!changed) {
       const hadExternalWarning = Boolean(warnedExternalVersion);
       warnedExternalVersion = null;
-      if (hadExternalWarning) updateDirtyState();
+      if (hadExternalWarning) {
+        updateDirtyState();
+        if (dirty) documentAutosave.schedule();
+      }
       return false;
     }
     const externalVersion = disk.revision ?? `mtime:${disk.modifiedAt}`;
@@ -4547,16 +4575,7 @@ async function checkExternalChange({ force = false } = {}) {
         const nextDesign = resolved.pageCache
           ? resolved.document
           : normalizeDocument(resolved.document ?? JSON.parse(resolved.source));
-        assertWorkspaceEpoch(operationWorkspaceEpoch);
-        if (
-          operationDocumentEpoch !== documentEpoch ||
-          currentSourcePath !== sourcePath ||
-          currentSourceRevision !== sourceRevision ||
-          currentSourceModifiedAt !== sourceModifiedAt ||
-          currentDesignStateRevision() !== operationStateRevision
-        ) {
-          return false;
-        }
+        if (!stillCurrent()) return false;
         before = captureImportRollback();
         cancelInteraction();
         design = nextDesign;
@@ -4566,6 +4585,7 @@ async function checkExternalChange({ force = false } = {}) {
         currentRevision = disk.revision;
         currentSourceModifiedAt = disk.modifiedAt;
         currentSourceRevision = disk.revision;
+        currentSourceContent = disk.content;
         currentDesignIndexManifest = resolved.mode === "indexed" ? resolved.manifest : null;
         currentPageCache = resolved.pageCache ?? null;
         currentResourceCache = resolved.resourceCache ?? null;
@@ -4579,14 +4599,19 @@ async function checkExternalChange({ force = false } = {}) {
         appliedDocumentEpoch = documentEpoch;
         appliedStateRevision = currentDesignStateRevision();
         await loadReferencedDesignResources();
+        if (operationWorkspaceEpoch !== workspaceEpoch || appliedDocumentEpoch !== documentEpoch ||
+          currentSourcePath !== sourcePath) return false;
         renderAll();
         setRepoLinkState("Repo 已同步", "linked");
         notify(`已同步 Agent 对 ${sourcePath} 的修改`);
         return true;
       } catch (error) {
-        if (before && workspaceEpoch === operationWorkspaceEpoch && appliedDocumentEpoch === documentEpoch &&
-          appliedStateRevision === currentDesignStateRevision() && designPublicationSequence === before.publicationSequence)
+        if (before) {
+          if (workspaceEpoch !== operationWorkspaceEpoch || appliedDocumentEpoch !== documentEpoch ||
+            appliedStateRevision !== currentDesignStateRevision() || designPublicationSequence !== before.publicationSequence)
+            return false;
           restoreImportRollback(before);
+        } else if (!stillCurrent()) return false;
         warnedExternalVersion = externalVersion;
         setSaveState("Repo 文件无效", "error");
         notify(error instanceof Error ? error.message : "Repo 中的设计文件无效", "error");
@@ -4598,11 +4623,19 @@ async function checkExternalChange({ force = false } = {}) {
     setSaveState(dirty ? "外部变更 · 本地有修改" : "源文件已在外部变更", "error");
     notify("源文件和本地画布都已变化。请从文件列表重新打开，或改名保存副本。", "error");
     return true;
-  } catch {
-    // A later explicit open or save surfaces missing/unreadable source details.
-    return false;
+  } catch (error) {
+    if (!stillCurrent()) return false;
+    const warning = isMissingDesignSidecar(error) ? "missing" : "unreadable";
+    if (warnedExternalVersion === warning) return true;
+    warnedExternalVersion = warning;
+    updateDirtyState();
+    if (dirty) queueRecovery();
+    notify(warning === "missing"
+      ? `未找到 ${sourcePath}，文件可能已移动或重命名。当前画布已保留，可另存为新文件。`
+      : `无法读取 ${sourcePath}，已暂停自动保存。请检查访问权限或另存副本。`, "error");
+    return true;
   } finally {
-    checkingExternalChange = false;
+    if (checkingExternalChange === request) checkingExternalChange = null;
   }
 }
 
@@ -4626,8 +4659,10 @@ async function discoverDesignFiles() {
     let listing;
     try {
       listing = await hostCall("workspace.list", { path: queue[index] });
-    } catch {
+    } catch (error) {
+      assertWorkspaceEpoch(operationWorkspaceEpoch);
       if (queue[index] === "designs") {
+        if (!isMissingDesignSidecar(error)) throw error;
         fileDiscoveryCache = { files: [], truncated: false };
         fileDiscoveryCachedAt = Date.now();
         return fileDiscoveryCache;
@@ -4711,7 +4746,7 @@ function fileSwitchStatus(message, kind = "idle") {
 }
 
 function renderFileDialogInventory() {
-  if (!fileDialogInventory || fileDialogInventory.epoch !== workspaceEpoch) return;
+  if (!fileDialogInventory?.files || fileDialogInventory.epoch !== workspaceEpoch) return;
   const query = document.querySelector("#design-file-search")?.value ?? "";
   const files = visibleDesignFiles(fileDialogInventory.files, {
     query,
@@ -4723,6 +4758,8 @@ function renderFileDialogInventory() {
 }
 
 function renderDesignFileRows(container, files, { closeDialog = false, filtered = false } = {}) {
+  const expectedEpoch = workspaceEpoch;
+  const inventory = closeDialog ? fileDialogInventory : null;
   container.replaceChildren();
   if (!files.length) {
     const empty = document.createElement("div");
@@ -4766,29 +4803,34 @@ function renderDesignFileRows(container, files, { closeDialog = false, filtered 
       `${formatBytes(logicalBytes)}${storageLabel}`;
     button.append(icon, copy, size);
     button.addEventListener("click", () => {
+      if (expectedEpoch !== workspaceEpoch || workspaceLoading || !button.isConnected) return;
       if (fileSwitchPending?.epoch === workspaceEpoch) return;
       if (active) {
         if (closeDialog) elements.filesDialog.close();
         return;
       }
-      const expectedEpoch = workspaceEpoch;
-      const transition = { epoch: expectedEpoch };
+      const transition = { epoch: expectedEpoch, fromPicker: closeDialog, applied: false };
       fileSwitchPending = transition;
       container.setAttribute("aria-busy", "true");
       for (const row of container.querySelectorAll("button")) row.disabled = true;
       if (closeDialog) fileSwitchStatus("正在保存当前修改并切换文件…");
-      void openDocument(file.path)
+      const cancelled = () => closeDialog && (inventory !== fileDialogInventory || !elements.filesDialog.open);
+      void openDocument(file.path, { cancelled, onOpened: () => { transition.applied = true; } })
         .then((opened) => {
           if (expectedEpoch !== workspaceEpoch || !opened) return;
-          if (closeDialog && elements.filesDialog.open) elements.filesDialog.close();
+          if (closeDialog && !cancelled()) elements.filesDialog.close();
           return refreshRepoFilesPanel();
         })
         .catch((error) => {
-          if (expectedEpoch === workspaceEpoch && closeDialog) fileSwitchStatus(error instanceof Error ? error.message : "切换失败，当前设计已保留", "error");
+          if (expectedEpoch !== workspaceEpoch || !closeDialog || inventory !== fileDialogInventory) return;
+          fileSwitchStatus(isMissingDesignSidecar(error)
+            ? `未找到 ${file.path} 或其依赖文件。当前设计已保留，请重新打开列表核对路径。`
+            : error instanceof Error ? error.message : "切换失败，当前设计已保留", "error");
         })
         .finally(() => {
+          if (fileSwitchPending === transition && cancelled()) releaseDismissedFileOpen();
           if (fileSwitchPending === transition) fileSwitchPending = null;
-          if (expectedEpoch !== workspaceEpoch) return;
+          if (expectedEpoch !== workspaceEpoch || (closeDialog && inventory !== fileDialogInventory)) return;
           container.removeAttribute("aria-busy");
           for (const row of container.querySelectorAll("button")) row.disabled = false;
         });
@@ -4835,29 +4877,36 @@ async function refreshRepoFilesPanel({ force = false } = {}) {
   }
 }
 
+function releaseDismissedFileOpen() {
+  if (!fileSwitchPending?.fromPicker || fileSwitchPending.applied) return;
+  fileSwitchPending = null;
+  elements.filesList.removeAttribute("aria-busy");
+  if (elements.saveState.dataset.kind === "opening") updateDirtyState();
+}
+
 async function showFiles() {
   const operationWorkspaceEpoch = workspaceEpoch;
+  const request = { epoch: operationWorkspaceEpoch, files: null };
+  releaseDismissedFileOpen();
   elements.filesList.replaceChildren();
   elements.filesList.removeAttribute("aria-busy");
   elements.workspaceSummary.textContent = "正在读取工作区…";
   const search = document.querySelector("#design-file-search");
   if (search) search.value = "";
-  fileDialogInventory = null;
+  fileDialogInventory = request;
   fileSwitchStatus("正在读取文件…");
   elements.filesDialog.showModal();
   search?.focus();
   try {
     const inventory = await loadDesignFileInventory({ force: true });
-    assertWorkspaceEpoch(operationWorkspaceEpoch);
+    if (request !== fileDialogInventory || !elements.filesDialog.open) return;
     elements.workspaceSummary.textContent = inventory.summary;
-    fileDialogInventory = { epoch: operationWorkspaceEpoch, files: inventory.discovery.files };
+    request.files = inventory.discovery.files;
     renderFileDialogInventory();
   } catch (error) {
-    if (workspaceEpoch !== operationWorkspaceEpoch) {
-      if (elements.filesDialog.open) elements.filesDialog.close();
-      return;
-    }
+    if (request !== fileDialogInventory || !elements.filesDialog.open) return;
     elements.workspaceSummary.textContent = "无法读取工作区";
+    fileSwitchStatus("无法列出设计文件，请检查工作区访问权限后重新打开。", "error");
     const empty = document.createElement("div");
     empty.className = "files-empty";
     empty.textContent = error instanceof Error ? error.message : "读取失败";
@@ -5327,6 +5376,7 @@ function captureImportRollback() {
     currentSourcePath,
     currentSourceModifiedAt,
     currentSourceRevision,
+    currentSourceContent,
     currentDesignIndexManifest,
     currentPageCache,
     currentResourceCache,
@@ -5365,6 +5415,7 @@ function restoreImportRollback(before) {
   currentSourcePath = before.currentSourcePath;
   currentSourceModifiedAt = before.currentSourceModifiedAt;
   currentSourceRevision = before.currentSourceRevision;
+  currentSourceContent = before.currentSourceContent;
   currentDesignIndexManifest = before.currentDesignIndexManifest;
   currentPageCache = before.currentPageCache;
   currentResourceCache = before.currentResourceCache;
@@ -5919,6 +5970,7 @@ function newDocument({
   currentSourcePath = null;
   currentSourceModifiedAt = null;
   currentSourceRevision = null;
+  currentSourceContent = null;
   currentDesignIndexManifest = null;
   currentPageCache = null;
   currentResourceCache = null;
@@ -7182,6 +7234,9 @@ elements.repairQuality.addEventListener("click", () => {
 });
 elements.exportSvg.addEventListener("click", () => void exportSvg());
 elements.openFiles.addEventListener("click", () => void showFiles());
+elements.filesDialog.addEventListener("close", () => {
+  if (!elements.filesDialog.open) releaseDismissedFileOpen();
+});
 document.querySelector("#design-file-search")?.addEventListener("input", renderFileDialogInventory);
 document.querySelector("#design-file-search")?.addEventListener("keydown", (event) => {
   if (!["ArrowDown", "Enter"].includes(event.key)) return;
@@ -7621,6 +7676,7 @@ function updateContext(next) {
     currentSourcePath = null;
     currentSourceModifiedAt = null;
     currentSourceRevision = null;
+    currentSourceContent = null;
     currentDesignIndexManifest = null;
     currentPageCache = null;
     currentResourceCache = null;
@@ -7631,6 +7687,20 @@ function updateContext(next) {
     warnedExternalVersion = null;
     fileDiscoveryCache = null;
     fileDiscoveryCachedAt = 0;
+    fileDialogInventory = null;
+    fileSwitchPending = null;
+    checkingExternalChange = null;
+    lastExternalCheckAt = 0;
+    recentlyOpenedDesigns.clear();
+    elements.filesDialog.close();
+    elements.filesList.replaceChildren();
+    elements.filesList.removeAttribute("aria-busy");
+    elements.repoFilesList.replaceChildren();
+    elements.repoFilesList.removeAttribute("aria-busy");
+    document.querySelector("#design-file-search").value = "";
+    saveAsDialog.close();
+    saveAsPath.value = "";
+    saveAsStatus.textContent = "";
     savedSnapshot = "";
     workspaceEpoch += 1;
     portableBackupUI?.contextChanged();
@@ -7745,7 +7815,7 @@ async function restoreRecovery(
   const baselinePath = recovery.version === 2 ? recovery.basePath : recovery.path;
   if (typeof baselinePath !== "string" || !safeDesignPath(baselinePath))
     throw new Error("恢复草稿的基础设计路径无效");
-  let diskSnapshot = "";
+  let diskContent = null;
   let diskModifiedAt = null;
   let diskRevision = null;
   let diskFound = false;
@@ -7764,6 +7834,7 @@ async function restoreRecovery(
     diskFound = true;
     diskModifiedAt = disk.modifiedAt;
     diskRevision = disk.revision;
+    diskContent = disk.content;
     const resolved = await resolveWorkspaceDesignSource(disk, expectedWorkspaceEpoch);
     diskIndexManifest = resolved.mode === "indexed" ? resolved.manifest : null;
     diskPageCache = resolved.pageCache ?? null;
@@ -7786,18 +7857,25 @@ async function restoreRecovery(
   );
   if (recovery.version === 2 && recoveryBaseChanged)
     throw new Error("另存草稿的基础设计已变化；原草稿已保留，请下载备份并使用原版本恢复");
+  // An unrelated file can now occupy a missing source or a new draft's destination.
+  // Replay against the captured base and leave the competing file create-protected.
+  const detached = recoveryBaseChanged && Boolean(recovery.baseDocument);
+  if (detached) {
+    baseDesign = normalizeDocument(recovery.baseDocument);
+    diskIndexManifest = diskPageCache = diskResourceCache = null;
+    diskPersistenceMode = "single";
+  }
   const checkRecoveryScope = () => assertWorkspaceEpoch(expectedWorkspaceEpoch);
   const recoveryCall = (method, params) => bundleHostCall(method, params, expectedWorkspaceEpoch);
   let baselineBinding = null;
   if (diskFound) {
-    const original = await recoveryCall("workspace.readText", { path: baselinePath });
     checkRecoveryScope();
     // If the disk base changed, a recorded recovery binding remains authoritative
     // for the recovered draft; never associate it with the new disk version.
     if (!recoveryBaseChanged)
       baselineBinding = await readFigmaBinding({
         path: baselinePath,
-        sourceContent: original.content,
+        sourceContent: diskContent,
         call: recoveryCall,
         check: checkRecoveryScope,
         sha256: sha256Text,
@@ -7830,18 +7908,20 @@ async function restoreRecovery(
   resourceDataUrls.clear();
   advanceDocumentEpoch();
   clearSelection();
-  const targetsBaseline = recovery.path === baselinePath;
+  const hasDiskBase = diskFound && !detached;
+  const targetsBaseline = hasDiskBase && recovery.path === baselinePath;
   currentModifiedAt = targetsBaseline ? recovery.baseModifiedAt : null;
   currentRevision = targetsBaseline ? recovery.baseRevision : null;
   warnedExternalVersion = recoveryBaseChanged
     ? (diskRevision ?? (diskFound ? `mtime:${diskModifiedAt}` : "missing"))
     : null;
-  currentSourcePath = diskFound ? baselinePath : null;
-  currentSourceModifiedAt = recovery.baseModifiedAt;
-  currentSourceRevision = recovery.baseRevision;
+  currentSourcePath = hasDiskBase ? baselinePath : null;
+  currentSourceModifiedAt = hasDiskBase ? recovery.baseModifiedAt : null;
+  currentSourceRevision = hasDiskBase ? recovery.baseRevision : null;
+  currentSourceContent = recoveryBaseChanged ? null : diskContent;
   currentDesignIndexManifest = diskIndexManifest;
   currentPersistenceMode = diskPersistenceMode;
-  recoveryBaseDocument = diskFound ? null : clone(baseDesign);
+  recoveryBaseDocument = hasDiskBase ? null : clone(baseDesign);
   elements.path.value = recovery.path;
   resetHistory();
   await ensureAllDesignPagesLoaded();
@@ -7940,6 +8020,7 @@ function resetToRepoBlankDocument() {
   currentSourcePath = null;
   currentSourceModifiedAt = null;
   currentSourceRevision = null;
+  currentSourceContent = null;
   currentDesignIndexManifest = null;
   currentPageCache = null;
   currentResourceCache = null;
@@ -8015,6 +8096,7 @@ async function initializeWorkspaceDocument(expectedWorkspaceEpoch = workspaceEpo
       session.block(error);
       reportRecoveryFailure(error);
     }
+    let failedPath = null;
     if (
       lastPath &&
       typeof lastPath === "object" &&
@@ -8028,19 +8110,24 @@ async function initializeWorkspaceDocument(expectedWorkspaceEpoch = workspaceEpo
         return;
       } catch {
         if (expectedWorkspaceEpoch !== workspaceEpoch) return;
+        failedPath = lastPath.path;
       }
     }
     const discovery = await discoverDesignFiles();
     assertWorkspaceEpoch(expectedWorkspaceEpoch);
-    const initialFile = chooseRepoDesignFile(discovery.files);
+    const initialFile = chooseRepoDesignFile(discovery.files.filter(file =>
+      file.path !== failedPath && safeDesignPath(file.path)));
     if (initialFile) {
       await openDocument(initialFile.path, { discardChanges: true });
+      assertWorkspaceEpoch(expectedWorkspaceEpoch);
       setRepoLinkState("Repo · 自动打开", "linked");
+      if (failedPath) notify(`无法打开上次的 ${failedPath}，已改为打开 ${initialFile.path}。`, "error");
       return;
     }
     resetToRepoBlankDocument();
     setRepoLinkState("Repo · 新设计", "linked");
-    notify("当前 Repo 还没有设计文件；保存后会创建 designs/design.codesign.json");
+    if (failedPath) notify(`无法打开上次的 ${failedPath}，已显示空白画布，请核对文件路径。`, "error");
+    else notify("当前 Repo 还没有设计文件；保存后会创建 designs/design.codesign.json");
   } finally {
     if (expectedWorkspaceEpoch === workspaceEpoch) {
       setWorkspaceLoading(false);
@@ -10587,11 +10674,11 @@ async function getCurrentFigmaBinding() {
   if (!currentSourcePath) return null;
   const check = captureDeliveryScope(),
     path = currentSourcePath;
-  const original = await bundleHostCall("workspace.readText", { path });
+  const sourceContent = currentSourceContent ?? (await bundleHostCall("workspace.readText", { path })).content;
   check();
   const value = await readFigmaBinding({
     path,
-    sourceContent: original.content,
+    sourceContent,
     call: bundleHostCall,
     check,
     sha256: sha256Text,
@@ -10758,18 +10845,22 @@ saveAsButton.addEventListener("click", () => {
 });
 saveAsDialog.querySelector("#save-as-cancel").addEventListener("click", () => saveAsDialog.close());
 saveAsDialog.querySelector("#save-as-confirm").addEventListener("click", async () => {
+  const expectedEpoch = workspaceEpoch;
+  const path = saveAsPath.value.trim();
   try {
     await enqueueAgentMutation(() =>
       manageDesignFile({
         action: "save_as",
-        path: saveAsPath.value.trim(),
+        path,
         expected_state_revision: currentDesignStateRevision(),
       }),
     );
+    if (expectedEpoch !== workspaceEpoch) return;
     saveAsDialog.close();
     notify("已保存独立设计副本");
   } catch (error) {
-    saveAsStatus.textContent = error instanceof Error ? error.message : "另存失败";
+    if (expectedEpoch === workspaceEpoch)
+      saveAsStatus.textContent = error instanceof Error ? error.message : "另存失败";
   }
 });
 

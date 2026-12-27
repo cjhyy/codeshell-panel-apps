@@ -16,6 +16,185 @@ async function setup(t) {
   return fixture(t, { sourceOverrides });
 }
 
+async function openSaveAs(page, path) {
+  if (!await page.locator("#save-as").isVisible()) await page.locator("#compact-actions summary").click();
+  await page.locator("#save-as").click();
+  await page.locator("#save-as-path").fill(path);
+}
+
+async function switchProject(f) {
+  f.files.set(`/project/B:${initialPath}`, source("B first"));
+  f.files.set(`/project/B:${secondPath}`, source("B second"));
+  await f.page.evaluate(() => window.switchAutosaveProject("/project/B"));
+  await f.page.waitForFunction(() => !document.querySelector(".workspace").inert &&
+    document.querySelector("#prop-document-name").value === "B first");
+}
+
+test("a moved source can be saved to a new path without losing edits, undo, or the moved file", async t => {
+  const f = await setup(t);
+  const { page, files } = f;
+  const copy = "designs/rescue.codesign.json";
+  const moved = "designs/moved.codesign.json";
+  files.set(`/project/A:${moved}`, files.get(`/project/A:${initialPath}`));
+  files.delete(`/project/A:${initialPath}`);
+  await f.rename("Local changes");
+  await openSaveAs(page, copy);
+  await page.locator("#save-as-confirm").click();
+  await page.waitForFunction(() => !document.querySelector("#save-as-dialog").open ||
+    !document.querySelector("#save-as-status").textContent.includes("副本会保留"));
+  assert.equal(await page.locator("#document-path").inputValue(), copy, await page.locator("#save-as-status").textContent());
+  assert.equal(JSON.parse(files.get(`/project/A:${copy}`)).name, "Local changes");
+  const recents = [...f.records.values()].find(record => Array.isArray(record?.paths));
+  assert.equal(recents.paths[0], copy);
+  assert.equal(files.has(`/project/A:${initialPath}`), false);
+  assert.equal(files.get(`/project/A:${moved}`), source("First"));
+  await page.locator(".brand").click();
+  await page.keyboard.press("Control+z");
+  assert.equal(await page.locator("#prop-document-name").inputValue(), "First");
+  assert.deepEqual(f.errors, []);
+});
+
+test("a Save As create-only collision cannot grant ownership of a byte-identical competing file", async t => {
+  const f = await setup(t);
+  const { page, files } = f;
+  const copy = "designs/other-writer.codesign.json";
+  await f.rename("Identical snapshot");
+  await openSaveAs(page, copy);
+  f.collideNextCreate();
+  await page.locator("#save-as-confirm").click();
+  await page.waitForFunction(() => !document.querySelector("#save-as-dialog").open ||
+    !document.querySelector("#save-as-status").textContent.includes("副本会保留"));
+  assert.equal(await page.locator("#document-path").inputValue(), initialPath);
+  assert.equal(await page.locator("#save-as-dialog").evaluate(dialog => dialog.open), true);
+  await page.locator("#save-as-cancel").click();
+  await f.rename("Only the original file should change");
+  await page.keyboard.press("Control+s");
+  await page.waitForFunction(() => document.querySelector("#save-state").textContent === "已保存");
+  assert.equal(JSON.parse(files.get(`/project/A:${copy}`)).name, "Identical snapshot");
+  assert.equal(JSON.parse(files.get(`/project/A:${initialPath}`)).name, "Only the original file should change");
+  assert.deepEqual(f.errors, []);
+});
+
+for (const picker of ["files", "save-as"]) {
+  test(`project change dismisses the old ${picker} dialog before the new workspace accepts input`, async t => {
+    const f = await setup(t);
+    if (picker === "files") {
+      await f.page.locator("#open-files").click();
+      await f.page.locator("#files-list .file-row").first().waitFor();
+    } else {
+      await openSaveAs(f.page, "designs/project-a-only.codesign.json");
+    }
+    await switchProject(f);
+    assert.equal(await f.page.locator(`#${picker}-dialog`).evaluate(dialog => dialog.open), false);
+    assert.equal(await f.page.locator("#files-list .file-row").count(), 0);
+    assert.equal(await f.page.locator("#save-as-path").inputValue(), "");
+    assert.deepEqual(f.errors, []);
+  });
+}
+
+test("a cancelled slow file open leaves the original document and its undo history active", async t => {
+  const f = await setup(t);
+  await f.rename("Preserve my undo");
+  const hold = f.pauseCall("workspace.readText", ({path}) => path === secondPath);
+  await f.switchFile(secondPath);
+  await hold.entered;
+  await f.page.keyboard.press("Escape");
+  await f.page.waitForFunction(() => !document.querySelector("#files-dialog").open);
+  hold.release();
+  await f.page.waitForFunction(() => !document.querySelector("#files-list").hasAttribute("aria-busy"));
+  assert.equal(await f.page.locator("#document-path").inputValue(), initialPath);
+  assert.equal(await f.page.locator("#save-state").textContent(), "已保存");
+  await f.page.locator(".brand").click();
+  await f.page.keyboard.press("Control+z");
+  assert.equal(await f.page.locator("#prop-document-name").inputValue(), "First");
+  assert.deepEqual(f.errors, []);
+});
+
+test("a file listing from a previous project cannot close the new project's open picker", async t => {
+  const f = await setup(t);
+  const {page} = f;
+  await page.waitForFunction(() => document.querySelector("#repo-files-list .file-row"));
+  const hold = f.pauseCall("workspace.list", () => true);
+  await page.locator("#open-files").click();
+  await hold.entered;
+  await page.keyboard.press("Escape");
+  await switchProject(f);
+  await page.locator("#open-files").click();
+  await page.locator("#files-list .file-row").first().waitFor();
+  hold.release();
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.equal(await page.locator("#files-dialog").evaluate(dialog => dialog.open), true);
+  assert.equal(await page.locator("#files-list .file-row").count(), 2);
+  assert.deepEqual(f.errors, []);
+});
+
+test("a new picker can open another file without waiting for a cancelled read", { timeout: 10000 }, async t => {
+  const f = await setup(t);
+  const { page } = f;
+  const thirdPath = "designs/third.codesign.json";
+  f.files.set(`/project/A:${thirdPath}`, source("Third"));
+  const hold = f.pauseCall("workspace.readText", ({path}) => path === secondPath);
+  await f.switchFile(secondPath);
+  await hold.entered;
+  await page.keyboard.press("Escape");
+  await f.switchFile(thirdPath);
+  await page.waitForFunction(() => !document.querySelector("#files-dialog").open, undefined, { timeout: 3000 });
+  hold.release();
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.equal(await page.locator("#document-path").inputValue(), thirdPath);
+  assert.equal(await page.locator("#prop-document-name").inputValue(), "Third");
+  assert.equal(await page.locator("#save-state").textContent(), "已保存");
+  assert.deepEqual(f.errors, []);
+});
+
+test("a listed file moved before selection reports its path and leaves the current file untouched", async t => {
+  const f = await setup(t);
+  const { page } = f;
+  await page.locator("#open-files").click();
+  const row = page.locator("#files-list .file-row").filter({ hasText: secondPath });
+  await row.waitFor();
+  f.files.delete(`/project/A:${secondPath}`);
+  await row.click();
+  await page.waitForFunction(() => document.querySelector("#file-switch-status").dataset.kind === "error");
+  const message = await page.locator("#file-switch-status").textContent();
+  assert.ok(message.includes(secondPath) && message.includes("已保留"), message);
+  assert.equal(await page.locator("#document-path").inputValue(), initialPath);
+  assert.equal(await page.locator("#prop-document-name").inputValue(), "First");
+  assert.equal(await page.locator("#files-dialog").evaluate(dialog => dialog.open), true);
+  assert.deepEqual(f.errors, []);
+});
+
+test("a missing last path reports which file opened instead, without recreating the old file", async t => {
+  const f = await setup(t);
+  f.files.delete(`/project/A:${initialPath}`);
+  await f.page.reload();
+  await f.page.waitForFunction(() => !document.querySelector(".workspace").inert);
+  assert.equal(await f.page.locator("#document-path").inputValue(), secondPath);
+  const message = await f.page.locator("#toast").textContent();
+  assert.ok(message.includes(initialPath) && message.includes(secondPath), message);
+  assert.equal(f.files.has(`/project/A:${initialPath}`), false);
+  assert.deepEqual(f.errors, []);
+});
+
+test("a denied listing is not an empty repository and cannot replace an open document", async t => {
+  const f = await setup(t);
+  const { page } = f;
+  await page.waitForFunction(() => document.querySelector("#repo-files-list .file-row"));
+  await page.evaluate(() => {
+    const call = window.codeshellPanel.call;
+    window.codeshellPanel.call = async (method, params) => {
+      if (method === "workspace.list") throw Error("Permission denied");
+      return call(method, params);
+    };
+  });
+  await page.locator("#open-files").click();
+  await page.locator("#files-list .files-empty").waitFor();
+  assert.equal(await page.locator("#file-switch-status").getAttribute("data-kind"), "error");
+  assert.match(await page.locator("#files-list").textContent(), /Permission denied/u);
+  assert.equal(await page.locator("#document-path").inputValue(), initialPath);
+  assert.deepEqual(f.errors, []);
+});
+
 test("creating a new design flushes the current edit without a discard prompt", async t => {
   const f = await setup(t);
   await f.rename("Saved before creating another design");

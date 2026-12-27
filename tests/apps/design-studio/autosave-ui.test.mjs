@@ -7,6 +7,63 @@ import { createDesignResourcePersistencePlan } from "../../../apps/design-studio
 
 const savedName = (f, path = initialPath, scope = "/project/A") => JSON.parse(f.files.get(`${scope}:${path}`)).name;
 
+test("missing source warns, preserves a replayable local draft and keeps a replacement file intact", { timeout: 12000 }, async t => {
+  const f = await fixture(t);
+  const { page } = f;
+  f.files.delete(`/project/A:${initialPath}`);
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await page.waitForFunction(() => document.querySelector("#save-state").textContent.includes("源文件未找到"),
+    undefined, { timeout: 3500 });
+  await f.rename("Recovered original changes");
+  const deadline = Date.now() + 3000;
+  while (![...f.records.values()].some(value => value?.record && value.baseDocument?.name === "First")) {
+    assert.ok(Date.now() < deadline, "the missing source must be available for replay after restart");
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  const competing = JSON.parse(source("Unrelated replacement"));
+  competing.pages[0].name = "Other page";
+  f.files.set(`/project/A:${initialPath}`, JSON.stringify(competing));
+  page.removeAllListeners("dialog");
+  page.on("dialog", dialog => dialog.type() === "beforeunload" ? dialog.accept() : dialog.dismiss());
+  await page.reload({ timeout: 3500 });
+  await page.waitForFunction(() => !document.querySelector(".workspace").inert);
+  assert.equal(await page.locator("#prop-document-name").inputValue(), "Recovered original changes");
+  assert.equal(await page.locator("#active-page option").first().textContent(), "One");
+  await page.keyboard.press("Control+s");
+  await page.waitForFunction(() => document.querySelector("#save-state").textContent.includes("保存失败"));
+  assert.equal(f.files.get(`/project/A:${initialPath}`), JSON.stringify(competing));
+  await page.locator(".brand").click();
+  await page.keyboard.press("Control+z");
+  assert.equal(await page.locator("#prop-document-name").inputValue(), "First");
+  assert.deepEqual(f.errors, []);
+});
+
+test("a late external read cannot discard an uncommitted inline text edit", { timeout: 10000 }, async t => {
+  const first = JSON.parse(source("First"));
+  first.pages[0].children.push({ id: "title", type: "text", name: "Title", x: 60, y: 60, width: 240,
+    height: 50, fill: "#333333", stroke: "transparent", strokeWidth: 0, opacity: 1,
+    rotation: 0, cornerRadius: 0, visible: true, locked: false, text: "Original", fontSize: 18,
+    fontWeight: 400, lineHeight: 1.2, textAlign: "left" });
+  const f = await fixture(t, { initialSource: JSON.stringify(first) });
+  const {page} = f;
+  const hold = f.pauseCall("workspace.readText", ({path}) => path === initialPath);
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await hold.entered;
+  await page.locator('.layer-row[data-id="title"]').click();
+  await page.locator("#stage").press("Enter");
+  const editor = page.locator("#inline-text-editor");
+  await editor.fill("Still typing");
+  f.files.set(`/project/A:${initialPath}`, source("External change"));
+  hold.release();
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.equal(await editor.isVisible(), true);
+  assert.equal(await editor.inputValue(), "Still typing");
+  await editor.press("Control+Enter");
+  assert.equal(await page.locator("#prop-text").inputValue(), "Still typing");
+  assert.equal(savedName(f), "External change");
+  assert.deepEqual(f.errors, []);
+});
+
 test("ordinary editing saves the principal automatically and reopens without clicking Save", async t => {
   const f = await fixture(t);
   await f.rename("Autosaved first");
