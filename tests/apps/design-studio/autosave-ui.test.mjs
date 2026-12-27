@@ -226,13 +226,15 @@ test("resident panel blocks hidden shortcuts before focused layers or the window
   assert.deepEqual(f.errors, []);
 });
 
-async function indexedTitles(t) {
+async function indexedTitles(t, pageCount = 2) {
   const design = JSON.parse(source("First"));
   const title = { type: "text", name: "标题", y: 80, width: 160, height: 40, fill: "#333333",
     stroke: "transparent", strokeWidth: 0, opacity: 1, rotation: 0, cornerRadius: 0, visible: true,
     locked: false, fontSize: 18, fontWeight: 400, lineHeight: 1.2, textAlign: "left" };
   design.pages[0].children.push({ ...title, id: "a", text: "甲", x: 20 }, { ...title, id: "b", text: "乙", x: 240 });
   design.pages.push({ id: "page-2", name: "Second", children: [] });
+  for (let n = 3; n <= pageCount; n++)
+    design.pages.push({ id: `page-${n}`, name: `Page ${n}`, children: [] });
   const plan = await createDesignIndexPersistencePlan({ document: normalizeDesignDocument(design),
     sha256: async value => createHash("sha256").update(value).digest("hex") });
   const f = await fixture(t, { clock: true, initialSource: plan.primarySource,
@@ -262,6 +264,73 @@ test("indexed layer properties autosave while focused and survive a hidden panel
   await page.waitForFunction(() => !document.querySelector(".workspace").inert);
   assert.equal((await canvasNode(page, "a")).name, "标题");
   assert.equal((await canvasNode(page, "b")).name, "新标题");
+  assert.deepEqual(f.errors, []);
+});
+
+test("indexed keyboard history reloads evicted pages before undo and redo, and can retry a missing part", { timeout: 15000 }, async t => {
+  const f = await indexedTitles(t, 10);
+  const { page } = f;
+  const waitForPage = n => page.waitForFunction(n => document.querySelector("#active-page").value === `page-${n}`, n);
+  const saved = async () => {
+    await page.clock.runFor(1200);
+    await page.waitForFunction(() => document.querySelector("#save-state").textContent === "已保存");
+  };
+  const metadata = () => page.evaluate(() => window.tools.get_design_metadata());
+  const row = page.locator('.layer-row[data-id="a"]'), x = page.locator("#prop-x");
+  await row.click();
+  await page.locator("#stage").focus();
+  await page.keyboard.press("ArrowRight");
+  await saved();
+  for (let n = 2; n <= 10; n++) {
+    await page.locator(".sidebar-page").nth(n - 1).click();
+    await waitForPage(n);
+  }
+  await saved();
+  assert.equal((await metadata()).pages[1].loaded, false);
+  await page.locator("#stage").focus();
+  for (let n = 9; n >= 3; n--) {
+    await page.keyboard.press("Control+z");
+    await waitForPage(n);
+  }
+  const key = `/project/A:${f.secondPagePart}`, content = f.files.get(key);
+  f.files.delete(key);
+  await page.keyboard.press("Control+z");
+  await repaint(page);
+  assert.deepEqual(f.errors, []);
+  await page.waitForFunction(() => document.querySelector("#toast").textContent.includes("file not found") ||
+    document.querySelector("#active-page").value === "page-2", undefined, { timeout: 2500 });
+  await saved();
+  assert.equal(JSON.parse(f.files.get(`/project/A:${initialPath}`)).activePageId, "page-3");
+  f.files.set(key, content);
+  const pending = f.pauseCall("workspace.readText", ({ path }) => path === f.secondPagePart);
+  await page.keyboard.press("Control+z");
+  await pending.entered;
+  await page.keyboard.press("Control+Shift+z");
+  assert.equal(await page.locator("#active-page").inputValue(), "page-3");
+  await page.keyboard.press("Control+z");
+  await page.keyboard.press("Control+z");
+  pending.release();
+  await waitForPage(1);
+  assert.equal((await metadata()).pages.filter(p => p.loaded).length, 8);
+  await row.click();
+  assert.equal(await x.inputValue(), "21");
+  await page.locator("#stage").focus();
+  await page.keyboard.press("Control+z");
+  assert.equal(await x.inputValue(), "20");
+  await page.keyboard.press("Control+Shift+z");
+  assert.equal(await x.inputValue(), "21");
+  await saved();
+  for (let n = 2; n <= 10; n++) {
+    await page.keyboard.press("Control+Shift+z");
+    await waitForPage(n);
+  }
+  await saved();
+  await page.reload();
+  await page.waitForFunction(() => !document.querySelector(".workspace").inert);
+  assert.equal(await page.locator("#active-page").inputValue(), "page-10");
+  await page.locator(".sidebar-page").first().click();
+  await row.click();
+  assert.equal(await x.inputValue(), "21");
   assert.deepEqual(f.errors, []);
 });
 

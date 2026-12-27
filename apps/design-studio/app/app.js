@@ -407,6 +407,7 @@ let currentPersistenceMode = "single";
 let savedSnapshot = "";
 let history = [];
 let historyIndex = -1;
+let pendingHistoryLoad = null;
 let historyState = null;
 let savedOperationState = null;
 let recoveryBaseDocument = null;
@@ -941,15 +942,17 @@ function capturePageLoadScope() {
 }
 
 async function ensureDesignPageLoaded(pageId) {
-  const assertScope = capturePageLoadScope();
-  let target = design.pages.find((page) => page.id === pageId);
+  const target = design.pages.find((page) => page.id === pageId);
   if (!target) throw new Error(`页面不存在：${pageId}`);
   if (!currentPageCache || isDesignPageLoaded(target)) return target;
-  syncActivePageNodes();
+  await loadIndexedPages([pageId]);
+  return design.pages.find((page) => page.id === pageId);
+}
+
+async function loadIndexedPages(pageIds) {
+  const assertScope = capturePageLoadScope();
   syncLoadedPageRecords();
-  await currentPageCache.ensure(
-    pageId === design.activePageId ? [pageId] : [design.activePageId, pageId],
-  );
+  await currentPageCache.ensure([design.activePageId, ...pageIds]);
   assertScope();
   const records = new Map(
     currentPageCache
@@ -977,7 +980,6 @@ async function ensureDesignPageLoaded(pageId) {
   }
   await loadReferencedDesignResources();
   assertScope();
-  return design.pages.find((page) => page.id === pageId);
 }
 
 async function ensureAllDesignPagesLoaded(stillCurrent) {
@@ -1706,7 +1708,7 @@ function commitHistory() {
   syncGpuRenderer();
 }
 
-function restoreHistory(nextIndex) {
+function restoreHistory(nextIndex, editedPageIds) {
   if (nextIndex < 0 || nextIndex > history.length || nextIndex === historyIndex) return;
   while (historyIndex > nextIndex) {
     applyDesignOperationRecord(design, history[historyIndex - 1], "reverse");
@@ -1727,7 +1729,7 @@ function restoreHistory(nextIndex) {
       if (!currentPageCache.descriptor(page.id)) {
         currentPageCache.register(record, index);
       } else {
-        currentPageCache.set(page.id, record, { dirty: true });
+        currentPageCache.set(page.id, record, { dirty: !editedPageIds || editedPageIds.has(page.id) });
       }
     }
     design = normalizeCurrentDesignState(design);
@@ -1743,12 +1745,51 @@ function restoreHistory(nextIndex) {
   markChanged();
 }
 
-function undo() {
-  restoreHistory(historyIndex - 1);
+function indexedHistoryPages(record, redo) {
+  const edited = new Set(), required = new Set();
+  for (const operation of record.operations) {
+    if (operation.pageId) {
+      required.add(operation.pageId);
+      edited.add(operation.pageId);
+    } else if (operation.type === "set-document" && operation.field === "activePageId") {
+      required.add(redo ? operation.after : operation.before);
+    }
+  }
+  // A newly added or restored page lives in the record, not the index.
+  const pages = design.pages.filter(page => required.has(page.id));
+  return { pages, edited };
 }
 
-function redo() {
-  restoreHistory(historyIndex + 1);
+async function stepKeyboardHistory(delta) {
+  if (!currentPageCache) return restoreHistory(historyIndex + delta);
+  // Key repeats during a cold read move the requested cursor, never the live
+  // cursor. An opposite key can cancel the step before any mutation.
+  const pending = pendingHistoryLoad;
+  if (pending?.sequence === designStateSequence && pending.revision === liveRenderRevision) {
+    pending.target = clamp(pending.target + delta, 0, history.length);
+    return;
+  }
+  let target = clamp(historyIndex + delta, 0, history.length);
+  while (historyIndex !== target) {
+    const redo = target > historyIndex;
+    const record = history[redo ? historyIndex : historyIndex - 1];
+    if (!record) return;
+    const { pages, edited } = indexedHistoryPages(record, redo);
+    if (pages.some(page => !isDesignPageLoaded(page))) {
+      // Fetch all pages for this step before mutating even the active page ID.
+      const request = { sequence: designStateSequence, revision: liveRenderRevision, target };
+      pendingHistoryLoad = request;
+      try {
+        await loadIndexedPages(pages.map(page => page.id));
+        target = request.target;
+      } finally {
+        if (pendingHistoryLoad === request) pendingHistoryLoad = null;
+      }
+      continue;
+    }
+    // Navigating through history must not pin every page as dirty.
+    restoreHistory(historyIndex + (redo ? 1 : -1), edited);
+  }
 }
 
 function svgElement(name, attributes = {}) {
@@ -7770,8 +7811,8 @@ window.addEventListener("keydown", (event) => {
   }
   if (command && event.key.toLowerCase() === "z" && !editing) {
     event.preventDefault();
-    if (event.shiftKey) redo();
-    else undo();
+    void stepKeyboardHistory(event.shiftKey ? 1 : -1).catch(error =>
+      notify(error instanceof Error ? error.message : "无法恢复设计历史", "error"));
     return;
   }
   if (command && event.key.toLowerCase() === "a" && !editing) {
