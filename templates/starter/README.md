@@ -8,8 +8,11 @@
 2. 将 `.codeshell-panel/panel.json` 里的 `id` 改为 `demo-counter`，更新标题、版本和所需权限。
 3. 在 `agent/skills/project-runtime/SKILL.md` 里将 `starter-panel` 换成同一个 ID，并更新功能说明。
 4. 在 `app/` 中修改界面与业务逻辑。保留 `app/tools/` 下的脚本即可继续使用模板 CLI。
-5. 在 CodeShell 的 **扩展 → Panel Apps → 选择源码文件夹** 中选择 `apps/demo-counter/`，审查并安装。
-   从右侧面板的 `+` 菜单打开它。支持 **启动时自动打开面板** 的版本可按项目开启此项。
+5. 在 CodeShell 切到目标项目，在 **扩展 → Panel Apps → 选择源码文件夹** 选择 `apps/demo-counter/`，
+   审查并安装。桌面端会绑定当前项目。切换到其他项目时，在该面板的项目列表中启用它。
+
+从右侧面板的 `+` 菜单打开面板。新版桌面端的 **＋ → 启动设置** 可按项目设置自动打开，
+也能复制常驻 CLI 命令。桌面标签和终端启动页可分别设置。
 
 这个模板无需构建。制作 ZIP 时，将 `.codeshell-panel/`、`app/`、`agent/` 和 `README.md`
 放在压缩包根目录。只打包 `app/` 会丢失清单和 Runtime Skill。
@@ -42,23 +45,25 @@ MCP 或普通 Plugin manifest。完整格式和 Host API 见
 
 ## 常驻 CLI
 
-在目标项目目录运行以下命令。将 `demo-counter` 换成列表中当前项目绑定的面板 ID。
+在目标项目目录运行以下命令。将 `demo-counter` 换成列表中的面板 ID。
+列表为空时，先确认当前目录，再到 **扩展 → Panel Apps** 检查项目绑定。
 
 ```sh
 code-shell panel list
 code-shell panel console demo-counter
 ```
 
-若 CodeShell CLI 尚不支持 `panel` 命令，可直接运行当前项目所选安装包的入口。
-将 `<package>` 换成该包的绝对路径。
+进入后输入 `:help` 查看控制台用法，输入 `:status` 核对面板和项目，输入 `context` 试运行。
+`:commands` 列出命令，`ops` 查看参数。按 Tab 补全。每行一条命令，含空格的参数用 JSON 数组传入。
 
-```sh
-node -- "<package>/app/tools/console.mjs" --project .
-```
+控制台启动后项目固定。切换时输入 `:quit` 退出，在终端运行
+`code-shell panel console demo-counter --project "/path/to/另一个项目"`。更新安装包后也要重新启动。
 
-输入 `:status` 核对面板 ID 和项目路径，输入 `:commands` 列出命令，输入 `context` 试运行。
-按 Tab 可补全命令。每行只输一条，含空格的参数用 JSON 数组传入。
-切换项目或更新安装包时，先输入 `:quit`，再从目标项目重新启动。
+想在当前目录直接输入 `code-shell` 就进入面板，可在交互式终端运行 `code-shell panel startup demo-counter`。
+用 `code-shell panel startup` 查看状态，`code-shell repl` 临时进入聊天，`code-shell panel startup --off` 关闭。
+
+旧版 CodeShell CLI 若不支持 `panel` 命令，可用 `node -- "<package>/app/tools/console.mjs" --project .`。
+这里和下文的 `<package>` 都要替换成当前项目所选安装包的绝对路径。
 
 ## 单次 CLI
 
@@ -66,7 +71,7 @@ node -- "<package>/app/tools/console.mjs" --project .
 从该目录依次运行以下命令，最后一条应返回 `{"ok":true,"result":{"value":9}}`。
 
 ```sh
-node -- "<package>/app/tools/starter.mjs" ops
+node -- "<package>/app/tools/starter.mjs" --help
 node -- "<package>/app/tools/starter.mjs" context --project .
 node -- "<package>/app/tools/starter.mjs" counter --input-file "counter data.json"
 ```

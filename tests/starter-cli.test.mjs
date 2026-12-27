@@ -20,6 +20,7 @@ import test from "node:test";
 import yazl from "yazl";
 import { listFiles } from "../scripts/panel-projects.mjs";
 import { incrementCount } from "../templates/starter/app/counter.mjs";
+import { main } from "../templates/starter/app/tools/starter.mjs";
 
 const execute = promisify(execFile);
 async function fixture(t) {
@@ -79,7 +80,25 @@ test("a renamed CLI prints its own entry name in usage", async (t) => {
   const usage = await run([], cli);
   assert.equal(usage.status, 2);
   assert.match(usage.error.message, /^Usage: demo-counter\.mjs ops /u);
-  assert.equal((await run(["ops"], cli)).ok, true);
+  const help = await run(["--help"], cli);
+  assert.equal(help.status, 0);
+  assert.match(help.result.usage, /^demo-counter\.mjs ops .*--project/u);
+  assert.deepEqual(help.result.operations, (await run(["ops"], cli)).result.operations);
+  assert.equal((await run(["--help", "extra"], cli)).status, 2);
+});
+
+test("the console's imported command handler never suggests changing a fixed project", async () => {
+  for (const command of ["help", "--help", "-h"]) {
+    const { result } = await main([command]);
+    assert.match(result.usage, /:help.*counter --input-file/u);
+    assert.doesNotMatch(result.usage, /--project|starter\.mjs/u);
+  }
+  await assert.rejects(main(["unknown"]), (error) => {
+    assert.equal(error.code, "INVALID_ARGUMENT");
+    assert.match(error.message, /:help/u);
+    assert.doesNotMatch(error.message, /--project|starter\.mjs/u);
+    return true;
+  });
 });
 
 test("renamed ZIPs run the selected package's own counter after an upgrade", async (t) => {

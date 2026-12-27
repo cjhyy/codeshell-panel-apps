@@ -2,7 +2,7 @@
 import { constants } from "node:fs";
 import { open, realpath, stat } from "node:fs/promises";
 import { basename, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
 import { incrementCount } from "../counter.mjs";
 
 const invalid = (message) => Object.assign(new Error(message), { code: "INVALID_ARGUMENT" });
@@ -46,12 +46,19 @@ async function readInput(path) {
   }
 }
 
+const entry = process.argv[1] && (await realpath(process.argv[1]).catch(() => null));
+const standalone = entry && pathToFileURL(entry).href === import.meta.url;
+// The console imports main and fixes its project at startup.
+const usage = [
+  standalone ? `${basename(entry)} ops | context [--project dir]` : ":help | ops | context",
+  "counter --input-file request.json",
+].join(" | ");
+
 export async function main(argv, { cwd = process.cwd() } = {}) {
   const [command, ...args] = argv;
-  if (!["ops", "context", "counter"].includes(command))
-    throw invalid(
-      `Usage: ${basename(fileURLToPath(import.meta.url))} ops | context [--project dir] | counter --input-file request.json`,
-    );
+  if (!args.length && ["help", "-h", "--help"].includes(command))
+    return { ok: true, result: { usage, operations } };
+  if (!["ops", "context", "counter"].includes(command)) throw invalid(`Usage: ${usage}`);
   const allowed =
     command === "context" ? ["--project"] : command === "counter" ? ["--input-file"] : [];
   const options = {};
@@ -80,8 +87,7 @@ export async function main(argv, { cwd = process.cwd() } = {}) {
   return { ok: true, result: { value: incrementCount(input.value, input.amount) } };
 }
 
-const direct = process.argv[1] && (await realpath(process.argv[1]).catch(() => null));
-if (direct && pathToFileURL(direct).href === import.meta.url) {
+if (standalone) {
   try {
     process.stdout.write(`${JSON.stringify(await main(process.argv.slice(2)))}\n`);
   } catch (error) {
