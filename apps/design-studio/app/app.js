@@ -455,6 +455,7 @@ let unconfirmedSavePath = false;
 let importPublicationDepth = 0;
 let recoveryFailureWarned = false;
 let recoverySession = null;
+let recoveryWriteSequence = 0;
 let recoveryIssue = "";
 let recoveryStoredValue = null;
 const detachedRecoveryDrafts = new Map();
@@ -484,6 +485,7 @@ const documentAutosave = createDocumentAutosave({
   readState: currentAutosaveState,
   save: () => saveDocument({ quiet: true, automatic: true }),
   onError(error) {
+    if (warnedExternalVersion) return;
     setSaveState(error?.designPublicationUnknown ? "保存状态待核对" : "自动保存失败 · 更多中重试保存", "error");
   },
   onBlocked() {
@@ -1416,7 +1418,7 @@ function keepValidStructuralMutation(previousDesign, previousSelectedId, previou
   }
 }
 
-function recoverySnapshot(workspaceRoot) {
+function recoverySnapshot(workspaceRoot, { preserveSource = true } = {}) {
   const requestedPath = elements.path.value.trim();
   const recoveryPath = safeDesignPath(requestedPath)
     ? requestedPath
@@ -1426,9 +1428,10 @@ function recoverySnapshot(workspaceRoot) {
   const hasSourceBaseline =
     typeof currentSourcePath === "string" && safeDesignPath(currentSourcePath);
   const savesToNewPath = hasSourceBaseline && recoveryPath !== currentSourcePath;
-  // A missing or externally replaced source cannot supply the old replay base.
+  // Keep routine editing delta-only. When leaving the canvas, its file can
+  // change before the next read, so retain the original standalone baseline.
   const detachedBase = hasSourceBaseline && !savesToNewPath &&
-    warnedExternalVersion &&
+    (preserveSource || warnedExternalVersion) &&
     currentPersistenceMode === "single" && currentSourceContent
       ? JSON.parse(currentSourceContent) : null;
   const currentState = captureDesignOperationState(design);
@@ -1478,6 +1481,8 @@ function reportRecoveryFailure(error) {
 async function clearRecovery(expectedEpoch = workspaceEpoch, session = recoverySession) {
   assertWorkspaceEpoch(expectedEpoch);
   if (!session || session !== recoverySession) return;
+  clearTimeout(recoveryTimer);
+  recoveryWriteSequence += 1;
   try {
     await session.clear();
   } catch (error) {
@@ -1491,8 +1496,14 @@ async function persistRecovery(workspaceRoot, recoveryValue = recoverySnapshot(w
   if (workspaceLoading) return false;
   const expectedEpoch = workspaceEpoch;
   const session = recoverySession;
+  if (!session || workspaceRoot !== (context.cwd ?? null)) return false;
+  // The session serializes storage writes, but large drafts first wait for
+  // immutable parts. An older preparation cannot publish after a save or clear.
+  const request = ++recoveryWriteSequence;
+  const expectedDocument = documentEpoch;
+  const current = () => request === recoveryWriteSequence && session === recoverySession &&
+    expectedEpoch === workspaceEpoch && expectedDocument === documentEpoch;
   try {
-    if (!session || workspaceRoot !== (context.cwd ?? null)) return false;
     if (session.blocked) throw session.blocked;
     let persistedRecovery = recoveryValue;
     if (Object.hasOwn(recoveryValue, "figmaBinding") && recoveryValue.figmaBinding) {
@@ -1512,6 +1523,7 @@ async function persistRecovery(workspaceRoot, recoveryValue = recoverySnapshot(w
     assertWorkspaceEpoch(expectedEpoch);
     if (plan.mode === "external") {
       for (const part of plan.parts) {
+        if (!current()) return false;
         try {
           await bundleHostCall(
             "workspace.writeText",
@@ -1534,16 +1546,16 @@ async function persistRecovery(workspaceRoot, recoveryValue = recoverySnapshot(w
         }
       }
     }
-    assertWorkspaceEpoch(expectedEpoch);
+    if (!current()) return false;
     await session.save(plan.value);
-    assertWorkspaceEpoch(expectedEpoch);
+    if (!current()) return false;
     recoveryFailureWarned = false;
     recoveryIssue = "";
     renderRecoveryStatus();
     return true;
   } catch (error) {
-    if (expectedEpoch === workspaceEpoch && recoverySession === session) {
-      session?.block(error);
+    if (current()) {
+      session.block(error);
       reportRecoveryFailure(error);
       if (!recoveryFailureWarned) {
         recoveryFailureWarned = true;
@@ -1566,10 +1578,24 @@ function queueRecovery() {
   clearTimeout(recoveryTimer);
   if (workspaceLoading) return;
   const workspaceRoot = context.cwd ?? null;
-  const recoveryValue = recoverySnapshot(workspaceRoot);
+  const recoveryValue = recoverySnapshot(workspaceRoot, { preserveSource: !panelVisible() });
   recoveryTimer = setTimeout(() => {
     void persistRecovery(workspaceRoot, recoveryValue);
   }, 500);
+}
+
+function flushRecoveryDraft() {
+  clearTimeout(recoveryTimer);
+  if (!dirty || workspaceLoading) return;
+  void persistRecovery(context.cwd ?? null);
+}
+
+function preserveConflictingDraft(version) {
+  warnedExternalVersion = version;
+  documentAutosave.cancel();
+  updateDirtyState();
+  flushRecoveryDraft();
+  notify("源文件已在外部修改。当前画布已保留，请在“更多”中另存为副本。", "error");
 }
 
 function currentAutosaveState() {
@@ -4103,7 +4129,7 @@ async function performSaveDocument(request) {
     if (automatic && (request.documentEpoch !== documentEpoch || elements.path.value.trim() !== path))
       throw new Error("设计或保存路径已切换；已取消旧稿的自动保存");
   };
-  let browserBatch;
+  let browserBatch, conflictingVersion;
   const saveCall = async (method, params, epoch = operationWorkspaceEpoch) => {
     checkSaveScope();
     assertWorkspaceEpoch(epoch);
@@ -4237,7 +4263,17 @@ async function performSaveDocument(request) {
         }
         throw writeError;
       }
-      if (observed.content !== persistence.primarySource) throw writeError;
+      if (observed.content !== persistence.primarySource) {
+        if (replacesCurrentSource && request.documentEpoch === documentEpoch &&
+            path === currentSourcePath && path === elements.path.value.trim() &&
+            workspaceVersionChanged(
+              { revision: currentSourceRevision, modifiedAt: currentSourceModifiedAt },
+              { found: true, revision: observed.revision, modifiedAt: observed.modifiedAt },
+            )) {
+          conflictingVersion = observed.revision ?? `mtime:${observed.modifiedAt}`;
+        }
+        throw writeError;
+      }
       result = { ...observed, writeReceiptRecovered: true };
     }
     assertWorkspaceEpoch(operationWorkspaceEpoch);
@@ -4365,6 +4401,10 @@ async function performSaveDocument(request) {
   } catch (error) {
     if (workspaceEpoch !== operationWorkspaceEpoch ||
       (automatic && (documentEpoch !== request.documentEpoch || elements.path.value.trim() !== path))) throw error;
+    if (conflictingVersion) {
+      preserveConflictingDraft(conflictingVersion);
+      throw error;
+    }
     const message = error instanceof Error ? error.message : "保存失败";
     queueRecovery();
     if (error?.designPublicationUnknown) renderAll();
@@ -4678,9 +4718,7 @@ async function checkExternalChange({ force = false } = {}) {
       }
     }
     if (alreadyWarned) return true;
-    warnedExternalVersion = externalVersion;
-    setSaveState(dirty ? "外部变更 · 本地有修改" : "源文件已在外部变更", "error");
-    notify("源文件和本地画布都已变化。请从文件列表重新打开，或改名保存副本。", "error");
+    preserveConflictingDraft(externalVersion);
     return true;
   } catch (error) {
     if (!stillCurrent()) return false;
@@ -7719,6 +7757,7 @@ function pausePanelWork() {
   if (auditStatusTimer !== undefined) window.clearTimeout(auditStatusTimer);
   auditStatusTimer = undefined;
   scheduleExternalSync({ reset: true });
+  flushRecoveryDraft();
 }
 
 function refreshPanelVisibility() {
@@ -7783,9 +7822,7 @@ window.addEventListener("focus", () => void checkExternalChange());
 window.addEventListener("beforeunload", (event) => {
   finishInlineTextEdit();
   if (!dirty) return;
-  clearTimeout(recoveryTimer);
-  const workspaceRoot = context.cwd ?? null;
-  void persistRecovery(workspaceRoot, recoverySnapshot(workspaceRoot));
+  flushRecoveryDraft();
   event.preventDefault();
   event.returnValue = "";
 });
@@ -7912,11 +7949,6 @@ function updateContext(next) {
     });
     void workspaceTransition;
   }
-  if (wasVisible && context.visible === false && dirty) {
-    clearTimeout(recoveryTimer);
-    const workspaceRoot = context.cwd ?? null;
-    void persistRecovery(workspaceRoot, recoverySnapshot(workspaceRoot));
-  }
 }
 
 async function restoreRecovery(
@@ -7994,12 +8026,22 @@ async function restoreRecovery(
     baseDesign = normalizeDocument(recovery.baseDocument);
   }
   assertWorkspaceEpoch(expectedWorkspaceEpoch);
-  const recoveryBaseChanged = workspaceVersionChanged(
+  const hasRecoveryBinding =
+    Object.hasOwn(recovery, "figmaBinding") || Object.hasOwn(recovery, "figmaBindingRef");
+  // Undoing every edit can leave an empty journal. With neither an embedded
+  // document nor a binding to replay, the current disk version is sufficient.
+  const emptyDelta = recovery.version === 1 && !recovery.baseDocument && !hasRecoveryBinding &&
+    Array.isArray(recovery.record.operations) && recovery.record.operations.length === 0;
+  const recoveryBaseChanged = !emptyDelta && workspaceVersionChanged(
     { modifiedAt: recovery.baseModifiedAt, revision: recovery.baseRevision },
     { found: diskFound, modifiedAt: diskModifiedAt, revision: diskRevision },
   );
   if (recovery.version === 2 && recoveryBaseChanged)
     throw new Error("另存草稿的基础设计已变化；原草稿已保留，请下载备份并使用原版本恢复");
+  // IDs are local to a revision. Replaying on a different file can silently
+  // skip same-ID additions, then clear the journal as if it had been saved.
+  if (recoveryBaseChanged && !recovery.baseDocument)
+    throw new Error("恢复草稿的基础设计已变化，原记录已保留。请下载备份并使用原版本恢复。");
   // An unrelated file can now occupy a missing source or a new draft's destination.
   // Replay against the captured base and leave the competing file create-protected.
   const detached = recoveryBaseChanged && Boolean(recovery.baseDocument);
@@ -8025,8 +8067,6 @@ async function restoreRecovery(
       });
   }
   let recoveredBinding = baselineBinding;
-  const hasRecoveryBinding =
-    Object.hasOwn(recovery, "figmaBinding") || Object.hasOwn(recovery, "figmaBindingRef");
   if (Object.hasOwn(recovery, "figmaBinding"))
     recoveredBinding =
       recovery.figmaBinding === null ? null : parseFigmaBinding(recovery.figmaBinding);

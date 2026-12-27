@@ -1,11 +1,15 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createServer } from "node:http";
-import { readFile, mkdir, writeFile } from "node:fs/promises";
+import { readFile, mkdir, writeFile, mkdtemp, rm } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { resolve, sep, extname, join } from "node:path";
 import { chromium } from "playwright";
+import { createNodeProject } from "../../../apps/design-studio/app/tools/node-project.mjs";
 import { createDesignIndexPersistencePlan } from "../../../apps/design-studio/app/document-index.mjs";
 import { createDesignResourcePersistencePlan } from "../../../apps/design-studio/app/resource-store.mjs";
 import {
@@ -26,7 +30,7 @@ async function toolbarAction(page, selector, method = "click") {
 const root = resolve(fileURLToPath(new URL("../../../apps/design-studio/app/", import.meta.url)));
 const hash = (value) =>
   `sha256:${createHash("sha256").update(JSON.stringify(value)).digest("hex")}`;
-async function fixture(t, { failPrimaryWrites = false } = {}) {
+async function fixture(t, { failPrimaryWrites = false, project = null } = {}) {
   const files = new Map();
   const records = new Map(),
     calls = [],
@@ -132,11 +136,22 @@ async function fixture(t, { failPrimaryWrites = false } = {}) {
       if (method === "workspace.info") return { name: scope.split("/").at(-1), cwd: scope };
       if (method === "workspace.list") return { entries: [], truncated: false };
       if (method === "workspace.readText") {
+        if (project) {
+          try { return { ...project.read(params.path), modifiedAt: 1 }; }
+          catch (error) {
+            if (error.code === "ENOENT") throw Error("file missing");
+            throw error;
+          }
+        }
         const content = files.get(`${scope}:${params.path}`);
         if (content === undefined) throw Error("file missing");
         return deliver(scope, method, { content, modifiedAt: 1, revision: hash(content) });
       }
       if (method === "workspace.writeText") {
+        if (project) {
+          const receipt = await project.write(params.path, params.content, params.expectedRevision ?? null);
+          return deliver(scope, method, { ...receipt, modifiedAt: 1 });
+        }
         // Draft-only recovery cases retain their original unsaved premise even
         // while the real autosave coordinator attempts a primary publication.
         if (rejectPrimaryWrites && params.path.endsWith(".codesign.json")) {
@@ -206,14 +221,24 @@ async function fixture(t, { failPrimaryWrites = false } = {}) {
           context.projectScope = projectScope;
           listener?.({ ...context });
         };
+        window.showPanel = visible => {
+          context.visible = visible;
+          listener?.({ ...context });
+        };
       },
       { cwd, scope, sessionId, projectScope, deferContext },
     );
+    if (project) await page.clock.install({ time: new Date("2026-01-01T00:00:00Z") });
     await page.goto(`${origin}/index.html`);
     if (!deferContext)
       await page.waitForFunction(() =>
         /新设计|已打开|已恢复/.test(document.querySelector("#repo-link-state")?.textContent ?? ""),
       );
+    if (project) {
+      await page.waitForFunction(() => !document.querySelector(".workspace").inert);
+      await page.clock.pauseAt(new Date("2026-01-01T00:00:05Z"));
+      await page.evaluate(() => window.codeshellPanel.call("workspace.info", {}));
+    }
     return page;
   }
   return {
@@ -241,6 +266,173 @@ async function fixture(t, { failPrimaryWrites = false } = {}) {
       failedRead = true;
     },
   };
+}
+
+async function sharedProject(t, { large = false } = {}) {
+  const directory = await mkdtemp(join(tmpdir(), "design-two-writers-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const path = "designs/design.codesign.json";
+  const original = {
+    format: "codeshell.design", version: 3, name: "Original",
+    canvas: { width: 800, height: 600, background: "#ffffff" }, tokens: { colors: [] },
+    activePageId: "page-1", pages: [{ id: "page-1", name: "One", children: [] }],
+  };
+  if (large) original.pages[0].children = Array.from({ length: 100 }, (_, index) => ({
+    id: `box-${index}`, type: "rectangle", name: "Box", x: 2, y: 2, width: 3, height: 3,
+    fill: "#ffffff", stroke: "transparent", strokeWidth: 0, opacity: 1, rotation: 0,
+    cornerRadius: 0, visible: true, locked: false, notes: "x".repeat(1950),
+  }));
+  const run = async (action, input) => {
+    const request = join(directory, "test data.json");
+    await writeFile(request, JSON.stringify({ path, ...input }));
+    const { stdout } = await promisify(execFile)(process.execPath, [
+      join(root, "tools/design-studio.mjs"), "run", action, "--project", directory, "--input-file", request,
+    ], { cwd: directory, env: { HOME: directory, TMPDIR: directory, PATH: "" } });
+    const receipt = JSON.parse(stdout);
+    assert.equal(receipt.ok, true);
+    return receipt.result;
+  };
+  const created = await run("create", { document: original });
+  const project = createNodeProject(directory);
+  const f = await fixture(t, { project });
+  return {
+    ...f,
+    directory,
+    open: () => f.page({ cwd: directory, initialPath: path }),
+    read: (target = path) => project.read(target),
+    journal: () => [...f.records.values()].find(value => value?.record),
+    edit: () => run("edit", {
+      expected_revision: created.revision,
+      document: {
+        ...original, name: "CLI version", canvas: { ...original.canvas, background: "#ffbb00" },
+        activePageId: "page-2", pages: [...original.pages, { id: "page-2", name: "CLI page", children: [] }],
+      },
+    }),
+  };
+}
+
+async function waitForJournal(f) {
+  const deadline = Date.now() + 3000;
+  while (!f.journal()) {
+    assert.ok(Date.now() < deadline, "the draft did not reach recovery storage");
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  return f.journal();
+}
+
+test("shared project preserves a hidden page when a CLI edit independently creates the same page ID", { timeout: 15000 }, async t => {
+  const f = await sharedProject(t);
+  const a = await f.open(), b = await f.open();
+  await a.locator("#add-page").click();
+  await a.evaluate(() => window.showPanel(false));
+  assert.equal((await waitForJournal(f)).baseDocument?.name, "Original");
+  const cli = await f.edit();
+  await b.evaluate(() => { window.showPanel(false); window.showPanel(true); });
+  await b.clock.fastForward(20);
+  await b.waitForFunction(() => document.querySelector("#prop-document-name").value === "CLI version");
+  await a.evaluate(() => window.showPanel(true));
+  await a.clock.fastForward(20);
+  await a.locator("#save-state").filter({ hasText: "外部变更" }).waitFor({ timeout: 2000 });
+  await a.clock.fastForward(1000);
+  assert.match(await a.locator("#save-state").textContent(), /外部变更/);
+  // Do not rely on a final beforeunload write for the original baseline.
+  await a.close({ runBeforeUnload: false });
+  const recovered = await f.open();
+  assert.deepEqual(await recovered.locator("#active-page option").allTextContents(), ["One", "Page 2"]);
+  assert.equal(await recovered.locator("#prop-canvas-background").inputValue(), "#ffffff");
+  assert.equal(await recovered.locator("#prop-document-name").inputValue(), "Original");
+  assert.ok(f.journal(), "the CLI page must not be accepted as a replay of the user's page");
+  const copy = "designs/rescued.codesign.json";
+  await toolbarAction(recovered, "#save-as");
+  await recovered.locator("#save-as-path").fill(copy);
+  await recovered.locator("#save-as-confirm").click();
+  await recovered.locator("#save-as-dialog").waitFor({ state: "hidden", timeout: 2500 });
+  assert.deepEqual(JSON.parse(f.read(copy).content).pages.map(page => page.name), ["One", "Page 2"]);
+  await recovered.locator("#open-files").focus();
+  await recovered.keyboard.press("Control+z");
+  assert.equal(await recovered.locator("#active-page option").count(), 1);
+  assert.equal(f.read().revision, cli.revision);
+});
+
+test("shared project retains the original undo baseline after another window saves first", { timeout: 15000 }, async t => {
+  const f = await sharedProject(t);
+  const a = await f.open(), b = await f.open();
+  await a.locator("#prop-document-name").fill("Window A draft");
+  await b.locator("#prop-document-name").fill("Window B saved");
+  await b.keyboard.press("Control+s");
+  await b.locator("#save-state").filter({ hasText: "已保存" }).waitFor();
+  const published = f.read();
+  assert.equal(JSON.parse(published.content).name, "Window B saved");
+  await a.keyboard.press("Control+s");
+  await a.locator("#save-state").filter({ hasText: "外部变更" }).waitFor({ timeout: 2000 });
+  await a.clock.fastForward(600);
+  assert.equal((await waitForJournal(f)).baseDocument?.name, "Original");
+  await a.close({ runBeforeUnload: false });
+  const recovered = await f.open();
+  assert.equal(await recovered.locator("#prop-document-name").inputValue(), "Window A draft");
+  await recovered.locator("#open-files").focus();
+  await recovered.keyboard.press("Control+z");
+  assert.equal(await recovered.locator("#prop-document-name").inputValue(), "Original");
+  assert.equal(f.read().revision, published.revision);
+});
+
+test("shared project accepts a CLI update after every local edit has been undone", { timeout: 15000 }, async t => {
+  const f = await sharedProject(t);
+  const a = await f.open();
+  await a.locator("#prop-document-name").fill("Temporary");
+  await a.locator("#open-files").focus();
+  await a.keyboard.press("Control+z");
+  await a.clock.fastForward(550);
+  await a.close({ runBeforeUnload: false });
+  const cli = await f.edit();
+  const recovered = await f.open();
+  assert.equal(await recovered.locator("#prop-document-name").inputValue(), "CLI version");
+  assert.equal(await recovered.locator("#recovery-message").textContent(), "");
+  assert.equal(f.read().revision, cli.revision);
+});
+
+test("shared project keeps an older delta without its original baseline for explicit backup", { timeout: 15000 }, async t => {
+  const f = await sharedProject(t);
+  const a = await f.open();
+  await a.locator("#add-page").click();
+  await a.evaluate(() => window.showPanel(false));
+  await waitForJournal(f);
+  await a.close({ runBeforeUnload: false });
+  const journal = f.journal();
+  journal.baseDocument = null;
+  const saved = structuredClone(journal);
+  const cli = await f.edit();
+  const recovered = await f.open();
+  assert.match(await recovered.locator("#recovery-message").textContent(), /基础设计已变化/);
+  assert.deepEqual(f.journal(), saved);
+  assert.equal(f.read().revision, cli.revision);
+});
+
+for (const save of [false, true]) {
+  test(`shared project ignores a late recovery part after a newer ${save ? "save" : "draft"}`, { timeout: 15000 }, async t => {
+    const f = await sharedProject(t, { large: true });
+    const page = await f.open();
+    const delayed = f.pauseResponse(f.directory, "workspace.writeText");
+    await page.locator("#prop-document-name").fill("Stale draft");
+    await page.evaluate(() => window.showPanel(false));
+    await delayed.entered;
+    assert.ok(f.calls.some(call => call.path?.startsWith("designs/codesign-data/recovery/")));
+    await page.evaluate(() => window.showPanel(true));
+    await page.locator("#prop-document-name").fill("Latest");
+    if (save) {
+      await page.keyboard.press("Control+s");
+      await page.locator("#save-state").filter({ hasText: "已保存" }).waitFor();
+      assert.equal(JSON.parse(f.read().content).name, "Latest");
+    } else {
+      await page.clock.fastForward(550);
+      assert.ok((await waitForJournal(f)).record.operations.some(op => op.after === "Latest"));
+    }
+    delayed.release();
+    await page.evaluate(() => window.codeshellPanel.call("workspace.info"));
+    const reopened = await f.open();
+    assert.equal(await reopened.locator("#prop-document-name").inputValue(), "Latest");
+    assert.equal((await reopened.evaluate(() => window.tools.get_design_metadata())).dirty, !save);
+  });
 }
 
 test("actual design windows preserve conflicting drafts, download backups and explicitly reload the latest recovery", async (t) => {
