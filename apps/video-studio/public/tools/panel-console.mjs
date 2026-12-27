@@ -173,7 +173,12 @@ async function* terminalLines(terminal) {
 export async function runConsole(name, invoke, { extra = [], example = ["ops"] } = {}) {
   let terminal;
   let pretty = false;
-  const write = (receipt) => writeReceipt(receipt, pretty);
+  const write = (receipt) => {
+    // readline echoes type-ahead while a slow operation is running. Keep
+    // its reply separate from an unfinished line on a shared terminal.
+    if (process.stdout.isTTY && terminal?.line && !terminal.closed) process.stderr.write("\n");
+    return writeReceipt(receipt, pretty);
+  };
   let stopped = false;
   const stop = (signal) => {
     stopped = true;
@@ -310,7 +315,8 @@ export async function runConsole(name, invoke, { extra = [], example = ["ops"] }
         process.off("SIGTERM", stop);
       }
       if (stopped) break;
-      if (terminal && !terminal.closed) terminal.prompt();
+      // The operator may already be editing the middle of the next command.
+      if (terminal && !terminal.closed) terminal.prompt(true);
     }
   } catch (error) {
     process.exitCode = 1;

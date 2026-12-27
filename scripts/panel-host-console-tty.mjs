@@ -86,6 +86,14 @@ export async function verifyPanelPicker({ host, entry, project, ids, status }) {
       await expect(id + "> ");
       send(":status\r");
       await expect(JSON.stringify({ ok: true, result: { panel: id, project } }));
+      await expect(id + "> ");
+      // Type the next command while the first reply is pending. Insert
+      // the missing letters at the saved cursor after the redraw.
+      send(":status\r:stus\x1b[D\x1b[D");
+      await expect(JSON.stringify({ ok: true, result: { panel: id, project } }));
+      await expect(id + "> :stus");
+      send("at\r");
+      await expect(JSON.stringify({ ok: true, result: { panel: id, project } }));
       send(":quit\r");
     });
     assert.deepEqual(status(), { project, state: "menu" });

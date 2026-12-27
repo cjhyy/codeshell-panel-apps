@@ -642,6 +642,45 @@ test("terminal formatting is local, preserves controls and never changes piped J
   }
 });
 
+test("a reply preserves the cursor inside the partially edited next command", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "console-typeahead-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const entry = join(root, "entry.mjs");
+  const adapter = new URL("../shared/panel-console.mjs", import.meta.url).href;
+  await writeFile(
+    entry,
+    `
+    import { runConsole } from ${JSON.stringify(adapter)};
+    for (const stream of [process.stdin, process.stdout, process.stderr])
+      Object.defineProperty(stream, "isTTY", { value: true });
+    process.stdin.setRawMode = () => {};
+    await runConsole("fixture", async ([command]) => {
+      if (command === "ops") return { result: { commands: [] } };
+      return { ok: false, command };
+    });
+  `,
+  );
+  const run = execute(process.execPath, [entry], {
+    cwd: root,
+    env: { HOME: root, PATH: "" },
+    timeout: 10000,
+  });
+  let display = "";
+  run.child.stderr.on("data", (chunk) => {
+    display += chunk;
+    if (display.includes("fixture> :stus") && !run.child.stdin.writableEnded)
+      run.child.stdin.end("at\r:quit\r");
+  });
+  // Both lines enter readline in one chunk. The first command still needs
+  // asynchronous directory checks before it can redraw the second prompt.
+  run.child.stdin.write(":status\r:stus\x1b[D\x1b[D");
+  const { stdout } = await run;
+  const results = stdout.trim().split("\n").map(JSON.parse);
+  assert.equal(results.length, 2);
+  assert.equal(results[0].result.panel, "fixture");
+  assert.deepEqual(results[1], results[0]);
+});
+
 test("Ctrl+C cancels pasted terminal commands before a queued line can dispatch", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "console-interrupt-"));
   t.after(() => rm(root, { recursive: true, force: true }));
