@@ -593,6 +593,72 @@ test("a trusted click can activate a preloaded page before the visible event arr
   assert.deepEqual(await hostCalls(page, "tasks.start"), []);
 });
 
+test("background shortcuts cannot submit a download, and a fresh foreground shortcut works", async (t) => {
+  const page = await openPanel(t);
+  await page.locator("#url-input").fill(videoUrl);
+  await page.evaluate(() => window.__emit("context.changed", { visible: false }));
+  assert.equal(await page.evaluate(() => document.visibilityState), "visible");
+  await page.keyboard.press("Control+Enter");
+  await page.locator("#download-button").press("Enter");
+  await page.evaluate(() => {
+    window.__emit("context.changed", { visible: true });
+    window.dispatchEvent(new Event("blur"));
+  });
+  await page.keyboard.press("Meta+Enter");
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await page.keyboard.down("Control");
+  await page.evaluate(() => {
+    window.__emit("context.changed", { visible: false });
+    window.__emit("context.changed", { visible: true });
+  });
+  await page.keyboard.press("Enter");
+  await page.keyboard.up("Control");
+  assert.deepEqual(await sharedCalls(page, "submit"), []);
+  await page.locator("#url-input").press("Control+Enter");
+  await page.waitForFunction(() => window.__serviceCalls.some((call) => call.action === "submit"));
+  assert.equal((await sharedCalls(page, "submit")).length, 1);
+});
+
+for (const [action, mode, gesture, selector] of [
+  ["retry", "hidden", "Space", '[data-history-shortcut="retry"]'],
+  ["archive", "reopened", "Space", "#clear-history"],
+  ["cancel", "refocused", "Space", '[data-task-action="cancel"]'],
+  ["retry", "reopened", "pointer", '[data-history-shortcut="retry"]'],
+]) test(`a late ${gesture} release cannot ${action} after the panel is ${mode}`, async (t) => {
+  const page = await openPanel(t, { width: 390, height: 760 });
+  await page.evaluate((running) => window.__addChatJob({
+    source: "cli", ...(running ? {} : { status: "failed", finishedAt: 300 }),
+  }), action === "cancel");
+  await page.locator(action === "cancel" ? "#tab-task" : "#tab-history").click();
+  if (action !== "cancel") await page.locator(".history-item").waitFor();
+  const button = page.locator(selector);
+  await button.focus();
+  assert.equal(await button.isEnabled(), true);
+  if (gesture === "pointer") {
+    await button.hover();
+    await page.mouse.down();
+  } else await page.keyboard.down(gesture);
+  await page.evaluate((mode) => {
+    if (mode === "refocused") {
+      window.dispatchEvent(new Event("blur"));
+      window.dispatchEvent(new Event("focus"));
+    } else {
+      window.__emit("context.changed", { visible: false });
+      if (mode === "reopened") window.__emit("context.changed", { visible: true });
+    }
+  }, mode);
+  if (gesture === "pointer") await page.mouse.up();
+  else await page.keyboard.up(gesture);
+  if (mode === "hidden") await page.evaluate(() => window.__emit("context.changed", { visible: true }));
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.deepEqual(await page.evaluate(() => window.__serviceCalls.filter((call) => call.action !== "list")), []);
+  assert.equal(await button.evaluate((node) => node.matches(":active")), false);
+  if (gesture === "pointer") await button.click();
+  else await button.press(gesture);
+  await page.waitForFunction((action) => window.__serviceCalls.some((c) => c.action === action), action);
+  assert.deepEqual(await sharedCalls(page, action), [{ action, id: chatId, expectedAttempt: 1 }]);
+});
+
 test("a direct Chat cancellation can use a hidden panel before environment probes finish", async (t) => {
   const page = await openHiddenPanel(t, {
     startupFault: { method: "process.get", entry: "entry-download-environment" },

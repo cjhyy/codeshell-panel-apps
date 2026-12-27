@@ -2514,11 +2514,21 @@ function updateDurableTimer(refreshNow = false) {
   if (refreshNow) poll();
 }
 
+// Chromium can deliver a button click on release after a Host hide/show or a window blur.
+// Only discard the interrupted gestures. Chat requests and admitted jobs remain independent.
+const pressedKeys = new Set();
+let interruptedPointer = false;
+function interruptPanelInput() {
+  pressedKeys.clear();
+  interruptedPointer = true;
+}
+
 function updateSessionContext(next) {
   if (projectBinding?.invalidated) return;
   const wasVisible = context.visible !== false;
   context = { ...context, ...(next || {}) };
   const visible = context.visible !== false;
+  if (wasVisible && !visible) interruptPanelInput();
   if (next?.visible === true) requestFirstUse();
   downloadService?.setVisible(visible);
   if (visible !== wasVisible) updateDurableTimer(visible);
@@ -7769,6 +7779,43 @@ const videoSearch = mountVideoSearch({
 });
 
 if (panel) {
+  let blurred = false;
+  let interruptedSpace = null;
+  const background = () => blurred || document.hidden || context.visible === false;
+  const inputKey = ({ key, code }) => key === "Control" || key === "Meta" ? key : code || key;
+  const discard = (event) => {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  };
+  window.addEventListener("blur", () => {
+    blurred = true;
+    interruptPanelInput();
+  });
+  window.addEventListener("focus", () => { blurred = false; });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) interruptPanelInput();
+  });
+  window.addEventListener("keydown", (event) => {
+    const key = inputKey(event);
+    const staleShortcut = event.key === "Enter" &&
+      ((event.ctrlKey && !pressedKeys.has("Control")) || (event.metaKey && !pressedKeys.has("Meta")));
+    if (background() || staleShortcut || (event.repeat && !pressedKeys.has(key))) return discard(event);
+    pressedKeys.add(key);
+  }, true);
+  window.addEventListener("keyup", (event) => {
+    if (pressedKeys.delete(inputKey(event)) && !background()) return;
+    if (event.key !== " " || !(event.target instanceof HTMLButtonElement)) return discard(event);
+    // Let Chromium clear :active on keyup, then discard just its synthesized click.
+    event.stopImmediatePropagation();
+    interruptedSpace = event.target;
+    setTimeout(() => { interruptedSpace = null; }, 0);
+  }, true);
+  // A fresh pointer press can precede the Host's visible event on a preloaded view.
+  window.addEventListener("pointerdown", () => { interruptedPointer = false; }, true);
+  window.addEventListener("click", (event) => {
+    if (event.detail > 0 ? interruptedPointer : background() || event.target === interruptedSpace)
+      discard(event);
+  }, true);
   const wakeTaskPolling = (event) => {
     if (event.isTrusted) {
       requestFirstUse();
