@@ -3,10 +3,10 @@
   "builder": "esbuild@0.28.2",
   "entry": "src/main.ts",
   "files": {
-    ".codeshell-panel/panel.json": "aab424433234ea8daf00eb1c32af5a3082a633bdb0113a72565c59752cb20b78",
+    ".codeshell-panel/panel.json": "a2c6f2469d5ac8cc00589bb0d703234172d9cc91b6c44b1747c4ef5b86bd83ad",
     "agent/skills/editor-v2/SKILL.md": "21812b375d4994d18162ba4087ec0c8a00b1c01f191285ca09aeabf056fac7fa",
     "agent/skills/narration-workflow/SKILL.md": "23c63ea09d8055246608601cb068d4489e03e91a74924ab541288760b66c4b78",
-    "agent/skills/project-runtime/SKILL.md": "80a23c2169bafce6a98d16c090e03cbc2ea01b80ac2a10dabf54ed665ccbf551",
+    "agent/skills/project-runtime/SKILL.md": "d478c3400f0b519ab3fcce53e5250ce1259fb0d3721c46b99d74530d42c66170",
     "agent/skills/tts-setup/SKILL.md": "8ab87da83a5b38641e6f2f5422f2dff7bfd5ac0d1a4f6f7b2c3a06f8484a1038",
     "agent/skills/video-init/references/material-review.md": "744ad764246e8a15a23d35701103a1fd23052ba72dfceb92cc7a5ff497e89a68",
     "agent/skills/video-init/references/workflow-state.md": "ffacf4cd991f6db15ecc0a0bf799dfb8179c927f4f3c7ff1fde90e80ff7f050d",
@@ -43,8 +43,8 @@
     "app/tools/folder-scan.mjs": "524b085b5cbb4c5750ba7345b22711fb314ea5338a67822752a95cc150613d25",
     "app/tools/media-runtime.mjs": "9e064e3acc5c02fe5360682090649b5b1b2bd45a03ffb13ed3c659dec529ad8d",
     "app/tools/panel-console.mjs": "650e1a708e29135ba4bc334d1aece5ab9bebb7a85a0419177fd13c681d38498d",
-    "app/tools/video-studio.mjs": "ecc38ca66019a25f5e4008c8fa117cfda55f0778528b3fb0f747c5eb1cded59e",
+    "app/tools/video-studio.mjs": "67fe6120c3dba480390565db8836ce3ca0ee1b71a8c5019c81768df91108d025",
     "app/tools/voice-runtime.mjs": "43229bc9c285484b3fed83866110f3bd121964ec27c9d954eae3e9392f4546d6",
-    "README.md": "eaf4832504cfc3f7e83222f77c88ac7343297b5a3aaf11c86ab95b45f8ff732d"
+    "README.md": "e44c340e16b39cf559d494d2d809e228991552f1535621efc754ffae778a142c"
   }
 }

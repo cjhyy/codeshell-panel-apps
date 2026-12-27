@@ -228,6 +228,78 @@ test("init preserves existing documents and inspect uses exact bounded editor-do
   assert.deepEqual(await f.document(), document);
 });
 
+test("overview locates a late active sequence and inspect identifies collapsed items by ID", async (t) => {
+  const f = await fixture(t);
+  const initial = await f.run("init");
+  const document = await f.document();
+  // Long annotations keep items over the editor's inline threshold. Names alone
+  // cannot distinguish the assets, and a sequence ID is not an array index.
+  const markers = [0, 1].map((i) => ({
+    id: `note-${i}`, name: "笔记", time: 0, duration: 0, color: "#ffeeee", note: "x".repeat(8200),
+  }));
+  document.name = "超长片名".repeat(50);
+  document.sequences = Array.from({ length: 50 }, (_, i) => ({
+    ...document.sequences[0], id: `cut-${i}`, name: "同名剪辑".repeat(50), markers,
+  }));
+  document.activeSequenceId = "cut-47";
+  document.assets = Array.from({ length: 100 }, (_, i) => ({
+    id: `asset-${i}`.padEnd(128, "x"),
+    name: "同名拍摄".repeat(62) + ".mp4",
+    kind: "video",
+    duration: 960000,
+    metadata: { note: "x".repeat(i < 96 ? 16500 : 7000) },
+  }));
+  const imported = await f.run("import", {
+    documentFile: await f.input(document), expectedRevision: initial.result.revision,
+  });
+  const snapshot = await f.bytes();
+  const { result: overview } = await f.run("overview");
+  assert.equal(overview.revision, imported.result.revision);
+  assert.equal(overview.activeSequencePath, "/sequences/47");
+  const read = async (input) => {
+    const reply = await f.run("inspect", { expectedRevision: overview.revision, ...input });
+    assert.equal(reply.status, 0);
+    return reply.result.page;
+  };
+  const cuts = await read({ path: "/sequences", offset: 46, limit: 2 });
+  assert.equal(cuts.nextOffset, 48);
+  assert.equal(cuts.entries[1].id, overview.activeSequenceId);
+  assert.equal(cuts.entries[1].path, overview.activeSequencePath);
+  const active = await read({ path: overview.activeSequencePath + "/id" });
+  assert.equal(active.value, overview.activeSequenceId);
+  const example = (await f.run("ops")).result.inputExamples.inspect;
+  const assets = await read(example);
+  assert.equal(assets.nextOffset, 1);
+  assert.equal(assets.entries[0].id, document.assets[0].id);
+  assert.equal(assets.entries[0].expanded, false);
+  assert.equal("value" in assets.entries[0], false);
+  const full = await read({ path: "/assets", limit: 100 });
+  assert.equal(full.total, 100);
+  assert.equal(full.nextOffset, null);
+  assert.deepEqual(
+    full.entries.map((entry) => entry.id ?? entry.value.id),
+    document.assets.map((item) => item.id),
+  );
+  assert.deepEqual(full.entries[99].value, document.assets[99]);
+  assert.equal(
+    (await read({ path: "/assets", format: "json" })).value,
+    JSON.stringify(document.assets).slice(0, 4096),
+  );
+  assert.deepEqual(await f.bytes(), snapshot);
+  assert.deepEqual(await readdir(f.env.HOME), []);
+
+  document.sequences.reverse();
+  const reordered = await f.run("import", {
+    documentFile: await f.input(document), expectedRevision: overview.revision,
+  });
+  assert.equal(reordered.ok, true);
+  const stale = await f.run("inspect", {
+    path: overview.activeSequencePath, expectedRevision: overview.revision,
+  });
+  assert.equal(stale.error.code, "REVISION_CONFLICT");
+  assert.equal((await f.run("overview")).result.activeSequencePath, "/sequences/2");
+});
+
 test("edit shares the planner domain, commits once, rolls back invalid batches and rejects stale CAS", async (t) => {
   const f = await fixture(t),
     initialized = await f.run("init"),

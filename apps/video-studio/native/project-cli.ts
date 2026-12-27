@@ -83,7 +83,7 @@ const commands = [
       format: { enum: ["tree", "json"] },
     }),
     description:
-      "Read an existing CLI project in bounded JSON pointer pages. Keep expectedRevision across pages. For empty directories, try overview.",
+      "将示例保存为 page.json，执行 inspect --input-file page.json。path 可用 overview 的 activeSequencePath、/sequences 或 /assets。翻页时保持 expectedRevision 一致。",
   },
   {
     name: "validate",
@@ -305,6 +305,7 @@ export async function runProjectCli(argv: string[], cwd = process.cwd()): Promis
         time: "240000 ticks/second; frameRate is {numerator,denominator}. Media commands take seconds.",
         media:
           "add-media registers local files read in place (video-studio-media.json); render/voiceover/transcribe/frames run on this device with FFmpeg, Chrome, voice engines and Whisper. Device state lives in VIDEO_STUDIO_CLI_HOME or ~/.cache/video-studio-cli.",
+        inputExamples: { inspect: { path: "/assets", limit: 1 } },
         editExample: {
           expectedRevision: "<inspect revision>",
           label: "重命名",
@@ -386,10 +387,12 @@ export async function runProjectCli(argv: string[], cwd = process.cwd()): Promis
       throw cliError("PROJECT_NOT_INITIALIZED", `当前项目缺少 ${PROJECT_FILE}，请先执行 init`);
     const document = validateEditorDocument(stored.data);
     if (command === "overview") {
-      const sequence = document.sequences.find((item) => item.id === document.activeSequenceId)!;
+      const index = document.sequences.findIndex((item) => item.id === document.activeSequenceId);
+      const sequence = document.sequences[index]!;
       return result({
         exists: true,
         ...summary(document),
+        activeSequencePath: `/sequences/${index}`,
         revision: stored.revision,
         activeSequence: {
           name: sequence.name,
@@ -427,8 +430,19 @@ export async function runProjectCli(argv: string[], cwd = process.cwd()): Promis
             throw new Error("只读");
           },
         });
-        const read = tools.read_editor_project(request);
-        return result({ revision: stored.revision, ...summary(document), page: read.page });
+        const { page } = tools.read_editor_project(request);
+        // A collapsed item has no value.id. Preserve its identity without expanding
+        // media metadata or clip data. Keys are absolute array indices across pages.
+        const items =
+          page.path === "/sequences"
+            ? document.sequences
+            : page.path === "/assets"
+              ? document.assets
+              : undefined;
+        if (items && page.entries)
+          for (const entry of page.entries)
+            if (entry.expanded === false) entry.id = items[Number(entry.key)]!.id;
+        return result({ revision: stored.revision, ...summary(document), page });
       } finally {
         await session.close();
       }

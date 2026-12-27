@@ -592,6 +592,11 @@ node "<package>/app/tools/video-studio.mjs" edit --project "<project>" --input-f
 `overview` 返回版本、素材数和活动序列的画幅、帧率、片段数与时长，可用 `inspect`
 分页查看详情。此处只统计工程记录，不检查原素材能否读取。
 
+查看当前序列时，将 `overview` 返回的 `result.activeSequencePath` 和 `result.revision`
+分别填入 `inspect` 的 `path` 和 `expectedRevision`。路径按数组位置定位，工程版本变化后
+请重新读取。窄终端可用 `{"path":"/assets","limit":1}` 分页查看素材，或将路径改为
+`/sequences` 查看序列。重名时按 ID 区分，普通项看 `entry.value.id`，折叠项看 `entry.id`。
+
 CLI 使用项目内独立的 `video-studio-cli.json`，不会自动读取、替换面板当前工程或
 Host 私有任务。文件是正式 schema-2 编辑文档，时间为每秒 240000 ticks 与有理帧率。
 初始化仅创建缺失工程；分页读取、字幕、磁吸/自由时间线、分组、多机位与剪辑批次

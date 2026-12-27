@@ -33,7 +33,9 @@ Use `overview` for a read-only check of the CLI project, even in an empty
 directory. It takes no request file and does not open the desktop panel's
 document, media or models. If `result.exists` is false, `init` can create a new
 CLI project. Otherwise `overview` returns the revision and active timeline
-summary. Use `inspect` for details.
+summary. To read that sequence directly, pass `result.activeSequencePath` as
+`path` and `result.revision` as `expectedRevision` to `inspect`. Paths are array
+positions, so refresh them after a revision change.
 
 ## Making a video
 
@@ -92,9 +94,11 @@ input fields are `name`, `width`, `height`, and
 `frameRate:{numerator,denominator}`. It creates no example facts or media.
 `inspect` uses the editor's bounded JSON-pointer paging contract. Pass `path`,
 `offset`, `limit` (1–100), and `format:"tree"|"json"`; `view:"defaults"` reads
-the complete shared transform, color, audio and text defaults. Continue to
-`nextOffset:null`, expanding returned paths rather than treating summaries as
-complete values. For `format:"json"`, join the page's text with the same
+the complete shared transform, color, audio and text defaults. For short tree
+pages try `{"path":"/assets","limit":1}` or use `/sequences`. Match repeated names
+by ID, using `entry.value.id` for inline items and `entry.id` for collapsed ones.
+Follow `nextOffset` until it is null and expand returned paths for full values.
+For `format:"json"`, join the page's text with the same
 `expectedRevision`. Do not use the panel's ephemeral SessionIdentity as a CLI
 revision.
 

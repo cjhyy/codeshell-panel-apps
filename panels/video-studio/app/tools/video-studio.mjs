@@ -22653,7 +22653,7 @@ var commands = [
       limit: { type: "integer", minimum: 1, maximum: 100 },
       format: { enum: ["tree", "json"] }
     }),
-    description: "Read an existing CLI project in bounded JSON pointer pages. Keep expectedRevision across pages. For empty directories, try overview."
+    description: "将示例保存为 page.json，执行 inspect --input-file page.json。path 可用 overview 的 activeSequencePath、/sequences 或 /assets。翻页时保持 expectedRevision 一致。"
   },
   {
     name: "validate",
@@ -22852,6 +22852,7 @@ async function runProjectCli(argv, cwd = process.cwd()) {
         persistence: "Independent CLI file; explicit schema-2 import/export exchanges data with the panel. No Host storage, task IDs or resource grants are inferred.",
         time: "240000 ticks/second; frameRate is {numerator,denominator}. Media commands take seconds.",
         media: "add-media registers local files read in place (video-studio-media.json); render/voiceover/transcribe/frames run on this device with FFmpeg, Chrome, voice engines and Whisper. Device state lives in VIDEO_STUDIO_CLI_HOME or ~/.cache/video-studio-cli.",
+        inputExamples: { inspect: { path: "/assets", limit: 1 } },
         editExample: {
           expectedRevision: "<inspect revision>",
           label: "重命名",
@@ -22929,10 +22930,12 @@ async function runProjectCli(argv, cwd = process.cwd()) {
       throw cliError("PROJECT_NOT_INITIALIZED", `当前项目缺少 ${PROJECT_FILE}，请先执行 init`);
     const document2 = validateEditorDocument(stored.data);
     if (command === "overview") {
-      const sequence6 = document2.sequences.find((item) => item.id === document2.activeSequenceId);
+      const index2 = document2.sequences.findIndex((item) => item.id === document2.activeSequenceId);
+      const sequence6 = document2.sequences[index2];
       return result({
         exists: true,
         ...summary(document2),
+        activeSequencePath: `/sequences/${index2}`,
         revision: stored.revision,
         activeSequence: {
           name: sequence6.name,
@@ -22967,8 +22970,13 @@ async function runProjectCli(argv, cwd = process.cwd()) {
             throw new Error("只读");
           }
         });
-        const read = tools.read_editor_project(request);
-        return result({ revision: stored.revision, ...summary(document2), page: read.page });
+        const { page } = tools.read_editor_project(request);
+        const items = page.path === "/sequences" ? document2.sequences : page.path === "/assets" ? document2.assets : void 0;
+        if (items && page.entries) {
+          for (const entry of page.entries)
+            if (entry.expanded === false) entry.id = items[Number(entry.key)].id;
+        }
+        return result({ revision: stored.revision, ...summary(document2), page });
       } finally {
         await session.close();
       }
