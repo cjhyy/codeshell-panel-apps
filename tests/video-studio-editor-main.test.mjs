@@ -3662,6 +3662,169 @@ test("one undo and redo set stays visible, and version history does not look lik
   );
 });
 
+async function cyclePanelVisibility(page, count = 1) {
+  await page.evaluate((count) => {
+    for (let i = 0; i < count; i++)
+      for (const visible of [false, false, true, true])
+        for (const listener of window.__mainHost.events["context.changed"] ?? [])
+          listener({ visible });
+  }, count);
+  await settle(page);
+}
+
+test("resident studio preserves an unfinished rename and commits it once after repeated visibility changes", async (t) => {
+  const page = await openPage(t);
+  const name = page.locator("#project-name");
+  const before = await saved(page);
+  const metrics = () => page.evaluate(() => ({
+    listeners: Object.fromEntries(Object.entries(__mainHost.events).map(([key, entries]) => [key, entries.length])),
+    writes: __mainHost.attempted.filter((item) => item.key === "video-studio-current").length,
+  }));
+  const initial = await metrics();
+  await name.fill("剪辑中的草稿");
+  await name.evaluate((el) => el.setSelectionRange(1, 4, "backward"));
+  const live = await name.elementHandle();
+  await cyclePanelVisibility(page, 6);
+  assert.deepEqual(await metrics(), initial);
+  assert.deepEqual(await saved(page), before);
+  assert.equal(await name.inputValue(), "剪辑中的草稿");
+  assert.deepEqual(await live.evaluate((el) => [
+    el.isConnected, document.activeElement === el, el.selectionStart, el.selectionEnd, el.selectionDirection,
+  ]), [true, true, 1, 4, "backward"]);
+  await page.keyboard.press("Tab");
+  await page.waitForFunction(() => __mainHost.current().name === "剪辑中的草稿");
+  await waitSaved(page);
+  assert.deepEqual(await metrics(), { ...initial, writes: initial.writes + 1 });
+});
+
+test("resident studio honors the first project picker click that commits a rename", async (t) => {
+  const page = await openPage(t);
+  await page.locator("#project-name").fill("现在打开最近工程");
+  await oldAction(page, "projects").click();
+  await page.waitForFunction(() => __mainHost.current().name === "现在打开最近工程");
+  assert.equal(await page.locator("#plan-dialog[open]").count(), 1);
+});
+
+test("resident studio never commits an old rename to a replacement with the same id", async (t) => {
+  const page = await openPage(t);
+  const original = await saved(page);
+  const name = page.locator("#project-name");
+  await name.fill("previous native editor");
+  const previous = await name.elementHandle();
+  await page.locator("#project-input").setInputFiles({
+    name: "replacement.json",
+    mimeType: "application/json",
+    buffer: Buffer.from(JSON.stringify({ ...seed, name: "Replacement" })),
+  });
+  await page.waitForFunction(() => document.querySelector("#project-name")?.value === "Replacement");
+  assert.equal(await previous.evaluate((el) => el.isConnected), false);
+  await cyclePanelVisibility(page);
+  const restored = await waitSaved(page);
+  assert.equal(restored.id, original.id);
+  assert.equal(restored.name, "Replacement");
+  assert.equal(await name.inputValue(), "Replacement");
+  assert.equal(await name.evaluate((el) => el === document.activeElement), false);
+});
+
+test("resident studio keeps a live plan import dialog across tab and host visibility changes", async (t) => {
+  const page = await openPage(t);
+  const original = await saved(page);
+  await production(page);
+  await oldAction(page, "paste-plan").click();
+  const input = page.locator("#plan-json");
+  const text = '{"title": "正在编辑"';
+  await input.fill(text);
+  const editor = await input.elementHandle();
+  await cyclePanelVisibility(page, 3);
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  assert.equal(await page.locator("#plan-dialog[open]").count(), 1);
+  assert.equal(await editor.evaluate((el) => el.isConnected && el === document.activeElement), true);
+  assert.equal(await input.inputValue(), text);
+  await page.keyboard.press("Escape");
+  assert.equal(await page.locator("#plan-dialog[open]").count(), 0);
+  assert.deepEqual(await saved(page), original);
+});
+
+test("resident studio keeps prompt focus and selection across resume", async (t) => {
+  const page = await openPage(t);
+  await production(page);
+  const input = page.locator("#ai-prompt");
+  await input.fill("第一个片段\n下一段");
+  await input.evaluate((el) => el.setSelectionRange(1, 3, "backward"));
+  const editor = await input.elementHandle();
+  await cyclePanelVisibility(page, 3);
+  assert.deepEqual(await editor.evaluate((el) => [
+    el.isConnected, document.activeElement === el, el.selectionStart, el.selectionEnd, el.selectionDirection,
+  ]), [true, true, 1, 3, "backward"]);
+  await page.keyboard.insertText("二个");
+  assert.equal(await input.inputValue(), "第二个片段\n下一段");
+});
+
+test("resident studio confirms discarding unsaved AI instructions when creating an empty project", async (t) => {
+  const page = await openPage(t);
+  const original = await saved(page);
+  await production(page);
+  const input = page.locator("#ai-prompt");
+  await input.fill("还未提交的剪辑要求");
+  await oldAction(page, "new").click();
+  const dialog = page.locator("#plan-dialog[open]");
+  assert.equal(await dialog.count(), 1);
+  assert.match(await dialog.textContent(), /AI.*不会.*归档/);
+  await cyclePanelVisibility(page);
+  await dialog.getByRole("button", { name: "取消", exact: true }).click();
+  assert.deepEqual(await saved(page), original);
+  assert.equal(await input.inputValue(), "还未提交的剪辑要求");
+  await oldAction(page, "new").click();
+  await dialog.getByRole("button", { name: "仍然新建", exact: true }).click();
+  await page.waitForFunction((id) => __mainHost.current().id !== id, original.id);
+  await waitSaved(page);
+  await production(page);
+  assert.equal(await input.inputValue(), "");
+});
+
+test("resident studio preserves the narration editor on return and offers to keep an unsaved script", async (t) => {
+  const page = await openPage(t, { seed: narrationSeed("resident-narration") });
+  await production(page);
+  const original = await saved(page);
+  const input = page.locator("#narration-script");
+  await input.fill("保留这段尚未保存的文稿");
+  await input.evaluate((el) => el.setSelectionRange(0, 4));
+  const live = await input.elementHandle();
+  await cyclePanelVisibility(page);
+  assert.equal(await live.evaluate((el) => el.isConnected && el === document.activeElement), true);
+  await page.keyboard.insertText("继续编辑");
+  await oldAction(page, "new").click();
+  const dialog = page.locator("#plan-dialog[open]");
+  assert.match(await dialog.textContent(), /尚未保存的口播文稿/);
+  await dialog.getByRole("button", { name: "取消", exact: true }).click();
+  assert.equal(await input.inputValue(), "继续编辑尚未保存的文稿");
+  assert.deepEqual(await saved(page), original);
+});
+
+test("resident studio exposes import directly for an empty 390px project on open and on return", async (t) => {
+  const page = await openPage(t, {
+    viewport: { width: 390, height: 844 },
+    records: { "video-studio-current": null },
+  });
+  const button = page.locator('.library-panel [data-action="import"]');
+  const original = await saved(page);
+  assert.equal(original.name, "未命名项目");
+  assert.deepEqual(original.assets, []);
+  assert.equal(await button.isVisible(), true);
+  await page.reload();
+  await page.locator("#editor-workspace").waitFor({ state: "visible" });
+  assert.deepEqual(await waitSaved(page), original);
+  assert.equal(await button.isVisible(), true);
+  await page.locator('button[data-narrow-panel="viewer"]').click();
+  await cyclePanelVisibility(page);
+  assert.equal(await button.isVisible(), false, "An explicit panel choice survives resume");
+  await oldAction(page, "new").click();
+  await page.waitForFunction((id) => __mainHost.current().id !== id, original.id);
+  await settle(page);
+  assert.equal(await button.isVisible(), true);
+  assert.equal(await page.locator('.library-panel [data-action="demo"]').isVisible(), true);
+});
+
 test("新建工程 is labeled, opens at once when safe and asks in the page before leaving unsaved work", async (t) => {
   const page = await openPage(t);
   const create = oldAction(page, "new");

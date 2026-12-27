@@ -1928,6 +1928,9 @@ function newProjectRisks(): { blocking: string[]; warnings: string[] } {
   const saveState = editorSession?.getState().saveState;
   if (saveState === "failed" || saveState === "conflict")
     risks.push("当前工程还有未保存的修改，上次保存没有成功。");
+  if (aiPrompt.trim()) risks.push("AI 制作输入框中的文字不会随工程归档，新建后会清空。");
+  if (narrationScriptDraft !== null && narrationScriptDraft !== (project.script ?? ""))
+    risks.push("尚未保存的口播文稿不会随工程归档，请先保存文稿。");
   if (taskStarting || (task && ["queued", "running", "cancelling"].includes(task.status)))
     risks.push("AI 任务正在进行，新建工程后会停止。");
   const auto = production.auto;
@@ -1996,6 +1999,11 @@ function pristineLegacyDemo(value: unknown): Project | null {
     return null;
   }
   return migratePristineDemoProject(legacy);
+}
+/** On a narrow empty canvas the first useful actions are in the hidden library. */
+function showEmptyProjectLibrary(doc: EditorDocument): void {
+  if (tab === "media" && !doc.assets.length && !doc.sequences.some((sequence) => sequence.clips.length))
+    narrowPanel = "library";
 }
 async function replace(next: unknown, expectedIdentity?: SessionIdentity): Promise<void> {
   assertEditable();
@@ -2093,6 +2101,7 @@ async function replace(next: unknown, expectedIdentity?: SessionIdentity): Promi
     search = "";
     mediaPreferences.filter = "all";
     saveMediaLibraryPreferences(mediaPreferences, project.id);
+    showEmptyProjectLibrary(validated);
     aiPrompt = "";
     pendingMediaDeletion = undefined;
     sourceFrame = 0;
@@ -2157,6 +2166,59 @@ function patchLegacyZoomBranch(previous: Element, next: Element, input: HTMLInpu
   }
 }
 
+/** Removing a focused name input triggers a native change during render. Keep its header
+ * connected, including the button receiving the click that commits the edit on blur. */
+function refreshStudioHeader(header: Element, next: Element): void {
+  const name = header.querySelector<HTMLInputElement>("#project-name")!;
+  if (name.defaultValue !== project.name) {
+    name.value = project.name;
+    name.defaultValue = project.name;
+  }
+  const nav = header.querySelector(".rail");
+  const nextNav = next.querySelector(".rail");
+  if (nav && nextNav && !nav.querySelector(`[data-tab="${tab}"].active`)) nav.replaceWith(nextNav);
+  const actions = header.querySelector(".header-actions")!;
+  const nextActions = next.querySelector(".header-actions")!;
+  if (unavailable(actions.querySelector('[data-action="export"]')) !==
+      unavailable(nextActions.querySelector('[data-action="export"]')))
+    actions.replaceWith(nextActions);
+  updateSave();
+}
+
+/** Replace the siblings of live controls in order without interrupting native input or menus. */
+function refreshAroundControls(
+  container: Element,
+  next: Element,
+  controls: [ChildNode, ChildNode][],
+): void {
+  for (const child of [...container.childNodes])
+    if (!controls.some(([live]) => live === child)) child.remove();
+  let index = 0;
+  for (const child of [...next.childNodes]) {
+    const pair = controls[index];
+    if (pair?.[1] === child) index++;
+    else container.insertBefore(child, pair?.[0] ?? null);
+  }
+}
+
+function refreshWritingPanel(container: Element, next: Element, active: Element | null): boolean {
+  if (!(active instanceof HTMLTextAreaElement) ||
+      !active.matches("#ai-prompt, #narration-script") || !container.contains(active)) return false;
+  const replacement = next.querySelector<HTMLTextAreaElement>(`#${active.id}`);
+  if (!replacement || replacement.disabled) return false;
+  const parent = active.parentElement!;
+  const nextParent = replacement.parentElement!;
+  if (parent !== container && (parent.parentElement !== container || nextParent.parentElement !== next))
+    return false;
+  if (active.value !== replacement.value && active.defaultValue !== replacement.value)
+    active.value = replacement.value;
+  active.defaultValue = replacement.value;
+  refreshAroundControls(parent, nextParent, [[active, replacement]]);
+  // The narration script lives inside its own section, beside the prompt.
+  if (parent !== container) refreshAroundControls(container, next, [[parent, nextParent]]);
+  return true;
+}
+
 /** Keep the editor mounted while production/library views refresh around it.
  * Detaching its canvas would lose pointer capture, focus and open editor dialogs. */
 function renderStudioShell(): void {
@@ -2178,6 +2240,7 @@ function renderStudioShell(): void {
   const next = document.createElement("div");
   next.innerHTML = markup;
   const nextWorkspace = next.querySelector<HTMLElement>(".workspace")!;
+  const sameDocument = renderedProjectId === project.id && renderedGeneration === generation;
   workspace.className = nextWorkspace.className;
   workspace.dataset.narrowPanel = nextWorkspace.dataset.narrowPanel;
   for (const child of [...nextWorkspace.children]) {
@@ -2186,6 +2249,8 @@ function renderStudioShell(): void {
     );
     if (previous && liveZoom && previous.contains(liveZoom))
       patchLegacyZoomBranch(previous, child, liveZoom);
+    else if (sameDocument && previous?.classList.contains("library-panel") &&
+        refreshWritingPanel(previous, child, active)) continue;
     else if (showingMediaLibrary() && previous?.classList.contains("library-panel") &&
         previous.querySelector(".library-find #asset-search"))
       renderMediaLibrary(previous as HTMLElement, child.innerHTML);
@@ -2197,7 +2262,9 @@ function renderStudioShell(): void {
     const previous = [...studio.children].find((element) =>
       child.id ? element.id === child.id : element.className === child.className,
     );
-    if (previous) previous.replaceWith(child);
+    if (sameDocument && previous?.matches("#plan-dialog[open]")) continue;
+    if (sameDocument && previous?.classList.contains("topbar")) refreshStudioHeader(previous, child);
+    else if (previous) previous.replaceWith(child);
     else studio.append(child);
   }
   renderedLegacyZoomScope = zoomScope;
@@ -2529,14 +2596,7 @@ function renderMediaLibrary(container: HTMLElement, markup: string): void {
     const replacement = nextToolbar.querySelector<HTMLSelectElement>(selector);
     if (control && replacement && control.value !== replacement.value) control.value = replacement.value;
   }
-  // Detaching an active control can lose native IME composition or a pending menu selection.
-  for (const child of [...container.childNodes]) if (child !== find && child !== toolbar) child.remove();
-  let anchor: ChildNode | null = find;
-  for (const child of [...next.childNodes]) {
-    if (child === nextFind) anchor = toolbar;
-    else if (child === nextToolbar) anchor = null;
-    else container.insertBefore(child, anchor);
-  }
+  refreshAroundControls(container, next, [[find, nextFind], [toolbar, nextToolbar]]);
 }
 
 function mediaSelectionScope(): { key: string; ids: string[] } {
@@ -4851,7 +4911,10 @@ studio.addEventListener("change", (event) => {
     return;
   const target = event.target as HTMLInputElement;
   try {
-    if (target.id === "project-name") renameProject(target.value);
+    if (target.id === "project-name") {
+      if (projectSwitching || renderedProjectId !== project.id || renderedGeneration !== generation) return;
+      renameProject(target.value);
+    }
     if (target.id === "clip-volume" && selected)
       edit([
         {
@@ -6660,7 +6723,8 @@ async function boot(): Promise<void> {
       },
       { initialDocument: migrateLegacyProject(createProject()) },
     );
-    synchronizeLegacyView();
+    const initialDocument = synchronizeLegacyView();
+    if (initialDocument) showEmptyProjectLibrary(initialDocument);
     Object.assign(mediaPreferences, readMediaLibraryPreferences(project));
     if ((restored.data as { schemaVersion?: number } | null)?.schemaVersion === 1) {
       const narrated = pristineLegacyDemo(restored.data);
@@ -6718,7 +6782,10 @@ async function boot(): Promise<void> {
       if (!doc) return;
       if (editorVisible && productionBooted && !projectSwitching) {
         const nameInput = studio.querySelector<HTMLInputElement>("#project-name");
-        if (nameInput && document.activeElement !== nameInput) nameInput.value = project.name;
+        if (nameInput && document.activeElement !== nameInput && nameInput.defaultValue !== project.name) {
+          nameInput.value = project.name;
+          nameInput.defaultValue = project.name;
+        }
         const revision = studio.querySelector("#revision");
         if (revision) revision.textContent = `rev ${project.revision}`;
         const clipCount = studio.querySelector("[data-studio-clip-count]");
