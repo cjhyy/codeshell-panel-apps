@@ -1,4 +1,5 @@
 import { quoteDisplayValue } from "./market-service-client.mjs";
+import { bindMarketServiceControls } from "./market-service-controls.mjs";
 import { quoteSubscription } from "../quote-round-core.mjs";
 import { patchHoldingsNode } from "./holdings-dom-patch.mjs";
 import { createPortfolioPerformanceView } from "./portfolio-performance-ui.mjs";
@@ -659,6 +660,7 @@ export function createHoldingsController({
     symbols: () => [...new Map([...heldSymbols(), ...additionalQuoteSymbols()].map(quoteSubscription).filter(Boolean).map(item => [`${item.market}:${item.symbol}`, item])).values()].slice(0, 200),
     now,
     onUpdate(quotes, state) {
+      serviceControls.update(state);
       if (!ledger || !snapshot || !market) return;
       if (market.endingDate !== todayShanghai(now)) {
         if (!rolloverInFlight) {
@@ -669,8 +671,6 @@ export function createHoldingsController({
         return;
       }
       quoteState = state;
-      const backgroundToggle = document.querySelector("#portfolio-background-updates");
-      if (backgroundToggle && typeof state.background === "boolean") backgroundToggle.checked = state.background;
       if (state.preserve) { if (quotesActive) renderSummary(); return; }
       const endingPrices = { ...market.derivationInputs.endingPrices };
       liveQuotes = new Map();
@@ -696,6 +696,7 @@ export function createHoldingsController({
     },
   });
 
+  const serviceControls = bindMarketServiceControls({ controller: quoteController, getContext });
   const epochToken = (expected) => ({ expected, current: currentEpoch });
   const showStatus = (message, tone = "idle") => {
     elements.status.textContent = message;
@@ -1339,9 +1340,8 @@ export function createHoldingsController({
     if (elements.quoteStatus) {
       const times = [...liveQuotes.values()].map((quote) => Date.parse(quote.asOf));
       elements.quoteStatus.textContent = [
-        quotesActive ? "持仓行情自动更新 · 交易时段约每 15 秒，休市约每 5 分钟" : "自动刷新已暂停",
-        times.length ? `报价时间 ${new Date(Math.min(...times)).toLocaleString("zh-CN", { hour12: false })}` : "当前使用本地历史价格，等待最新报价",
-        quoteState.message,
+        quoteState.phase === "running" && !quoteState.failed ? "交易时段约每 15 秒，休市约每 5 分钟" : "",
+        times.length ? `报价时间 ${new Date(Math.min(...times)).toLocaleString("zh-CN", { hour12: false })}` : "当前使用本地历史价格",
       ].filter(Boolean).join(" · ");
     }
     const total = valuation?.totalBase ?? null;
@@ -1714,6 +1714,7 @@ export function createHoldingsController({
         detailsAbort = new AbortController();
         detailsFlight = null;
         quoteController.reset();
+        serviceControls.reset();
         liveSnapshot = null;
         liveQuotes = new Map();
         quoteState = {};
@@ -1802,6 +1803,7 @@ export function createHoldingsController({
     if (elements.historyStatus) elements.historyStatus.textContent = "";
     performanceView.reset();
     quoteController.reset();
+    serviceControls.reset();
     liveSnapshot = null;
     liveQuotes = new Map();
     quoteState = {};
@@ -1826,22 +1828,6 @@ export function createHoldingsController({
     onPortfolioState({ hasPositions: false });
   }
 
-  const stopQuotes = document.querySelector("#portfolio-quote-stop");
-  let quotesPaused = false;
-  stopQuotes?.addEventListener("click", async () => {
-    stopQuotes.disabled = true;
-    try { await quoteController.pause?.(!quotesPaused); quotesPaused = !quotesPaused;
-      stopQuotes.textContent = quotesPaused ? "继续行情" : "暂停行情"; }
-    catch (error) { showStatus(error.message, "warning"); }
-    finally { stopQuotes.disabled = false; }
-  });
-  const backgroundToggle = document.querySelector("#portfolio-background-updates");
-  backgroundToggle?.addEventListener("change", async () => {
-    backgroundToggle.disabled = true;
-    try { await quoteController.setBackground?.(backgroundToggle.checked); }
-    catch (error) { backgroundToggle.checked = false; showStatus(error.message, "warning"); }
-    finally { backgroundToggle.disabled = false; }
-  });
   globalThis.addEventListener?.("pagehide", () => quoteController.dispose?.());
   elements.analysisDetails?.addEventListener("toggle", () => { if (elements.analysisDetails.open) void ensureDetails(); });
   elements.dataNoticeDetails?.addEventListener("click", openDataDetails);

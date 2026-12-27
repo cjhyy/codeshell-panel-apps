@@ -1181,6 +1181,21 @@
           <p id="portfolio-status" class="portfolio-status" role="status" aria-live="polite">
             正在读取交易记录…
           </p>
+          <section class="portfolio-service" aria-label="持仓和自选行情后台服务">
+            <div class="portfolio-service-controls">
+              <label for="portfolio-background-updates">行情启动方式</label>
+              <select id="portfolio-background-updates" aria-describedby="portfolio-service-hint" disabled>
+                <option value="" disabled>等待确认</option>
+                <option value="on-demand">打开面板时更新</option>
+                <option value="always">跟随 CodeShell 启动</option>
+                <option value="off">关闭自动更新</option>
+              </select>
+              <strong id="portfolio-service-state" role="status">读取中…</strong>
+              <button id="portfolio-quote-stop" class="ghost-button" type="button" disabled>暂停行情</button>
+              <button id="portfolio-service-refresh" class="ghost-button" type="button" disabled>刷新状态</button>
+            </div>
+            <p id="portfolio-service-hint" aria-live="polite"></p>
+          </section>
           <article id="portfolio-empty" class="stage-empty" hidden>
             <span class="stage-label">GET STARTED</span>
             <h2>还没有持仓记录</h2>
@@ -1202,8 +1217,6 @@
 
               </dl>
               <p id="portfolio-quote-status" role="status">等待持仓行情…</p>
-              <label class="portfolio-background-option"><input id="portfolio-background-updates" type="checkbox">后台更新：CodeShell 运行期间持续更新，关闭面板也继续</label>
-              <button id="portfolio-quote-stop" class="ghost-button" type="button">暂停行情</button>
               <p id="portfolio-summary-note">补齐最新价格和汇率后显示人民币总资产。</p>
               <details class="portfolio-data-details">
                 <summary>查看估值数据来源</summary>

@@ -146,13 +146,70 @@ export function createSharedMarketController({ hostCall, getContext, onHostEvent
   let cas = makeCas(token);
   const service = () => supportsMarketService(getContext());
   const clear = () => { if (timer != null) unschedule(timer); timer = null; };
+  let fallbackPhase = null;
+  function status() {
+    if (service()) return {
+      background: serviceState?.desired === "always",
+      desired: serviceState?.desired,
+      phase: serviceState?.phase,
+    };
+    const methods = getContext().availableMethods;
+    return {
+      fallbackControl: fallbackPhase !== null && ["storage.getSnapshot", "storage.compareAndSet", "process.resolveEntry"]
+        .every(name => methods?.includes(name)),
+      phase: fallbackPhase,
+    };
+  }
+  function publishStatus(extra = {}) {
+    onUpdate(new Map(), { preserve: true, ...status(), ...extra });
+  }
+  function acceptState(next) {
+    if (!next || next.desiredRevision < serviceState?.desiredRevision ||
+      next.generation < serviceState?.generation) return false;
+    const changed = next.phase !== serviceState?.phase || next.desired !== serviceState?.desired;
+    serviceState = next;
+    return changed;
+  }
+  async function readState(generation) {
+    // A newer Host event can arrive while the bridge is delivering this get.
+    const previous = serviceState;
+    const next = await call(generation, "services.get", { name: NAME });
+    if (previous === serviceState || next.desiredRevision > serviceState?.desiredRevision ||
+      next.generation > serviceState?.generation) acceptState(next);
+    return next;
+  }
+  async function inspect(generation) {
+    const current = await readState(generation);
+    publishStatus();
+    return current;
+  }
+  async function controlService(generation, method, params) {
+    const requestKey = `control:${id()}`;
+    try {
+      acceptState(await call(generation, method, { name: NAME, ...params, requestKey }));
+    } catch (error) {
+      // An acknowledgement may have been lost. Never repeat the operation
+      // automatically or infer a successful stop from a missing response.
+      let current;
+      try {
+        current = await inspect(generation);
+      } catch (readError) {
+        check(generation);
+        serviceState = null;
+        publishStatus();
+        throw readError;
+      }
+      if (!current.controls?.some(control => control.requestKey === requestKey)) throw error;
+      return;
+    }
+    publishStatus();
+  }
   function update(value, state = {}) {
     const quotes = quotesFrom(value, symbols());
     const next = JSON.stringify([...quotes].map(([symbol, quote]) => [symbol, quoteDisplayValue(quote)]));
     if (next === fingerprint && !state.message) return;
     fingerprint = next;
-    onUpdate(quotes, { ...state, background: serviceState?.desired === "always", phase: serviceState?.phase,
-      message: state.message ?? (service() ? `共享后台行情 · ${serviceState?.phase ?? "连接中"}` : "过渡模式：需要更新 CodeShell 才能关闭面板后继续") });
+    onUpdate(quotes, { ...status(), ...state });
   }
   async function readService(generation = token) {
     const snapshot = await call(generation,"services.read", { name: NAME, channel: "quotes", ...(seq >= 0 ? { afterSeq: seq } : {}) });
@@ -174,20 +231,23 @@ export function createSharedMarketController({ hostCall, getContext, onHostEvent
         await call(generation, "services.configure", { name: NAME, config, expectedConfigRevision: state.configRevision, requestKey });
       }
     }
-    serviceState = await call(generation, "services.get", { name: NAME });
+    await readState(generation);
     configSignature = signature;
   }
   async function connect(generation) {
-    serviceState = await call(generation, "services.get", { name: NAME });
+    await readState(generation);
     await readService(generation); // hydrate committed data before attach can start work
-    if (!attachId) attachId = (await call(generation, "services.attach", { name: NAME })).attachId;
+    if (!attachId) {
+      const attachment = await call(generation, "services.attach", { name: NAME });
+      attachId = attachment.attachId;
+      if (attachment.state) acceptState(attachment.state);
+    }
     await configure(generation);
-    if (serviceState.desired === "off" && serviceState.desiredRevision === 0) {
-      await call(generation, "services.setDesired", { name: NAME, desired: "on-demand", expectedRevision: serviceState.desiredRevision, requestKey: `initial:${id()}` });
-      serviceState = await call(generation, "services.get", { name: NAME });
+    if (serviceState.desired === "off" && serviceState.desiredRevision === 0 && serviceState.phase === "stopped") {
+      await controlService(generation, "services.setDesired", { desired: "on-demand", expectedRevision: 0 });
     }
     await readService(generation);
-    onUpdate(new Map(), { preserve: true, background: serviceState.desired === "always", message: `共享后台行情 · ${serviceState.phase}` });
+    publishStatus();
   }
   async function refresh({ poke = false } = {}) {
     if (flight) return flight;
@@ -196,16 +256,20 @@ export function createSharedMarketController({ hostCall, getContext, onHostEvent
       try {
         if (service()) {
           await connect(generation);
-          if (poke) await call(generation,"services.control", { name: NAME, action: "poke", requestKey: `poke:${id()}` });
+          if (poke && serviceState?.phase === "running") await call(generation,"services.control", { name: NAME, action: "poke", requestKey: `poke:${id()}` });
         } else {
           const methods = getContext().availableMethods;
           if (!Array.isArray(methods) || !methods.includes("storage.getSnapshot"))
             throw new Error("当前 CodeShell 无法读取共享行情；仅显示本地数据，请更新 CodeShell");
           const cached = await cas.read();
+          const control = cached.value?.control?.state;
+          fallbackPhase = control === "migrated" ? null : control === "stopped" ? "paused" : "active";
+          publishStatus();
           if (cached.exists) update(cached.value);
+          if (control === "migrated") throw new Error("行情协议已迁移，请更新面板");
           if (!["storage.compareAndSet", "process.resolveEntry"].every(name => methods.includes(name)))
             throw new Error("当前 CodeShell 不支持已授权共享采集；仅显示已验证缓存，请更新 CodeShell");
-          if (!connected || generation !== token || !symbols().length) return;
+          if (control === "stopped" || !connected || generation !== token || !symbols().length) return;
           if (await cas.acquire()) {
             check(generation);
             if (activityAtStart !== activity) return;
@@ -217,7 +281,7 @@ export function createSharedMarketController({ hostCall, getContext, onHostEvent
           }
         }
       } catch (error) {
-        if (generation === token) onUpdate(new Map(), { failed: true, preserve: true, message: error.message });
+        if (generation === token) publishStatus({ failed: true, message: error.message });
       } finally {
         if (generation === token) { flight = null; if (connected) timer = schedule(() => void refresh(), service() ? 60_000 : active ? 15_000 : 60_000); }
       }
@@ -226,10 +290,17 @@ export function createSharedMarketController({ hostCall, getContext, onHostEvent
   }
   const unsubscribe = onHostEvent?.("services.changed", event => {
     if (!active || event.name !== NAME || !service()) return;
-    if (event.state) serviceState = typeof event.state === "object" ? event.state : { ...serviceState, phase: event.state };
+    if (event.state) {
+      const next = typeof event.state === "object" ? event.state : { ...serviceState, phase: event.state };
+      if (acceptState(next)) publishStatus();
+    }
     if (!event.channel || event.channel === "quotes") void readService().catch(() => {});
   });
   return {
+    async inspect() {
+      if (!service()) throw new Error("当前 CodeShell 不支持后台服务");
+      await inspect(token);
+    },
     refresh: () => { if (active) connected = true; return refresh({ poke: true }); },
     setActive(value) {
       const changed = active !== value; active = value;
@@ -249,34 +320,30 @@ export function createSharedMarketController({ hostCall, getContext, onHostEvent
     },
     async pause(paused) {
       const generation = token;
-      request.cancel(); clear();
       if (service()) {
-        serviceState = await call(generation, "services.get", { name: NAME });
-        const requestKey = `pause:${id()}`;
-        try { await call(generation, "services.control", { name: NAME, action: paused ? "pause" : "resume", requestKey }); }
-        catch (error) { const current = await call(generation, "services.get", { name: NAME }); if (!current.controls?.some(control => control.requestKey === requestKey)) throw error; }
-      } else if (paused) await cas.stop(`stop:${id()}`);
-      else await cas.resume();
+        if (!serviceState || serviceState.desired === "off") throw new Error("请先选择行情启动方式");
+        await controlService(generation, "services.control", { action: paused ? "pause" : "resume" });
+        return;
+      }
+      request.cancel();
+      const result = paused ? await cas.stop(`stop:${id()}`) : await cas.resume();
       check(generation);
-      onUpdate(new Map(), { preserve: true, message: paused ? "行情采集已暂停，保留已提交快照" : "行情采集已恢复" });
+      if (!result) throw new Error("其他页面已修改行情状态，请刷新后重试");
+      fallbackPhase = paused ? "paused" : "active";
+      publishStatus();
       if (!paused && active) await refresh();
     },
-    async setBackground(enabled) {
+    async setDesired(desired) {
       const generation = token;
       if (!service()) throw new Error("需要更新 CodeShell 才能关闭面板后继续");
-      serviceState = await call(generation, "services.get", { name: NAME });
-      const requestKey = `desired:${id()}`;
-      try { serviceState = await call(generation, "services.setDesired", { name: NAME, desired: enabled ? "always" : "off", expectedRevision: serviceState.desiredRevision, requestKey }); }
-      catch (error) {
-        serviceState = await call(generation, "services.get", { name: NAME });
-        if (!serviceState.controls?.some(control => control.requestKey === requestKey)) throw error;
-      }
-      onUpdate(new Map(), { preserve: true, background: serviceState.desired === "always", message: enabled ? "后台更新已启用；CodeShell 运行期间，关闭面板也继续" : "后台更新已关闭" });
-      if (enabled) await refresh();
+      if (!["always", "on-demand", "off"].includes(desired)) throw new Error("无效的行情启动方式");
+      if (!Number.isSafeInteger(serviceState?.desiredRevision)) throw new Error("请先刷新行情服务状态");
+      if (serviceState.desired === desired) return;
+      await controlService(generation, "services.setDesired", { desired, expectedRevision: serviceState.desiredRevision });
     },
     reset() {
       token++; activity++; connected = false; clear(); flight = null; request.cancel();
-      attachId = null; seq = -1; configSignature = null; fingerprint = null; serviceState = null;
+      attachId = null; seq = -1; configSignature = null; fingerprint = null; serviceState = null; fallbackPhase = null;
       // Reset may follow a project switch: never release via the new project's
       // bridge. The old bounded lease expires; any late CAS publish is rejected.
       cas = makeCas(token);
