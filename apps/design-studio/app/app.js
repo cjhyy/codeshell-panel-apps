@@ -952,7 +952,7 @@ async function ensureDesignPageLoaded(pageId) {
 async function loadIndexedPages(pageIds) {
   const assertScope = capturePageLoadScope();
   syncLoadedPageRecords();
-  await currentPageCache.ensure([design.activePageId, ...pageIds]);
+  await currentPageCache.ensure([design.activePageId, ...pageIds], assertScope);
   assertScope();
   const records = new Map(
     currentPageCache
@@ -987,13 +987,10 @@ async function ensureAllDesignPagesLoaded(stillCurrent) {
   if (!currentPageCache) return true;
   syncLoadedPageRecords();
   const pageIds = design.pages.map((page) => page.id);
-  await currentPageCache.ensure(pageIds);
+  const loaded = await currentPageCache.ensure(pageIds, stillCurrent);
   assertScope();
   // A stale cache snapshot must not replace newer, still-focused field edits.
-  if (stillCurrent && !stillCurrent()) {
-    await currentPageCache.ensure([design.activePageId]);
-    return false;
-  }
+  if (!loaded || (stillCurrent && !stillCurrent())) return false;
   const records = new Map(
     currentPageCache.loadedPageIds().map((pageId) => [pageId, currentPageCache.get(pageId)]),
   );

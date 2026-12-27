@@ -234,7 +234,8 @@ async function indexedTitles(t, pageCount = 2) {
   design.pages[0].children.push({ ...title, id: "a", text: "甲", x: 20 }, { ...title, id: "b", text: "乙", x: 240 });
   design.pages.push({ id: "page-2", name: "Second", children: [] });
   for (let n = 3; n <= pageCount; n++)
-    design.pages.push({ id: `page-${n}`, name: `Page ${n}`, children: [] });
+    design.pages.push({ id: `page-${n}`, name: `Page ${n}`,
+      children: [{ ...title, id: `item-${n}`, text: `第${n}页`, x: 20 }] });
   const plan = await createDesignIndexPersistencePlan({ document: normalizeDesignDocument(design),
     sha256: async value => createHash("sha256").update(value).digest("hex") });
   const f = await fixture(t, { clock: true, initialSource: plan.primarySource,
@@ -333,6 +334,43 @@ test("indexed keyboard history reloads evicted pages before undo and redo, and c
   assert.equal(await x.inputValue(), "21");
   assert.deepEqual(f.errors, []);
 });
+
+for (const action of ["switch", "deletion"]) {
+  test(`a cancelled indexed ${action} cannot evict a still-editable page from a full cache`, { timeout: 12000 }, async t => {
+    const f = await indexedTitles(t, 9);
+    const { page } = f;
+    const open = async n => {
+      await page.locator(".sidebar-page").nth(n - 1).click();
+      await page.waitForFunction(n => document.querySelector("#active-page").value === `page-${n}`, n);
+    };
+    for (let n = 3; n <= 9; n++) await open(n);
+    await page.locator('.layer-row[data-id="item-9"]').click();
+    const pending = f.pauseCall("workspace.readText", ({ path }) => path === f.secondPagePart);
+    if (action === "switch") await page.locator(".sidebar-page").nth(1).click();
+    else await page.keyboard.press("Delete");
+    await pending.entered;
+    await page.locator("#prop-name").fill("本地草稿");
+    pending.release();
+    await page.waitForFunction(label => document.querySelector("#toast").textContent.includes(label),
+      action === "switch" ? "读取页面期间" : "已取消删除");
+    await open(1);
+    const row = page.locator('.layer-row[data-id="a"]');
+    await row.click();
+    await page.locator("#stage").focus();
+    await page.keyboard.press("ArrowRight");
+    assert.equal(await page.locator("#prop-x").inputValue(), "21");
+    await page.clock.runFor(1200);
+    await page.waitForFunction(() => document.querySelector("#save-state").textContent === "已保存");
+    await page.reload();
+    await page.waitForFunction(() => !document.querySelector(".workspace").inert);
+    await row.click();
+    assert.equal(await page.locator("#prop-x").inputValue(), "21");
+    await open(9);
+    await page.locator('.layer-row[data-id="item-9"]').click();
+    assert.equal(await page.locator("#prop-name").inputValue(), "本地草稿");
+    assert.deepEqual(f.errors, []);
+  });
+}
 
 test("a delayed indexed page switch preserves a newer focused rename and its undo record", { timeout: 10000 }, async t => {
   const f = await indexedTitles(t);
