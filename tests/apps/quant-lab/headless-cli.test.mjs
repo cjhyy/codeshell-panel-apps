@@ -292,6 +292,74 @@ test("holdings read the authoritative ledger and notes resolve links only with s
   );
 });
 
+test("notes --summary pages only titles and IDs from the selected project, without changing full notes", async t => {
+  const f = await fixture(t);
+  const project = f.project;
+  const cwd = join(f.root, "other project");
+  const document = createEmptyNotes("2026-10-01T00:00:00Z");
+  // The oldest note was edited at the same time the newest one was added.
+  for (let i = 0; i < 11; i++) {
+    document.entries.push(createNote(
+      { title: `虚构研究 ${i}`, body: "PRIVATE_BODY".repeat(100), tags: ["PRIVATE_TAG"], links: [] },
+      {
+        id: `note-${i}`,
+        createdAt: new Date(Date.parse(document.updatedAt) + i * 1000).toISOString(),
+        now: new Date(Date.parse(document.updatedAt) + (i === 0 ? 10 : i) * 1000).toISOString(),
+      },
+    ));
+  }
+  await mkdir(join(project, "portfolio"));
+  await mkdir(join(cwd, "portfolio"), { recursive: true });
+  await writeFile(join(project, "portfolio/journal.json"), serializeNotes(document));
+  await writeFile(join(cwd, "portfolio/journal.json"), serializeNotes(createEmptyNotes(document.updatedAt)));
+  await writeFile(join(project, "request.json"), JSON.stringify({ path: "portfolio/journal.json" }));
+  const before = [await snapshot(project), await snapshot(cwd)];
+  const read = (...args) => f.invoke("notes", undefined, { cwd, args: ["--project", project, ...args] });
+  const full = read();
+  const first = read("--summary");
+  assert.deepEqual(first.package, full.package);
+  assert.equal(first.command, "notes");
+  assert.equal(full.result.document.entries[0].body, document.entries[0].body);
+  const entries = [0, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1]
+    .map(i => ({ id: `note-${i}`, title: `虚构研究 ${i}` }));
+  assert.deepEqual(first.result, {
+    path: "portfolio/journal.json", page: 1, pageSize: 5, total: 11, totalPages: 3,
+    entries: entries.slice(0, 5),
+  });
+  const second = read("--page", "2", "--summary", "--input-file", "request.json").result;
+  const last = read("--summary", "--page", "3").result;
+  assert.deepEqual([second.page, last.page], [2, 3]);
+  assert.deepEqual([...first.result.entries, ...second.entries, ...last.entries], entries);
+  assert.deepEqual(f.invoke("notes", {}, { cwd, args: ["--summary"] }).result, {
+    path: "portfolio/journal.json", page: 1, pageSize: 5, total: 0, totalPages: 1, entries: [],
+  });
+  assert.deepEqual(read(), full);
+  const help = f.invoke("ops").result.inputSchemas.notes.description;
+  assert.match(help, /notes --summary.*--page.*totalPages/u);
+  assert.deepEqual([await snapshot(project), await snapshot(cwd)], before);
+});
+
+test("summary flags reject ambiguous pages and other commands before a write can run", async t => {
+  const f = await fixture(t);
+  await writeFile(join(f.project, "empty.json"), serializeNotes(createEmptyNotes("2026-10-01T00:00:00Z")));
+  const before = await snapshot(f.project);
+  const input = { path: "empty.json" };
+  const reject = (args, request = input, command = "notes") =>
+    f.invoke(command, request, { args, expected: 2 }).error.code;
+  for (const page of ["0", "-1", "1.5", "1e0", " 1", "9007199254740992", "2"])
+    assert.equal(reject(["--summary", "--page", page]), "INVALID_ARGUMENT", page);
+  for (const args of [["--page", "1"], ["--summary", "--page"], ["--summary", "--summary"],
+    ["--summary", "--page", "1", "--page", "1"]])
+    assert.equal(reject(args), "INVALID_ARGUMENT");
+  assert.equal(reject(["--summary"], { ledger: "unused.json" }), "INVALID_INPUT");
+  assert.equal(reject(["--summary"], { path: "../other.json" }), "INVALID_PATH");
+  assert.equal(reject(["--summary"], {}, "presets"), "INVALID_ARGUMENT");
+  assert.equal(reject(["--summary"], {
+    action: "plan", runId: "must-not-run", task: { csv: "prices.csv", preset: "trend-sma" },
+  }, "observe"), "INVALID_ARGUMENT");
+  assert.deepEqual(await snapshot(f.project), before);
+});
+
 test("explicit project selects both request and data without reading or changing another working directory", async t => {
   const f = await fixture(t);
   const { name } = await f.csv(275);

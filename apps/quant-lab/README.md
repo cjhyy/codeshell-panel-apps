@@ -44,6 +44,16 @@ Skill 找到同一入口。先运行 `node <包目录>/app/tools/quant-lab.mjs o
 `portfolio/journal.json`。详细研究配置见包内
 [Runtime Skill](agent/skills/project-runtime/SKILL.md)。
 
+在常驻终端里查找笔记时，输入 `notes --summary` 查看最近更新的 5 条笔记。
+每条只列出 `id` 和 `title`，更新时间相同时按 ID 排序。结果中的 `page` 是当前页，
+`pageSize` 是每页条数上限，`total` 是笔记总数，`totalPages` 是总页数。
+页码从 1 开始，省略时显示第 1 页。总页数大于 1 时可用
+`notes --summary --page 2` 翻页。已有的空笔记本保留第 1 页，`entries` 为
+`[]`。越界页码会报错。每次查询都读取当前项目的最新记录。
+
+摘要可用 `--input-file` 指定含 `path` 的请求文件，不能附带 `ledger`。
+需要正文、账本关联或时间线时用完整的 `notes`。独立 CLI 也支持摘要和翻页。
+
 stdout 始终为单个 JSON 结果，成功退出码 0，参数／数据拒绝退出码 2，包或运行
 失败退出码 1。请求最多 64 KiB，CSV／账本最多 16 MiB，CSV 最多 100,000 行；
 参数工作量与输出也有上限。数据路径只接受项目内相对路径，拒绝越界、隐藏路径
@@ -74,6 +84,7 @@ node "$tool" backtest --project "$project" <<'JSON'
   }
 }
 JSON
+node "$tool" notes --summary --project "$project"
 node "$tool" notes --project "$project"
 ```
 
