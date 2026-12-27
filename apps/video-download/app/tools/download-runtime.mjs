@@ -1075,7 +1075,9 @@ export async function runTaskOperation(
       const {
         workerToken: _token,
         cancelRequestedAt: _cancel,
+        startedAt: _started,
         finishedAt: _finished,
+        checkedAt: _checked,
         archivedAt: _archive,
         ...rest
       } = record;

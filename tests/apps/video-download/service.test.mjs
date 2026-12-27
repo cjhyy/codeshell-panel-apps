@@ -223,6 +223,31 @@ test("late panel and CLI actions cannot cancel, check or archive a newer attempt
   assert.deepEqual(await f.log(), []);
 });
 
+test("a paused retry does not inherit the previous worker start or inventory check time", async (t) => {
+  const f = await fixture(t);
+  await f.call({ action: "configure", expectedRevision: 0, paused: true, maxConcurrent: 1 });
+  const { id } = (await f.call(f.request("previous-time"))).result;
+  const store = await createCliStore(f.project);
+  await store.update(id, (record) => ({
+    ...record,
+    status: "completed",
+    startedAt: record.createdAt,
+    finishedAt: Date.now(),
+  }));
+  const checked = (await f.call({ action: "check", id, expectedAttempt: 1 })).result;
+  assert.ok(checked.startedAt && checked.checkedAt);
+  const retry = await main(["retry", "--project", f.project, "--job", id, "--expected-attempt", "1"], {
+    env: f.env,
+  });
+  const queued = (await f.call({ action: "list" })).result.jobs[0];
+  assert.deepEqual(queued, retry.result);
+  assert.equal(queued.attempt, 2);
+  assert.equal(queued.status, "queued");
+  for (const field of ["startedAt", "finishedAt", "checkedAt", "cancelRequestedAt"])
+    assert.equal(queued[field], undefined, field);
+  assert.deepEqual(await f.log(), []);
+});
+
 test("service validates complete input before state changes and read-only calls create nothing", async (t) => {
   const f = await fixture(t);
   assert.deepEqual((await f.call({ action: "list" })).result.jobs, []);
