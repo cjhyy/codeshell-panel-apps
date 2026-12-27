@@ -966,13 +966,18 @@ async function ensureDesignPageLoaded(pageId) {
   return design.pages.find((page) => page.id === pageId);
 }
 
-async function ensureAllDesignPagesLoaded() {
+async function ensureAllDesignPagesLoaded(stillCurrent) {
   const assertScope = captureDocumentScope();
-  if (!currentPageCache) return;
+  if (!currentPageCache) return true;
   syncLoadedPageRecords();
   const pageIds = design.pages.map((page) => page.id);
   await currentPageCache.ensure(pageIds);
   assertScope();
+  // A stale cache snapshot must not replace newer, still-focused field edits.
+  if (stillCurrent && !stillCurrent()) {
+    await currentPageCache.ensure([design.activePageId]);
+    return false;
+  }
   const records = new Map(
     currentPageCache.loadedPageIds().map((pageId) => [pageId, currentPageCache.get(pageId)]),
   );
@@ -994,6 +999,7 @@ async function ensureAllDesignPagesLoaded() {
       }
     }
   }
+  return true;
 }
 
 async function compactIndexedPageRuntime() {
@@ -3575,12 +3581,23 @@ function pasteCopied() {
 }
 
 async function deleteSelected() {
-  await ensureAllDesignPagesLoaded();
+  const ids = [...selectedIds];
   const deletableRootIds = new Set(
     selectedNodes()
       .filter((node) => !isEffectivelyLocked(node))
       .map((node) => node.id),
   );
+  if (!deletableRootIds.size) return;
+  const scope = { workspaceEpoch, documentEpoch, pageId: design.activePageId };
+  const sequence = designStateSequence, revision = liveRenderRevision, focus = document.activeElement;
+  const stillCurrent = () => interactionIsCurrent(scope) && !workspaceLoading && !agentMutationActive &&
+    !interaction && !inlineTextEdit && focus === document.activeElement &&
+    sequence === designStateSequence && revision === liveRenderRevision &&
+    selectedIds.size === ids.length && ids.every(id => selectedIds.has(id));
+  if (!(await ensureAllDesignPagesLoaded(stillCurrent)) || !stillCurrent()) {
+    notify("选区或编辑状态已变化，已取消删除。请确认图层后重试。");
+    return;
+  }
   syncActivePageNodes();
   const deletableIds = new Set(designNodeRemovalIds(design, design.activePageId, deletableRootIds));
   if (deletableIds.size === 0) {

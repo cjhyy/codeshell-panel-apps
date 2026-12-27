@@ -5,6 +5,7 @@ import { fixture, initialPath, secondPath, source } from "./autosave-ui.fixture.
 import { canvasNode, canvasPoint, waitForCanvas } from "./canvas-ui-fixture.mjs";
 import { normalizeDesignDocument, serializeDesignDocument } from "../../../apps/design-studio/app/document.mjs";
 import { createDesignResourcePersistencePlan } from "../../../apps/design-studio/app/resource-store.mjs";
+import { createDesignIndexPersistencePlan } from "../../../apps/design-studio/app/document-index.mjs";
 
 const savedName = (f, path = initialPath, scope = "/project/A") => JSON.parse(f.files.get(`${scope}:${path}`)).name;
 
@@ -224,6 +225,48 @@ test("resident panel blocks hidden shortcuts before focused layers or the window
   assert.equal(await back.getAttribute("data-hidden"), "false");
   assert.deepEqual(f.errors, []);
 });
+
+for (const change of ["selection", "property edit"]) {
+  test(`resident panel cancels a delayed indexed layer deletion after a new ${change}`, { timeout: 9000 }, async t => {
+    const design = JSON.parse(source("First"));
+    const title = { type: "text", name: "标题", y: 80, width: 160, height: 40, fill: "#333333",
+      stroke: "transparent", strokeWidth: 0, opacity: 1, rotation: 0, cornerRadius: 0, visible: true,
+      locked: false, fontSize: 18, fontWeight: 400, lineHeight: 1.2, textAlign: "left" };
+    design.pages[0].children.push({ ...title, id: "a", text: "甲", x: 20 }, { ...title, id: "b", text: "乙", x: 240 });
+    design.pages.push({ id: "page-2", name: "Second", children: [] });
+    const plan = await createDesignIndexPersistencePlan({ document: normalizeDesignDocument(design),
+      sha256: async value => createHash("sha256").update(value).digest("hex") });
+    const f = await fixture(t, { clock: true, initialSource: plan.primarySource,
+      extraFiles: plan.parts.map(part => [part.path, part.content]) });
+    const { page } = f;
+    const first = page.locator('.layer-row[data-id="a"]'), second = page.locator('.layer-row[data-id="b"]');
+    await first.click();
+    const pending = f.pauseCall("workspace.readText", ({ path }) => path === plan.parts[1].path);
+    await page.keyboard.press("Delete");
+    await pending.entered;
+    await page.evaluate(() => { window.showPanel(false); window.showPanel(true); });
+    if (change === "selection") await second.click();
+    else await page.locator("#prop-text").fill("新标题");
+    pending.release();
+    await page.waitForFunction(() => document.querySelector("#toast").textContent.includes("已取消删除") ||
+      document.querySelectorAll(".layer-row").length < 2);
+    assert.equal(await page.locator(".layer-row").count(), 2);
+    if (change === "selection") {
+      await page.clock.runFor(1200);
+      assert.equal(f.calls.some(call => call.method === "workspace.writeText"), false);
+      assert.equal(await second.evaluate(row => document.activeElement === row), true);
+      await page.keyboard.press("Delete");
+      await second.waitFor({ state: "detached" });
+      assert.equal(await first.isVisible(), true);
+      await page.keyboard.press("Control+z");
+      await second.waitFor();
+    } else {
+      assert.equal(await page.locator("#prop-text").inputValue(), "新标题");
+      assert.equal((await canvasNode(page, "a")).text, "新标题");
+    }
+    assert.deepEqual(f.errors, []);
+  });
+}
 
 test("resident panel discards a button's Space release across a hide, then accepts a new press", async t => {
   const { page, errors } = await residentLayers(t);
