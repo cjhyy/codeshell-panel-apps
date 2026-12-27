@@ -33,20 +33,30 @@ async function fixture(t, mode = "pending", width = 390) {
     });
   });
   const page = await context.newPage();
+  if (mode === "slow") await page.clock.install();
+  const errors = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  t.after(() => assert.deepEqual(errors, []));
+  page.setDefaultTimeout(3000);
   if (mode !== "preview")
     await page.addInitScript((mode) => {
       window.__listeners = {};
+      window.__subscriptions = 0;
+      window.__requests = [];
       window.codeshellPanel = {
         on(name, listener) {
           window.__listeners[name] = listener;
+          window.__subscriptions++;
           return () => {
+            window.__subscriptions--;
             delete window.__listeners[name];
           };
         },
         getContext() {
           if (mode === "failure") return Promise.reject(Error("offline"));
-          return new Promise((resolve) => {
+          return new Promise((resolve, reject) => {
             window.__initialContext = resolve;
+            window.__requests.push({ resolve, reject });
           });
         },
       };
@@ -84,6 +94,66 @@ test("host failure is visible and a later context event recovers the view", asyn
     window.__listeners["context.changed"]({ cwd: "/reconnected", trusted: true }),
   );
   assert.equal(await page.locator("#workspace").textContent(), "/reconnected");
+  assert.equal(await page.locator("#retry").isVisible(), false);
+});
+
+test("manual retry keeps local count and a context change wins over late failure", async (t) => {
+  const page = await fixture(t);
+  await page.evaluate(() => window.__requests[0].reject(Error("offline")));
+  await page.getByRole("status").filter({ hasText: "连接失败" }).waitFor();
+  await page.locator("#increment").click();
+  await page.getByRole("button", { name: "重新连接" }).click();
+  assert.equal(await page.locator("#retry").isVisible(), false);
+  assert.equal(await page.evaluate(() => window.__subscriptions), 1);
+  await page.evaluate(() => {
+    window.__listeners["context.changed"]({ cwd: "/new", trusted: true });
+    window.__requests[1].reject(Error("stale failure"));
+  });
+  assert.equal(await page.locator("#workspace").textContent(), "/new");
+  assert.equal(await page.locator("#status").getAttribute("data-ready"), "true");
+  assert.equal(await page.locator("#count").textContent(), "1 次点击");
+});
+
+test("slow reads offer manual retry without polling, replay or stale project disclosure", async (t) => {
+  const page = await fixture(t, "slow");
+  await page.clock.fastForward(20000);
+  assert.equal(await page.locator("#status").textContent(), "连接较慢");
+  assert.equal(await page.evaluate(() => window.__requests.length), 1);
+  await page.locator("#retry").click();
+  await page.evaluate(() => window.__requests[0].resolve({ cwd: "/stale", trusted: true }));
+  assert.equal(await page.locator("#workspace").getAttribute("title"), "");
+  await page.evaluate(() => window.__requests[1].resolve({ cwd: "/current", trusted: true }));
+  await page.clock.fastForward(20000);
+  assert.equal(await page.locator("#workspace").getAttribute("title"), "/current");
+  assert.equal(await page.locator("#retry").isVisible(), false);
+  await page.evaluate(() => window.__listeners["context.changed"]({}));
+  assert.equal(await page.locator("#workspace").textContent(), "未绑定项目");
+  assert.equal(await page.locator("#workspace").getAttribute("title"), "");
+  assert.equal(await page.locator("#status").getAttribute("data-ready"), "false");
+});
+
+test("restored pages ignore stale requests and old listeners and only subscribe once", async (t) => {
+  const page = await fixture(t);
+  await page.evaluate(() => {
+    window.__retired = window.__listeners["context.changed"];
+    window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+  });
+  assert.equal(await page.evaluate(() => window.__subscriptions), 0);
+  await page.evaluate(() => {
+    window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+    window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: false }));
+  });
+  assert.equal(await page.evaluate(() => window.__subscriptions), 1);
+  assert.equal(await page.evaluate(() => window.__requests.length), 2);
+  await page.evaluate(() => window.__requests[1].resolve({ cwd: "/restored", trusted: false }));
+  await page.evaluate(() => {
+    window.__requests[0].resolve({ cwd: "/stale/response", trusted: true });
+    window.__retired({ cwd: "/stale/event", trusted: true });
+  });
+  assert.equal(await page.locator("#workspace").textContent(), "/restored");
+  assert.equal(await page.locator("#status").getAttribute("data-ready"), "false");
+  await page.evaluate(() => window.__listeners["context.changed"]({ cwd: "/switched" }));
+  assert.equal(await page.locator("#workspace").textContent(), "/switched");
 });
 
 for (const width of [320, 390, 768])
@@ -100,6 +170,26 @@ for (const width of [320, 390, 768])
     );
     const button = await page.locator("#increment").boundingBox();
     assert.ok(button.height >= 44);
+    const expand = page.locator("#toggle-path");
+    await expand.tap();
+    assert.equal(await expand.getAttribute("aria-expanded"), "true");
+    assert.ok(
+      await page
+        .locator("#workspace")
+        .evaluate(
+          (element) => element.clientWidth >= element.scrollWidth && element.scrollHeight > 50,
+        ),
+    );
+    assert.equal(
+      await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
+      true,
+    );
+    await expand.tap();
+    assert.equal(await expand.getAttribute("aria-expanded"), "false");
+    await expand.tap();
+    await page.evaluate(() => window.__listeners["context.changed"]({ cwd: "/short" }));
+    assert.equal(await expand.isVisible(), false);
+    assert.equal(await page.locator("#workspace").getAttribute("title"), "/short");
     await page.locator("#increment").tap();
     assert.equal(await page.locator("#count").textContent(), "1 次点击");
   });
@@ -108,4 +198,12 @@ test("standalone preview remains available without the Host bridge", async (t) =
   const page = await fixture(t, "preview");
   await page.getByText("浏览器预览", { exact: true }).waitFor();
   assert.equal(await page.locator("#status").getAttribute("data-ready"), "false");
+  assert.equal(await page.locator("#status").textContent(), "未连接 CodeShell");
+  assert.equal(await page.locator("#retry").isVisible(), false);
+  const reset = page.getByRole("button", { name: "重置" });
+  assert.equal(await reset.isDisabled(), true);
+  await page.locator("#increment").tap();
+  await reset.tap();
+  assert.equal(await page.locator("#count").textContent(), "0 次点击");
+  assert.equal(await reset.isDisabled(), true);
 });

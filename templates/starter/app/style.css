@@ -17,18 +17,21 @@
 }
 
 body {
-  min-width: 280px;
   margin: 0;
 }
 
 .shell {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 14px;
+  max-width: 44rem;
+  margin: auto;
   padding: 18px;
 }
 
 .hero {
   padding: 6px 2px 10px;
+  overflow-wrap: anywhere;
 }
 
 .eyebrow,
@@ -56,11 +59,21 @@ p {
   line-height: 1.6;
 }
 
-.card {
+.action-card,
+.actions,
+.context-heading {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+}
+
+.actions {
+  gap: 6px;
+}
+
+.card {
   min-width: 0;
   padding: 14px;
   border: 1px solid #dce1eb;
@@ -77,8 +90,27 @@ p {
   white-space: nowrap;
 }
 
-.card > div {
-  min-width: 0;
+.context-card {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+}
+
+.context-heading .label {
+  margin: 0;
+}
+
+.context-card button {
+  justify-self: start;
+}
+
+#workspace.expanded {
+  max-height: 10rem;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  line-height: 1.6;
+  user-select: text;
 }
 
 .status {
@@ -110,19 +142,27 @@ button {
   min-height: 44px;
 }
 
-button:hover {
+button:enabled:hover {
   background: #4752c4;
+}
+
+button.secondary {
+  background: #edf0f5;
+  color: #374869;
+}
+
+button.secondary:enabled:hover {
+  background: #dce1eb;
+}
+
+button:disabled {
+  opacity: 0.55;
+  cursor: default;
 }
 
 button:focus-visible {
   outline: 2px solid #5865f2;
   outline-offset: 2px;
-}
-
-@media (max-width: 360px) {
-  .card {
-    flex-wrap: wrap;
-  }
 }
 
 @media (prefers-color-scheme: dark) {
@@ -143,9 +183,14 @@ button:focus-visible {
     box-shadow: none;
   }
 
-  .status {
+  .status,
+  button.secondary {
     background: #263043;
     color: #bac4d5;
+  }
+
+  button.secondary:enabled:hover {
+    background: #34445e;
   }
 
   .status[data-ready="true"] {

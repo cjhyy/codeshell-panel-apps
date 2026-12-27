@@ -15,23 +15,37 @@
       <header class="hero">
         <span class="eyebrow">CODESHELL PANEL APP</span>
         <h1>你的面板已经运行</h1>
-        <p>在 repo 中编辑这个目录，然后从 Panel Apps 管理页点击“从源码更新”。</p>
+        <p>编辑模板目录中的文件，然后在 Panel Apps 管理页点击“从源码更新”。</p>
       </header>
 
-      <section class="card" aria-labelledby="context-title">
-        <div>
+      <section class="card context-card" aria-labelledby="context-title">
+        <div class="context-heading">
           <span class="label" id="context-title">当前工作区</span>
-          <strong id="workspace">正在连接…</strong>
+          <span id="status" class="status" role="status" aria-live="polite">初始化</span>
         </div>
-        <span id="status" class="status" role="status" aria-live="polite">初始化</span>
+        <strong id="workspace">正在连接…</strong>
+        <button
+          id="toggle-path"
+          class="secondary"
+          type="button"
+          aria-controls="workspace"
+          aria-expanded="false"
+          hidden
+        >
+          展开路径
+        </button>
+        <button id="retry" type="button" hidden>重新连接</button>
       </section>
 
-      <section class="card action-card">
+      <section class="card action-card" aria-labelledby="count-title">
         <div>
-          <span class="label">本地交互示例</span>
-          <strong id="count">0 次点击</strong>
+          <span class="label" id="count-title">本地交互示例</span>
+          <strong id="count" aria-live="polite" aria-atomic="true">0 次点击</strong>
         </div>
-        <button id="increment" type="button">试一下</button>
+        <div class="actions">
+          <button id="reset" class="secondary" type="button" disabled>重置</button>
+          <button id="increment" type="button">试一下</button>
+        </div>
       </section>
     </main>
     <script src="./app.js" type="module"></script>
