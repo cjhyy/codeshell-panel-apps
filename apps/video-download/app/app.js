@@ -3894,13 +3894,14 @@ function renderTaskOverview() {
   applyTaskFilter(tasks);
 }
 
+function taskOverviewRow(job) {
+  return [...elements.taskOverviewList.children].find((row) => row.dataset.taskId === job.queueId);
+}
+
 function updateQueueProgress(job = currentJob) {
   if (!job) return;
   if (taskSearch.value.trim() || taskFilter.value !== "all") applyTaskFilter();
-  updateTaskOverviewItem(
-    job,
-    [...elements.taskOverviewList.children].find((row) => row.dataset.taskId === job.queueId),
-  );
+  updateTaskOverviewItem(job, taskOverviewRow(job));
   const row = [...elements.queueList.children].find((item) => item.dataset.queueId === job.queueId);
   if (!row) return;
   row.querySelector(".queue-status").textContent = queueStatusText(job);
@@ -4900,6 +4901,10 @@ async function handleHistoryAction(event) {
             taskFilter.value = "all";
           }
           selectDownloadTask(retried);
+          // The history button has disappeared and this task may be far down the queue.
+          const row = taskOverviewRow(retried);
+          row?.querySelector(".task-overview-open").focus({ preventScroll: true });
+          row?.scrollIntoView({ block: "center" });
         }
       }
       renderHistory();

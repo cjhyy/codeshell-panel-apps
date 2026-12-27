@@ -255,6 +255,8 @@ async function openPanel(
         else if (input.action === "retry") {
           record.attempt++;
           record.status = "queued";
+          record.progress = { stage: "queued", fraction: 0, message: "等待明确重试。" };
+          record.error = null;
           record.files = [];
           delete record.finishedAt;
           delete record.cancelRequestedAt;
@@ -1823,6 +1825,38 @@ test("declining startup Node confirmation pauses all automatic shared checks unt
   );
   assert.equal((await hostCalls(page, "process.spawn")).length, 1);
   assert.equal(await page.evaluate((id) => window.__jobs[id].status, chatId), "pending");
+});
+
+test("keyboard retry from history brings the exact CLI task and its actions into view at 320px", async (t) => {
+  const page = await openPanel(t, { width: 320, height: 640 });
+  await page.evaluate((id) => {
+    for (let index = 0; index < 4; index++) {
+      const other = id.slice(0, -1) + index;
+      window.__jobs[other] = window.__chatJob({
+        id: other, title: "Same", source: "cli", status: index ? "queued" : "running",
+      });
+    }
+    window.__addChatJob({ title: "Same", source: "cli", status: "failed", finishedAt: 300 });
+  }, hostId);
+  await page.locator("#tab-history").click();
+  await page.locator('[data-history-shortcut="retry"]').focus();
+  await page.keyboard.press("Enter");
+  const row = page.locator(`[data-task-id="cli:${chatId}"][data-state="queued"]`);
+  await row.waitFor();
+  assert.deepEqual(await sharedCalls(page, "retry"), [
+    { action: "retry", id: chatId, expectedAttempt: 1 },
+  ]);
+  assert.equal(
+    await row.locator(".task-overview-open").evaluate((node) => node === document.activeElement),
+    true,
+  );
+  const box = await row.boundingBox();
+  assert.ok(box && box.y >= 0 && box.y + box.height <= 640, "the entire retried card must be visible");
+  await page.keyboard.press("Tab");
+  assert.equal(
+    await row.locator('[data-task-action="cancel"]').evaluate((node) => node === document.activeElement),
+    true,
+  );
 });
 
 test("reopening follows the selected CLI ID into history and retry reveals that attempt despite a stale filter", async (t) => {
