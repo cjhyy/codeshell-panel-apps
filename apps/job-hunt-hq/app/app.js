@@ -934,6 +934,8 @@ const elements = {
   dataEvidenceWorkspace: document.querySelector("#data-evidence-workspace"),
   dataSyncWorkspace: document.querySelector("#data-sync-workspace"),
   workspaceLabel: document.querySelector("#workspace-label"),
+  workspaceName: document.querySelector("#workspace-name"),
+  workspaceStatus: document.querySelector("#workspace-status"),
   lastSaved: document.querySelector("#last-saved"),
   topTraceCount: document.querySelector("#top-trace-count"),
   projectSyncConflict: document.querySelector("#project-sync-conflict"),
@@ -2199,7 +2201,10 @@ function getContext() {
 function renderWorkspaceLabel() {
   const name = context.cwd ? context.cwd.split(/[\\/]/).filter(Boolean).at(-1) : "浏览器预览";
   const status = projectReadInterrupted ? "读取中断，等待重试" : context.busy ? "Agent 忙碌中" : "已连接";
-  elements.workspaceLabel.textContent = `${name || "未绑定项目"} · ${status}`;
+  elements.workspaceName.textContent = name || "未绑定项目";
+  elements.workspaceLabel.title = elements.workspaceName.textContent;
+  elements.workspaceStatus.textContent = status;
+  elements.workspaceLabel.closest(".workspace-state").classList.toggle("interrupted", projectReadInterrupted);
 }
 
 function updateContext(next) {

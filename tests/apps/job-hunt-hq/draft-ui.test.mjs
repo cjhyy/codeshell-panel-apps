@@ -3742,10 +3742,17 @@ test("resident panel retries a failed initial connection once without adding ano
 
 test("resident panel coalesces repeated same-project reconnect signals after an offline poll", async t => {
   const page = await fixture(t, { scoped: true, lifecycle: true });
+  await page.setViewportSize({ width: 320, height: 640 });
   await ready(page);
   await page.evaluate(() => { window.__fixture.readOffline = true; window.__fixture.tick(); });
   await page.waitForFunction(() => document.querySelector("#workspace-label").textContent.includes("读取中断"),
     undefined, { timeout: 2000 });
+  assert.ok(await page.locator("#workspace-label").isVisible(), "read interruptions must be visible on narrow panels");
+  assert.ok(await page.locator("#workspace-status").evaluate(status => {
+    const rect = status.getBoundingClientRect();
+    const label = status.parentElement.getBoundingClientRect();
+    return rect.width > 0 && rect.left >= label.left && rect.right <= label.right;
+  }), "the narrow header keeps the full interrupted-read message visible");
   const count = await page.evaluate(() => {
     const host = window.__fixture;
     host.readOffline = false;

@@ -74,10 +74,17 @@ async function panel(t, project) {
   await page.addInitScript(project => {
     const tools = {};
     const context = { cwd: project, sessionId: "fixture-session", trusted: true, busy: false, availableMethods: ["storage.getSnapshot", "storage.compareAndSet", "workspace.info", "workspace.list", "workspace.readText", "workspace.writeText"], projectScope: { version: 1, environmentId: "fixture", projectId: "fixture-project", rootId: "fixture-root" } };
-    window.__headless = { tools, context };
+    const listeners = [];
+    window.__headless = {
+      tools, context,
+      setVisible(visible) {
+        context.visible = visible;
+        listeners.forEach(callback => callback({ ...context }));
+      },
+    };
     window.codeshellPanel = {
       getContext: async () => context,
-      on() {},
+      on(event, callback) { if (event === "context.changed") listeners.push(callback); },
       registerTool(name, handler) { tools[name] = handler; },
       call(method, params) { return window.__hostCall(method, params); },
     };
@@ -153,7 +160,9 @@ for (const sharded of [false, true]) test(`registered Panel Tools and standalone
 });
 
 test("a second-page CLI ID selects only its job or resume on a narrow panel and stays safe after removal", async t => {
-  const project = await tempProject(t);
+  const folder = "跨团队岗位和定制简历的长期项目-上海组";
+  const project = join(await tempProject(t), folder);
+  await mkdir(project);
   const title = "平台工程师（跨团队协作与分布式系统性能优化）".repeat(3);
   const jobs = Array.from({ length: 12 }, (_, i) => ({
     id: "job-target-" + i, company: "北岸数字基础设施研发中心".repeat(4), title, status: "saved",
@@ -172,6 +181,29 @@ test("a second-page CLI ID selects only its job or resume on a narrow panel and 
   const jobId = second.jobs.items[0].id, resumeId = second.resumes.items[0].id;
   const { page, host } = await panel(t, project);
   await page.setViewportSize({ width: 320, height: 680 });
+  const returnToLookup = async (input, id, focus) => {
+    await page.evaluate(() => window.__headless.setVisible(false));
+    await page.evaluate(() => window.__headless.setVisible(true));
+    assert.equal(await input.inputValue(), id);
+    assert.equal(await page.locator(focus + ":focus").count(), 1);
+    const label = page.locator("#workspace-label");
+    assert.ok(await label.isVisible(), "the project name remains visible after resuming");
+    assert.equal(await label.getAttribute("title"), folder, "the full folder name is available without its parent path");
+    assert.equal((await label.textContent()).trim().replace(/\s+/gu, " "), folder + " · 已连接");
+    assert.ok(await label.evaluate(node => {
+      const box = node.getBoundingClientRect();
+      const name = node.querySelector("#workspace-name").firstChild;
+      const suffix = document.createRange();
+      suffix.setStart(name, name.length - 3);
+      suffix.setEnd(name, name.length);
+      const tail = suffix.getBoundingClientRect();
+      return tail.width > 0 && tail.left >= box.left && tail.right <= box.right + 1 &&
+        box.top >= 0 && box.bottom <= document.querySelector(".topbar").getBoundingClientRect().bottom &&
+        box.left >= document.querySelector(".brand").getBoundingClientRect().right &&
+        box.right <= document.querySelector(".top-actions").getBoundingClientRect().left &&
+        document.documentElement.scrollWidth <= innerWidth;
+    }), "the distinguishing suffix stays visible between the brand and activity button");
+  };
   const go = view => page.locator(`.side-nav [data-view-target="${view}"]`).click();
   await go("dashboard");
   const search = page.locator("#job-search-query");
@@ -183,6 +215,7 @@ test("a second-page CLI ID selects only its job or resume on a narrow panel and 
   await page.waitForSelector("#job-detail-title:focus", { timeout: 2000 });
   assert.equal(await page.locator("#job-detail-content").getAttribute("data-reader-job-id"), jobId);
   assert.equal(await page.locator("#job-detail-id").textContent(), jobId);
+  await returnToLookup(search, jobId, "#job-detail-title");
   assert.ok(await page.locator(".job-detail-hero").evaluate(node => node.scrollWidth <= node.clientWidth));
 
   await go("resumes");
@@ -199,6 +232,9 @@ test("a second-page CLI ID selects only its job or resume on a narrow panel and 
   assert.ok(await card.evaluate(node => node.scrollWidth <= node.clientWidth));
   assert.equal(await card.locator("[data-open-resume-version-id]").getAttribute("data-open-resume-version-id"), resumeId);
   assert.equal(await page.locator("#resume-editor").inputValue(), versions[0].markdown, "lookup does not restore another resume");
+  await page.setViewportSize({ width: 390, height: 680 });
+  await returnToLookup(versionSearch, resumeId, ".resume-version-card");
+  await page.setViewportSize({ width: 320, height: 680 });
 
   data.jobs = jobs.filter(job => job.id !== jobId);
   data.versions = versions.filter(v => v.versionId !== resumeId);

@@ -200,7 +200,7 @@ select:focus-visible {
   font-size: 11px;
 }
 
-.workspace-state span:last-child {
+#workspace-label {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -213,6 +213,14 @@ select:focus-visible {
   border-radius: 50%;
   background: var(--green);
   box-shadow: 0 0 0 4px rgb(128 217 158 / 8%);
+}
+
+.workspace-state.interrupted .signal-dot {
+  background: var(--orange);
+}
+
+.workspace-project:has(bdi:empty) + .workspace-separator {
+  display: none;
 }
 
 .top-actions,
@@ -9156,9 +9164,32 @@ body.panel-interview-focus-active .toast {
   }
 
   .brand-copy small,
-  .workspace-state,
+  .workspace-separator,
   .top-actions .button-quiet {
     display: none;
+  }
+
+  .workspace-state {
+    flex: 1;
+    padding: 0 6px;
+  }
+
+  #workspace-label {
+    width: 100%;
+    line-height: 1.4;
+  }
+
+  .workspace-project {
+    display: block;
+    overflow: hidden;
+    /* Retain the distinguishing end of a long folder name. The inner bdi
+       preserves the project's own text direction. */
+    direction: rtl;
+    color: var(--text);
+    font-size: 12px;
+    font-weight: 600;
+    text-align: left;
+    text-overflow: ellipsis;
   }
 
   .top-actions .session-trigger-button {
