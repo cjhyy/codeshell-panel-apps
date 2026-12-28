@@ -1604,6 +1604,10 @@ function formatClock(value, withDate = false) {
   }).format(new Date(value));
 }
 
+export function selectionAsOf(snapshot) {
+  return `${snapshot.marketDate} ${formatClock(snapshot.asOf)}`;
+}
+
 export function selectionProcessError(stderr, exit = {}) {
   const lines = String(stderr).trim().split(/\r?\n/u).filter(Boolean);
   for (let index = lines.length - 1; index >= 0; index -= 1) {
@@ -1673,6 +1677,8 @@ export function createAShareSelectionController({
   let active = false;
   let backgroundWatchActive = false;
   let restored = false;
+  let restoreFlight = null;
+  let restorePending = false;
   let selectedSectorId = null;
   let sectorView = "priority";
   let sectorQuery = "";
@@ -1872,6 +1878,7 @@ export function createAShareSelectionController({
         : "refresh-volatile";
     const entryHandle = await reviewedEntry(hostCall, "build-a-share-selection", handles.executableHandle);
     if (fetchGeneration !== generation) throw new Error("项目或请求已切换");
+    if (mode === "read-local" && !canReadLocal()) throw new Error("选股快照将在面板可见并受信任后读取");
     const started = await hostCall("process.spawn", {
       executableHandle: handles.executableHandle,
       entryHandle,
@@ -3612,7 +3619,7 @@ export function createAShareSelectionController({
           : displayPhase === "previous-close"
             ? "最近收盘"
             : "收盘";
-    elements.freshness.textContent = snapshot ? `${snapshot.marketDate} ${formatClock(snapshot.asOf)} · ${phaseLabel}` : "等待首份选股快照";
+    elements.freshness.textContent = snapshot ? `${selectionAsOf(snapshot)} · ${phaseLabel}` : "等待首份选股快照";
     elements.disclaimer.textContent = snapshot?.disclaimer || "代表股不等于可买；时机确认仍需核验基本面、公告与个人风险预算，结果可以为 0 只。";
     renderSessionMode();
     renderMarket();
@@ -3838,6 +3845,7 @@ export function createAShareSelectionController({
         noProgressBatches = lastBatch.progressed ? 0 : noProgressBatches + 1;
       }
       snapshot = next;
+      restored = true;
       accepted = true;
       if (continuation && next.scanProgress?.hasMore && noProgressBatches >= 2 && automaticRetryAt() <= now().getTime()) {
         scanPaused = true;
@@ -4131,8 +4139,46 @@ export function createAShareSelectionController({
   function showLocalStatus() {
     elements.status.dataset.tone = "warning";
     elements.status.textContent = snapshot
-      ? `已保留 ${snapshot.marketDate} 选股快照，可手动联网刷新。`
+      ? `已保留 ${selectionAsOf(snapshot)} 选股快照，可手动联网刷新。`
       : "暂无可用的本地选股快照，可手动联网刷新。";
+  }
+  function canReadLocal() {
+    const context = getContext();
+    return context.trusted === true && context.visible !== false && document.visibilityState !== "hidden";
+  }
+  function restoreSnapshot() {
+    // Today and Watch share one snapshot. A late disk read must not replace
+    // a newer result from a manual refresh, or cross a project change.
+    if (restoreFlight) return restoreFlight;
+    if (snapshot || loading) return;
+    restorePending = !canReadLocal();
+    if (restorePending) return;
+    const loadGeneration = generation, loadEpoch = currentEpoch();
+    const flight = (async () => {
+      const cached = await fetchSnapshot("read-local").catch(() => null);
+      if (loadGeneration !== generation || loadEpoch !== currentEpoch() || snapshot || loading) return;
+      if (!canReadLocal()) { restorePending = true; return; }
+      if (cached) {
+        snapshot = cached;
+        onStockDirectory(cached.stockDirectory);
+        onUpdate(cached);
+        elements.status.dataset.tone = "warning";
+        const cachedDisplayPhase = displayedAShareSessionPhase(cached, now());
+        elements.status.textContent = cachedDisplayPhase === "settling"
+          ? `已恢复 ${selectionAsOf(cached)} 最后盘中快照；15:00–15:10 为收盘数据汇总期，当前不生成收盘确认；15:12 自动核验完整收盘。`
+          : cachedDisplayPhase === "close-pending"
+            ? `已恢复 ${selectionAsOf(cached)} 最后盘中快照；完整收盘数据尚未通过校验，可稍后重试。`
+            : cachedDisplayPhase === "intraday"
+              ? `已恢复 ${selectionAsOf(cached)} 盘中快照；盘中数据会按刷新周期继续更新，旧内容保留到新数据通过校验。`
+              : `已恢复 ${selectionAsOf(cached)} 收盘复盘；页面重开不会自动覆盖，可按需点击刷新。`;
+      }
+      if (!autoRefresh) showLocalStatus();
+      render();
+      restored = true;
+      schedule();
+    })().finally(() => { if (restoreFlight === flight) restoreFlight = null; });
+    restoreFlight = flight;
+    return flight;
   }
   function syncRefresh() {
     if (!canMaintain() || document.visibilityState === "hidden" || !restored) clearTimer();
@@ -4147,26 +4193,7 @@ export function createAShareSelectionController({
       const loaded = await readWatch();
       if (watchOnly || !loaded || loadGeneration !== generation || loadEpoch !== currentEpoch()) return watch;
       if (backgroundOnly && watch.stocks.length === 0 && watch.sectors.length === 0) return watch;
-      const cached = await fetchSnapshot("read-local").catch(() => null);
-      if (loadGeneration !== generation || loadEpoch !== currentEpoch()) return watch;
-      if (cached) {
-        snapshot = cached;
-        onStockDirectory(cached.stockDirectory);
-        onUpdate(cached);
-        elements.status.dataset.tone = "warning";
-        const cachedDisplayPhase = displayedAShareSessionPhase(cached, now());
-        elements.status.textContent = cachedDisplayPhase === "settling"
-          ? `已恢复 ${cached.marketDate} 最后盘中快照；15:00–15:10 为收盘数据汇总期，当前不生成收盘确认；15:12 自动核验完整收盘。`
-          : cachedDisplayPhase === "close-pending"
-            ? `已恢复 ${cached.marketDate} 最后盘中快照；完整收盘数据尚未通过校验，可稍后重试。`
-            : cachedDisplayPhase === "intraday"
-              ? `已恢复 ${cached.marketDate} 盘中快照；盘中数据会按刷新周期继续更新，旧内容保留到新数据通过校验。`
-              : `已恢复 ${cached.marketDate} 收盘复盘；页面重开不会自动覆盖，可按需点击刷新。`;
-      }
-      if (!autoRefresh) showLocalStatus();
-      render();
-      restored = true;
-      schedule();
+      await restoreSnapshot();
       return watch;
     },
     refresh,
@@ -4274,6 +4301,7 @@ export function createAShareSelectionController({
     setActive(next, { backgroundWatch = false } = {}) {
       active = Boolean(next);
       backgroundWatchActive = Boolean(backgroundWatch);
+      if (restorePending && (active || backgroundWatchActive)) void restoreSnapshot();
       if (loading && !manualRefresh && !activeProcessId && !automaticAllowed()) {
         // Do not count a launch still waiting in the Host queue as a scan.
         lastAttemptAt = null;
@@ -4312,6 +4340,8 @@ export function createAShareSelectionController({
       technologyVisible = false;
       loading = false;
       restored = false;
+      restorePending = false;
+      restoreFlight = null;
       runtime = null;
       watch = parseSelectionWatchStorage(null);
       watchStore = null;
