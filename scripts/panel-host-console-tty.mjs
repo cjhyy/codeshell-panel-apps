@@ -143,6 +143,15 @@ export async function verifyPanelPicker({ host, entry, project, ids, status }) {
   const saved = status();
   assert.equal(saved.state, "ready");
   assert.equal(saved.appId, "starter-panel");
+  await session(["panel", "console"], zh, async (send, expect) => {
+    const initial = await expect("回车取消");
+    assert.ok(initial.includes(saved.appId + "  " + saved.version + "  [启动页]"));
+    send("/studio\r");
+    const filtered = await expect("回车取消");
+    assert.ok(filtered.includes("video-studio") && !filtered.includes("[启动页]"));
+    send("\r");
+  });
+  assert.deepEqual(status(), saved, "filtering the picker must leave startup unchanged");
   for (const [locale, name, marker, ready] of [
     [zh, "我的面板应用", "[启动页]", "已就绪"],
     ["en_US.UTF-8", "My Panel App", "[startup]", "(ready)"],
@@ -203,6 +212,7 @@ export async function verifyPanelPicker({ host, entry, project, ids, status }) {
       send("\r");
       const menu = await expect("Enter to cancel");
       for (const listed of ids) assert.ok(menu.includes(listed));
+      assert.ok(menu.includes(saved.appId + "  " + saved.version + "  [startup]"));
       send((order[index + 1] ?? "") + "\r");
     }
   });
