@@ -44,12 +44,17 @@ Skill 找到同一入口。先运行 `node <包目录>/app/tools/quant-lab.mjs o
 `portfolio/journal.json`。详细研究配置见包内
 [Runtime Skill](agent/skills/project-runtime/SKILL.md)。
 
+在受信任的项目里，从「笔记」页打开「数据源」，点击只读命令或用 Tab 聚焦即可全选。
+复制到已打开的投资工作台面板 CLI，按回车查询。需要核对项目时，可展开「核对项目目录」，
+与 CLI 中 `:status` 返回的 `result.project` 对照。
+
 在常驻终端里查找笔记时，输入 `notes --summary` 查看最近更新的 5 条笔记。
 每条只列出 `id` 和 `title`，更新时间相同时按 ID 排序。结果中的 `page` 是当前页，
 `pageSize` 是每页条数上限，`total` 是笔记总数，`totalPages` 是总页数。
 页码从 1 开始，省略时显示第 1 页。总页数大于 1 时可用
 `notes --summary --page 2` 翻页。已有的空笔记本保留第 1 页，`entries` 为
-`[]`。越界页码会报错。每次查询都读取当前项目的最新记录。
+`[]`。如果尚未创建笔记文件，查询会返回 `FILE_NOT_FOUND`。越界页码会报错。
+每次查询都读取当前项目的最新记录。
 
 只看一条正文时，把摘要里的完整 ID 用在 `notes --id "cli.1"` 中。ID 区分大小写。
 `result.note` 仅包含该条笔记，找不到时返回 `NOTE_NOT_FOUND`。单条查询和

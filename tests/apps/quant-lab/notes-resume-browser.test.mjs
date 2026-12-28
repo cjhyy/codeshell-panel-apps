@@ -37,7 +37,7 @@ async function withResidentNotes(check) {
       const host = { cwd: "/fixture/notes", trusted: true, visible: true,
         availableMethods: ["storage.get", "workspace.list", "workspace.readText"] };
       window.fixture = {
-        content, reads: 0, blocked: [],
+        content, reads: 0, calls: [], blocked: [],
         show(visible) { host.visible = visible; changed({ ...host }); },
         changeProject(cwd) { host.cwd = cwd; changed({ ...host }); },
         update(patch) { Object.assign(host, patch); changed({ ...host }); },
@@ -51,6 +51,7 @@ async function withResidentNotes(check) {
         getContext: async () => ({ ...host }),
         on(name, handler) { if (name === "context.changed") changed = handler; },
         async call(method, args) {
+          window.fixture.calls.push(method);
           if (method === "storage.get") {
             if (args.key.startsWith("activeTab.")) return "notes";
             if (args.key.startsWith("selectionAutoRefresh.")) return { format: "quant.selection-refresh/1", enabled: false };
@@ -105,6 +106,74 @@ async function withResidentNotes(check) {
     await browser.close();
   }
 }
+
+test("notes offers a selectable read-only panel CLI command without revealing the directory or running anything", () =>
+  withResidentNotes(async (page, _resume, settle) => {
+    const command = page.locator("#sources-notes-command");
+    const selection = () => command.evaluate(el => el.value.slice(el.selectionStart, el.selectionEnd));
+    const calls = () => page.evaluate(() => window.fixture.calls);
+    await page.evaluate(() => {
+      const blocked = () => { window.fixture.blocked.push("clipboard"); throw Error("clipboard disabled"); };
+      Object.defineProperty(navigator, "clipboard", { value: { writeText: blocked, readText: blocked } });
+      document.execCommand = blocked;
+    });
+    const before = await calls();
+    assert.equal(await command.isVisible(), false);
+    await page.click("#data-sources-open");
+    assert.equal(await command.isVisible(), true, "the panel should offer the README's query for an open CLI");
+    assert.match(await page.innerText("#notes-project-hint"), /数据源.*CLI/u);
+    assert.match(await page.innerText("#sources-notes-example"), /面板 CLI.*只读.*5.*ID.*标题/su);
+    assert.equal(await command.inputValue(), "notes --summary");
+    assert.ok(await command.evaluate(el => el.readOnly && !el.form && el.scrollWidth <= el.clientWidth &&
+      el.closest("dialog").scrollWidth <= el.closest("dialog").clientWidth + 1));
+    await page.locator("#sources-project-check summary").press("Tab");
+    assert.ok(await command.evaluate(el => el === document.activeElement));
+    assert.equal(await selection(), "notes --summary");
+    await page.keyboard.press("Enter");
+    await page.keyboard.press("Shift+Tab");
+    assert.equal(await selection(), "");
+    await command.click();
+    assert.equal(await selection(), "notes --summary");
+    await command.click();
+    await settle();
+    assert.equal(await selection(), "notes --summary");
+    assert.equal(await page.textContent("#sources-project-path"), "");
+    assert.doesNotMatch(await page.content(), /\/fixture\/notes/u);
+    assert.deepEqual(await calls(), before);
+    await page.keyboard.press("Escape");
+    assert.equal(await selection(), "");
+  }));
+
+test("the notes CLI command never keeps a selection across hidden or untrusted contexts", () =>
+  withResidentNotes(async (page, _resume, settle) => {
+    const command = page.locator("#sources-notes-command");
+    const update = patch => page.evaluate(patch => window.fixture.update(patch), patch);
+    const cleared = async () => assert.ok(await command.evaluate(el =>
+      document.activeElement !== el && el.selectionStart === el.selectionEnd));
+    await page.click("#data-sources-open");
+    assert.equal(await command.isVisible(), true);
+    for (const [off, on] of [[{ visible: false }, { visible: true }], [{ trusted: false }, { trusted: true }]]) {
+      await command.click();
+      assert.equal(await command.evaluate(el => el.selectionEnd - el.selectionStart), "notes --summary".length);
+      await update(off);
+      await cleared();
+      assert.equal(await command.isVisible(), false);
+      await command.evaluate(el => el.click());
+      await cleared();
+      await update(on);
+      await settle();
+      await cleared();
+    }
+    await command.click();
+    await update({ cwd: "/fixture/other" });
+    await settle();
+    await cleared();
+    await page.keyboard.press("Escape");
+    await page.click("#data-sources-open");
+    assert.equal(await command.isVisible(), true);
+    assert.equal(await command.inputValue(), "notes --summary");
+    assert.equal(await page.textContent("#sources-project-path"), "");
+  }));
 
 test("users can compare same-name note projects with CLI status only on request", () =>
   withResidentNotes(async (page, _resume, settle) => {
@@ -196,6 +265,7 @@ test("project disclosure clears on hide, trust loss, same-path rebinding and dia
     await update({ cwd: null });
     await settle();
     await page.click("#data-sources-open");
+    assert.equal(await page.locator("#sources-notes-command").isVisible(), false);
     assert.equal(await project.isVisible(), false);
     assert.equal(await page.locator("#notes-project-hint").isVisible(), false);
     await cleared();

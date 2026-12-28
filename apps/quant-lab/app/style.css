@@ -16080,6 +16080,14 @@ button.stock-financial-history-row:focus-visible {
 #sources-project-check { border-bottom: 1px solid var(--line); }
 #sources-project-check summary { cursor: pointer; min-height: 44px; padding: 12px 0; font-size: 13px; font-weight: 650; }
 #sources-project-check p { margin: 0; }
+#sources-notes-example:not([hidden]) { display: grid; gap: 6px; }
+#sources-notes-example label { font-size: 13px; font-weight: 650; }
+#sources-notes-command {
+  width: 100%;
+  font-family: ui-monospace, monospace;
+  background: var(--surface-2);
+  user-select: text;
+}
 #sources-project-path {
   margin: 8px 0 14px;
   border: 1px solid var(--line);

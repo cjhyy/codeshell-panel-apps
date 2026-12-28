@@ -2352,7 +2352,7 @@
             <div>
               <span class="eyebrow">LOCAL DECISION RECORD</span>
               <h1 id="module-notes-title" tabindex="-1">笔记</h1>
-              <p>记录判断与复盘，关联标的、交易、资讯或规则。<span id="notes-project-hint" hidden>可在「数据源」核对项目目录。</span></p>
+              <p>记录判断与复盘，关联标的、交易、资讯或规则。<span id="notes-project-hint" hidden>在「数据源」核对项目目录或查看 CLI 命令。</span></p>
             </div>
             <div class="notes-actions">
               <button id="notes-reload" type="button" class="ghost-button">重新读取</button>
@@ -2448,6 +2448,11 @@
           <p>在常驻 CLI 输入 <code>:status</code>，核对 <code>result.project</code> 与下方目录。</p>
           <pre id="sources-project-path" dir="ltr"></pre>
         </details>
+        <div id="sources-notes-example" hidden>
+          <label for="sources-notes-command">面板 CLI · 只读笔记查询</label>
+          <input id="sources-notes-command" type="text" readonly value="notes --summary" autocomplete="off" spellcheck="false" aria-describedby="sources-notes-help" />
+          <small id="sources-notes-help">点击或用 Tab 全选，复制到常驻 CLI 后回车。<br>按更新时间列出最多 5 条笔记的 ID 和标题。</small>
+        </div>
         <p>按数据用途接入。这里显示实际支持的能力，行情时点和来源故障单独保留。</p>
         <form id="sources-form">
           <label for="sources-industry">行业分类与成分</label>

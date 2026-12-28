@@ -35,13 +35,23 @@ export function createDataSourcesController({
   const projectCheck = el("sources-project-check");
   const toggle = projectCheck.querySelector("summary");
   const projectPath = el("sources-project-path");
+  const notesCommand = el("sources-notes-command");
+  notesCommand.addEventListener("focus", () => notesCommand.select());
+  // A primary release over an existing selection can collapse it after click.
+  notesCommand.addEventListener("mouseup", event => { if (event.button === 0) event.preventDefault(); });
+  notesCommand.addEventListener("click", () => {
+    if (document.activeElement === notesCommand) notesCommand.select();
+  });
+  notesCommand.addEventListener("blur", () => notesCommand.setSelectionRange(0, 0));
   let pendingPress = null;
   function resetProjectCheck() {
     pendingPress = null;
+    if (document.activeElement === notesCommand) notesCommand.blur();
     projectCheck.open = false;
     projectPath.textContent = "";
     projectCheck.hidden = !getProjectDirectory();
     el("notes-project-hint").hidden = projectCheck.hidden;
+    el("sources-notes-example").hidden = projectCheck.hidden || el("module-notes").hidden;
   }
   // A native summary activates on Space or pointer release. It can stay
   // focused after the Host has switched projects or revoked trust.
