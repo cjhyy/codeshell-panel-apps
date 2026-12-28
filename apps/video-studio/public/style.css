@@ -363,8 +363,35 @@ h3 {
 .new-project-risks li + li {
   margin-top: 4px;
 }
+#project-switch-dialog[open] {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100dvh - 30px);
+  padding: 16px;
+}
+#project-switch-dialog .dialog-heading {
+  margin-bottom: 6px;
+}
+#project-switch-dialog .dialog-actions {
+  flex-wrap: wrap;
+  margin-top: 12px;
+}
 #project-switch-details {
+  overflow: auto;
   overflow-wrap: anywhere;
+  font-size: 12px;
+  line-height: 1.55;
+}
+#project-switch-details p {
+  margin: 6px 0;
+}
+#project-switch-details bdi {
+  white-space: pre-wrap;
+}
+#project-switch-details code {
+  display: block;
+  color: var(--accent);
+  user-select: all;
 }
 .rail-bottom > span {
   font:

@@ -613,6 +613,9 @@ Host 私有任务。文件是正式 schema-2 编辑文档，时间为每秒 2400
 
 `validate` 可验证当前 CLI 工程或显式指定的 `documentFile`。面板顶部的“打开工程”
 提供两个 JSON 交接入口。即使打开了同名文件，面板自动保存也只更新面板副本。
+已有工程与所选 JSON 同名时，若工程 ID 不同，或同一工程的文件修订号较小，
+面板会在切换前显示文件名、工程 ID 和文档修订号供核对。取消会保留当前内容。
+空白的未命名项目仍可直接打开备份。
 
 - **从 CLI 到面板**　将 `{"output":"exports/project-v2.json"}` 保存为
   `export.json`，也可加 `expectedRevision` 核对版本。在常驻控制台执行
@@ -620,8 +623,10 @@ Host 私有任务。文件是正式 schema-2 编辑文档，时间为每秒 2400
   在面板点“打开工程 JSON”选择导出的文件。
 - **从面板到 CLI**　点“下载当前工程 JSON”。在 CLI 执行 `overview` 核对目标目录，
   若 `result.exists` 为 `false` 且需要新建工程，先执行 `init`。
+  同名工程可用面板帮助中的工程 ID 与目标 CLI 的 `result.id` 核对。
   新建请求文件 `import.json`，`documentFile` 填下载的 schema-2 JSON 文件路径，
-  `expectedRevision` 填 CLI 的 `overview` 或 `init` 返回的 `result.revision`。
+  `expectedRevision` 填目标 CLI 的 `overview` 或 `init` 返回的 `result.revision`
+  字符串，不能填面板的数字修订号或 `result.documentRevision`。
   在常驻控制台执行 `import --input-file import.json` 会替换 CLI 工程。
   版本冲突时重新核对目标工程和改动，再决定是否替换。
 

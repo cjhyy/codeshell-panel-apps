@@ -3,6 +3,7 @@ import { randomId } from "./ids.js";
 import {
   applyOperations,
   createProject,
+  DEFAULT_PROJECT_NAME,
   formatTime,
   timelineClips,
   timelineDuration,
@@ -2014,20 +2015,45 @@ function openDialog(dialog: HTMLDialogElement, focus?: string): void {
   if (focus) dialog.querySelector<HTMLElement>(focus)?.focus();
 }
 /** Keep the project list mounted so cancelling returns to the chosen row or file button. */
-async function confirmProjectOpen(name: string, check: () => void): Promise<boolean> {
+async function confirmProjectOpen(
+  target: Pick<EditorDocument, "name" | "id" | "revision">,
+  check: () => void,
+  fileName?: string,
+): Promise<boolean> {
   // A late file or recent row cannot justify discarding drafts after a Host switch.
   check();
   const warnings = projectDraftWarnings();
-  if (!warnings.length) return true;
+  // The file chooser supplies a basename only. Different CLI projects can share
+  // that name, the visible project title and even the numeric document revision.
+  const visibleName = (name: string) => name.trim().normalize().replace(/\s+/gu, " ");
+  const blank =
+    project.name === DEFAULT_PROJECT_NAME && project.revision === 0 &&
+    !project.assets.length && !project.clips.length && !project.captions.length;
+  const compare = fileName !== undefined && !blank &&
+    visibleName(target.name) === visibleName(project.name) &&
+    (target.id !== project.id || target.revision < project.revision);
+  if (!warnings.length && !compare) return true;
+  const heading = warnings.length ? "放弃草稿并切换工程？"
+    : target.id === project.id ? "打开这份工程副本？" : "切换到同名工程？";
   const dialog = document.createElement("dialog");
   dialog.id = "project-switch-dialog";
   dialog.setAttribute("aria-describedby", "project-switch-details");
-  dialog.innerHTML = html`<div class="dialog-heading"><h2>放弃草稿并切换工程？</h2></div>
+  dialog.innerHTML = html`<div class="dialog-heading">
+      <h2>${heading}</h2>
+    </div>
     <div id="project-switch-details">
-      <p class="section-description">将打开「<bdi>${esc(name)}</bdi>」</p>
-      <ul class="new-project-risks">
+      <p>将打开「<bdi>${esc(target.name)}</bdi>」</p>
+      ${fileName === undefined ? "" : html`
+        <p>所选文件　<bdi data-project-file>${esc(fileName)}</bdi></p>
+        <p>文件工程 ID · 文档修订 ${target.revision}<code dir="ltr">${esc(target.id)}</code></p>
+        ${compare ? html`<p>当前面板 ID · 文档修订 ${project.revision}<code dir="ltr">${esc(project.id)}</code></p>
+          <p>${target.id === project.id
+            ? "所选文件的修订号较小，可能缺少最近的编辑。"
+            : "两个工程同名。请对照 CLI 命令 overview 返回的 result.id 核对工程。"}切换只更新面板副本。</p>` : ""}
+      `}
+      ${warnings.length ? html`<ul class="new-project-risks">
         ${warnings.map((warning) => `<li>${esc(warning)}</li>`).join("")}
-      </ul>
+      </ul>` : ""}
     </div>
     <div class="dialog-actions">
       <button type="button" class="quiet" value="cancel">取消</button>
@@ -4312,8 +4338,9 @@ async function action(name: string, id?: string): Promise<void> {
               <span id="project-cli-hint">点按或用 Tab 全选，复制到 CLI 运行。</span>
             </div>
             <p>用结果核对目录和版本。没有 CLI 工程时可用 <code>init</code> 新建。</p>
+            <p>面板工程 ID　<code dir="ltr">${esc(project.id)}</code>。同名时请对照 CLI 的 <code>result.id</code>。面板修订号不能用作 CLI 版本。</p>
             <p><strong>从 CLI 到面板</strong>　用 <code>export</code> 导出，再点“打开工程 JSON”。</p>
-            <p><strong>从面板到 CLI</strong>　点“下载当前工程 JSON”。<code>import</code> 会替换 CLI 工程。<code>documentFile</code> 填下载文件的路径，<code>expectedRevision</code> 填 CLI 返回的 <code>result.revision</code>。</p>
+            <p><strong>从面板到 CLI</strong>　点“下载当前工程 JSON”。<code>import</code> 会替换 CLI 工程。<code>documentFile</code> 填文件路径，<code>expectedRevision</code> 填目标 CLI 的 <code>result.revision</code> 字符串。</p>
           </details>
         </section>`;
       refreshEditorSaveStatus();
@@ -4348,7 +4375,7 @@ async function action(name: string, id?: string): Promise<void> {
           const check = captureProjectAccess();
           prepareProjectOpen(button);
           try {
-            if ((await confirmProjectOpen(target.name, check)) && dialog.open && button.isConnected)
+            if ((await confirmProjectOpen(target, check)) && dialog.open && button.isConnected)
               await replace(target, identity, check);
           } catch (error) {
             projectOpenError(button, error);
@@ -5445,7 +5472,7 @@ projectInput.addEventListener("change", async () => {
       throw new Error("文件不是有效的工程 JSON，请重新选择文件。");
     }
     const target = readEditorDocument(next);
-    if (!(await confirmProjectOpen(target.name, pick.check)) || !current()) return;
+    if (!(await confirmProjectOpen(target, pick.check, file.name)) || !current()) return;
     await replace(next, pick.identity, pick.check);
     toast(
       "工程已打开。自动保存仅更新面板副本。" +
