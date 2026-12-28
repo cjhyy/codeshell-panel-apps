@@ -740,6 +740,12 @@ function panelVisible() {
   return context.visible !== false && document.visibilityState !== "hidden";
 }
 
+function syncHoldingsActivity() {
+  // The Host can select a tab before the desktop window becomes visible.
+  // This controls the view only. An attached service keeps its own policy.
+  holdingsController?.setActive(bootstrap.isOpen() && panelVisible() && ["holdings", "today"].includes(activeModule));
+}
+
 function acceptsPanelInput() {
   return panelVisible() && document.hasFocus();
 }
@@ -790,6 +796,7 @@ function scheduleBackgroundWatchRestore() {
 
 document.addEventListener("visibilitychange", () => {
   dataSourcesController?.resetProjectCheck();
+  syncHoldingsActivity();
   syncSelectionActivity();
   if (!selectionVisible) clearBackgroundMarketProbe();
   if (document.visibilityState !== "hidden") scheduleBackgroundWatchRestore();
@@ -1406,7 +1413,7 @@ function activateModule(moduleId, { focusTarget = "tab", persist = true } = {}) 
   for (const [candidate, panel] of modulePanels) {
     panel.hidden = candidate !== nextModule;
   }
-  holdingsController?.setActive(bootstrap.isOpen() && ["holdings", "today"].includes(nextModule) && context.visible !== false);
+  syncHoldingsActivity();
   syncSelectionActivity();
   if (nextModule !== "today" && context.visible !== false && marketProbeDue()) {
     void runBackgroundMarketProbe();
@@ -4226,7 +4233,7 @@ async function ensureActiveModule({ deferNative = false } = {}) {
         break;
     }
     if (epoch !== workspaceEpoch) return;
-    holdingsController.setActive(["today", "holdings"].includes(activeModule) && context.visible !== false);
+    syncHoldingsActivity();
     if (["today", "watch"].includes(moduleId)) backgroundWatchRestored = true;
     syncSelectionActivity();
     scheduleBackgroundWatchRestore();
@@ -4760,7 +4767,7 @@ function updateContext(next) {
     if (context.trusted) void selectionRefresh.restore();
     else selectionRefresh.reset();
   }
-  holdingsController?.setActive(bootstrap.isOpen() && ["holdings", "today"].includes(activeModule) && context.visible !== false);
+  syncHoldingsActivity();
   syncSelectionActivity();
   scheduleBackgroundWatchRestore();
   const isVisible = context.visible !== false;

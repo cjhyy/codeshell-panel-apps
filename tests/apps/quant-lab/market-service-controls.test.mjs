@@ -12,10 +12,10 @@ const services = ["get", "read", "configure", "control", "attach", "detach", "se
   .map(method => "services." + method);
 const context = { availableMethods: services, capabilities: { services: { version: 1 } } };
 
-async function marketPage(t, { watchMode, width = 360, firstOpen = false, ledger = false, initial = {}, hangHistory = false, hangSelection = false } = {}) {
+async function marketPage(t, { watchMode, width = 360, firstOpen = false, ledger = false, initial = {}, hangHistory = false, hangSelection = false, preload = false } = {}) {
   const browser = await chromium.launch();
   t.after(() => browser.close());
-  const page = await browser.newPage({ viewport: { width, height: 820 }, hasTouch: true });
+  const page = await browser.newPage({ viewport: { width, height: 820 }, hasTouch: true, offline: true, serviceWorkers: "block" });
   page.setDefaultTimeout(5000);
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
@@ -28,7 +28,7 @@ async function marketPage(t, { watchMode, width = 360, firstOpen = false, ledger
     if (!contentType) return route.abort();
     await route.fulfill({ body: await readFile(join(root, file)), contentType });
   });
-  await page.addInitScript(({ context, watchMode, firstOpen, ledger, initial, hangHistory, hangSelection }) => {
+  await page.addInitScript(({ context, watchMode, firstOpen, ledger, initial, hangHistory, hangSelection, preload }) => {
     window.__quantLabTestHostCallLimits = { maxCalls: 10000, backgroundCalls: 10000, windowMs: 10 };
     window.__quantLabNow = "2026-10-28T02:00:00Z";
     const listeners = {};
@@ -38,11 +38,16 @@ async function marketPage(t, { watchMode, width = 360, firstOpen = false, ledger
       B: { desired: "always", desiredRevision: 2, configRevision: 0, phase: "paused" },
     };
     let project = "A", trusted = true, serviceAvailable = true, state = projects.A;
+    let visible = !preload;
     const current = () => ({
-      ...context, cwd: "/fixture", trusted, visible: true,
+      ...context, cwd: "/fixture", trusted, visible,
       projectScope: { version: 1, environmentId: "fixture", projectId: project, rootId: "shared" },
       availableMethods: [...(serviceAvailable ? context.availableMethods : []), "workspace.list", "storage.get", "storage.getSnapshot"],
     });
+    window.setMarketVisible = value => {
+      visible = value;
+      listeners["context.changed"](current());
+    };
     window.switchMarket = (next, trust = true, available = true) => {
       project = next;
       state = projects[next];
@@ -134,13 +139,63 @@ async function marketPage(t, { watchMode, width = 360, firstOpen = false, ledger
         return structuredClone(state);
       },
     };
-  }, { context, watchMode, firstOpen, ledger, initial, hangHistory, hangSelection });
+  }, { context, watchMode, firstOpen, ledger, initial, hangHistory, hangSelection, preload });
   await page.goto("https://quant-service.test/index.html");
   if (!firstOpen) await page.locator(ledger ? "#portfolio-workspace" : "#portfolio-empty").waitFor();
-  await page.waitForFunction(desired => document.querySelector("#portfolio-background-updates").value === desired,
+  if (!preload) await page.waitForFunction(desired => document.querySelector("#portfolio-background-updates").value === desired,
     initial.desiredRevision === 0 ? "on-demand" : initial.desired ?? "off");
   return { page, errors };
 }
+
+test("preloaded holdings wait for both visibility signals and keep an opted-in service connected", async t => {
+  const { page, errors } = await marketPage(t, { preload: true, initial: { desiredRevision: 0 } });
+  const mode = page.locator("#portfolio-background-updates");
+  const calls = () => page.evaluate(() => window.calls.filter(c => c.method.startsWith("services.")).map(c => c.method));
+  const visibility = async (...events) => {
+    await page.evaluate(events => {
+      for (const value of events) {
+        if (typeof value === "boolean") window.setMarketVisible(value);
+        else {
+          Object.defineProperty(document, "visibilityState", { configurable: true, value });
+          Object.defineProperty(document, "hidden", { configurable: true, value: value === "hidden" });
+          document.dispatchEvent(new Event("visibilitychange"));
+        }
+      }
+    }, events);
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  };
+  assert.deepEqual(await calls(), []);
+  await visibility("hidden", true, true);
+  assert.deepEqual(await calls(), [], "selecting the tab while the window is hidden must not attach or set defaults");
+  await visibility(false, "visible", "hidden", true);
+  assert.deepEqual(await calls(), []);
+  await visibility("visible");
+  assert.equal(await mode.inputValue(), "on-demand");
+  const first = await calls();
+  assert.equal(first.filter(method => method === "services.attach").length, 1);
+  assert.equal(first.filter(method => method === "services.setDesired").length, 1);
+  const inspect = page.locator("#portfolio-service-refresh");
+  await inspect.focus();
+  await visibility(true, true, "visible");
+  assert.ok(await inspect.evaluate(el => document.activeElement === el));
+  assert.deepEqual(await calls(), first);
+
+  await mode.selectOption("always");
+  const optedIn = await calls();
+  await visibility("hidden");
+  await page.evaluate(() => window.changePhase("paused"));
+  assert.equal(await page.textContent("#portfolio-service-state"), "已暂停");
+  assert.deepEqual(await calls(), optedIn, "a hidden view can reflect the service state without requesting quotes");
+  await visibility(false, "visible", true, true);
+  assert.equal(await mode.inputValue(), "always");
+  const restored = await calls();
+  for (const method of ["services.detach", "services.attach", "services.control", "services.setDesired"])
+    assert.equal(restored.filter(m => m === method).length, optedIn.filter(m => m === method).length);
+  await inspect.click();
+  assert.deepEqual(await calls(), [...restored, "services.get"]);
+  assert.ok(await page.evaluate(() => window.calls.every(c => c.method !== "process.spawn")));
+  assert.deepEqual(errors, []);
+});
 
 test("holdings without a ledger can inspect, choose and recover service modes without collecting", async t => {
   const { page, errors } = await marketPage(t);
