@@ -121,9 +121,31 @@ function argumentsFor(text) {
   return tokens;
 }
 
-async function identity(path) {
-  const info = await stat(path, { bigint: true });
-  return [info.dev, info.ino].join(":");
+// A moved or inaccessible directory can surface between any two lines.
+// Preserve the OS code without printing an absolute path in a copied error.
+function unavailable(error, location) {
+  return Object.assign(new Error(location + "不可用，请检查位置和访问权限后重新打开控制台。"), {
+    code: error.code || "LOCATION_UNAVAILABLE",
+  });
+}
+
+async function enterProject(directory) {
+  try {
+    const project = await realpath(directory ?? process.cwd());
+    process.chdir(project);
+    return project;
+  } catch (error) {
+    throw unavailable(error, "项目目录");
+  }
+}
+
+async function identity(path, location) {
+  try {
+    const info = await stat(path, { bigint: true });
+    return [info.dev, info.ino].join(":");
+  } catch (error) {
+    throw unavailable(error, location);
+  }
 }
 
 // Completion and focused help share the installed CLI's public operation list.
@@ -239,10 +261,11 @@ export async function runConsole(name, invoke, { extra = [], example = ["ops"] }
     }
     if (args.length && (args.length !== 2 || args[0] !== "--project" || !args[1]))
       throw invalid("用法：" + launch);
-    const project = await realpath(args[1] ?? process.cwd());
-    process.chdir(project);
-    const initial = await identity(project);
-    const entry = await identity(process.argv[1]);
+    const project = await enterProject(args[1]);
+    const projectIdentity = () => identity(project, "项目目录");
+    const entryIdentity = () => identity(process.argv[1], "面板入口");
+    const initial = await projectIdentity();
+    const entry = await entryIdentity();
     let commands;
     const discover = async () =>
       (commands ??= publicCommands(await invoke(["ops"], project), extra));
@@ -286,7 +309,7 @@ export async function runConsole(name, invoke, { extra = [], example = ["ops"] }
     const input = terminal ? terminalLines(terminal) : lines(process.stdin);
     for await (const { text, error } of input) {
       if (stopped || text === ":quit" || text === ":exit") break;
-      if (initial !== (await identity(project)) || entry !== (await identity(process.argv[1])))
+      if (initial !== (await projectIdentity()) || entry !== (await entryIdentity()))
         throw invalid("项目或安装包已更换，请重新打开控制台。");
       if (stopped) break;
       // A foreground CLI may handle its own cancellation and resolve afterwards.

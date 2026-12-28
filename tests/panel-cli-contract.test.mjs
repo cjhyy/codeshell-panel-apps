@@ -524,8 +524,14 @@ test("quoted arguments are literal, cannot change the project, and never expand 
   assert.deepEqual(await readdir(root), ["echo.mjs"]);
 });
 
-for (const replaced of ["project", "entry"]) {
-  test(`the console exits before dispatch if the ${replaced} has been replaced`, async (t) => {
+for (const [replaced, removed] of [
+  ["project", false],
+  ["entry", false],
+  ["project", true],
+  ["entry", true],
+]) {
+  const reason = removed ? "moved" : "replaced";
+  test(`the console exits before dispatch if the ${replaced} has been ${reason}`, async (t) => {
     const root = await mkdtemp(join(tmpdir(), "console-identity-"));
     t.after(() => rm(root, { recursive: true, force: true }));
     const project = join(root, "project");
@@ -545,8 +551,10 @@ for (const replaced of ["project", "entry"]) {
     await once(run.child.stdout, "data");
     const target = replaced === "project" ? project : entry;
     await rename(target, target + ".old");
-    if (replaced === "project") await mkdir(target);
-    else await writeFile(target, "");
+    if (!removed) {
+      if (replaced === "project") await mkdir(target);
+      else await writeFile(target, "");
+    }
     run.child.stdin.end("context\ncontext\n");
     const result = await finished;
     assert.equal(result.code, 1);
@@ -558,8 +566,29 @@ for (const replaced of ["project", "entry"]) {
       receipts.map((item) => item.ok),
       [true, false],
     );
+    assert.equal(receipts[1].error.code, removed ? "ENOENT" : "INVALID_ARGUMENT");
+    assert.match(receipts[1].error.message, /重新打开控制台/);
+    assert.doesNotMatch(JSON.stringify(receipts[1]) + result.stderr, /console-identity-|console\.mjs/);
   });
 }
+
+test("a missing startup directory is reported without echoing the requested path", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "console-missing-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const entry = fileURLToPath(new URL("../templates/starter/app/tools/console.mjs", import.meta.url));
+  const run = execute(process.execPath, [entry, "--project", join(root, "PRIVATE_PROJECT")], {
+    cwd: root,
+    env: { HOME: root, PATH: "" },
+    timeout: 5000,
+  });
+  run.child.stdin.end("context\n");
+  const result = await run.catch((error) => error);
+  assert.equal(result.code, 1);
+  const reply = JSON.parse(result.stdout);
+  assert.equal(reply.error.code, "ENOENT");
+  assert.doesNotMatch(result.stdout + result.stderr, /PRIVATE_PROJECT|console-missing-/);
+  assert.match(reply.error.message, /项目目录/);
+});
 
 test("the installed Quant console finds aliases and reports the same schema without reading holdings", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "console-aliases-"));
