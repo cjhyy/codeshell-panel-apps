@@ -641,6 +641,7 @@ export function createHoldingsController({
   let analysisMemoValue = null;
   let liveSnapshot = null;
   let liveQuotes = new Map();
+  let latestBatch = null;
   let quoteState = {};
   let quotesActive = false;
   let historyRun = null;
@@ -670,6 +671,8 @@ export function createHoldingsController({
       if (!automaticHistoryAllowed) stopAutomaticHistory();
       else if (!wasAllowed && !state.inspection) maybeSyncHistory();
       if (!ledger || !snapshot || !market) return;
+      if (state.blocked) latestBatch = null;
+      else if (!state.preserve) latestBatch = quotes;
       if (market.endingDate !== todayShanghai(now)) {
         if (!rolloverInFlight) {
           rolloverInFlight = true;
@@ -680,17 +683,7 @@ export function createHoldingsController({
       }
       quoteState = state;
       if (state.preserve) { if (quotesActive) renderSummary(); return; }
-      const endingPrices = { ...market.derivationInputs.endingPrices };
-      liveQuotes = new Map();
-      for (const instrument of ledger.instruments) {
-        const quote = quotes.get(instrument.symbol);
-        const rawTime = Date.parse(market.endingPriceTimes[instrument.id]);
-        if (!quote || (Number.isFinite(rawTime) && rawTime <= now().getTime() && Date.parse(quote.asOf) < rawTime)) continue;
-        endingPrices[instrument.id] = quote.price;
-        liveQuotes.set(instrument.symbol, quote);
-      }
-      liveSnapshot = holdingsCache.derive(ledgerSourceText,
-        { ...market.derivationInputs, endingPrices }, now().toISOString());
+      applyQuotes(quotes);
       if (detailsReady) computeRules();
       if (!quotesActive || renderFrame != null) return;
       const paint = () => {
@@ -1040,7 +1033,38 @@ export function createHoldingsController({
     }
   }
 
+  function applyQuotes(quotes) {
+    const endingPrices = { ...market.derivationInputs.endingPrices };
+    liveQuotes = new Map();
+    for (const instrument of ledger.instruments) {
+      const quote = quotes.get(instrument.symbol);
+      const rawTime = Date.parse(market.endingPriceTimes[instrument.id]);
+      if (!quote || (Number.isFinite(rawTime) && rawTime <= now().getTime() && Date.parse(quote.asOf) < rawTime)) continue;
+      endingPrices[instrument.id] = quote.price;
+      liveQuotes.set(instrument.symbol, quote);
+    }
+    liveSnapshot = holdingsCache.derive(ledgerSourceText,
+      { ...market.derivationInputs, endingPrices }, now().toISOString());
+  }
+
+  // Only preview a total when every position has a same-day raw quote.
+  // Mixed-currency ledgers wait for the verified historical exchange rates.
+  function canPreviewValuation() {
+    if (detailsReady || quoteState.failed || liveSnapshot?.valuation?.totalBase == null ||
+        !liveQuotes.size || ledgerUsesUsd(ledger)) return false;
+    const clock = now();
+    if (market.endingDate !== todayShanghai(() => clock)) return false;
+    const held = heldSymbols();
+    return held.length > 0 && held.every(({ symbol, market: venue }) => {
+      const quote = liveQuotes.get(symbol);
+      return quote?.market === venue && quote.status === "ok" && quote.priceBasis === "raw" &&
+        quote.marketDate === market.endingDate && Date.parse(quote.asOf) <= clock.getTime() + 60_000 &&
+        todayShanghai(() => new Date(quote.asOf)) === market.endingDate;
+    });
+  }
+
   function renderHoldings() {
+    const priced = detailsReady || canPreviewValuation();
     const retained = new Set();
     for (const empty of elements.holdingsList.querySelectorAll(".portfolio-empty-line")) empty.remove();
     const displayed = liveSnapshot ?? snapshot;
@@ -1081,7 +1105,7 @@ export function createHoldingsController({
       retained.add(key);
       const existingRow = rows.get(key);
       const row = document.createElement("article");
-      const signature = JSON.stringify([position, securitiesValue, quoteDisplayValue(quote), latest, detailsReady, quoteState.failed === true, instrument.name, noteLinkCount({ type: "instrument", symbol: instrument.symbol, market: instrument.market })]);
+      const signature = JSON.stringify([position, securitiesValue, quoteDisplayValue(quote), latest, detailsReady, priced, quoteState.failed === true, instrument.name, noteLinkCount({ type: "instrument", symbol: instrument.symbol, market: instrument.market })]);
       if (existingRow?.dataset.signature === signature) continue;
       row.dataset.signature = signature;
       row.className = "portfolio-position";
@@ -1096,11 +1120,11 @@ export function createHoldingsController({
       head.append(name);
       const baseState = document.createElement("span");
       baseState.className = "portfolio-base-badge";
-      baseState.textContent = !detailsReady ? "待详情 · 人民币估值计算中" : position.baseUnavailable
+      baseState.textContent = !priced ? "待详情 · 人民币估值计算中" : position.baseUnavailable
         ? `人民币估值暂不可用 · ${reasonLabel(position.baseUnavailable.reason)}`
         : "人民币估值可用";
-      baseState.title = !detailsReady ? "details-pending" : position.baseUnavailable?.reason ?? "base-complete";
-      if (!detailsReady || position.baseUnavailable) head.append(baseState);
+      baseState.title = !priced ? "details-pending" : position.baseUnavailable?.reason ?? "base-complete";
+      if (!priced || position.baseUnavailable) head.append(baseState);
       row.append(head);
 
       const metrics = document.createElement("div");
@@ -1115,7 +1139,7 @@ export function createHoldingsController({
         metrics.append(wrapper);
       };
       const positionValue = positionValues.get(position);
-      metric("持仓市值 · 人民币", !detailsReady ? "待详情" : positionValue == null ? "—" : `${money(positionValue)} CNY`);
+      metric("持仓市值 · 人民币", !priced ? "待详情" : positionValue == null ? "—" : `${money(positionValue)} CNY`);
       metric("占持仓市值", securitiesValue > 0 && positionValue != null
         ? `${(positionValue / securitiesValue * 100).toFixed(2)}%` : "—");
       metric("数量", position.quantity);
@@ -1133,7 +1157,7 @@ export function createHoldingsController({
       );
       metric(
         "人民币成本",
-        !detailsReady ? "待详情" : position.costBasisBase == null
+        !priced ? "待详情" : position.costBasisBase == null
           ? "暂不可用 · 缺少汇率"
           : `${money(Number(position.costBasisBase))} CNY`,
       );
@@ -1373,11 +1397,13 @@ export function createHoldingsController({
     // ending FX/price); this module only formats it.
     const displayed = liveSnapshot ?? snapshot;
     const valuation = displayed?.valuation ?? null;
+    const preview = canPreviewValuation();
+    const priced = detailsReady || preview;
     const pnl = holdingsUnrealizedSummary(displayed);
     if (elements.pnlBase) {
-      elements.pnlBase.textContent = !detailsReady ? "待详情" : pnl.pnlBase == null ? "待补行情或汇率" : `${money(Number(pnl.pnlBase))} CNY`;
-      elements.pnlBase.dataset.tone = !detailsReady || pnl.pnlBase == null ? "" : Number(pnl.pnlBase) < 0 ? "negative" : Number(pnl.pnlBase) > 0 ? "positive" : "";
-      elements.returnPercent.textContent = !detailsReady || pnl.returnPercent == null ? "—" : `${pnl.returnPercent.toFixed(2)}%`;
+      elements.pnlBase.textContent = !priced ? "待详情" : pnl.pnlBase == null ? "待补行情或汇率" : `${money(Number(pnl.pnlBase))} CNY`;
+      elements.pnlBase.dataset.tone = !priced || pnl.pnlBase == null ? "" : Number(pnl.pnlBase) < 0 ? "negative" : Number(pnl.pnlBase) > 0 ? "positive" : "";
+      elements.returnPercent.textContent = !priced || pnl.returnPercent == null ? "—" : `${pnl.returnPercent.toFixed(2)}%`;
     }
     if (elements.quoteStatus) {
       const times = [...liveQuotes.values()].map((quote) => Date.parse(quote.asOf));
@@ -1388,18 +1414,19 @@ export function createHoldingsController({
     }
     const total = valuation?.totalBase ?? null;
     elements.totalBase.textContent =
-      !detailsReady ? "计算中 · 待详情" : total == null
+      !priced ? "计算中 · 待详情" : total == null
         ? `暂无法计算${valuation?.unavailable ? ` · ${reasonLabel(valuation.unavailable.code)}` : ""}`
         : `${money(Number(total))} CNY`;
-    elements.totalBase.dataset.state = !detailsReady ? "pending" : total == null ? "unavailable" : "complete";
+    elements.totalBase.dataset.state = preview ? "estimate" : !priced ? "pending" : total == null ? "unavailable" : "complete";
     elements.localState.textContent = "可用 · 账本原币种";
     const base = snapshot?.availability?.base;
-    elements.baseState.textContent = !detailsReady ? "待详情 · 历史汇率尚未读取" :
+    elements.baseState.textContent = preview ? "按后台报价估算" : !detailsReady ? "待详情 · 历史汇率尚未读取" :
       base?.status === "complete"
         ? "可用"
         : `暂不可用 · ${reasonLabel(base?.reason ?? "missing-fx")}`;
     elements.baseState.dataset.state = !detailsReady ? "pending" : base?.status ?? "unavailable";
     elements.summaryNote.textContent =
+      preview ? "总资产和持仓盈亏按今日后台报价估算，历史收益仍在核验。" :
       !detailsReady ? "基础持仓已就绪；人民币估值与收益正在计算，等待历史行情和汇率详情。" : total == null
         ? `总资产暂未显示：至少一个现价或汇率不可用；原币种交易记录仍可查看和录入。`
         : liveQuotes.size > 0 ? "总资产随最新报价估算；汇率沿用已核验记录。持仓盈亏不含已卖出收益。"
@@ -1440,7 +1467,10 @@ export function createHoldingsController({
     elements.workspace.hidden = false;
     renderSummary();
     if (detailsReady) { renderPerformance(); renderAnalysis(); }
-    else { elements.analysisStatus.textContent = "基础持仓已就绪；历史收益与汇率详情正在分层读取。"; }
+    else {
+      if (ledger.transactions.length) performanceView.pending();
+      elements.analysisStatus.textContent = "基础持仓已就绪，正在核验历史收益与汇率。";
+    }
     const positionCount = renderHoldings();
     renderTransactions();
     showStatus(
@@ -1503,9 +1533,13 @@ export function createHoldingsController({
       market.derivationInputs,
       now().toISOString(),
     );
+    // A service can return unchanged after details resolve. Reprice against
+    // the new FX/history inputs and retain only quotes newer than local data.
+    if (latestBatch && getContext().trusted !== false) applyQuotes(latestBatch);
+    else liveQuotes = new Map();
     computeRules();
     render();
-    if (quotesActive) void quoteController.refresh();
+    if (quotesActive && (!latestBatch || !supportsMarketService(getContext()))) void quoteController.refresh();
     maybeSyncHistory();
   }
 
@@ -1757,6 +1791,7 @@ export function createHoldingsController({
         serviceControls.reset();
         liveSnapshot = null;
         liveQuotes = new Map();
+        latestBatch = null;
         quoteState = {};
         ledgerExists = result.committed === true;
         ledger = result.ledger;
@@ -1847,6 +1882,7 @@ export function createHoldingsController({
     serviceControls.reset();
     liveSnapshot = null;
     liveQuotes = new Map();
+    latestBatch = null;
     quoteState = {};
     ledger = null;
     snapshot = null;

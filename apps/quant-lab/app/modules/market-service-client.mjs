@@ -158,7 +158,10 @@ export function createSharedMarketController({ hostCall, getContext, overviewCli
   async function call(generation, method, params, onDiscard) {
     check(generation);
     if (blocked()) throw new Error("行情服务暂不可用，请检查工作区信任和服务授权");
-    const value = await hostCall(method, params, { signal: requests.signal, onDiscard });
+    // Keep the first local quote read in the reserved first-paint budget.
+    const firstQuote = method === "services.read" && seq < 0 && !attachId && active && symbols().length > 0;
+    const value = await hostCall(method, params, { signal: requests.signal, onDiscard,
+      ...(firstQuote ? { priority: "critical" } : {}) });
     if (generation !== token) onDiscard?.(value);
     check(generation);
     return value;
@@ -327,8 +330,15 @@ export function createSharedMarketController({ hostCall, getContext, overviewCli
     if (service() && handle) void hostCall("services.detach", { attachId: handle }).catch(() => {});
   }
   async function connect(generation) {
-    await readState(generation);
-    await readService(generation); // hydrate committed data before attach can start work
+    // A cold view with a ledger can paint a committed quote before status,
+    // attach or subscription changes have finished waiting on the Host.
+    if (seq < 0 && !attachId && active && symbols().length) {
+      await readService(generation);
+      await readState(generation);
+    } else {
+      await readState(generation);
+      await readService(generation);
+    }
     const attaching = !attachId;
     if (attaching) {
       const previous = serviceState;

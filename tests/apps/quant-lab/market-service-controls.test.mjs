@@ -13,7 +13,7 @@ const services = ["get", "read", "configure", "control", "attach", "detach", "se
   .map(method => "services." + method);
 const context = { availableMethods: services, capabilities: { services: { version: 1 } } };
 
-async function marketPage(t, { watchMode, width = 360, firstOpen = false, ledger = false, initial = {}, hangHistory = false, hangSelection = false, preload = false } = {}) {
+async function marketPage(t, { firstQuote, watchMode, width = 360, firstOpen = false, ledger = false, initial = {}, hangHistory = false, hangSelection = false, preload = false } = {}) {
   const browser = await chromium.launch();
   t.after(() => browser.close());
   const page = await browser.newPage({ viewport: { width, height: 820 }, hasTouch: true, offline: true, serviceWorkers: "block" });
@@ -29,8 +29,8 @@ async function marketPage(t, { watchMode, width = 360, firstOpen = false, ledger
     if (!contentType) return route.abort();
     await route.fulfill({ body: await readFile(join(root, file)), contentType });
   });
-  await page.addInitScript(({ context, watchMode, firstOpen, ledger, initial, hangHistory, hangSelection, preload }) => {
-    window.__quantLabTestHostCallLimits = { maxCalls: 10000, backgroundCalls: 10000, windowMs: 10 };
+  await page.addInitScript(({ context, firstQuote, watchMode, firstOpen, ledger, initial, hangHistory, hangSelection, preload }) => {
+    if (!firstQuote) window.__quantLabTestHostCallLimits = { maxCalls: 10000, backgroundCalls: 10000, windowMs: 10 };
     window.__quantLabNow = "2026-10-28T02:00:00Z";
     const listeners = {};
     const settings = new Map();
@@ -85,6 +85,12 @@ async function marketPage(t, { watchMode, width = 360, firstOpen = false, ledger
         }
         if (method === "storage.get") return !firstOpen && params.key.startsWith("activeTab.") ? "holdings" : settings.get(params.key) ?? null;
         if (method === "storage.getSnapshot") return { exists: false, value: null, revision: null };
+        if (firstQuote && method === "workspace.list" && params.path === "data/market-raw") {
+          await new Promise(resolve => { window.finishLocalHistory = resolve; });
+          return { entries: [] };
+        }
+        if (firstQuote && method === "services.read" && params.channel === "quotes" && params.afterSeq === undefined)
+          return { seq: 1, value: { format: "quant.quotes/2", items: { "cn:SH600000": firstQuote } } };
         if (method === "workspace.list") return { entries: ledger && params.path === "portfolio"
           ? [{ kind: "file", path: "portfolio/transactions.json" }] : [] };
         if (method === "workspace.readText" && params.path === "portfolio/transactions.json") {
@@ -140,12 +146,39 @@ async function marketPage(t, { watchMode, width = 360, firstOpen = false, ledger
         return structuredClone(state);
       },
     };
-  }, { context, watchMode, firstOpen, ledger, initial, hangHistory, hangSelection, preload });
+  }, { context, firstQuote, watchMode, firstOpen, ledger, initial, hangHistory, hangSelection, preload });
   await page.goto("https://quant-service.test/index.html");
   if (!firstOpen) await page.locator(ledger ? "#portfolio-workspace" : "#portfolio-empty").waitFor();
   if (!preload) await page.waitForFunction(desired => document.querySelector("#portfolio-background-updates").value === desired,
     initial.desiredRevision === 0 ? "on-demand" : initial.desired ?? "off");
   return { page, errors };
+}
+
+for (const day of ["28", "27"]) {
+  test("cold holdings under the real bridge limit keep quotes through delayed local history, quote day " + day, async t => {
+    const asOf = "2026-10-" + day + "T01:59:00Z";
+    const firstQuote = normalizeQuoteV2({ symbol: "SH600000", price: 12, asOf, source: "fixture" },
+      { market: "cn", symbol: "SH600000", now: new Date(asOf) });
+    const { page, errors } = await marketPage(t, { ledger: true, firstQuote, initial: { desired: "always", phase: "paused" } });
+    const total = page.locator("#portfolio-total-base");
+    const pnl = page.locator("#portfolio-pnl-base");
+    const time = page.locator("#portfolio-quote-status");
+    await page.waitForFunction(() => window.finishLocalHistory && document.querySelector("#portfolio-quote-status").textContent.includes("报价时间"));
+    const before = await time.textContent();
+    assert.equal(await page.locator("[data-performance-date]").textContent(), "正在核验历史收益");
+    assert.equal(await total.getAttribute("data-state"), day === "28" ? "estimate" : "pending");
+    if (day === "28") {
+      assert.match(await pnl.textContent(), /10\.00 CNY/u);
+      assert.match(await page.locator("#portfolio-summary-note").textContent(), /估算/u);
+    }
+    await page.evaluate(() => window.finishLocalHistory());
+    await page.waitForFunction(() => document.querySelector("#portfolio-total-base").dataset.state === "complete");
+    assert.equal(await time.textContent(), before);
+    assert.match(await pnl.textContent(), /10\.00 CNY/u);
+    assert.notEqual(await page.locator("[data-performance-date]").textContent(), "正在核验历史收益");
+    assert.equal(await page.evaluate(() => window.calls.some(c => c.method === "process.spawn")), false);
+    assert.deepEqual(errors, []);
+  });
 }
 
 test("preloaded holdings wait for both visibility signals and keep an opted-in service connected", async t => {

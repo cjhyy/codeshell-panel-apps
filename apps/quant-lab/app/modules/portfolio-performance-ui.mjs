@@ -27,7 +27,7 @@ export function performanceWindow(rows, range) {
 }
 
 export function createPortfolioPerformanceView(root) {
-  if (!root) return { render() {}, reset() {} };
+  if (!root) return { render() {}, pending() {}, reset() {} };
   const chart = root.querySelector(".portfolio-performance-chart");
   const body = root.querySelector("tbody");
   const status = root.querySelector(".portfolio-performance-status");
@@ -35,6 +35,7 @@ export function createPortfolioPerformanceView(root) {
   const daily = root.querySelector("[data-performance-daily]");
   const rate = root.querySelector("[data-performance-return]");
   const date = root.querySelector("[data-performance-date]");
+  let pending = false;
   let rows = [];
   let range = "30";
   const describe = (row) => `${row.date} · 当日收益 ${money(row.dailyPnl)} 元 · 当日收益率 ${percent(row.dailyReturn)} · 累计 ${percent(row.cumulativeReturn)} · ${reasonText(row)}`;
@@ -49,6 +50,11 @@ export function createPortfolioPerformanceView(root) {
     detail.textContent = latest ? describe(latest) : "";
     chart.replaceChildren();
     body.replaceChildren();
+    if (pending) {
+      date.textContent = "正在核验历史收益";
+      status.textContent = "可先查看持仓与报价，收益曲线会在核验后显示。";
+      return;
+    }
     const valid = selected.filter((row) => row.cumulativeReturn != null);
     const missing = selected.filter((row) => row.reason).length;
     status.textContent = !rows.length ? "录入持仓后显示每日收益。"
@@ -108,5 +114,9 @@ export function createPortfolioPerformanceView(root) {
     draw();
   }));
   window.addEventListener("resize", () => { if (root.getClientRects().length) draw(); });
-  return { render(next) { rows = next; draw(); }, reset() { rows = []; draw(); } };
+  return {
+    render(next) { pending = false; rows = next; draw(); },
+    pending() { pending = true; rows = []; draw(); },
+    reset() { pending = false; rows = []; draw(); },
+  };
 }
