@@ -64,7 +64,7 @@ const readTerminalOutput = (win, text) =>
 
 // Drive the actual dock, keyboard and xterm output. No direct PTY calls or
 // injected shell commands. Only built-in read-only console controls are used.
-async function verifyPanelTerminals(win, cwd, ids) {
+async function verifyPanelTerminals(win, cwd, ids, receipts) {
   const dock = win.locator('[data-panel-active="true"][data-panel-id="terminal"]');
   const menu = dock.getByRole("button", { name: /^(面板 CLI|Panel CLI)$/ });
   const tabs = dock.getByRole("tab");
@@ -135,7 +135,11 @@ async function verifyPanelTerminals(win, cwd, ids) {
     assert.equal(await rows.count(), 1);
     await filter.press("Enter");
     assert.ok(await item.evaluate((el) => el === document.activeElement));
-    assert.equal(await tabs.count(), launched.length + 1, "Filtering must not start the package");
+    // The modal menu makes the dock aria-hidden until it closes. Check
+    // mounted tabs as well as actual Node starts while focus is in the menu.
+    assert.equal(await dock.getByRole("tab", { includeHidden: true }).count(), launched.length + 1);
+    const starts = (await receipts()).filter((row) => row.event === "terminal-start");
+    assert.equal(starts.length, launched.length, "Filtering must not start the package");
     await win.keyboard.press("Enter");
     await status(id);
     launched.push(id);
@@ -333,7 +337,7 @@ export async function verifyLauncherStartup({ win, cwd, cases, ipc, harness, rec
     await chooseFromPalette(win, id);
     await verify(id);
   }
-  const terminals = await verifyPanelTerminals(win, cwd, wanted);
+  const terminals = await verifyPanelTerminals(win, cwd, wanted, receipts);
   await verify(null);
   // All console tabs have exited. Their saved layout cannot authorize
   // anything on its own. Opt in through each package's desktop control.
