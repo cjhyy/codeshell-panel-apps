@@ -126,7 +126,17 @@ async function verifyPanelTerminals(win, cwd, ids, receipts) {
   for (const id of ids) {
     if (!launched.length) {
       await win.locator('[data-panel-action="new-tab"]').click();
-      await win.locator("[data-panel-launcher-consoles]").click();
+      const launcher = win.locator("[data-panel-launcher]");
+      const search = launcher.getByRole("searchbox");
+      await search.fill("CLI");
+      await launcher.getByText(/当前对话没有匹配的 CLI 标签|No matching CLI tabs/).waitFor();
+      await search.press("Enter");
+      assert.ok(await search.evaluate((el) => document.activeElement === el));
+      assert.equal(await dock.count(), 0, "CLI search alone must not open a terminal");
+      await search.press("ArrowDown");
+      const shortcut = launcher.locator("[data-panel-launcher-consoles]");
+      assert.ok(await shortcut.evaluate((el) => document.activeElement === el));
+      await win.keyboard.press("Enter");
     } else {
       await menu.click();
     }
