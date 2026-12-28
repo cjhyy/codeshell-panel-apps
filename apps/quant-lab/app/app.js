@@ -648,6 +648,7 @@ let backgroundWatchRestored = false;
 let backgroundWatchRevision = 0;
 let activeModule = "today";
 let spaceTarget = null;
+let pressedPointer = null;
 let moduleNavigationRevision = 0;
 let lastMarketProbeAt = null;
 let visibilityMarketProbeInFlight = false;
@@ -750,6 +751,11 @@ function acceptsPanelInput() {
   return panelVisible() && document.hasFocus();
 }
 
+function cancelPanelPress() {
+  spaceTarget = null;
+  pressedPointer = null;
+}
+
 function selectionState() {
   return { ready: bootstrap.isOpen(), visible: panelVisible(), module: activeModule, backgroundRestored: backgroundWatchRestored };
 }
@@ -760,7 +766,7 @@ function syncSelectionActivity() {
   const current = selectionState();
   const resumed = current.visible && !selectionVisible;
   selectionVisible = current.visible;
-  if (!current.visible) spaceTarget = null;
+  if (!current.visible) cancelPanelPress();
   // Host and document visibility can arrive in either order. Read once at
   // the combined visible edge, before either controller checks freshness.
   if (resumed && context.trusted) void selectionRefresh.resume();
@@ -802,7 +808,10 @@ document.addEventListener("visibilitychange", () => {
   if (document.visibilityState !== "hidden") scheduleBackgroundWatchRestore();
 });
 
-window.addEventListener("pagehide", () => dataSourcesController?.resetProjectCheck());
+window.addEventListener("pagehide", () => {
+  cancelPanelPress();
+  dataSourcesController?.resetProjectCheck();
+});
 window.addEventListener("pageshow", event => {
   // A cached document may have an older preference than a newly opened panel.
   if (event.persisted && context.trusted && bootstrap.isOpen()) {
@@ -4669,8 +4678,8 @@ function updateContext(next) {
     : { busy: false, trusted: false };
   const nextWorkspaceRoot = typeof nextContext.cwd === "string" ? nextContext.cwd : null;
   const workspaceChanged = contextInitialized && (projectContextChanged(context, nextContext) || context.executionId !== nextContext.executionId);
+  if (workspaceChanged || wasTrusted !== nextContext.trusted) cancelPanelPress();
   if (workspaceChanged) {
-    spaceTarget = null;
     workspaceRequests.abort();
     workspaceRequests = new AbortController();
     clearTimeout(backgroundWatchRestoreTimer); backgroundWatchRestoreTimer = null;
@@ -6281,9 +6290,26 @@ for (const button of document.querySelectorAll("[data-prompt]")) {
 }
 elements.chart.addEventListener("pointermove", updateChartTooltip);
 elements.chart.addEventListener("pointerleave", hideChartTooltip);
+window.addEventListener("blur", cancelPanelPress);
+// A native pointer click can arrive after a hidden panel has become visible
+// again. Leave keyboard and assistive activation (detail === 0) alone.
+window.addEventListener("pointerdown", event => {
+  if (event.isTrusted && event.button === 0 && event.isPrimary)
+    pressedPointer = panelVisible() ? event.pointerId : null;
+}, true);
+window.addEventListener("pointercancel", event => {
+  if (event.pointerId === pressedPointer) pressedPointer = null;
+}, true);
+window.addEventListener("click", event => {
+  if (!event.isTrusted || !event.pointerType || !event.detail) return;
+  const current = event.pointerId === pressedPointer && panelVisible();
+  pressedPointer = null;
+  if (current) return;
+  event.preventDefault();
+  event.stopImmediatePropagation();
+}, true);
 // Enter activates native buttons on keydown, Space on keyup. A hidden Host
 // can keep its document visible and focused through both events.
-window.addEventListener("blur", () => { spaceTarget = null; });
 window.addEventListener("keydown", event => {
   const repeatedEnter = event.key === "Enter" && event.repeat && !event.isComposing &&
     event.target?.tagName !== "TEXTAREA" && !event.target?.isContentEditable;

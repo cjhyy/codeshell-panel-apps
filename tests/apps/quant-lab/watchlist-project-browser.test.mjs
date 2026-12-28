@@ -5,10 +5,10 @@ import { chromium } from "playwright";
 
 const root = new URL("../../../apps/quant-lab/app/", import.meta.url);
 
-async function withWatchlist(check) {
+async function withWatchlist(check, { hasTouch = false } = {}) {
   const browser = await chromium.launch({ headless: true });
   try {
-    const context = await browser.newContext({ offline: true, serviceWorkers: "block", viewport: { width: 320, height: 700 } });
+    const context = await browser.newContext({ offline: true, serviceWorkers: "block", hasTouch, viewport: { width: 320, height: 700 } });
     const errors = [];
     await context.route("**/*", async route => {
       const url = new URL(route.request().url());
@@ -82,6 +82,50 @@ async function withWatchlist(check) {
     await browser.close();
   }
 }
+
+test("watch removal ignores a pointer or Space released after a hidden Host round trip", () =>
+  withWatchlist(async page => {
+    const remove = page.locator(".watch-remove");
+    await remove.evaluate(button => {
+      window.fixture.clicks = 0;
+      // Stop the native activation before the delegated remove handler.
+      button.addEventListener("click", event => {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        window.fixture.clicks++;
+      }, true);
+    });
+    const count = () => page.evaluate(() => window.fixture.clicks);
+    const roundTrip = () => page.evaluate(() => {
+      window.fixture.show(false);
+      window.fixture.show(true);
+      return document.hidden;
+    });
+    await remove.focus();
+    await page.keyboard.down("Space");
+    assert.equal(await roundTrip(), false);
+    await page.keyboard.up("Space");
+    assert.equal(await count(), 0);
+    await remove.hover();
+    await page.mouse.down();
+    assert.equal(await roundTrip(), false);
+    await page.mouse.up();
+    assert.equal(await count(), 0);
+    await page.evaluate(() => window.fixture.show(false));
+    await page.mouse.down();
+    await page.evaluate(() => window.fixture.show(true));
+    await page.mouse.up();
+    assert.equal(await count(), 0);
+    await page.mouse.down();
+    await page.evaluate(() => window.dispatchEvent(new Event("blur")));
+    await page.mouse.up();
+    assert.equal(await count(), 0);
+    await remove.click();
+    await page.keyboard.press("Space");
+    assert.equal(await count(), 2);
+    await remove.tap();
+    assert.equal(await count(), 3);
+  }, { hasTouch: true }));
 
 test("watch keyboard reaches Add directly after the last condition", () =>
   withWatchlist(async page => {
