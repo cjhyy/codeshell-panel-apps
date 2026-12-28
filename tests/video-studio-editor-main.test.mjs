@@ -1706,6 +1706,80 @@ test("CLI exchange distinguishes panel autosave from the CLI file before and aft
   assert.deepEqual(await readFile(slot), original);
 });
 
+for (const [width, height, font] of [[320, 480, 12], [320, 480, 24], [390, 640, 24]]) {
+  test(`CLI help and retry stay in view at ${width}x${height} with ${font}px text`, async (t) => {
+    const page = await openPage(t, {
+      viewport: { width, height },
+      seed: { ...seed, name: "旧版本工程".repeat(23) },
+    });
+    const original = await saved(page);
+    await oldAction(page, "new").click();
+    await page.waitForFunction((id) => __mainHost.current().id !== id, original.id);
+    const current = await waitSaved(page);
+    if (font > 12)
+      await page.addStyleTag({ content: `#plan-dialog, #plan-dialog * { font-size: ${font}px !important }` });
+    const opener = oldAction(page, "projects");
+    const dialog = page.locator("#plan-dialog[open]");
+    const download = oldAction(page, "download-current-project");
+    const file = oldAction(page, "open-project");
+    const summary = dialog.locator("summary");
+    const focused = (control) => control.evaluate((el) => el === document.activeElement);
+    // Avoid Playwright's automatic scroll into view before a locator click or press.
+    const visible = (control) => control.evaluate((el) => {
+      const box = el.getBoundingClientRect();
+      const clip = el.closest("dialog").getBoundingClientRect();
+      return box.top >= clip.top && box.bottom <= clip.bottom && box.left >= clip.left &&
+        box.right <= clip.right && el.contains(document.elementFromPoint(
+          box.left + box.width / 2, box.top + box.height / 2,
+        ));
+    });
+    await opener.press("Enter");
+    await dialog.waitFor();
+    for (const control of [dialog.locator(".recent-project"), download, file, summary]) {
+      await page.keyboard.press("Tab");
+      assert.ok(await focused(control));
+      if (control === download) {
+        assert.ok(await visible(dialog.getByRole("status")), "Check the panel revision before saving a copy");
+        assert.ok(await visible(download));
+      }
+    }
+    await page.keyboard.press("Enter");
+    await settle(page);
+    assert.ok(await visible(dialog.locator("details p").first()), "Opening help reveals the first paragraph");
+    assert.equal(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth), true);
+    await page.keyboard.press("End");
+    await page.waitForFunction(() => {
+      const el = document.querySelector("#plan-dialog");
+      return el.scrollHeight - el.scrollTop - el.clientHeight <= 1;
+    });
+    await cyclePanelVisibility(page, 2);
+    assert.ok(await focused(summary));
+    assert.ok(await visible(dialog.locator("details p").last()));
+    await page.keyboard.press("Shift+Tab");
+    assert.ok(await focused(file));
+    const choosing = page.waitForEvent("filechooser");
+    await page.keyboard.press("Enter");
+    await (await choosing).setFiles({
+      name: "bad.json", mimeType: "application/json", buffer: Buffer.from("{"),
+    });
+    const error = dialog.getByRole("alert");
+    await error.waitFor();
+    assert.match(await error.innerText(), /JSON/);
+    assert.ok(await visible(error), "File errors are visible beside the retry action");
+    assert.ok(await focused(file));
+    assert.ok(await visible(file));
+    await page.keyboard.press("Escape");
+    await dialog.waitFor({ state: "hidden" });
+    assert.ok(await focused(opener));
+    await page.keyboard.press("Enter");
+    await dialog.waitFor();
+    assert.ok(await focused(dialog.locator('[data-action="close-dialog"]')));
+    assert.equal(await dialog.locator("details").evaluate((el) => el.open), false);
+    assert.equal(await dialog.getByRole("alert").count(), 0);
+    assert.deepEqual(await saved(page), current);
+  });
+}
+
 test("CLI exchange preserves a desktop edit made while the JSON file chooser was open", async (t) => {
   const { file, run, initial } = await cliExchangeProject();
   const page = await openPage(t);

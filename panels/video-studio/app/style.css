@@ -1904,6 +1904,7 @@ dialog .range-inputs {
 }
 .project-json {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 10px;
   margin-top: 18px;
   padding-top: 16px;
@@ -1919,6 +1920,10 @@ dialog .range-inputs {
 .project-json [data-project-json-status] {
   color: #d9e7de;
 }
+.project-json details,
+[data-project-open-error] {
+  scroll-margin-block: 8px;
+}
 .project-json summary {
   color: var(--accent);
   cursor: pointer;
@@ -1930,8 +1935,10 @@ dialog .range-inputs {
 .project-json details p {
   margin-top: 6px;
 }
-[data-project-open-error] {
+.recent-projects + [data-project-open-error] {
   margin: 10px 0 0;
+}
+#plan-dialog [data-project-open-error] {
   overflow-wrap: anywhere;
   line-height: 1.6;
   color: #f1c28d;
@@ -1945,7 +1952,9 @@ dialog .range-inputs {
   margin-top: 2px;
 }
 .project-json .dialog-actions button {
+  min-width: 0;
   min-height: 38px;
+  white-space: normal;
 }
 @media (max-width: 620px), (max-height: 700px) {
   #plan-dialog:has(.project-json) {

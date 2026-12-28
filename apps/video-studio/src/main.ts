@@ -2031,11 +2031,20 @@ async function confirmProjectOpen(name: string): Promise<boolean> {
     dialog.remove();
   }
 }
+/** Keep the live alert beside the list or file action that may need a retry. */
+function prepareProjectOpen(trigger: HTMLElement): void {
+  const message = trigger.closest("#plan-dialog[open]")?.querySelector("[data-project-open-error]");
+  if (!message) return;
+  message.textContent = "";
+  const group = trigger.closest(".recent-projects, .dialog-actions");
+  if (group && group.nextElementSibling !== message) group.after(message);
+}
 function projectOpenError(trigger: HTMLElement | null, error: unknown): void {
   const message = trigger?.closest("#plan-dialog[open]")?.querySelector("[data-project-open-error]");
   if (!trigger?.isConnected || !message) return fail(error);
   message.textContent = userFacingError(error);
   trigger.focus();
+  message.scrollIntoView({ block: "nearest", inline: "nearest" });
 }
 /** Switch at once when nothing is at risk; otherwise ask inside the page first. */
 async function requestNewProject(): Promise<void> {
@@ -4260,8 +4269,8 @@ async function action(name: string, id?: string): Promise<void> {
         </div>
         <p data-project-open-error role="alert"></p>
         <section class="project-json" aria-label="工程 JSON">
-          <p data-project-json-status role="status">${esc(saveText)}</p>
           <p>面板和 CLI 分开保存。JSON 不含原素材，打开后可能需要重新连接。</p>
+          <p data-project-json-status role="status">${esc(saveText)}</p>
           <div class="dialog-actions">
             ${editorSession ? button("download-current-project", "下载当前工程 JSON", "download") : ""}
             ${button("open-project", "打开工程 JSON", "folder", "primary")}
@@ -4274,6 +4283,11 @@ async function action(name: string, id?: string): Promise<void> {
           </details>
         </section>`;
       refreshEditorSaveStatus();
+      const help = dialog.querySelector("details")!;
+      help.addEventListener("toggle", () => {
+        if (help.open && dialog.open && help.isConnected)
+          help.scrollIntoView({ block: "nearest", inline: "nearest" });
+      });
       dialog.querySelectorAll<HTMLElement>("[data-project]").forEach((button) =>
         button.addEventListener("click", async () => {
           const target = items.find((item) => item.id === button.dataset.project);
@@ -4281,7 +4295,7 @@ async function action(name: string, id?: string): Promise<void> {
           // Selecting a recent project supersedes any JSON file still being read.
           clearProjectPick();
           const identity = editorSession?.getState().identity;
-          dialog.querySelector("[data-project-open-error]")!.textContent = "";
+          prepareProjectOpen(button);
           try {
             if ((await confirmProjectOpen(target.name)) && dialog.open && button.isConnected)
               await replace(target, identity);
@@ -5349,8 +5363,7 @@ function clearProjectPick(): void {
 projectInput.addEventListener("click", () => {
   const trigger = studio.querySelector<HTMLButtonElement>('#plan-dialog[open] [data-action="open-project"]');
   projectPick = { identity: editorSession?.getState().identity, trigger };
-  const message = trigger?.closest("#plan-dialog[open]")?.querySelector("[data-project-open-error]");
-  if (message) message.textContent = "";
+  if (trigger) prepareProjectOpen(trigger);
 });
 projectInput.addEventListener("cancel", clearProjectPick);
 projectInput.addEventListener("change", async () => {
