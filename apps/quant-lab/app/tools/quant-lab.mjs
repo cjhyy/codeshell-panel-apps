@@ -280,6 +280,9 @@ function projectPath(value) {
 
 async function readProjectFile(root, value, maximum, location) {
   projectPath(value);
+  // JSON escapes can leave lone surrogates after strict UTF-8 decoding.
+  // Node would encode them as U+FFFD and could open a different file.
+  if (!value.isWellFormed()) throw failure("INVALID_PATH", `${location}: path must be valid Unicode`);
   let current = root;
   let handle;
   try {

@@ -428,6 +428,71 @@ test("notes --id retries missing and invalid journals in the same process withou
   assert.deepEqual(await snapshot(root), before);
 });
 
+test("notes reject malformed Unicode paths without opening the replacement-character file", async t => {
+  const f = await fixture(t);
+  const path = "归档📚\ufffd.json", request = "请求📚\ufffd.json";
+  const doc = createEmptyNotes("2026-10-01T00:00:00Z");
+  const note = createNote({ title: "合成标题📚\ufffd", body: "PRIVATE_BODY", tags: [], links: [] },
+    { id: "beta", now: doc.updatedAt });
+  doc.entries.push(note);
+  await writeFile(join(f.project, path), serializeNotes(doc).replace("📚\ufffd", "\\ud83d\\udcda\\ufffd"));
+  await writeFile(join(f.project, request), '{"path":"归档\\ud83d\\udcda\\ufffd.json"}');
+  const malformed = [["high.json", "\ud800"], ["low.json", "\udfff"]];
+  for (const [file, unit] of malformed)
+    await writeFile(join(f.project, file), JSON.stringify({ path: path.replace("\ufffd", unit) }));
+  const before = await snapshot(f.project);
+  const read = (flags, file) => main(["notes", ...flags, "--project", f.project, "--input-file", file]);
+  for (const flags of [["--id", "beta"], ["--summary"]]) {
+    for (const [file, unit] of malformed) {
+      for (const [name, location] of [[file, /input\.path/u], [request.replace("\ufffd", unit), /--input-file/u]]) {
+        await assert.rejects(read(flags, name), error => {
+          assert.equal(error.code, "INVALID_PATH");
+          assert.match(error.message, location);
+          assert.doesNotMatch(error.message, /归档|请求|合成标题|PRIVATE_BODY/u);
+          return true;
+        });
+      }
+    }
+  }
+  const bad = f.invoke("notes", { path: path.replace("\ufffd", "\ud800") }, { args: ["--id", "beta"], expected: 2 });
+  assert.equal(bad.error.code, "INVALID_PATH");
+  assert.doesNotMatch(JSON.stringify(bad), /归档|请求|合成标题|PRIVATE_BODY/u);
+  assert.deepEqual((await read(["--id", "beta"], request)).result, { path, note });
+  const summary = f.invoke("notes", { path }, { args: ["--summary"] });
+  assert.deepEqual(summary.result.entries, [{ id: note.id, title: note.title }]);
+  assert.deepEqual(await snapshot(f.project), before);
+});
+
+test("notes reject damaged UTF-8 in stdin, request files and journals before replacement", async t => {
+  const f = await fixture(t);
+  const path = "归档\ufffd.json";
+  const doc = createEmptyNotes("2026-10-01T00:00:00Z");
+  doc.entries.push(createNote({ title: "合成标题\ufffd", body: "PRIVATE_BODY", tags: [], links: [] },
+    { id: "beta", now: doc.updatedAt }));
+  // A permissive decoder would silently recreate the valid path or title,
+  // including a matching journal fingerprint, from this single invalid byte.
+  const corrupt = text => {
+    const [left, right] = text.split("\ufffd");
+    return Buffer.concat([Buffer.from(left), Buffer.from([0xff]), Buffer.from(right)]);
+  };
+  const badRequest = corrupt(JSON.stringify({ path }));
+  const journal = serializeNotes(doc);
+  await writeFile(join(f.project, path), journal);
+  await writeFile(join(f.project, "request.json"), badRequest);
+  await writeFile(join(f.project, "broken.json"), corrupt(journal));
+  const before = await snapshot(f.project);
+  for (const receipt of [
+    f.invoke("notes", badRequest, { args: ["--summary"], raw: true, expected: 2 }),
+    f.invoke("notes", undefined, { args: ["--id", "beta", "--input-file", "request.json"], expected: 2 }),
+    f.invoke("notes", { path: "broken.json" }, { args: ["--summary"], expected: 2 }),
+  ]) {
+    assert.equal(receipt.error.code, "INVALID_INPUT");
+    assert.match(receipt.error.message, /UTF-8/u);
+    assert.doesNotMatch(JSON.stringify(receipt), /归档|合成标题|PRIVATE_BODY/u);
+  }
+  assert.deepEqual(await snapshot(f.project), before);
+});
+
 test("summary flags reject ambiguous pages and other commands before a write can run", async t => {
   const f = await fixture(t);
   await writeFile(join(f.project, "empty.json"), serializeNotes(createEmptyNotes("2026-10-01T00:00:00Z")));
