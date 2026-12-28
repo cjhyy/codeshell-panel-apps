@@ -4873,18 +4873,21 @@ function repoFilesSummary(workspace, discovery) {
 
 // CLI paths are relative. Let users compare the exact root with :status
 // before opening a same-named file, without exposing it in every listing.
-let projectPathPress = null;
+let fileHintPress = null;
+function moveFileHintFocus(control, target) {
+  // Never repeat a held Delete onto the canvas or Enter into the filter
+  // when the focused example or path disappears after a trust change.
+  pressedPanelKeys.clear();
+  const search = elements.filesDialog.contains(control) ? elements.fileSearch : elements.repoFileSearch;
+  (target ?? search).focus({ preventScroll: true });
+}
+
 function showProjectPath(button, expanded = false) {
-  if (projectPathPress === button) projectPathPress = null;
+  if (fileHintPress === button) fileHintPress = null;
   const root = window.codeshellPanel?.call && context.trusted ? context.cwd ?? workspaceInfo?.root : null;
   const field = document.getElementById(button.getAttribute("aria-controls"));
-  if (document.activeElement === field || (!root && document.activeElement === button)) {
-    // Keep focus off the canvas, but don't let a held key activate the
-    // search result or edit the filter when focus moves to the search box.
-    for (const code of ["Enter", "NumpadEnter", "Space"]) pressedPanelKeys.delete(code);
-    const search = button === elements.pickerProjectPath ? elements.fileSearch : elements.repoFileSearch;
-    (root ? button : search).focus({ preventScroll: true });
-  }
+  if (document.activeElement === field || (!root && document.activeElement === button))
+    moveFileHintFocus(button, root ? button : null);
   button.hidden = !root;
   field.hidden = !root || !expanded;
   field.value = field.hidden ? "" : projectDisplayText(root);
@@ -4895,9 +4898,16 @@ function showProjectPath(button, expanded = false) {
   button.textContent = field.hidden ? "项目路径" : quoted ? "收起路径 · JSON" : "收起路径";
 }
 
-function resetProjectPaths() {
+function resetFileHints() {
+  fileHintPress = null;
   showProjectPath(elements.pickerProjectPath);
   showProjectPath(elements.repoProjectPath);
+  const unavailable = !context.trusted || !window.codeshellPanel?.call;
+  for (const command of fileCliCommands) {
+    if (unavailable && document.activeElement === command) moveFileHintFocus(command);
+    command.setSelectionRange(0, 0);
+    command.parentElement.hidden = unavailable;
+  }
 }
 
 function updateDocumentTitle() {
@@ -7506,19 +7516,40 @@ elements.repairQuality.addEventListener("click", () => {
 });
 elements.exportSvg.addEventListener("click", () => void exportSvg());
 elements.openFiles.addEventListener("click", () => void showFiles());
-for (const button of [elements.pickerProjectPath, elements.repoProjectPath]) {
-  // A pointer can go down in one project and up over the same control in
-  // another. Keyboard and assistive activations don't have a pointer press.
-  button.addEventListener("pointerdown", () => {
-    projectPathPress = panelVisible() && !workspaceLoading ? button : null;
+// A pointer can go down in one project and up over the same control in
+// another. Keyboard and assistive activations don't have a pointer press.
+function bindFileHint(control, activate) {
+  control.addEventListener("pointerdown", () => {
+    fileHintPress = panelVisible() && !workspaceLoading ? control : null;
   });
+  control.addEventListener("click", event => {
+    event.preventDefault();
+    if (!panelVisible() || workspaceLoading || (event.detail && fileHintPress !== control)) return;
+    fileHintPress = null;
+    activate();
+  });
+}
+const fileCliCommands = document.querySelectorAll(".file-cli input");
+for (const command of fileCliCommands) {
+  const select = () => { if (panelVisible()) command.select(); };
+  command.addEventListener("focus", select);
+  // Clicking an existing selection otherwise collapses it after click.
+  command.parentElement.addEventListener("mousedown", event => {
+    if (event.button === 0) event.preventDefault();
+  });
+  bindFileHint(command.parentElement, select);
+  command.addEventListener("blur", () => command.setSelectionRange(0, 0));
+  command.addEventListener("keydown", event => {
+    // Enter would submit the file dialog. The example has no file actions.
+    if (event.key === "Enter" || ((event.ctrlKey || event.metaKey) && ["o", "s"].includes(event.key.toLowerCase())))
+      event.preventDefault();
+  });
+}
+for (const button of [elements.pickerProjectPath, elements.repoProjectPath]) {
   button.addEventListener("keydown", event => {
     if (event.repeat && event.key === "Enter") event.preventDefault();
   });
-  button.addEventListener("click", event => {
-    if (!panelVisible() || workspaceLoading || (event.detail && projectPathPress !== button)) return;
-    showProjectPath(button, button.getAttribute("aria-expanded") !== "true");
-  });
+  bindFileHint(button, () => showProjectPath(button, button.getAttribute("aria-expanded") !== "true"));
 }
 elements.filesDialog.addEventListener("close", () => {
   if (elements.filesDialog.open) return;
@@ -8053,7 +8084,7 @@ window.addEventListener("resize", () => scheduleViewportRender(true));
 new ResizeObserver(() => scheduleViewportRender(true)).observe(elements.stageWrap);
 function pausePanelWork() {
   cancelPanelGestures();
-  resetProjectPaths();
+  resetFileHints();
   // Keep unfinished text and its caret intact without retrying a deferred save
   // throughout the hidden period. Leave ordinary and in-flight saves alone.
   if (inlineTextEdit && documentAutosave.cancel())
@@ -8198,7 +8229,7 @@ function updateContext(next) {
     elements.path.disabled = false;
   }
   context = nextContext;
-  if (workspaceChanged || wasTrusted !== context.trusted) resetProjectPaths();
+  if (workspaceChanged || wasTrusted !== context.trusted) resetFileHints();
   if (workspaceChanged) {
     chooseRenderer("gpu", {persist:false});
     void loadRendererPreference(workspaceEpoch);
@@ -8579,7 +8610,7 @@ async function initializeWorkspaceDocument(expectedWorkspaceEpoch = workspaceEpo
     if (session !== recoverySession) return;
     recoveryStoredValue = structuredClone(recovery);
     workspaceInfo = nextWorkspaceInfo;
-    if (context.cwd == null) resetProjectPaths();
+    if (context.cwd == null) resetFileHints();
     updateRepoLinkState();
     try {
       if (

@@ -226,6 +226,74 @@ test("resident panel blocks hidden shortcuts before focused layers or the window
   assert.deepEqual(f.errors, []);
 });
 
+for (const picker of [true, false]) {
+  test(`resident CLI example in the ${picker ? "picker" : "drawer"} selects only the read-only command`, { timeout: 10000 }, async t => {
+    const f = await residentLayers(t);
+    const { page } = f;
+    await page.setViewportSize({ width: 320, height: 568 });
+    await page.locator("#toggle-layers").click();
+    const title = page.locator('.layer-row[data-id="title"]');
+    await title.click();
+    await page.keyboard.press("Escape");
+    if (picker) await page.keyboard.press("Control+o");
+    else {
+      await page.locator("#toggle-inspector").press("Enter");
+      await page.keyboard.press("End");
+    }
+    const container = page.locator(picker ? "#files-dialog" : "#repo-files-tab");
+    await container.locator(".file-row").first().waitFor();
+    const search = container.getByRole("searchbox");
+    await search.fill("second");
+    const command = container.getByRole("textbox", { name: /常驻面板 CLI 输入/u });
+    const selected = () => command.evaluate(el => el.value.slice(el.selectionStart, el.selectionEnd));
+    // From the filter, tab through the existing file actions without opening a path.
+    for (let i = 0; i < (picker ? 3 : 5); i++) await page.keyboard.press("Tab");
+    assert.equal(await command.evaluate(el => el === document.activeElement && el.readOnly), true);
+    assert.equal(await selected(), "run list");
+    assert.equal(await container.locator(".file-project textarea").inputValue(), "");
+    for (const key of ["Delete", "Backspace", "Enter", "ArrowDown", "Control+s", "Control+o"]) {
+      await page.keyboard.press(key);
+      assert.equal(await command.evaluate(el => el === document.activeElement), true, key);
+    }
+    assert.equal(await title.getAttribute("aria-selected"), "true");
+    assert.equal(await search.inputValue(), "second");
+    assert.equal(await container.locator(".file-row").count(), 1);
+    assert.equal(f.calls.some(c => c.method === "workspace.readText" && c.path === secondPath), false);
+    await page.keyboard.down("Delete");
+    await page.evaluate(() => window.updateAutosaveContext({ trusted: false }));
+    await page.keyboard.down("Delete");
+    await page.keyboard.up("Delete");
+    assert.equal(await command.isHidden(), true);
+    assert.equal(await title.getAttribute("aria-selected"), "true");
+    assert.equal(await search.inputValue(), "second");
+    await page.evaluate(() => window.updateAutosaveContext({ trusted: true }));
+    await page.setViewportSize({ width: 320, height: 320 });
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true });
+    await repaint(page);
+    for (const locator of [search, container.locator(".file-row"), command]) {
+      assert.equal(await locator.evaluate(el => {
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.top >= 0 && r.bottom <= innerHeight && el.scrollWidth <= el.clientWidth &&
+          el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+      }), true);
+    }
+    await command.click();
+    assert.equal(await selected(), "run list");
+    await page.mouse.down();
+    await page.evaluate(() => { window.showPanel(false); window.showPanel(true); });
+    await page.mouse.up();
+    assert.equal(await selected(), "");
+    await command.click();
+    assert.equal(await selected(), "run list");
+    await page.evaluate(() => window.switchAutosaveProject("/project/B"));
+    await page.waitForFunction(() => !document.querySelector(".workspace").inert);
+    assert.equal(await container.locator(".file-cli input").evaluate(el => el.selectionStart === el.selectionEnd), true);
+    assert.equal(f.calls.some(call => call.method === "workspace.writeText"), false);
+    assert.deepEqual(f.errors, []);
+  });
+}
+
 test("returning to More in a narrow panel keeps keyboard navigation off the selected layer", async t => {
   const f = await residentLayers(t, { clock: true });
   const { page } = f;

@@ -1157,6 +1157,10 @@
               role="listbox"
               aria-label="Repo 设计文件"
             ></div>
+            <label class="file-cli" hidden>
+              <span>在常驻面板 CLI 输入<small>只读列出已保存的设计</small></span>
+              <input type="text" readonly value="run list" aria-description="只读列出已保存的设计。点击或按 Tab 选中示例，不会自动运行" />
+            </label>
           </section>
         </aside>
       </section>
@@ -1204,6 +1208,10 @@
         <div id="files-list" class="files-list" role="listbox" aria-label="设计文件"></div>
         <footer>
           <button id="new-document" class="button" value="cancel" type="button">新建设计</button>
+          <label class="file-cli" hidden>
+            <span>在常驻面板 CLI 输入<small>只读列出已保存的设计</small></span>
+            <input type="text" readonly value="run list" aria-description="点击或按 Tab 选中示例，不会自动运行" />
+          </label>
           <p>文件保存在 <code>designs/</code> 目录。</p>
         </footer>
       </form>

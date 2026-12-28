@@ -537,7 +537,11 @@ node "<selected-package>/app/tools/design-studio.mjs" run inspect \
   --project "/absolute/project" --input-file "/absolute/request.json"
 ```
 
-Start with `run list`. It needs no request file, reads only directory metadata
+In the connected panel, click or Tab to `run list` in the file picker or
+Files drawer to select the example. Enter it in the resident panel CLI.
+Selecting it never runs the command or opens the project path.
+
+`run list` needs no request file, reads only directory metadata
 and leaves an empty project untouched. In the resident console, use `:status`
 to check the project and `:commands 设计` to find the lookup commands. To switch
 projects, enter `:quit`, reopen the console in the new project and check
