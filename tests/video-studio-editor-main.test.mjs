@@ -614,6 +614,21 @@ async function openPage(t, options = {}) {
       options: { ...options, mediaResources: undefined },
     },
   );
+  if (options.parentEditor) {
+    const parent = url + "/editor-host.html";
+    await page.route(parent, (route) => route.fulfill({
+      contentType: "text/html",
+      body: `<style>body{display:flex;min-height:1300px;align-items:flex-start;margin:0}
+        textarea{width:180px;height:300px;margin-top:120px} iframe{width:1280px;height:900px;border:none}</style>
+        <textarea id="host-editor" aria-label="宿主编辑"></textarea><iframe name="studio" src="/"></iframe>`,
+    }));
+    await page.goto(parent);
+    const frame = page.frame({ name: "studio" });
+    await frame.locator("#editor-workspace").waitFor();
+    await waitSaved(frame);
+    await settle(frame);
+    return frame;
+  }
   await page.goto(url);
   if (options.holdVideoCapabilities) return page;
   if (!options.failRead) {
@@ -4655,6 +4670,110 @@ async function notifyResidentDesktop(page, visible) {
   }, visible);
   await settle(page);
 }
+
+async function framedStudio(t) {
+  const frame = await openPage(t, {
+    parentEditor: true, viewport: { width: 1520, height: 946 },
+    projectContext: { visible: true, host: "desktop", trusted: true },
+  });
+  const page = frame.page();
+  return { frame, page, host: page.locator("#host-editor") };
+}
+
+test("resident studio resumed alongside a focused host preserves the inspector without redirecting typing", async (t) => {
+  const { frame, page, host } = await framedStudio(t);
+  const original = await saved(frame);
+  await frame.locator('[data-et-clip="picture"]').click();
+  const field = frame.getByLabel("片段名称", { exact: true });
+  await field.fill("待确认的名称");
+  await field.evaluate((el) => el.setSelectionRange(1, 3, "backward"));
+  await notifyResidentDesktop(frame, false);
+  await host.click();
+  await page.keyboard.insertText("宿主");
+  await page.evaluate(() => scrollTo(0, 72));
+  const scroll = await page.evaluate(() => scrollY);
+  for (const visible of [true, true, false, true]) await notifyResidentDesktop(frame, visible);
+  assert.equal(await page.evaluate(() => scrollY), scroll);
+  await page.keyboard.insertText("继续输入");
+  assert.equal(await host.inputValue(), "宿主继续输入");
+  assert.equal(await page.evaluate(() => scrollY), scroll);
+  assert.equal(await field.inputValue(), "待确认的名称");
+  assert.deepEqual(await windowDocument(frame), original);
+  await field.click();
+  await page.keyboard.press("Tab");
+  await frame.waitForFunction(() => __mainHost.current().sequences[0].clips
+    .find((clip) => clip.id === "picture").label === "待确认的名称");
+  assert.equal((await waitSaved(frame)).revision, original.revision + 1);
+});
+
+test("resident studio leaves host focus and a track draft intact during a background redraw", async (t) => {
+  const { frame, page, host } = await framedStudio(t);
+  const original = await saved(frame);
+  const field = frame.locator("[data-et-track-name]").first();
+  await field.fill("新的轨道名称");
+  await notifyResidentDesktop(frame, false);
+  await host.click();
+  for (const visible of [true, true, false, true]) await notifyResidentDesktop(frame, visible);
+  await page.keyboard.type("Host");
+  assert.equal(await host.inputValue(), "Host");
+  assert.equal(await field.inputValue(), "新的轨道名称");
+  assert.deepEqual(await windowDocument(frame), original);
+  await field.click();
+  await page.keyboard.press("Tab");
+  await frame.waitForFunction(() => __mainHost.current().sequences[0].tracks
+    .some((track) => track.name === "新的轨道名称"));
+  assert.equal((await waitSaved(frame)).revision, original.revision + 1);
+});
+
+test("resident studio never publishes unfinished IME text on a real hide or a switch to the host", async (t) => {
+  const { frame, page, host } = await framedStudio(t);
+  const cdp = await page.context().newCDPSession(page);
+  const original = await saved(frame);
+  await frame.locator('[data-et-clip="picture"]').click();
+  const field = frame.getByLabel("片段名称", { exact: true });
+  for (const leave of ["host", "hide"]) {
+    await beginChineseInput(cdp, field, "pianduan");
+    assert.equal(await field.inputValue(), "pianduan");
+    if (leave === "hide") await notifyResidentDesktop(frame, false);
+    await host.click();
+    await page.keyboard.insertText("文字");
+    await notifyResidentDesktop(frame, true);
+    assert.equal(await frame.evaluate(() => document.hidden), false);
+    assert.equal(await field.inputValue(), "示例画面");
+    assert.deepEqual(await windowDocument(frame), original);
+    assert.equal(await host.evaluate((el) => el === document.activeElement), true);
+  }
+  await beginChineseInput(cdp, field, "pianduan");
+  await cdp.send("Input.insertText", { text: "已确认" });
+  await host.click();
+  await frame.waitForFunction(() => __mainHost.current().sequences[0].clips
+    .find((clip) => clip.id === "picture").label === "已确认");
+  assert.equal((await waitSaved(frame)).revision, original.revision + 1);
+});
+
+test("resident studio can still confirm text typed before a suspended IME candidate", async (t) => {
+  const { frame, page, host } = await framedStudio(t);
+  const cdp = await page.context().newCDPSession(page);
+  const original = await saved(frame);
+  await frame.locator('[data-et-clip="picture"]').click();
+  const field = frame.getByLabel("片段名称", { exact: true });
+  for (const [index, leave] of ["host", "hide"].entries()) {
+    const label = "等待确认" + index;
+    await field.fill(label);
+    await beginChineseInput(cdp, field, "pianduan");
+    if (leave === "hide") await notifyResidentDesktop(frame, false);
+    await host.click();
+    await notifyResidentDesktop(frame, true);
+    assert.equal(await field.inputValue(), label);
+    assert.equal((await windowDocument(frame)).revision, original.revision + index);
+    await field.click();
+    await page.keyboard.press("Tab");
+    await settle(frame);
+    const after = await waitSaved(frame);
+    assert.equal(after.sequences[0].clips.find((clip) => clip.id === "picture").label, label);
+    assert.equal(after.revision, original.revision + index + 1);
+  }
+});
 
 test("resident desktop suspends an inspector edit without committing it and resumes exactly once", async (t) => {
   const page = await openPage(t, { projectContext: { host: "desktop", trusted: true, visible: false } });

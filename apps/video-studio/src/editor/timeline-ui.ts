@@ -533,7 +533,7 @@ export class EditorTimeline {
       this.notice.textContent = "轨道已锁定，未提交的轨道输入已取消，请解锁后重新编辑";
     return true;
   }
-  render(options: { preserveToolbar?: boolean; scrollLeft?: number } = {}): void {
+  render(options: { preserveToolbar?: boolean; scrollLeft?: number; resumeInput?: HTMLInputElement } = {}): void {
     if (this.lastTextClick && this.lastTextClick.scope !== this.textClickScope()) this.clearTextClick();
     const textNavigation = this.textNavigation;
     if (textNavigation && !this.textNavigationCurrent(textNavigation)) this.cancelTextNavigation(textNavigation);
@@ -741,8 +741,9 @@ export class EditorTimeline {
           "",
         )}<div class="et-playhead" style="left:${ticksToSeconds(this.context.time()) * this.scale}px"><i></i></div></div></div></div>
       <div class="et-navigation"><input type="range" data-et-position min="0" max="${Math.max(0, width - viewportWidth)}" step="1" value="${this.scrollPosition}" aria-label="时间轴横向位置" title="左右移动时间轴 · Shift + 滚轮"${width <= viewportWidth ? " disabled" : ""}></div>`;
-    const focusedTrack = focused instanceof HTMLInputElement && focused.matches(TRACK_INPUTS) &&
-      this.trackInputCurrent(focused) ? focused : undefined,
+    const trackInput = options.resumeInput ?? focused;
+    const focusedTrack = trackInput instanceof HTMLInputElement && trackInput.matches(TRACK_INPUTS) &&
+      this.trackInputCurrent(trackInput) ? trackInput : undefined,
       oldHeads = this.container.querySelector<HTMLElement>(".et-track-heads"),
       headIds = [...(oldHeads?.querySelectorAll<HTMLElement>("[data-track-head]") ?? [])].map((head) => head.dataset.trackHead),
       preserveTrack = focusedTrack && headIds.join("\0") === sequence.tracks.slice().reverse().map((track) => track.id).join("\0");

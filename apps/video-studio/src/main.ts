@@ -1720,9 +1720,25 @@ function stop(): void {
 
 // Hiding the workspace blurs its inputs. Chromium otherwise dispatches change
 // and saves a half-entered inspector or track value while the panel is away.
-let resumeEditorField: (() => void) | undefined;
-const deferredChanges = new WeakMap<Element, () => boolean>();
-function suspendEditorField(): (() => void) | undefined {
+let resumeEditorField: (() => HTMLInputElement | undefined) | undefined;
+const deferredChanges = new WeakMap<Element, { clear: () => boolean; current: () => boolean }>();
+function deferEditorChange(field: HTMLInputElement | HTMLTextAreaElement, current: () => boolean): void {
+  // A further edit produces its own native change. Otherwise the next deliberate
+  // blur (e.g. Tab) still needs the change that was deferred during suspension.
+  const controller = new AbortController();
+  const clear = () => {
+    controller.abort();
+    deferredChanges.delete(field);
+    return current();
+  };
+  deferredChanges.set(field, { clear, current });
+  field.addEventListener("change", clear, { capture: true, signal: controller.signal });
+  field.addEventListener("blur", () => {
+    if (clear()) field.dispatchEvent(new Event("change", { bubbles: true }));
+  }, { signal: controller.signal });
+}
+
+function suspendEditorField(): typeof resumeEditorField {
   const field = document.activeElement;
   if (!editorSession || !editorRoot?.contains(field) || projectSwitching ||
       !(field instanceof HTMLTextAreaElement ||
@@ -1734,35 +1750,41 @@ function suspendEditorField(): (() => void) | undefined {
         !sameIdentity(identity, session.getState().identity)) return false;
     try { check(); return true; } catch { return false; }
   };
+  const composition = draftCompositions.get(field);
   const { selectionStart, selectionEnd, selectionDirection } = field;
-  let changed = deferredChanges.get(field)?.() ?? false;
+  let changed = deferredChanges.get(field)?.clear() ?? false;
   const defer = (event: Event) => {
+    if (panelVisible && !document.hidden) return;
     event.stopImmediatePropagation();
-    changed = true;
+    if (composition) {
+      // A real hide can cancel the candidate but leave its phonetic text in the field.
+      if (current()) {
+        field.value = composition.value;
+        changed = composition.changed;
+      }
+    } else changed = true;
   };
   field.addEventListener("change", defer, true);
-  try { field.blur(); } finally { field.removeEventListener("change", defer, true); }
-  const value = field.value;
+  // A quick hide/show need not interrupt the browser's candidate session.
+  if (!composition) {
+    try { field.blur(); } finally { field.removeEventListener("change", defer, true); }
+  }
+  const value = composition?.value ?? field.value;
   return () => {
-    if (document.activeElement !== document.body || !current() || field.value !== value || field.disabled) return;
-    field.focus({ preventScroll: true });
-    if (document.activeElement !== field) return;
-    if (selectionStart !== null && selectionEnd !== null)
-      field.setSelectionRange(selectionStart, selectionEnd, selectionDirection ?? "none");
-    if (!changed) return;
-    // A further edit produces its own native change. Otherwise the next deliberate
-    // blur (e.g. Tab) still needs the change that was deferred during suspension.
-    const controller = new AbortController();
-    const clear = () => {
-      controller.abort();
-      deferredChanges.delete(field);
-      return current();
-    };
-    deferredChanges.set(field, clear);
-    field.addEventListener("change", clear, { capture: true, signal: controller.signal });
-    field.addEventListener("blur", () => {
-      if (clear()) field.dispatchEvent(new Event("change", { bubbles: true }));
-    }, { signal: controller.signal });
+    field.removeEventListener("change", defer, true);
+    if (!current() || field.disabled) return;
+    if (document.activeElement !== field) {
+      if (document.activeElement !== document.body || field.value !== value) return;
+      // A visible iframe may be alongside a focused Host editor. Do not redirect its typing.
+      if (document.hasFocus()) field.focus({ preventScroll: true });
+      if (composition) field.setSelectionRange(composition.start, composition.end, composition.direction);
+      else if (selectionStart !== null && selectionEnd !== null)
+        field.setSelectionRange(selectionStart, selectionEnd, selectionDirection ?? "none");
+    }
+    const input = field instanceof HTMLInputElement ? field : undefined;
+    if (!changed) return input;
+    deferEditorChange(field, current);
+    return input;
   };
 }
 
@@ -1776,12 +1798,20 @@ function suspendPreview(): void {
   library.suspend();
 }
 
+// Another hide/show can occur while the Host still has focus. Only a deferred
+// change from the same authorized editor revision can survive the next redraw.
+function backgroundTrackDraft(): HTMLInputElement | undefined {
+  if (document.hasFocus() || document.activeElement !== document.body) return;
+  return [...(editorRoot?.querySelectorAll<HTMLInputElement>("[data-et-track-name],[data-et-track-mix]") ?? [])]
+    .find((input) => !input.disabled && deferredChanges.get(input)?.current());
+}
+
 function resumePreview(): void {
   // The editor can already accept shortcuts while background jobs are restoring.
   if (!panelVisible || document.hidden || (!editorWorkspace && !productionBooted)) return;
   const restore = resumeEditorField;
   resumeEditorField = undefined;
-  editorWorkspace?.setVisible(editorVisible, restore);
+  editorWorkspace?.setVisible(editorVisible, restore ?? backgroundTrackDraft);
   render();
 }
 window.addEventListener("pagehide", () => library.clear(), { once: true });
@@ -2404,13 +2434,15 @@ const voiceDraftFields = "#voice-prep-transcript, #voice-prep-sample";
 const voiceEditorsSelector =
   `#voiceover-text, #voiceover-reference-text, #voiceover-instructions, ${voiceDraftFields}`;
 const writingEditors = `#ai-prompt, #narration-script, ${voiceEditorsSelector}`;
-const draftCompositions = new WeakMap<Element, {
+interface DraftComposition {
   generation: number;
+  changed: boolean;
   value: string;
   start: number;
   end: number;
   direction: "forward" | "backward" | "none";
-}>();
+}
+const draftCompositions = new WeakMap<Element, DraftComposition>();
 
 function composingVoiceDraft(field: Element): boolean {
   return draftCompositions.has(field) && field.matches(voiceDraftFields);
@@ -5188,14 +5220,57 @@ studio.addEventListener("change", (event) => {
   refreshMediaLibrary();
 });
 
+// Clicking the Host can make Chromium end an IME candidate and fire change
+// before the iframe itself loses focus. Hold only that immediate change until
+// the destination is known. Ordinary edits and later blurs keep native handling.
+function guardCompositionBlur(field: HTMLInputElement | HTMLTextAreaElement, draft: DraftComposition) {
+  const value = field.value, session = editorSession, identity = session?.getState().identity;
+  const check = captureProjectAccess();
+  const current = () => {
+    if (!field.isConnected || projectSwitching || draft.generation !== generation || session !== editorSession ||
+        (session && !sameIdentity(identity, session.getState().identity))) return false;
+    try { check(); return true; } catch { return false; }
+  };
+  const controller = new AbortController(), { signal } = controller;
+  let pending = false;
+  const finish = (outside: boolean) => {
+    if (signal.aborted) return;
+    controller.abort();
+    if (!pending || field.value !== value || !current()) return;
+    if (outside) {
+      field.value = draft.value;
+      field.setSelectionRange(draft.start, draft.end, draft.direction);
+      if (draft.changed) deferEditorChange(field, current);
+    } else field.dispatchEvent(new Event("change", { bubbles: true }));
+  };
+  field.addEventListener("change", (event) => {
+    if (!event.isTrusted || document.activeElement === field || field.value !== value) return;
+    event.stopImmediatePropagation();
+    pending = true;
+  }, { capture: true, signal });
+  field.addEventListener("blur", (event) => {
+    if (event instanceof FocusEvent && event.relatedTarget) finish(false);
+  }, { signal });
+  window.addEventListener("blur", () => finish(true), { signal });
+  setTimeout(() => finish(!document.hasFocus() || !panelVisible || document.hidden), 0);
+}
+
+const changeEditors = "#project-name, .ei-input, [data-et-track-name], .ew-dialog input";
+const focusValues = new WeakMap<Element, string>();
+studio.addEventListener("focusin", (event) => {
+  const field = event.target;
+  if ((field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement) && field.matches(changeEditors))
+    focusValues.set(field, field.value);
+});
 studio.addEventListener("compositionstart", (event) => {
   const field = event.target;
   if (!(field instanceof HTMLTextAreaElement || field instanceof HTMLInputElement) ||
-      !field.matches(`#project-name, #asset-search, #caption-panel-host textarea, .ei-input, ${writingEditors}`)) return;
+      !field.matches(`${changeEditors}, #asset-search, #caption-panel-host textarea, ${writingEditors}`)) return;
   const { selectionStart: start, selectionEnd: end, selectionDirection } = field;
   if (start === null || end === null) return;
   draftCompositions.set(field, {
     generation, value: field.value, start, end, direction: selectionDirection ?? "none",
+    changed: deferredChanges.has(field) || (focusValues.has(field) && focusValues.get(field) !== field.value),
   });
 });
 studio.addEventListener("compositionend", (event) => {
@@ -5205,6 +5280,8 @@ studio.addEventListener("compositionend", (event) => {
   draftCompositions.delete(field);
   if (!draft || draft.generation !== generation) return;
   const { value, start, end, direction } = draft;
+  if (event.data && panelVisible && !document.hidden && field.matches(changeEditors))
+    guardCompositionBlur(field, draft);
   // Chromium deletes the selected range on IME cancellation. Only restore that
   // exact deletion, then synchronize in-memory drafts and search results.
   if (event.data === "" && start < end && field.value === value.slice(0, start) + value.slice(end)) {
