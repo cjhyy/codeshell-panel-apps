@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { launchCanvasBrowser, canvasCsp, canvasContentType, observeCanvasPage, assertCanvasClean,
-  waitForCanvas, canvasNode, canvasNodes, waitCanvasText, clickCanvasNode, canvasSceneDigest } from "./canvas-ui-fixture.mjs";
+  waitForCanvas, canvasFrames, canvasNode, canvasNodes, waitCanvasText, clickCanvasNode, canvasSceneDigest } from "./canvas-ui-fixture.mjs";
 import { normalizeDesignDocument, serializeDesignDocument } from "../../../apps/design-studio/app/document.mjs";
 import { createDesignIndexPersistencePlan } from "../../../apps/design-studio/app/document-index.mjs";
 
@@ -506,13 +506,26 @@ test("layer browser touch scroll keeps the filter visible and explicit controls 
   const f = await fixture(t, { largeLayers: true, mobile: true });
   const { page } = f;
   await page.locator("#toggle-layers").tap();
+  // The compatibility click opens a drawer over a touch-action:none canvas.
+  // Give Chromium a frame to publish its new hit targets before the first swipe.
+  await page.waitForFunction(() => document.querySelector(".workspace").classList.contains("layers-open"));
+  await canvasFrames(page);
   const list = page.locator("#layers-list");
   const box = await list.boundingBox();
+  const start = { x: box.x + box.width / 2, y: box.y + box.height * 0.8 };
+  const gesture = await list.evaluateHandle((el, { x, y }) => {
+    const target = document.elementFromPoint(x, y);
+    if (!el.contains(target)) throw Error("Layer swipe is covered by " + target?.outerHTML.slice(0, 150));
+    const state = { ended: false };
+    el.addEventListener("scrollend", () => { state.ended = true; }, { once: true });
+    return state;
+  }, start);
   const cdp = await page.context().newCDPSession(page);
   await cdp.send("Input.synthesizeScrollGesture", {
-    x: box.x + box.width / 2, y: box.y + box.height * 0.8, yDistance: -220,
+    ...start, yDistance: -220,
     gestureSourceType: "touch", preventFling: true, speed: 500,
   });
+  await page.waitForFunction(state => state.ended, gesture);
   assert.ok(await list.evaluate(el => el.scrollTop > 100));
   assert.equal(await page.locator("#layer-filter").isVisible(), true);
   await layerRow(page, "bulk-980").tap();
