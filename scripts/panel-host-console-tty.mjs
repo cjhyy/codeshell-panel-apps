@@ -5,11 +5,10 @@ import { setTimeout as delay } from "node:timers/promises";
 
 // Exercise the same reviewed installations as check-panel-host-console in its
 // private HOME. Only the built Host's own PTY dependency is needed for this gate.
-export async function verifyPanelPicker({ host, entry, project, ids, status }) {
+export async function verifyPanelPicker({ host, entry, project, ids, status, guiOnly = false }) {
   const { spawn } = createRequire(join(host, "packages/desktop/package.json"))("node-pty");
   assert.equal(process.env.PANEL_CONSOLE_FIXTURE, "1");
   assert.equal(project, join(process.env.HOME, "操作员's empty project"));
-  assert.ok(ids.includes("starter-panel"));
   assert.equal(status().state, "off");
 
   async function session(args, locale, interact, expectedExitCode = 0, cwd = project, cols = 140) {
@@ -58,6 +57,23 @@ export async function verifyPanelPicker({ host, entry, project, ids, status }) {
   // Use a real terminal for completion and filtering. Configuring startup
   // should return to the caller without entering the selected package.
   const zh = "zh_CN.UTF-8";
+  if (guiOnly) {
+    // Do not send a key. A GUI-only project has no console to choose
+    // and must return to the caller without waiting on an empty menu.
+    await session(["panel", "startup", "--choose"], zh, async (_send, expect) => {
+      const message = await expect("code-shell panel list");
+      assert.match(message, /没有可用的面板 CLI/);
+      assert.doesNotMatch(message, /每次启动时选择|面板 ID/);
+    });
+    await session(["panel", "startup", "--desktop"], zh, async (_send, expect) => {
+      const message = await expect("启动设置 → 打开");
+      assert.doesNotMatch(message, /运行 CLI/);
+    });
+    assert.equal(status().state, "off");
+    console.log("PASS real PTY returns immediately for GUI-only projects without offering Run CLI");
+    return;
+  }
+  assert.ok(ids.includes("starter-panel"));
   await session(["panel", "list"], zh, async (_send, expect) => {
     await expect(project);
     const list = await expect("code-shell panel startup --choose");
@@ -199,7 +215,7 @@ export async function verifyPanelPicker({ host, entry, project, ids, status }) {
   console.log("PASS 40-column terminal keeps the full example on one line and help intact");
   const order = [saved.appId, ...ids.filter((id) => id !== saved.appId)];
   const firstOptions = {
-    "design-studio": ["run list --filter", "run inspect --path"],
+    "design-studio": ["run list --filter", "run inspect --path", "run brief --path"],
     "job-hunt-hq": ["run get_job_search_context --summary"],
     "quant-lab": ["notes --summary", "notes --id"],
     "video-download": ["status --summary"],

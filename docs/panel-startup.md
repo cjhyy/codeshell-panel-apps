@@ -184,6 +184,8 @@ code-shell panel console starter-panel
 Ctrl+C 或 Ctrl+D 退出菜单。当前没有可用面板时直接进入聊天。此模式不保存任何面板授权。
 
 在交互终端运行 `code-shell panel startup --choose`，可查看已保存的选择和当前安装版本。
+项目没有可用的交互式 CLI 时，命令会提示如何查看面板列表并直接返回。
+若还保留旧启动项，可以输入 `0` 恢复普通聊天，或按回车保留原设置。没有可选面板时不会列出 `*` 选项。
 菜单中的「已保存」标出当前启动页。原面板已停用、解绑、目录被替换，
 或安装包内容变动时，菜单会提示重新核对。即使版本号相同，也不会把标记移到新安装包上。
 在这个设置菜单中输入序号或面板 ID 保存，输入 `*` 设为每次选择，输入 `0` 切回普通聊天。空行回车取消，保留原设置。
@@ -233,6 +235,7 @@ node -- "<selected-package>/app/tools/console.mjs" --project .
 搜索词后输入 `--r` 再按 Tab 可补全 `--read-only`。在求职面板输入
 `run get_job_search_context --c` 后按 Tab 可补全 `--counts`，输入 `--s` 可补全 `--summary`。
 也可试试设计面板的 `run list --f`、投资面板的 `notes --s` 和下载面板的 `jobs --s`。
+设计面板的 `run inspect --p` 和 `run brief --p` 可补全 `--path`，分别读取设计文件和需求文档。
 视频工作台的 `inspect --i` 和 Starter 的 `counter --i` 会补全 `--input-file`。
 只补全命令和部分只读操作的首个选项名，路径、筛选词和 ID 需要自己输入。按回车才执行。
 结果默认每条一行。要阅读嵌套的参数或多条任务，在交互终端输入 `:format pretty`，再运行查询。

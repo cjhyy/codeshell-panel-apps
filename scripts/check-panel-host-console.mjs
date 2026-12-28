@@ -165,6 +165,10 @@ if (!process.env.PANEL_CONSOLE_FIXTURE) {
     assert.match(run([action, oneShot], ":quit\n", 1), /does not provide an interactive CLI/);
   assert.deepEqual(status(), { project, state: "off" });
   console.log("PASS a one-shot tool alone offers no interactive CLI or desktop startup switch");
+  if (checkTerminal) {
+    const { verifyPanelPicker } = await import("./panel-host-console-tty.mjs");
+    await verifyPanelPicker({ host, entry, project, status, guiOnly: true });
+  }
   await writeFile(settings, JSON.stringify({ panelAppBindings: [] }));
   assert.deepEqual(await readdir(project), [".code-shell"]);
   console.log("PASS matching Starter titles and versions with 1- and 64-character IDs");
