@@ -663,6 +663,66 @@ test("resident panel discards a button's Space release across a hide, then accep
   assert.deepEqual(errors, []);
 });
 
+for (const inline of [true, false]) {
+  test(`switching to another Host control keeps the unfinished ${inline ? "canvas text" : "color"} and selection`, { timeout: 12000 }, async t => {
+    // A real frame transfer fires change and element blur before window blur.
+    const host = `<input id="peer" autofocus><iframe name="design" width="${inline ? 320 : 1080}" height="530" src="index.html"></iframe>`;
+    const f = await residentLayers(t, { clock: true, sourceOverrides: new Map([["host.html", host]]) });
+    const { page } = f;
+    await page.goto(new URL("host.html", page.url()).href);
+    const frame = page.frame("design"), peer = page.locator("#peer");
+    await frame.waitForFunction(() => !document.querySelector(".workspace").inert && document.querySelector("#repo-files-list .file-row"));
+    assert.equal(await peer.evaluate(el => el === document.activeElement), true);
+    if (inline) {
+      await frame.locator("#toggle-layers").click();
+      await frame.locator('.layer-row[data-id="title"]').click();
+      await page.keyboard.press("Escape");
+      await frame.locator("#stage").press("Enter");
+    }
+    const field = frame.locator(inline ? "#inline-text-editor" : "#prop-canvas-background");
+    const draft = inline ? "未完成" : "#12";
+    await field.fill(draft);
+    await field.evaluate(el => el.setSelectionRange(1, 3, "backward"));
+    await peer.click();
+    await frame.evaluate(() => {
+      window.showPanel(true);
+      window.updateAutosaveContext({ theme: "dark" });
+    });
+    await page.clock.fastForward(1500);
+    assert.equal(await frame.evaluate(() => !document.hasFocus() && !document.hidden), true);
+    assert.equal(await field.isVisible(), true);
+    assert.equal(await field.inputValue(), draft);
+    assert.equal(f.calls.some(call => call.method === "workspace.writeText"), false);
+    await frame.evaluate(() => window.focus());
+    await frame.waitForFunction(() => document.activeElement !== document.body);
+    assert.deepEqual(await field.evaluate(el => [document.activeElement === el, el.selectionStart, el.selectionEnd, el.selectionDirection]),
+      [true, 1, 3, "backward"]);
+    if (inline) {
+      await page.keyboard.press("Escape");
+      await frame.locator("#stage").press("Enter");
+      await field.fill("确认完成");
+      await field.press("Control+Enter");
+      await page.clock.fastForward(1200);
+      await frame.waitForFunction(() => document.querySelector("#save-state").textContent === "已保存");
+      assert.equal(JSON.parse(f.files.get(`/project/A:${initialPath}`)).pages[0].children[1].text, "确认完成");
+      // Leave between Enter and the first frame that would focus the editor.
+      await page.clock.pauseAt(new Date("2026-01-01T00:00:20Z"));
+      await frame.locator("#stage").press("Enter");
+      assert.equal(await field.isVisible(), true);
+      await peer.focus();
+      await page.clock.runFor(40);
+      assert.equal(await field.isHidden(), true);
+      assert.equal(await peer.evaluate(el => el === document.activeElement), true);
+    } else {
+      await peer.click();
+      await frame.locator("#prop-document-name").focus();
+      await frame.waitForFunction(() => document.querySelector("#prop-canvas-background").value === "#ffffff");
+      assert.equal(await frame.evaluate(() => document.activeElement.id), "prop-document-name");
+    }
+    assert.deepEqual(f.errors, []);
+  });
+}
+
 test("resident panel keeps unfinished text, then resumes the earlier edit's autosave on cancel", async t => {
   const f = await residentLayers(t, { clock: true });
   const { page } = f;

@@ -381,6 +381,7 @@ let selectedId = null;
 let selectedIds = new Set();
 let activeTool = "select";
 let inlineTextEdit = null;
+let pendingFieldExit = null;
 let lastTextPointer = null;
 let agentTarget = null;
 let commentTarget = null;
@@ -587,6 +588,7 @@ async function loadRendererPreference(expectedEpoch = workspaceEpoch) {
 
 function advanceDocumentEpoch() {
   documentAutosave.cancel();
+  pendingFieldExit = null;
   collapsedLayerIds.clear();
   layerFilter = elements.layerFilter.value = "";
   elements.layersList.scrollTop = 0;
@@ -2040,6 +2042,7 @@ function setTextNodeValue(node, value, { draft, affinity = "before", selection }
 
 function finishInlineTextEdit({ cancel = false, focusStage = false } = {}) {
   if (!inlineTextEdit) return;
+  if (pendingFieldExit?.field === elements.inlineTextEditor) pendingFieldExit = null;
   const edit = inlineTextEdit;
   const value = elements.inlineTextEditor.value;
   inlineTextEdit = null;
@@ -2133,7 +2136,7 @@ function beginInlineTextEdit(node) {
   if (window.matchMedia("(max-width: 680px)").matches) setResponsivePanel("inspector", false);
   renderAll();
   requestAnimationFrame(() => {
-    if (!panelVisible() || inlineTextEdit !== edit || !interactionIsCurrent(edit)) return;
+    if (!panelVisible() || !document.hasFocus() || inlineTextEdit !== edit || !interactionIsCurrent(edit)) return;
     updateInlineTextEditorPosition();
     if (document.activeElement === elements.inlineTextEditor) return;
     elements.inlineTextEditor.focus({ preventScroll: true });
@@ -4748,7 +4751,7 @@ async function checkExternalChange({ force = false } = {}) {
       // Color values and other change-only controls may be ahead of the model.
       // Leave the field intact and read a fresh version after focus leaves it.
       const deferForField = () => {
-        const field = document.activeElement;
+        const field = pendingFieldExit?.field ?? document.activeElement;
         if (!field?.matches("input, textarea, [contenteditable=true]")) return false;
         // File filters and read-only CLI hints survive a canvas refresh.
         if (elements.filesDialog.contains(field) || elements.repoFilesTab.contains(field)) return false;
@@ -6691,20 +6694,57 @@ function bindCanvasInput(input, update, eventName = "input") {
   input.addEventListener("change", commitHistory);
 }
 
+// Leaving a frame fires change and blur before window.blur. If there is no
+// local destination, wait one task to distinguish that transfer from a click
+// on empty space in the editor. Never refocus a field over another control.
+function resolveFieldExit(pending) {
+  if (pending !== pendingFieldExit || !panelVisible() || !document.hasFocus()) return;
+  pendingFieldExit = null;
+  const { field } = pending;
+  if (!interactionIsCurrent(pending) || field.value !== pending.value || document.activeElement === field) return;
+  if (pending.external && document.activeElement === document.body) {
+    field.focus({ preventScroll: true });
+    return;
+  }
+  pending.finish();
+}
+
+function scheduleFieldExit() {
+  if (pendingFieldExit) window.setTimeout(resolveFieldExit, 0, pendingFieldExit);
+}
+
+function handleFieldExit({ target: field, relatedTarget }, finish) {
+  if (relatedTarget) return finish();
+  pendingFieldExit = { field, finish, value: field.value, workspaceEpoch, documentEpoch,
+    pageId: design.activePageId, external: !document.hasFocus() };
+  scheduleFieldExit();
+}
+
+document.addEventListener("focusin", () => {
+  if (pendingFieldExit) resolveFieldExit(pendingFieldExit);
+});
+
 function bindColorTextInput(input, currentValue, update, allowTransparent = false) {
   const isValid = (value) => validHex(value) || (allowTransparent && value === "transparent");
   input.addEventListener("input", () => {
     input.dataset.invalid = String(!isValid(input.value.trim().toLowerCase()));
   });
-  input.addEventListener("change", () => {
+  const resetInvalid = () => {
+    input.value = currentValue();
+    input.dataset.invalid = "false";
+    notify(
+      allowTransparent ? "请输入六位十六进制色值或 transparent" : "请输入六位十六进制色值",
+      "error",
+    );
+  };
+  input.addEventListener("blur", event => {
+    if (input.dataset.invalid === "true" && !isValid(input.value.trim().toLowerCase()))
+      handleFieldExit(event, resetInvalid);
+  });
+  input.addEventListener("change", event => {
     const value = input.value.trim().toLowerCase();
     if (!isValid(value)) {
-      input.value = currentValue();
-      input.dataset.invalid = "false";
-      notify(
-        allowTransparent ? "请输入六位十六进制色值或 transparent" : "请输入六位十六进制色值",
-        "error",
-      );
+      if (!event.isTrusted || document.activeElement === input) resetInvalid();
       return;
     }
     update(value);
@@ -7434,7 +7474,12 @@ elements.inlineTextEditor.addEventListener("keydown", (event) => {
     finishInlineTextEdit({ cancel: event.key === "Escape", focusStage: true });
   }
 });
-elements.inlineTextEditor.addEventListener("blur", () => finishInlineTextEdit());
+elements.inlineTextEditor.addEventListener("focus", () => {
+  if (inlineTextEdit) inlineTextEdit.activated = true;
+});
+elements.inlineTextEditor.addEventListener("blur", event => {
+  if (inlineTextEdit) handleFieldExit(event, () => finishInlineTextEdit());
+});
 elements.inlineTextEditor.addEventListener("beforeinput", () => {
   if (inlineTextEdit) {
     if (composition?.target === elements.inlineTextEditor && inlineTextEdit.selection) return;
@@ -8105,8 +8150,18 @@ function cancelPanelGestures() {
   updateCursor();
 }
 
+function pauseFieldEditing() {
+  if (pendingFieldExit) pendingFieldExit.external = true;
+  // Keep unfinished text and its caret intact without retrying a deferred save
+  // throughout the hidden period. Leave ordinary and in-flight saves alone.
+  if (inlineTextEdit && documentAutosave.cancel())
+    inlineTextEdit.pausedAutosaveScope = currentAutosaveState().scope;
+}
+
 window.addEventListener("blur", () => {
-  finishInlineTextEdit();
+  // Enter may have created the overlay without reaching its focus frame yet.
+  if (inlineTextEdit && !inlineTextEdit.activated) finishInlineTextEdit({ cancel: true });
+  pauseFieldEditing();
   cancelPanelGestures();
 });
 window.addEventListener("resize", () => scheduleViewportRender(true));
@@ -8114,10 +8169,7 @@ new ResizeObserver(() => scheduleViewportRender(true)).observe(elements.stageWra
 function pausePanelWork() {
   cancelPanelGestures();
   resetFileHints();
-  // Keep unfinished text and its caret intact without retrying a deferred save
-  // throughout the hidden period. Leave ordinary and in-flight saves alone.
-  if (inlineTextEdit && documentAutosave.cancel())
-    inlineTextEdit.pausedAutosaveScope = currentAutosaveState().scope;
+  pauseFieldEditing();
   if (viewportRenderFrame) cancelAnimationFrame(viewportRenderFrame);
   viewportRenderFrame = 0;
   if (pendingBrowserFit?.frame) {
@@ -8139,6 +8191,7 @@ function refreshPanelVisibility() {
   // Refresh only the drawing surface. Rebuilding inspector controls would
   // discard uncommitted field values and their caret or selection.
   resumeViewport();
+  scheduleFieldExit();
   renderAuditStatus();
   scheduleExternalSync({ reset: true, immediate: true });
 }
@@ -8184,7 +8237,10 @@ window.addEventListener("pageshow", (event) => {
     }
   })();
 });
-window.addEventListener("focus", () => void checkExternalChange());
+window.addEventListener("focus", () => {
+  scheduleFieldExit();
+  void checkExternalChange();
+});
 window.addEventListener("beforeunload", (event) => {
   finishInlineTextEdit();
   if (!dirty) return;
@@ -8212,6 +8268,7 @@ function updateContext(next) {
     context.capabilities?.packageAssets?.wasm !== nextContext.capabilities?.packageAssets?.wasm ||
     agentSubmissionAvailable() !== agentSubmissionAvailable(nextContext);
   if (workspaceChanged) {
+    pendingFieldExit = null;
     documentAutosave.cancel();
     finishInlineTextEdit();
     resetPolishTargets();
