@@ -14,7 +14,7 @@ const label = (title, field, value, { multiline = false, max = 3000, placeholder
   : `<input data-career-field="${field}" maxlength="${max}" value="${escape(value)}" placeholder="${escape(placeholder)}" />`}</label>`;
 const titleOf = (kind, record) => record.title || record.question || record.url || `${record.provider || "手动"}材料`;
 
-export function mountCareerLibrary({ root, getState, getScopeKey, committedInput, setDraft, mutate, reviewPending, requestAgent, openSource, versionActions }) {
+export function mountCareerLibrary({ root, getState, getScopeKey, canFocus, committedInput, setDraft, mutate, reviewPending, requestAgent, openSource, versionActions }) {
   let scopeKey, kind = "sources", search = "", status = "active", cursor = 0, selectedId = "", editor = null, dirty = false, busy = false, draftStamp = "";
   let base = null, lastRecord = null, conflict = null;
   root.innerHTML = `<header class="career-heading"><h1>经历与问答库</h1><button class="button button-primary" id="career-add" type="button">＋ 添加材料</button></header><div id="career-session-workspace"></div>
@@ -171,21 +171,22 @@ export function mountCareerLibrary({ root, getState, getScopeKey, committedInput
     } catch (error) { if (expectedScope === getScopeKey()) message(`${error.message} 当前输入仍保留，可继续编辑或重试。`, true); }
     finally { if (expectedScope === getScopeKey()) { busy = false; updateBusy(); } }
   }
+  function updateField(input) {
+    const field = input.dataset.careerField;
+    if (!field || !editor) return;
+    const value = LIST_FIELDS.has(field) ? input.value.split(/\n/).map(line => line.trim()).filter(Boolean) : input.value;
+    // A native change on blur can repeat an input that already reached the draft store.
+    if (value === editor[field] || (Array.isArray(value) && JSON.stringify(value) === JSON.stringify(editor[field]))) return;
+    editor[field] = value;
+    if (kind === "sources" && field === "excerpt") delete editor.contentHash;
+    dirty = true; keepDraft();
+  }
   root.addEventListener("input", committedInput(event => {
     if (event.target.id === "career-search") { search = event.target.value; cursor = 0; renderList(); return; }
-    const field = event.target.dataset.careerField;
-    if (field && editor) {
-      editor[field] = LIST_FIELDS.has(field) ? event.target.value.split(/\n/).map(value => value.trim()).filter(Boolean) : event.target.value;
-      if (kind === "sources" && field === "excerpt") delete editor.contentHash;
-      dirty = true; keepDraft();
-    }
+    updateField(event.target);
   }));
   root.addEventListener("change", event => {
-    if (event.target.dataset.careerField && editor) {
-      const field = event.target.dataset.careerField;
-      editor[field] = LIST_FIELDS.has(field) ? event.target.value.split(/\n/).map(value => value.trim()).filter(Boolean) : event.target.value;
-      dirty = true; keepDraft();
-    }
+    updateField(event.target);
     if (event.target.dataset.careerSource && editor) { editor.sourceIds = [...root.querySelectorAll("[data-career-source]:checked")].map(input => input.dataset.careerSource); dirty = true; keepDraft(); }
     if (event.target.id === "career-filter") { status = event.target.value; cursor = 0; renderList(); }
   });
@@ -233,7 +234,19 @@ export function mountCareerLibrary({ root, getState, getScopeKey, committedInput
           if (!conflict && !loaded) message("已载入项目里的其他改动，当前输入保留在草稿中。");
         }
       }
+      // Rebuilding one record must not reset an unchanged field's selection.
+      // A new draft, a retired record or a changed value gets its own caret.
+      const prior = !loaded && record && !conflict?.blocked
+        ? el("editor").querySelectorAll("input[data-career-field], textarea[data-career-field]") : [];
+      const active = document.activeElement;
       renderEditor();
+      for (const field of prior) {
+        const current = el("editor").querySelector(`[data-career-field="${field.dataset.careerField}"]`);
+        if (current?.value !== field.value) continue;
+        current.setSelectionRange(field.selectionStart, field.selectionEnd, field.selectionDirection);
+        if (field === active && !conflict && canFocus() && document.activeElement === document.body)
+          current.focus({ preventScroll: true });
+      }
     }
     const pending = Object.values(COLLECTIONS).flatMap(field => state[field] || []).filter(record => record.status === "draft" || record.status === "needs_review" || record.pendingRevision).length;
     el("stats").innerHTML = `<span><b>${(state.sourceMaterials || []).length}</b>材料</span><span><b>${(state.careerEpisodes || []).length}</b>经历</span><span><b>${(state.careerQa || []).length}</b>问答</span><span><b>${pending}</b>待确认</span>`;

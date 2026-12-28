@@ -4431,8 +4431,13 @@ async function syncProjectContext({
       }
     }
     const restoreFocus = beforeAdopt ? rememberRecordFocus(previousState) : null;
+    // During a confirmed reload the user may have returned to a different
+    // field or moved into the host. Check before rendering removes controls.
+    const focusCareer = retry && state.activeView === "career" && state.careerDraft?.dirty &&
+      (document.activeElement === document.body || document.activeElement === elements.reloadProjectConflict);
     renderAll();
     restoreFocus?.();
+    if (focusCareer && scope.active() && !panelHidden() && document.hasFocus()) careerLibraryUI.focusEditor();
     void importScheduledDiscoveryRuns();
     if (!quiet) {
       notify(
@@ -16544,9 +16549,7 @@ function bindEvents() {
       return syncProjectContext({ quiet: false, localStateSource: compactPanelLocalState(state) });
     };
     try {
-      if (await reload({ ...state }) && scope.active() && state.activeView === "career" && state.careerDraft?.dirty) {
-        careerLibraryUI.focusEditor();
-      }
+      await reload({ ...state });
     } finally {
       if (scope.active()) {
         projectContext.snapshotReloading = false;
@@ -18136,6 +18139,7 @@ function requestCareerAgent(action, kind, id) {
   }).then(accepted => { if (!accepted) throw new Error("当前聊天尚未接收，请稍后重试"); });
 }
 careerLibraryUI = mountCareerLibrary({
+  canFocus: () => !panelHidden() && document.hasFocus(),
   committedInput,
   root: document.querySelector("#career-library-root"), getState: () => state, getScopeKey: () => projectEpoch,
   setDraft: draft => { state.careerDraft = normalizeCareerDraft(draft); persist(); },

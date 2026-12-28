@@ -3715,6 +3715,94 @@ test("resident panel ignores forwarded saves outside focus, while hidden and in 
   assert.equal(await writes(), 1);
 });
 
+test("a visible career editor leaves typing and selection with the host across a delayed reload", async t => {
+  const host = await fixture(t, {
+    embedded: true, scoped: true, lifecycle: true, deferInitial: true, hostContext: { visible: true },
+    projectSnapshots: { a: {
+      schemaVersion: 2, careerLibraryMigrationVersion: 1,
+      sourceMaterials: [{ id: "sample", title: "合成标题", author: "示例作者", provider: "manual", excerpt: "原文", status: "draft" }],
+    } },
+  });
+  await host.locator("iframe").evaluate(frame => { frame.width = 320; });
+  const panel = host.frame({ name: "panel" });
+  const outside = host.locator("#host-input");
+  const leave = async () => {
+    await outside.fill("宿主待替换内容");
+    await outside.evaluate(input => input.setSelectionRange(2, 5, "backward"));
+  };
+  const selection = input => input.evaluate(field =>
+    [field.value, field.selectionStart, field.selectionEnd, field.selectionDirection]);
+  const writes = () => panel.evaluate(() =>
+    window.__fixture.calls.filter(c => c.method === "storage.compareAndSet").length);
+  await leave();
+  await panel.waitForFunction(() => Boolean(window.__fixture.releaseInitial), undefined, { timeout: 2500 });
+  await panel.evaluate(() => window.__fixture.releaseInitial());
+  await ready(panel);
+  assert.equal(await host.locator("#host-input:focus").count(), 1);
+  const title = panel.locator('[data-career-field="title"]');
+  const author = panel.locator('[data-career-field="author"]');
+  const excerpt = panel.locator('[data-career-field="excerpt"]');
+  await panel.locator('[data-career-record="sample"]').press("Enter");
+  await title.fill("我的标题草稿");
+  await title.evaluate(input => input.setSelectionRange(1, 4, "backward"));
+  await panel.waitForFunction(() => window.__fixture.projects.a.storage["job-hunt-state-v1"].careerDraft?.record.title === "我的标题草稿",
+    undefined, { timeout: 2500 });
+  const saved = await writes();
+  await leave();
+  await panel.evaluate(() => { for (let i = 0; i < 5; i++) window.__fixture.setVisible(true); });
+  await host.waitForTimeout(180); // Let the draft debounce elapse after native change on blur.
+  assert.equal(await writes(), saved, "leaving an already saved field must not publish a new draft");
+
+  const startReload = async text => {
+    await panel.evaluate(text => {
+      const fixture = window.__fixture;
+      fixture.projects.a.files["job-hunt-panel.json"].sourceMaterials[0].excerpt = text;
+      fixture.tick();
+    }, text);
+    await panel.locator("#project-sync-conflict").waitFor({ timeout: 2500 });
+    await panel.evaluate(() => { window.__fixture.hold = "workspace.readText"; window.__fixture.release = null; });
+    host.once("dialog", dialog => dialog.accept());
+    await panel.locator("#reload-project-conflict").press("Enter");
+    await panel.waitForFunction(() => Boolean(window.__fixture.release), undefined, { timeout: 2500 });
+    await leave();
+  };
+  const finishReload = async text => {
+    await panel.evaluate(() => {
+      const fixture = window.__fixture;
+      fixture.setVisible(true); fixture.setVisible(true);
+      fixture.hold = null;
+      fixture.release();
+    });
+    await panel.locator("#project-sync-conflict").waitFor({ state: "hidden", timeout: 2500 });
+    assert.equal(await excerpt.inputValue(), text);
+  };
+  await startReload("外部更新");
+  await finishReload("外部更新");
+  assert.deepEqual(await panel.evaluate(() => [document.hidden, document.hasFocus()]), [false, false]);
+  assert.deepEqual(await selection(outside), ["宿主待替换内容", 2, 5, "backward"]);
+  await host.keyboard.insertText("新");
+  assert.equal(await outside.inputValue(), "宿主新内容");
+  await title.focus();
+  assert.deepEqual(await selection(title), ["我的标题草稿", 1, 4, "backward"]);
+
+  await startReload("再次更新");
+  await author.focus();
+  await author.evaluate(input => input.setSelectionRange(0, 2));
+  await finishReload("再次更新");
+  await host.keyboard.insertText("新");
+  assert.equal(await author.inputValue(), "新作者");
+  assert.equal(await title.inputValue(), "我的标题草稿");
+
+  await startReload("替换后的正文");
+  await excerpt.focus();
+  await excerpt.evaluate(input => input.setSelectionRange(0, 3, "backward"));
+  await finishReload("替换后的正文");
+  assert.equal(await title.evaluate(input => input === document.activeElement), false);
+  assert.equal(await excerpt.evaluate(input => input.selectionStart === input.selectionEnd), true);
+  assert.equal(await panel.evaluate(() => window.__fixture.calls.some(c =>
+    ["workspace.writeText", "agent.submitPrompt"].includes(c.method))), false);
+});
+
 test("resident ID lookups and a CLI refresh leave focus in the host input", async t => {
   const host = await fixture(t, { scoped: true, lifecycle: true, embedded: true });
   const panel = host.frame({ name: "panel" });
