@@ -62,6 +62,14 @@ const readTerminalOutput = (win, text) =>
     { timeout: 15_000 },
   );
 
+async function checkTerminalIdentity(dock, appId, project) {
+  const info = dock.getByRole("tabpanel").locator("[data-console-identity]");
+  await info.getByText(appId, { exact: true }).waitFor({ timeout: 5_000 });
+  await info.getByText(project, { exact: true }).waitFor({ timeout: 5_000 });
+  assert.equal(await info.getByTitle(project, { exact: true }).count(), 1);
+  assert.ok(await info.evaluate((el) => el.scrollWidth <= el.clientWidth));
+}
+
 // Drive the actual dock, keyboard and xterm output. No direct PTY calls or
 // injected shell commands. Only built-in read-only console controls are used.
 async function verifyPanelTerminals(win, cwd, ids, receipts) {
@@ -119,6 +127,7 @@ async function verifyPanelTerminals(win, cwd, ids, receipts) {
   };
   const status = async (id) => {
     await readOutput(id + ">");
+    await checkTerminalIdentity(dock, id, project);
     await enter(":status");
     await readOutput(JSON.stringify({ ok: true, result: { panel: id, project } }));
   };
@@ -169,8 +178,10 @@ async function verifyPanelTerminals(win, cwd, ids, receipts) {
     assert.equal(await filter.inputValue(), "");
     await filter.fill(id + " #" + (index + 2));
     assert.equal(await rows.count(), 1);
+    assert.ok(await item.getByText(id, { exact: true }).isVisible());
     await item.click({ timeout: 10_000 });
     await readOutput(id + ">");
+    await checkTerminalIdentity(dock, id, project);
     assert.equal(await tabs.nth(index + 1).getAttribute("aria-selected"), "true");
     await enter(":help ops");
     await readOutput('"command":"ops"');
@@ -435,7 +446,10 @@ export async function verifyLauncherStartup({ win, cwd, cases, ipc, harness, rec
   const autoStart = Date.now();
   await win.reload({ waitUntil: "domcontentloaded" });
   await waitForWorkbenchSelection(win, project.id, sessionId);
+  const conversationMs = Date.now() - autoStart;
   await verify(first);
+  const guestsMs = Date.now() - autoStart;
+  let ptyStarts;
   const dock = win.locator('[data-panel-id="terminal"]');
   // Hidden xterms can defer painting indefinitely. Establish concurrency
   // from actual process receipts while the preferred panel still has focus.
@@ -446,6 +460,7 @@ export async function verifyLauncherStartup({ win, cwd, cases, ipc, harness, rec
     assert.ok(started.length <= wanted.length, "Unexpected duplicate automatic PTY");
     if (started.length === wanted.length) {
       for (const row of started) process.kill(row.pid, 0);
+      ptyStarts = started.map((row) => row.at - autoStart);
       break;
     }
     assert.ok(Date.now() < deadline, "Only " + started.length + " automatic PTYs reached Node");
@@ -458,6 +473,16 @@ export async function verifyLauncherStartup({ win, cwd, cases, ipc, harness, rec
     { timeout: 15000 },
   );
   terminals.automaticMs = Date.now() - autoStart;
+  // The first reload measures a GUI-only configuration. Compare milestones
+  // on this same reload when assessing whether CLI readiness lagged the UI.
+  terminals.startupMs = {
+    conversation: conversationMs,
+    guests: guestsMs,
+    firstProcess: Math.min(...ptyStarts),
+    lastProcess: Math.max(...ptyStarts),
+    dockAndGuests: terminals.automaticMs,
+  };
+  console.log("Desktop startup (ms)", JSON.stringify(terminals.startupMs));
   assert.equal(await dock.locator(".xterm").count(), wanted.length + 1, "Reused terminal layout");
   await configure(false);
   terminals.automatic = [];
@@ -471,6 +496,7 @@ export async function verifyLauncherStartup({ win, cwd, cases, ipc, harness, rec
       { timeout: 10000 },
     );
     await readTerminalOutput(win, id + ">");
+    await checkTerminalIdentity(dock, id, await realpath(cwd));
     await win.keyboard.type(":status");
     await win.keyboard.press("Enter");
     await readTerminalOutput(
