@@ -4671,6 +4671,66 @@ async function notifyResidentDesktop(page, visible) {
   await settle(page);
 }
 
+// The desktop can change tabs while the webview remains visible to Chromium.
+// Real presses are necessary here because the browser generates the final click.
+for (const input of ["mouse", "Space"]) {
+  test(`resident studio discards a suspended ${input} press without consuming the next button activation`, async (t) => {
+    const page = await openPage(t, { projectContext: { host: "desktop", trusted: true } });
+    const original = await saved(page);
+    await page.evaluate(() => {
+      window.__actions = [];
+      HTMLAnchorElement.prototype.click = function () { __actions.push("download"); };
+      const click = HTMLInputElement.prototype.click;
+      HTMLInputElement.prototype.click = function () {
+        if (this.type === "file") __actions.push("choose");
+        else click.call(this);
+      };
+    });
+    const actions = () => page.evaluate(() => __actions);
+    const press = async (button) => {
+      if (input === "mouse") {
+        await button.hover();
+        await page.mouse.down();
+      } else {
+        await button.focus();
+        await page.keyboard.down(input);
+      }
+    };
+    const release = () => input === "mouse" ? page.mouse.up() : page.keyboard.up(input);
+    const download = oldAction(page, "save-project");
+    await press(download);
+    for (const visible of [false, false, true, true]) await notifyResidentDesktop(page, visible);
+    assert.equal(await page.evaluate(() => document.hidden), false);
+    await release();
+    assert.deepEqual(await actions(), [], "A retained toolbar button must not activate on return");
+    await press(download);
+    await notifyResidentDesktop(page, true);
+    await release();
+    assert.deepEqual(await actions(), ["download"], "An unchanged context keeps the deliberate press");
+
+    const choose = oldAction(page, "import");
+    await press(choose);
+    await notifyResidentDesktop(page, false);
+    await release();
+    assert.deepEqual(await actions(), ["download"], "A hidden button must not open a picker");
+    await notifyResidentDesktop(page, true);
+    await choose.click();
+    await download.press("Space");
+    await download.press("Enter");
+    assert.deepEqual(await actions(), ["download", "choose", "download", "download"]);
+
+    const select = oldAction(page, "select-media");
+    const selected = page.locator('[data-select-media="demo"]');
+    await press(select);
+    await cyclePanelVisibility(page);
+    await release();
+    assert.equal(await selected.isChecked(), false);
+    await select.click();
+    assert.equal(await selected.isChecked(), true);
+    assert.deepEqual(await saved(page), original);
+  });
+}
+
 async function framedStudio(t) {
   const frame = await openPage(t, {
     parentEditor: true, viewport: { width: 1520, height: 946 },

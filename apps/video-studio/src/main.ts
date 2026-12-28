@@ -1788,7 +1788,41 @@ function suspendEditorField(): typeof resumeEditorField {
   };
 }
 
+// Chromium can keep a toolbar button pressed across a Host tab switch. Its
+// native click follows pointerup (or Space keyup), even after the panel returns.
+let buttonGeneration = 0;
+const pointerButtons = new WeakMap<HTMLButtonElement, number>();
+let spaceGeneration: number | undefined;
+const pressGeneration = () => panelVisible && !document.hidden ? buttonGeneration : -1;
+document.addEventListener("pointerdown", (event) => {
+  const button = event.target instanceof Element && event.target.closest("button");
+  if (button && event.button === 0) pointerButtons.set(button, pressGeneration());
+}, true);
+document.addEventListener("keydown", (event) => {
+  if (event.key === " " && !event.repeat)
+    spaceGeneration = event.target instanceof HTMLButtonElement && !event.isComposing && event.keyCode !== 229
+      ? pressGeneration() : undefined;
+}, true);
+document.addEventListener("keyup", (event) => {
+  if (event.key !== " ") return;
+  if (event.target instanceof HTMLButtonElement && spaceGeneration !== undefined &&
+      spaceGeneration !== buttonGeneration) event.preventDefault();
+  spaceGeneration = undefined;
+}, true);
+document.addEventListener("click", (event) => {
+  if (!event.isTrusted || !(event.target instanceof Element)) return;
+  const button = event.target.closest("button");
+  if (!button) return;
+  // Keyboard and assistive activation have no pointer press.
+  const press = event.detail ? pointerButtons.get(button) : undefined;
+  if (panelVisible && !document.hidden && (press === undefined || press === buttonGeneration)) return;
+  event.preventDefault();
+  event.stopImmediatePropagation();
+}, true);
+
 function suspendPreview(): void {
+  ++buttonGeneration;
+  if (mediaActionPress) finishMediaActionPress(mediaActionPress, true);
   resumeEditorField ??= suspendEditorField();
   editorWorkspace?.setVisible(false);
   stop();
@@ -5071,7 +5105,6 @@ window.addEventListener("pagehide", () => {
   deferredMediaRender = undefined;
   cancelMediaActionPress();
 });
-document.addEventListener("visibilitychange", () => { if (document.hidden) cancelMediaActionPress(); });
 
 studio.addEventListener("click", (event) => {
   const target = event.target as HTMLElement;
