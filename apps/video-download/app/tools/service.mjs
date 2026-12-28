@@ -1,16 +1,17 @@
 import { realpath } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import { handleServiceRequest } from "./download-runtime.mjs";
+import { entryInput } from "./entry-input.mjs";
 
 export { handleServiceRequest };
 const MAX_INPUT_BYTES = 32 * 1024;
 
 // A reviewed native entry. Project authority comes only from the Host-selected
 // working directory, never a project, executable path or source in browser JSON.
-export async function readServiceInput(stream) {
+export async function readServiceInput(stream, signal) {
   const chunks = [];
   let size = 0;
-  for await (const chunk of stream) {
+  for await (const chunk of entryInput(stream, signal)) {
     const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     size += bytes.length;
     if (size > MAX_INPUT_BYTES)
@@ -37,7 +38,7 @@ if (direct && import.meta.url === pathToFileURL(direct).href) {
       throw Object.assign(new Error("服务仅接受 stdin JSON，不接受命令行参数。"), {
         code: "INVALID_ARGUMENT",
       });
-    response = await handleServiceRequest(await readServiceInput(process.stdin), {
+    response = await handleServiceRequest(await readServiceInput(process.stdin, controller.signal), {
       signal: controller.signal,
     });
   } catch (error) {

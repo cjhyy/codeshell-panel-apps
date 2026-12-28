@@ -9,7 +9,7 @@ import { renderProductionJobs, type ProductionViewState } from "./production-vie
 import { version as panelVersion } from "../.codeshell-panel/panel.json";
 import { demoSceneIndex } from "./demo";
 import { isExternalMedia } from "./external-media";
-import { visibleMedia, type MediaLibraryPreferences } from "./media-library-ui";
+import { mediaKindLabel, visibleMedia, type MediaLibraryPreferences } from "./media-library-ui";
 
 /** Data needed to render a view; no host calls, media controls or state mutations. */
 export interface ViewState {
@@ -39,11 +39,13 @@ export interface ViewState {
   readonly playing: boolean;
   readonly mediaImporting: boolean;
   readonly saveText: string;
+  readonly saveConflict?: boolean;
   readonly projectError: string;
   readonly aiPrompt: string;
   readonly aiMessage: string;
   readonly workspace: string;
   readonly connected: boolean;
+  readonly hasConsole?: boolean;
   readonly persistentStorage?: boolean;
   readonly editorClipCount?: number;
   /** Status bar clips of the active editor sequence, without the subtitles counted beside them. */
@@ -116,9 +118,6 @@ export const button = (
 export const tool = (action: string, title: string, glyph: string, disabled = false) =>
   `<button type="button" data-action="${action}" class="icon-button" title="${title}" aria-label="${title}" ${disabled ? "disabled" : ""}>${icon(glyph)}</button>`;
 export const seconds = (value: number) => (value / 30).toFixed(2);
-/** The media kind people read on cards and clip placeholders. */
-const kindLabel = (kind: string) =>
-  ({ video: "视频", audio: "音频", image: "图片", demo: "示例" })[kind] ?? kind;
 
 /** Quote a URL as CSS before escaping the surrounding HTML attribute. */
 function cssUrl(value: string): string {
@@ -182,6 +181,20 @@ export function createViews(state: ViewState) {
     // The unified workbench reads its pages as tabs in the top bar, like a single app's
     // sections; the browser-only legacy view keeps them in its own column.
     const topNavigation = Boolean(state.unifiedWorkspace);
+    const openProjects = html`<button
+      type="button"
+      class="icon-button open-projects"
+      data-action="projects"
+      title="最近工程 / 打开或下载工程 JSON${state.hasConsole === false ? "" : " / 常驻 CLI 只读命令与工程交换"}"
+      aria-label="最近工程 / 打开工程"
+      aria-haspopup="dialog"
+    >${icon("folder", 15)}<span>打开工程</span></button>`;
+    const newProject = html`<button
+      type="button"
+      data-action="new"
+      class="rail-item rail-new"
+      title="新建工程：先保存并归档当前工程，再打开一个空白工程"
+    >${icon("plus", topNavigation ? 15 : 20)}<span>新建工程</span></button>`;
     const navigation = html`<nav class="rail${topNavigation ? " rail-top" : ""}" aria-label="工作台导航">
           ${railTabs
             .map(
@@ -189,16 +202,7 @@ export function createViews(state: ViewState) {
                 `<button data-tab="${id}" class="rail-item ${tab === id ? "active" : ""}" aria-pressed="${tab === id}"${topNavigation ? ` title="${label}"` : ""}>${icon(glyph, topNavigation ? 15 : 22)}<span>${label}</span></button>`,
             )
             .join("")}
-          <div class="rail-bottom">
-            <button
-              type="button"
-              data-action="new"
-              class="rail-item rail-new"
-              title="新建工程：先保存并归档当前工程，再打开一个空白工程"
-            >
-              ${icon("plus", topNavigation ? 15 : 20)}<span>新建工程</span></button
-            ><span>v${panelVersion}</span>
-          </div>
+          ${topNavigation ? "" : `<div class="rail-bottom">${newProject}<span>v${panelVersion}</span></div>`}
         </nav>`;
     return html`<header class="topbar">
         <div class="brand">
@@ -213,15 +217,12 @@ export function createViews(state: ViewState) {
             maxlength="160"
           />
         </div>
-        ${topNavigation ? navigation : ""}
+        ${topNavigation ? openProjects + newProject + navigation : ""}
         <div class="header-actions">
           <span class="save-indicator"
             ><i></i><span id="save-state" title="${esc(projectError)}">${saveText}</span></span
-          >${state.persistentStorage ? tool("versions", "工程历史版本", "history") : ""}${tool(
-            "projects",
-            "最近工程 / 打开工程",
-            "folder",
-          )}${tool("save-project", "下载工程 JSON", "download")}${button(
+          >${state.persistentStorage ? tool("versions", "工程历史版本", "history") : ""}
+          ${topNavigation ? "" : openProjects}${tool("save-project", "下载工程 JSON", "download")}${button(
             "export",
             "导出视频",
             "upload",
@@ -232,6 +233,10 @@ export function createViews(state: ViewState) {
           )}
         </div>
       </header>
+      <div class="project-save-conflict" data-save-conflict role="alert" ${state.saveConflict ? "" : "hidden"}>
+        <span><strong>版本冲突</strong>　自动保存已暂停。请备份工程 JSON（不含素材）后重新打开面板。</span>
+        ${button("save-conflict-copy", "备份本窗口", "download")}
+      </div>
       <main
         class="workspace ${source ? "source-mode" : tab === "voiceover" ? "voice-mode" : ""}"
         data-narrow-panel="${narrowPanel}"
@@ -527,6 +532,8 @@ ${esc(aiPrompt)}</textarea
     const assets = visibleMedia(project.assets, search, preferences);
     const filteringMedia = Boolean(search.trim()) || preferences.filter !== "all";
     const selectedAssets = project.assets.filter((asset) => state.selectedMedia?.has(asset.id));
+    const visibleSelected = assets.filter((asset) => state.selectedMedia?.has(asset.id)).length;
+    const hiddenSelected = selectedAssets.length - visibleSelected;
     const roughCutSelected = selectedAssets.filter((asset) =>
       ["video", "audio"].includes(asset.kind),
     );
@@ -535,7 +542,7 @@ ${esc(aiPrompt)}</textarea
         ${project.assets.length
           ? button(
               "select-media",
-              search || preferences.filter !== "all" ? "全选当前结果" : "全选",
+              filteringMedia ? "全选当前结果" : "全选",
               undefined,
               "quiet media-select-all",
               !assets.length,
@@ -568,9 +575,13 @@ ${esc(aiPrompt)}</textarea
         <label class="search-field"
           >${icon("search", 15)}<input
             id="asset-search"
+            type="search"
+            maxlength="240"
             value="${esc(search)}"
             placeholder="搜索素材"
+            title="按 / 搜索名称、路径或类型，多个关键词用空格分隔，按 ↓ 浏览结果"
             aria-label="搜索素材"
+            aria-keyshortcuts="/ Escape ArrowDown"
         /></label>
         <div class="media-view-switch" role="group" aria-label="素材视图">
           ${(
@@ -623,9 +634,23 @@ ${esc(aiPrompt)}</textarea
           </select></label
         >
       </div>
+      ${filteringMedia && assets.length
+        ? `<div class="media-filter-summary"><span role="status">显示 ${assets.length} / ${project.assets.length} 份</span>${button("clear-media-filter", "清除筛选", undefined, "quiet")}</div>`
+        : ""}
       ${selectedAssets.length
-        ? // Batch actions only take room while something is selected.
-          `<div class="media-selection-bar"><div><span class="media-selection-count">已选 ${selectedAssets.length}</span>${button("clear-media-selection", "清空选择", undefined, "quiet")}</div><div>${button("batch-roughcut", `批量粗剪${roughCutSelected.length ? `（${roughCutSelected.length}）` : ""}`, "cut", "quiet", !roughCutSelected.length)}${button("delete-media", "删除所选", "trash", "quiet danger")}</div></div>`
+        ? html`<div class="media-selection-bar">
+            <div>
+              <span class="media-selection-count">已选 ${selectedAssets.length}</span>
+              ${button("clear-media-selection", "清空选择", undefined, "quiet")}
+            </div>
+            ${hiddenSelected
+              ? `<div class="media-hidden-selection"><span role="status">${hiddenSelected} 份不在当前结果，仍会参与批量操作</span>${visibleSelected ? button("keep-visible-selection", "仅保留可见勾选", undefined, "quiet") : ""}</div>`
+              : ""}
+            <div>
+              ${button("batch-roughcut", `批量粗剪${roughCutSelected.length ? `（${roughCutSelected.length}）` : ""}`, "cut", "quiet", !roughCutSelected.length)}
+              ${button("delete-media", "删除所选", "trash", "quiet danger")}
+            </div>
+          </div>`
         : ""}
       <div class="asset-list" data-view="${preferences.view}">
         ${assets
@@ -643,7 +668,8 @@ ${esc(aiPrompt)}</textarea
               data-asset="${esc(asset.id)}"
               data-preview-asset="${esc(asset.id)}"
               tabindex="0"
-              title="点击预览 · 右键管理"
+              title="点击或回车预览 · 方向键浏览 · 空格勾选 · Esc 返回搜索 · 右键管理"
+              aria-keyshortcuts="ArrowUp ArrowDown ArrowLeft ArrowRight Home End PageUp PageDown Enter Space Escape"
               aria-label="素材 ${esc(asset.name)}"
             >
               <button
@@ -699,7 +725,7 @@ ${esc(aiPrompt)}</textarea
                       ? "素材待重连"
                       : asset.kind === "demo"
                         ? "示例画面"
-                        : `${isExternalMedia(asset.mediaId) ? "引用 · " : ""}${kindLabel(asset.kind)}`}
+                        : `${isExternalMedia(asset.mediaId) ? "引用 · " : ""}${mediaKindLabel(asset.kind)}`}
                     ${asset.width ? " · " + asset.width + "×" + asset.height : ""}</span
                   >
                 </div>
@@ -953,7 +979,7 @@ ${esc(aiPrompt)}</textarea
                     >
                       ${item?.thumbnail
                         ? `<img src="${esc(item.thumbnail)}" alt="" draggable="false"/>`
-                        : `<span>${asset.kind === "demo" ? "MIMI" : kindLabel(asset.kind)}</span>`.repeat(
+                        : `<span>${asset.kind === "demo" ? "MIMI" : mediaKindLabel(asset.kind)}</span>`.repeat(
                             12,
                           )}
                     </div>

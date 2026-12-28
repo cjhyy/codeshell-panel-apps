@@ -7,6 +7,8 @@ import { type Project, validateProject } from "./model";
 import type { EditorUpgradeBackup } from "./editor/host-storage";
 interface ProductionUIContext {
   project(): Project;
+  claimPlanDialog(): HTMLDialogElement;
+  beginPlanDialogRead(): { current(): boolean; onError(error: unknown): void };
   commit(project: Project): void;
   replace(project: unknown): Promise<void>;
   versions?(): Promise<ProjectVersion[]>;
@@ -20,10 +22,8 @@ interface ProductionUIContext {
 }
 export function createProductionUI(production: ProductionController, context: ProductionUIContext) {
   let versionRequest = 0;
-  const $ = <T extends HTMLElement = HTMLElement>(selector: string) =>
-    document.querySelector<T>(selector)!;
   function sceneDialog(): void {
-    const dialog = $<HTMLDialogElement>("#plan-dialog");
+    const dialog = context.claimPlanDialog();
     dialog.innerHTML = html`<div class="dialog-heading">
         <div>
           <span class="eyebrow">制作场景</span>
@@ -58,7 +58,9 @@ export function createProductionUI(production: ProductionController, context: Pr
   async function versionsDialog(): Promise<void> {
     const request = ++versionRequest;
     const original = context.project();
-    const versions = await (context.versions?.() ?? listProjectVersions());
+    const read = context.beginPlanDialogRead();
+    const versions = await (context.versions?.() ?? listProjectVersions()).catch(read.onError);
+    if (!versions || !read.current()) return;
     let backups: EditorUpgradeBackup[] = [],
       backupError = "";
     try {
@@ -66,9 +68,10 @@ export function createProductionUI(production: ProductionController, context: Pr
     } catch (error) {
       backupError = userFacingError(error);
     }
+    if (!read.current()) return;
     if (request !== versionRequest || context.project() !== original)
       throw new Error("读取期间工程已变化，请重新打开历史版本");
-    const dialog = $<HTMLDialogElement>("#plan-dialog");
+    const dialog = context.claimPlanDialog();
     dialog.innerHTML = html`<div class="dialog-heading">
         <h2>工程历史版本</h2>
         ${tool("close-dialog", "关闭", "close")}
@@ -86,6 +89,7 @@ export function createProductionUI(production: ProductionController, context: Pr
             .join("") || '<p class="muted">还没有历史版本。</p>'
         }
       </div>
+      <p data-project-open-error role="alert"></p>
       ${
         context.upgradeBackups
           ? html`<h3>升级前原始工程</h3>
@@ -108,6 +112,7 @@ export function createProductionUI(production: ProductionController, context: Pr
           : ""
       }`;
     const heading = dialog.querySelector("h2")!;
+    const feedback = dialog.querySelector<HTMLElement>("[data-project-open-error]")!;
     dialog.addEventListener(
       "close",
       () => {
@@ -116,9 +121,10 @@ export function createProductionUI(production: ProductionController, context: Pr
       { once: true },
     );
     let busy = false;
-    const run = (work: () => Promise<void>) => {
+    const run = (trigger: HTMLElement, work: () => Promise<void>) => {
       if (busy) return;
       busy = true;
+      feedback.textContent = "";
       dialog
         .querySelectorAll<HTMLButtonElement>(
           "[data-version], [data-upgrade-restore], [data-upgrade-export]",
@@ -127,7 +133,14 @@ export function createProductionUI(production: ProductionController, context: Pr
           button.disabled = true;
         });
       void work()
-        .catch((error) => context.toast(userFacingError(error)))
+        .catch((error) => {
+          const message = userFacingError(error);
+          context.toast(message);
+          // A modal can completely cover the toast in a short sidebar.
+          if (request !== versionRequest || !dialog.open || !dialog.contains(trigger)) return;
+          trigger.closest(".recent-projects, .upgrade-backup")?.after(feedback);
+          feedback.textContent = message;
+        })
         .finally(() => {
           busy = false;
           if (request !== versionRequest || !dialog.contains(heading)) return;
@@ -138,6 +151,10 @@ export function createProductionUI(production: ProductionController, context: Pr
             .forEach((button) => {
               button.disabled = false;
             });
+          if (feedback.textContent && dialog.open) {
+            trigger.focus();
+            feedback.scrollIntoView({ block: "nearest", inline: "nearest" });
+          }
         });
     };
     const assertCurrent = () => {
@@ -151,7 +168,7 @@ export function createProductionUI(production: ProductionController, context: Pr
     };
     dialog.querySelectorAll<HTMLElement>("[data-version]").forEach((b) =>
       b.addEventListener("click", () => {
-        run(async () => {
+        run(b, async () => {
           assertCurrent();
           const value = await (context.readVersion?.(Number(b.dataset.version)) ??
             readProjectVersion(Number(b.dataset.version)));
@@ -171,7 +188,7 @@ export function createProductionUI(production: ProductionController, context: Pr
       .querySelectorAll<HTMLElement>("[data-upgrade-restore], [data-upgrade-export]")
       .forEach((button) =>
         button.addEventListener("click", () =>
-          run(async () => {
+          run(button, async () => {
             assertCurrent();
             const digest = button.dataset.upgradeRestore ?? button.dataset.upgradeExport;
             const backup = backups.find((entry) => entry.digest === digest);
@@ -205,7 +222,7 @@ export function createProductionUI(production: ProductionController, context: Pr
       const audio = ["tts", "tts-online", "tts-managed", "tts-clone", "audio-enhance"].includes(
         production.jobs.find((job) => job.id === id)?.type ?? "",
       );
-      const dialog = $<HTMLDialogElement>("#plan-dialog");
+      const dialog = context.claimPlanDialog();
       dialog.innerHTML = html`<div class="dialog-heading">
           <h2>制作结果</h2>
           ${tool("close-dialog", "关闭", "close")}

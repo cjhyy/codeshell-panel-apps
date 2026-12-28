@@ -27,6 +27,45 @@ export function downloadSourceLabel(record) {
   return record?.backend === "cli" ? sourceNames[record.source] || "终端" : "面板";
 }
 
+function searchTerm(term) {
+  // A copied JSON id or console suffix can include its surrounding quotes.
+  // Keep quotes literal in ordinary names, but never match an ID inside a title.
+  const key = term.match(/^(["'])(.+)\1$/u)?.[2] ?? term;
+  if (jobId.test(key) || (key.startsWith("cli:") && jobId.test(key.slice(4))))
+    return { id: key };
+  if (/^#[a-f0-9]{6}$/u.test(key)) return { suffix: key.slice(1) };
+  return { text: term };
+}
+
+export function downloadLookupId(query) {
+  if (typeof query !== "string") return;
+  return searchTerm(query.trim().toLowerCase()).id?.replace(/^cli:/u, "");
+}
+
+// Query the display model only. Never index credentials, request keys or native handles.
+export function downloadSearch(query) {
+  const terms = query.trim().toLowerCase().split(/\s+/u).filter(Boolean).map(searchTerm);
+  return (record) => {
+    if (!terms.length) return true;
+    const searchable = [
+      record.title,
+      record.queueId,
+      record.backend === "cli" && record.cliJobId ? `#${record.cliJobId.slice(-6)}` : "",
+      record.url,
+      record.directory?.name,
+      record.directory?.path,
+      downloadSourceLabel(record),
+      record.backend === "cli" ? record.source : "panel",
+      ...(record.files || []).map((file) => file.path),
+    ].join(" ").toLowerCase();
+    return terms.every(({ id, suffix, text }) => {
+      if (id) return record.queueId?.toLowerCase() === id || record.cliJobId?.toLowerCase() === id;
+      if (suffix) return record.backend === "cli" && record.cliJobId?.toLowerCase().endsWith(suffix);
+      return searchable.includes(text);
+    });
+  };
+}
+
 // This is a display model, never a persisted Host queue item. In particular, a
 // CLI task cannot obtain a Host task, resource or Cookie grant by naming one.
 export function normalizeCliRecord(record) {
@@ -91,7 +130,10 @@ export function normalizeCliRecord(record) {
     source: Object.hasOwn(sourceNames, record.source) ? record.source : "cli",
     error: text(typeof record.error === "string" ? record.error : record.error?.message, 500),
     running: ["running", "cancelling"].includes(record.status),
-    cancelRequested: Boolean(record.cancelRequestedAt) || record.status === "cancelling",
+    // The CLI retains the request timestamp after the worker has stopped.
+    cancelRequested: !FINISHED_DOWNLOAD_STATUSES.has(record.status) &&
+      (Boolean(record.cancelRequestedAt) || record.status === "cancelling"),
+    heartbeatExpired: record.status === "interrupted" && record.error?.code === "HEARTBEAT_EXPIRED",
     ...(text(record.requestKey, 160) ? { requestKey: text(record.requestKey, 160) } : {}),
   };
 }

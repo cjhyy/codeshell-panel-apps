@@ -28,6 +28,7 @@ if (!testsOnly) {
   console.log("Checking source types and committed build output");
   run(["scripts/sync-quant-native.mjs", "--check"]);
   run(["scripts/sync-panel-select.mjs", "--check"]);
+  run(["scripts/sync-panel-console.mjs", "--check"]);
   run(["scripts/sync-project-context.mjs", "--check"]);
   run(["scripts/sync-model-observability.mjs", "--check"]);
   run(["scripts/build-html2figma-browser.mjs", "--check"]);

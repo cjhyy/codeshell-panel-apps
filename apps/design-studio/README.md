@@ -532,12 +532,72 @@ checkout. `ops` lists the current JSON request schemas:
 
 ```sh
 node "<selected-package>/app/tools/design-studio.mjs" ops
+node "<selected-package>/app/tools/design-studio.mjs" run list --project "/absolute/project"
 node "<selected-package>/app/tools/design-studio.mjs" run inspect \
   --project "/absolute/project" --input-file "/absolute/request.json"
 ```
 
+In the connected panel, click or Tab to `run list` in the file picker or
+Files drawer to select the example. Enter it in the resident panel CLI.
+Selecting it never runs the command or opens the project path.
+
+`run list` needs no request file, reads only directory metadata
+and leaves an empty project untouched. In the resident console, use `:status`
+to check the project and `:commands 设计` to find the lookup commands. To switch
+projects, enter `:quit`, reopen the console in the new project and check
+`:status` again. Enter `:help run list` for the schema, then `run list`. Save a
+design in the same project and repeat the command to see the new path. To open
+a listed design, press **Ctrl+O** or **⌘O** in Design Studio. Use **项目路径**
+(Shift+Tab then Enter from the search box) to compare the project directory
+with `project` in `:status`. The same relative path can exist in multiple
+projects. Once the directories match, paste the `path` value into the search
+box and press Enter. You can include the surrounding JSON quotes.
+If the project path control shows **JSON**, compare the entire quoted string
+with `project` in `:status`. The panel escapes line breaks and direction
+controls for display and opens files using the original directory.
+
+In the resident console, you can narrow a long list and read a chosen file
+directly. Quote paths that contain spaces.
+
+```text
+run list --filter "迭代 05/Checkout"
+run inspect --path "designs/迭代 05/Checkout 桌面端.codesign.json"
+run brief --path "需求 草稿/订单录入.md"
+```
+
+If the path contains quotation marks, paste the complete JSON string from
+`run list` as the final item in a console argument array.
+
+```text
+["run","inspect","--path","designs/方案 \"B\" 与 O'Reilly/首页.codesign.json"]
+```
+
+Check `revision` for the saved file version and `activePageId` for the page
+that was active when saved. Unsaved desktop edits are excluded.
+To check for a newer saved version immediately, select the current file
+again in the picker or Files drawer. The panel keeps conflicting local edits.
+Use **更多 → 另存为** to save them to a separate design.
+
+`--filter` searches within the same discovery limits as `run list`. Path fragments
+match literally, ignoring case, with the most recently modified matches first.
+In both the CLI and the desktop picker, a complete `designs/*.codesign.json`
+path must match exactly, including case. If the design moves, its old path
+returns no matches even when a backup contains the same directory structure.
+`inspect` reads a saved design. `brief` parses a separate Markdown, MDX or text
+requirements document. Each accepts a project-relative `--path` as shorthand
+for a JSON request with the same `path`. Reserve `--input-file` for the JSON
+request itself. Use it separately from `--path` and `--filter`.
+
+Discovery checks up to 16 directories and returns up to 200 design paths under
+`designs/`. The desktop listing limit of 200 entries per directory also counts
+subdirectories and other supported text files. Check `truncated` for partial results.
+The suggested path favors
+`designs/design.codesign.json` and otherwise the most recently modified file.
+The desktop may restore a prior document or unsaved draft first. To check a
+file's contents use `inspect` or `validate`.
+
 An inspect request is `{ "path": "designs/design.codesign.json" }`. Operations
-include `inspect`, bounded `read`, all-page `validate`, `svg`, HTML
+include `list`, `inspect`, bounded `read`, all-page `validate`, `svg`, HTML
 `frontend`, PRD `brief`, saved-design `compare`, `create`, and `edit`. Frontend
 defaults to one static page; explicit `prototype: true` exports all pages using
 the saved `.prototype.json` companion and verified design resources. It cannot

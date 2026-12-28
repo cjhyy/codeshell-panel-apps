@@ -7,31 +7,64 @@
       content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'"
     />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>My Panel App</title>
+    <title>CodeShell Panel App</title>
     <link rel="stylesheet" href="./style.css" />
   </head>
   <body>
-    <main class="shell">
+    <header id="startup" class="shell">
+      <h1>CodeShell 面板</h1>
+      <p>
+        若页面停在这里，请在 CodeShell 中打开面板。浏览器可能会拦截本地文件中的脚本，
+        可按 README 启动本地 HTTP 服务预览。
+      </p>
+    </header>
+    <main class="shell" hidden>
       <header class="hero">
         <span class="eyebrow">CODESHELL PANEL APP</span>
         <h1>你的面板已经运行</h1>
-        <p>在 repo 中编辑这个目录，然后从 Panel Apps 管理页点击“从源码更新”。</p>
+        <p>编辑模板目录中的文件，然后在 Panel Apps 管理页点击“从源码更新”。</p>
       </header>
 
-      <section class="card" aria-labelledby="context-title">
-        <div>
-          <span class="label" id="context-title">当前工作区</span>
-          <strong id="workspace">正在连接…</strong>
+      <section class="card context-card" aria-labelledby="context-title">
+        <div class="context-heading">
+          <span class="label" id="context-title" tabindex="-1">当前工作区</span>
+          <span id="status" class="status" role="status" aria-live="polite">初始化</span>
         </div>
-        <span id="status" class="status" role="status" aria-live="polite">初始化</span>
+        <strong id="workspace" tabindex="-1"><bdi dir="ltr">正在连接…</bdi></strong>
+        <button
+          id="toggle-path"
+          class="secondary"
+          type="button"
+          aria-controls="workspace"
+          aria-expanded="false"
+          hidden
+        >
+          展开路径
+        </button>
+        <button id="retry" type="button" hidden>重新连接</button>
+        <p id="terminal" hidden>
+          <span id="terminal-hint">点击或按 Tab 选中命令，复制到此目录的终端运行。</span>
+          <code tabindex="0" aria-describedby="terminal-hint"></code>
+        </p>
       </section>
 
-      <section class="card action-card">
+      <section class="card action-card" aria-labelledby="count-title">
         <div>
-          <span class="label">本地交互示例</span>
-          <strong id="count">0 次点击</strong>
+          <span class="label" id="count-title">本页计数 · 刷新后重置</span>
+          <strong id="count" aria-live="polite" aria-atomic="true">0 次点击</strong>
         </div>
-        <button id="increment" type="button">试一下</button>
+        <div
+          class="actions"
+          role="group"
+          aria-labelledby="count-title"
+          aria-describedby="count-keys"
+        >
+          <button id="increment" type="button" aria-keyshortcuts="ArrowUp">试一下</button>
+          <button id="reset" class="secondary" type="button" aria-keyshortcuts="0" disabled>
+            重置
+          </button>
+        </div>
+        <p id="count-keys">按 <kbd>Tab</kbd> 选中按钮，<kbd>↑</kbd> 加一，<kbd>0</kbd> 重置。</p>
       </section>
     </main>
     <script src="./app.js" type="module"></script>

@@ -1,4 +1,5 @@
 import { randomId } from "../ids.js";
+import { mediaSearch } from "../media-library-ui";
 import { escapeHtml as esc, icon } from "../icons";
 import { EditorMarkers } from "./marker-ui";
 import { EditorInspector } from "./inspector-ui";
@@ -56,6 +57,7 @@ import { editorAudioContentKey, editorVisualSourceKey } from "./playback-cache";
 
 export interface EditorWorkspaceOptions {
   layout?: "standalone" | "embedded";
+  initiallyVisible?: boolean;
   /** View-only preference; the provider serializes saves across mounted workspaces. */
   previewQuality?: {
     load(): unknown | Promise<unknown>;
@@ -215,6 +217,11 @@ export class EditorWorkspace {
     private readonly container: HTMLElement,
     private readonly options: EditorWorkspaceOptions,
   ) {
+    // The session publishes synchronously on subscribe. Skip its first seek when preloaded hidden.
+    if (options.initiallyVisible === false) {
+      this.visible = false;
+      container.hidden = true;
+    }
     this.sequenceId = options.session.read().activeSequenceId;
     container.classList.add("editor-workspace");
     container.classList.toggle("editor-workspace-embedded", options.layout === "embedded");
@@ -766,11 +773,7 @@ export class EditorWorkspace {
   }
 
   private renderAssets(): void {
-    const assets = this.options.session
-      .read()
-      .assets.filter((asset) =>
-        asset.name.toLocaleLowerCase().includes(this.search.toLocaleLowerCase()),
-      );
+    const assets = this.options.session.read().assets.filter(mediaSearch(this.search));
     this.get("[data-ew-assets]").innerHTML = assets.length
       ? assets
           .map((asset) => {
@@ -785,7 +788,9 @@ export class EditorWorkspace {
               .join("")}</button>${unavailable && this.options.reconnectOriginal ? `<button type="button" class="ew-asset-reconnect" data-ew-reconnect="${esc(asset.id)}" aria-label="重新连接原文件：${esc(asset.name)}">重新连接原文件</button>` : ""}`;
           })
           .join("")
-      : '<p class="ew-empty">导入视频、音频或图片后，点击素材加入当前序列。</p>';
+      : this.search.trim()
+        ? '<p class="ew-empty" role="status">没有匹配的素材，清空搜索词可查看全部。</p>'
+        : '<p class="ew-empty">导入视频、音频或图片后，点击素材加入当前序列。</p>';
     void this.checkOriginals();
   }
   /** Ask the Host about in-place originals at most every 15 s; re-render only on change. */
@@ -1174,7 +1179,7 @@ export class EditorWorkspace {
       this.updatePlayButton(this.preview.playing);
     }
   }
-  setVisible(visible: boolean): void {
+  setVisible(visible: boolean, restoreField?: () => HTMLInputElement | undefined): void {
     if (this.disposed || this.visible === visible) return;
     if (!visible) this.cancelExportOpening();
     this.visible = visible;
@@ -1189,7 +1194,8 @@ export class EditorWorkspace {
       this.cancelPreparation();
       this.preview.pause();
     } else {
-      this.timeline.render();
+      // Keep the track draft even when focus belongs to the Host.
+      this.timeline.render({ resumeInput: restoreField?.() });
       if (!this.sourcePreview) this.run(() => this.seek(this.playhead));
     }
   }

@@ -18,6 +18,7 @@
     <script defer src="./panel-select.js"></script>
   </head>
   <body>
+    <button id="skip-to-active-view" class="button button-primary" type="button">跳到当前页面</button>
     <aside class="draft-storage-bar" aria-label="草稿恢复">
       <span id="draft-storage-status" role="status">正在连接草稿存储…</span>
       <button id="download-draft-backup" type="button">下载草稿备份</button>
@@ -67,7 +68,11 @@
 
         <div class="workspace-state">
           <span class="signal-dot" aria-hidden="true"></span>
-          <span id="workspace-label">正在连接工作区…</span>
+          <span id="workspace-label">
+            <span class="workspace-project"><bdi id="workspace-name"></bdi></span>
+            <span class="workspace-separator" aria-hidden="true">·</span>
+            <span id="workspace-status">正在连接工作区…</span>
+          </span>
         </div>
 
         <div class="top-actions">
@@ -149,9 +154,6 @@
       </aside>
 
       <section class="content">
-        <section class="view active" id="view-career" aria-label="个人经历与问答库">
-          <div id="career-library-root"></div>
-        </section>
         <section
           id="project-sync-conflict"
           class="project-sync-conflict"
@@ -168,7 +170,7 @@
           </div>
           <div class="project-sync-conflict-actions">
             <button id="review-project-conflict" class="button button-quiet" type="button">
-              查看数据源
+              查看同步详情
             </button>
             <button id="reload-project-conflict" class="button button-primary" type="button">
               放弃本次修改并重新读取
@@ -176,11 +178,14 @@
           </div>
         </section>
 
-        <section id="view-today" class="view active" aria-labelledby="today-title">
+        <section class="view active" id="view-career" aria-label="个人经历与问答库">
+          <div id="career-library-root"></div>
+        </section>
+        <section id="view-today" class="view" aria-labelledby="today-title" hidden>
           <header class="page-heading today-heading">
             <div>
               <span class="eyebrow">TODAY</span>
-              <h1 id="today-title">今天只推进一件最重要的事</h1>
+              <h1 id="today-title">今日安排</h1>
               <p id="today-summary">正在根据岗位、简历和面试记录整理下一步。</p>
             </div>
             <span id="today-date" class="meta-chip">今天</span>
@@ -197,18 +202,12 @@
             </button>
           </section>
 
-          <section class="today-panel" aria-label="岗位研究日报">
-            <h2>岗位研究概览</h2>
-            <p id="today-research-overview"></p>
-            <button type="button" class="button button-primary" id="open-job-digest">查看研究日报</button>
-            <pre id="today-job-digest" class="research-readable" hidden></pre>
-          </section>
           <div class="today-grid">
             <section class="today-panel" aria-labelledby="today-tasks-title">
               <header>
                 <div>
                   <span class="panel-kicker">QUEUE</span>
-                  <h2 id="today-tasks-title">待办</h2>
+                  <h2 id="today-tasks-title">其他待办</h2>
                 </div>
                 <span id="today-task-count" class="tiny-badge">0 项</span>
               </header>
@@ -227,6 +226,12 @@
               <div id="today-activity-list" class="today-activity-list"></div>
             </section>
           </div>
+          <section class="today-panel today-research" aria-label="岗位研究日报">
+            <h2>岗位研究概览</h2>
+            <p id="today-research-overview"></p>
+            <button type="button" class="button button-quiet" id="open-job-digest" aria-controls="today-job-digest" aria-expanded="false">查看研究日报</button>
+            <pre id="today-job-digest" class="research-readable" hidden></pre>
+          </section>
         </section>
 
         <section id="view-dashboard" class="view" aria-labelledby="dashboard-title" hidden>
@@ -428,9 +433,9 @@
                   <span aria-hidden="true">⌕</span>
                   <input
                     id="job-search-query"
+                    aria-label="搜索公司、岗位、投递阶段、地点或 JD，也可粘贴岗位 ID 后按 Enter 定位"
                     type="search"
-                    maxlength="120"
-                    placeholder="搜索公司、岗位或地点"
+                    placeholder="公司、岗位、阶段或岗位 ID"
                     autocomplete="off"
                   />
                 </label>
@@ -438,13 +443,19 @@
                   <span class="sr-only">投递阶段</span>
                   <select id="job-status-filter" aria-label="按投递阶段筛选">
                     <option value="all">全部阶段</option>
+                    <option value="active">关注中</option>
                     <option value="inbox">待筛选</option>
                     <option value="saved">感兴趣</option>
                     <option value="tailoring">准备中</option>
                     <option value="applied">已投递</option>
                     <option value="interview">沟通 / 面试</option>
+                    <option value="screening">招聘沟通</option>
+                    <option value="interviewing">面试中</option>
                     <option value="offer">Offer</option>
                     <option value="closed">已结束</option>
+                    <option value="rejected">未通过</option>
+                    <option value="withdrawn">已撤回</option>
+                    <option value="archived">已归档</option>
                   </select>
                 </label>
                 <label class="sr-only" for="job-sort">岗位排序</label>
@@ -470,6 +481,9 @@
                 <select id="job-source-filter" class="source-filter" aria-label="按招聘渠道筛选">
                   <option value="all">全部渠道</option>
                 </select>
+                <button id="job-reset-filters" class="filter-pill" type="button" hidden>
+                  清除筛选
+                </button>
               </div>
               <div id="job-list" class="job-list"></div>
               <button id="empty-add-job" class="empty-list-button" type="button" hidden>
@@ -686,7 +700,10 @@
                   <h2>岗位详情</h2>
                   <small id="job-detail-header-state">从左侧选择一个岗位</small>
                 </div>
-                <span id="match-score" class="score-ring">--</span>
+                <button type="button" id="job-back-to-list" class="button button-quiet" hidden>
+                  返回列表
+                </button>
+                <span id="match-score" class="job-match-estimate">--</span>
               </header>
 
               <div id="job-detail-empty" class="job-detail-empty">
@@ -701,7 +718,8 @@
                     <span id="job-detail-company">公司待选择</span>
                     <span id="job-detail-status" class="status-badge">待筛选</span>
                   </div>
-                  <h1 id="job-detail-title">岗位待选择</h1>
+                  <h1 id="job-detail-title" tabindex="-1">岗位待选择</h1>
+                  <small id="job-detail-id" class="record-id"></small>
                   <p id="job-detail-meta">地点、薪资与来源</p>
                   <div id="job-detail-badges" class="job-detail-badges"></div>
                 </section>
@@ -791,6 +809,12 @@
                           placeholder="沟通结果、面试轮次或拒绝原因"
                         ></textarea>
                       </label>
+                    </div>
+                    <div id="application-draft" hidden>
+                      <span>仅在本页暂存，刷新或切换项目后清除</span>
+                      <button id="discard-application-draft" class="button button-quiet" type="button">
+                        放弃修改
+                      </button>
                     </div>
                     <button id="update-application" class="button button-quiet full" type="button">
                       保存投递进度
@@ -1255,11 +1279,21 @@
                 <div>
                   <span class="panel-kicker">PROJECT BINDING</span>
                   <h2 id="project-context-name">正在读取当前项目</h2>
-                  <p>项目绑定、CODESHELL.md 与面板快照的技术细节</p>
+                  <p>项目目录<span data-requires-console>、CLI 命令</span>与快照状态</p>
                 </div>
                 <span><b id="project-context-state">检测中</b><i aria-hidden="true">⌄</i></span>
               </summary>
               <div class="source-technical-details-body">
+                <details id="project-directory" hidden>
+                  <summary>查看项目目录</summary>
+                  <code id="project-directory-path" dir="ltr"></code>
+                  <p data-requires-console>在常驻 CLI 输入 <code>:status</code>，核对 <code>project</code> 是否指向同一目录。</p>
+                </details>
+                <div class="project-cli-command" data-requires-console>
+                  <label for="project-cli-counts">只读命令 · 查看初始化状态和记录数</label>
+                  <textarea id="project-cli-counts" rows="2" readonly spellcheck="false" aria-describedby="project-cli-help">run get_job_search_context --counts</textarea>
+                  <p id="project-cli-help">仅在求职面板的常驻 CLI 内运行。</p>
+                </div>
                 <div class="project-context-row">
                   <span>工作区范围</span>
                   <strong>仅绑定的求职数据项目</strong>
@@ -1590,9 +1624,6 @@
               <button class="button button-quiet" type="button" data-view-target="materials">
                 检查基础资料
               </button>
-              <button id="resume-open-files" class="button button-primary" type="button">
-                打开已保存文件
-              </button>
             </div>
           </header>
           <nav class="interview-workspace-tabs resume-workspace-tabs" aria-label="简历工作区">
@@ -1605,7 +1636,7 @@
               <small>Base 与岗位定制关系</small>
             </button>
             <button type="button" data-resume-workspace="files">
-              <span>文件与打开</span>
+              <span>文件</span>
               <small>Markdown、PDF 与文件夹</small>
             </button>
           </nav>
@@ -1674,6 +1705,8 @@
             </div>
             <small>Base 与岗位定制版都会保留来源关系；非当前历史版本可安全删除</small>
           </header>
+          <input id="resume-version-search" type="search" autocomplete="off"
+            aria-label="按简历 ID 精确查找" placeholder="粘贴简历 ID 查找版本" />
           <section id="resume-version-list" class="resume-version-grid"></section>
           </div>
           <div id="resume-files-workspace" class="resume-files-workspace" hidden>
@@ -2498,6 +2531,7 @@
             粘贴文字（可选）
             <textarea
               id="jd-intake-text"
+              aria-describedby="jd-intake-error"
               name="rawText"
               rows="7"
               placeholder="粘贴微信消息、猎头转发内容或完整 JD；截图可以直接 Command/Ctrl + V…"
@@ -2521,12 +2555,13 @@
             <span aria-hidden="true">＋</span>
             <strong>选择文件或把文件拖到这里</strong>
             <small>最多 6 个文件、合计 5 MB；支持直接粘贴剪贴板截图</small>
-            <button id="choose-jd-files" class="button button-quiet compact" type="button">
+            <button id="choose-jd-files" class="button button-quiet compact" type="button" aria-describedby="jd-intake-error">
               选择文件 / 截图
             </button>
           </div>
-          <div id="jd-file-selection" class="jd-file-selection span-2"></div>
+          <div id="jd-file-selection" class="jd-file-selection span-2" aria-live="polite"></div>
         </div>
+        <p id="jd-intake-error" class="form-error" role="alert" hidden></p>
         <footer>
           <span>来源会落到 career-data/jd/inbox；识别结果显示在“数据源 → JD 收件箱”。</span>
           <div>
@@ -2681,7 +2716,7 @@
         <p id="delete-job-target" class="dialog-lead">正在读取岗位。</p>
         <div class="delete-job-impact">
           <strong>删除范围</strong>
-          <p id="delete-job-impact-summary">只删除岗位记录。</p>
+          <p id="delete-job-impact-summary" role="status" tabindex="-1">只删除岗位记录。</p>
         </div>
         <p class="delete-job-warning">
           该操作会重写当前项目的 job-hunt-panel.json，无法从面板撤销；不会删除你放在项目中的原始 JD
@@ -2717,7 +2752,7 @@
         <p id="delete-resume-version-target" class="dialog-lead">正在读取简历版本。</p>
         <div class="delete-job-impact">
           <strong>删除影响</strong>
-          <p id="delete-resume-version-impact">只删除历史版本记录。</p>
+          <p id="delete-resume-version-impact" aria-live="polite">只删除历史版本记录。</p>
         </div>
         <p class="delete-job-warning">
           该操作会重写当前项目的 job-hunt-panel.json，无法从面板撤销；不会删除项目目录中已经保存的
@@ -2886,7 +2921,7 @@
         <header>
           <div>
             <span class="panel-kicker">QUESTION CURATION</span>
-            <h2 id="question-bank-dialog-title">整理面试题</h2>
+            <h2 id="question-bank-dialog-title" aria-live="polite">整理面试题</h2>
           </div>
           <button
             class="icon-button"

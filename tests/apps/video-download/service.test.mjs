@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { spawn } from "node:child_process";
 import {
+  chmod,
   cp,
   mkdtemp,
   mkdir,
@@ -23,6 +24,7 @@ import {
   readServiceInput,
 } from "../../../apps/video-download/app/tools/service.mjs";
 import { main } from "../../../apps/video-download/app/tools/video-download.mjs";
+import { getHistoryRecords, getTaskRecords } from "../../../apps/video-download/app/download-records.js";
 import { ungroupedExitConfirmed } from "../../../apps/video-download/app/tools/download-runtime.mjs";
 import {
   createCliStore,
@@ -151,6 +153,176 @@ process.on('SIGTERM',()=>{clearTimeout(timer);fs.appendFileSync(process.env.MIMI
   });
   return { root, project, home, bin, env, events, request, call, invoke, log, finish };
 }
+
+test("CLI and panel hand off same-title tasks by ID while paused without spawning a worker", async (t) => {
+  const f = await fixture(t);
+  const cli = async (command, ...args) =>
+    (await main([command, "--project", f.project, ...args], { env: f.env })).result;
+  assert.deepEqual((await cli("jobs")).jobs, []);
+  await f.call({ action: "configure", expectedRevision: 0, paused: true, maxConcurrent: 1 });
+  const input = join(f.root, "terminal.json");
+  const title = "Same title";
+  await writeFile(input, JSON.stringify({ url: "https://example.invalid/terminal", title }));
+  const terminal = await cli("download", "--input-file", input, "--background");
+  const panel = (await f.call(f.request("panel", { title, start: false }))).result;
+  assert.notEqual(terminal.id, panel.id);
+  assert.equal((await cli("status", "--job", panel.id)).status, "pending");
+  await cli("start", "--job", panel.id, "--expected-attempt", "1", "--background");
+  await cli("cancel", "--job", terminal.id);
+  const { jobs } = (await f.call({ action: "list" })).result;
+  const [cancelled] = getHistoryRecords([], jobs);
+  const [waiting] = getTaskRecords([], jobs);
+  assert.equal(cancelled.cliJobId, terminal.id);
+  assert.equal(cancelled.status, "cancelled");
+  assert.equal(cancelled.cancelRequested, false);
+  assert.equal(waiting.cliJobId, panel.id);
+  assert.equal(waiting.status, "queued");
+  await f.call({ action: "retry", id: cancelled.cliJobId, expectedAttempt: cancelled.attempt });
+  const retried = await cli("status", "--job", terminal.id);
+  assert.equal(retried.attempt, 2);
+  assert.equal(retried.status, "queued");
+  assert.equal((await cli("status", "--job", panel.id)).attempt, 1);
+  assert.deepEqual(await f.log(), []);
+});
+
+test("late panel and CLI actions cannot cancel, check or archive a newer attempt", async (t) => {
+  const f = await fixture(t);
+  const cli = async (command, ...args) =>
+    (await main([command, "--project", f.project, ...args], { env: f.env })).result;
+  const paused = await f.call({
+    action: "configure", expectedRevision: 0, paused: true, maxConcurrent: 1,
+  });
+  assert.equal(paused.result.paused, true);
+  const { id, attempt } = (await f.call(f.request("paused-attempt"))).result;
+  assert.equal((await cli("cancel", "--job", id)).status, "cancelled");
+  const [fromCli, fromPanel] = await Promise.all([
+    cli("retry", "--job", id, "--expected-attempt", String(attempt)),
+    f.invoke({ action: "retry", id, expectedAttempt: attempt }),
+  ]);
+  assert.equal(fromCli.attempt, 2);
+  assert.equal(fromPanel.result.attempt, 2);
+  const assertConflict = async (action) => {
+    const result = await f.call({ action, id, expectedAttempt: attempt });
+    assert.equal(result.error?.code, "ATTEMPT_CONFLICT");
+    await assert.rejects(cli(action, "--job", id, "--expected-attempt", String(attempt)), {
+      code: "ATTEMPT_CONFLICT",
+    });
+    assert.equal((await f.call({ action, id, expectedAttempt: 0 })).error.code, "INVALID_ARGUMENT");
+  };
+  await assertConflict("cancel");
+  assert.equal((await cli("status", "--job", id)).status, "queued");
+  const cancelled = await cli("cancel", "--job", id, "--expected-attempt", "2");
+  assert.equal(cancelled.status, "cancelled");
+  await assertConflict("check");
+  await assertConflict("archive");
+  const listed = (await f.call({ action: "list" })).result;
+  assert.deepEqual(listed.jobs, [cancelled]);
+  assert.equal(listed.queue.active, 0);
+  assert.equal(listed.queue.paused, true);
+  assert.equal((await f.call({ action: "archive", id, expectedAttempt: 2 })).ok, true);
+  assert.deepEqual((await cli("jobs")).jobs, []);
+  assert.deepEqual(await f.log(), []);
+});
+
+test("a paused retry does not inherit the previous worker start or inventory check time", async (t) => {
+  const f = await fixture(t);
+  await f.call({ action: "configure", expectedRevision: 0, paused: true, maxConcurrent: 1 });
+  const { id } = (await f.call(f.request("previous-time"))).result;
+  const store = await createCliStore(f.project);
+  await store.update(id, (record) => ({
+    ...record,
+    status: "completed",
+    startedAt: record.createdAt,
+    finishedAt: Date.now(),
+  }));
+  const checked = (await f.call({ action: "check", id, expectedAttempt: 1 })).result;
+  assert.ok(checked.startedAt && checked.checkedAt);
+  const retry = await main(["retry", "--project", f.project, "--job", id, "--expected-attempt", "1"], {
+    env: f.env,
+  });
+  const queued = (await f.call({ action: "list" })).result.jobs[0];
+  assert.deepEqual(queued, retry.result);
+  assert.equal(queued.attempt, 2);
+  assert.equal(queued.status, "queued");
+  for (const field of ["startedAt", "finishedAt", "checkedAt", "cancelRequestedAt"])
+    assert.equal(queued[field], undefined, field);
+  assert.deepEqual(await f.log(), []);
+});
+
+test("read-only task lookups keep file errors private and distinguish damaged records from empty lists", async (t) => {
+  const project = await realpath(await mkdtemp(join(tmpdir(), "PRIVATE_PATH-")));
+  t.after(() => rm(project, { recursive: true, force: true }));
+  const id = "12345678-1234-4567-8901-123456789abc";
+  const jobs = join(project, ".mimi-download-cli", "jobs");
+  const directory = join(jobs, id);
+  const task = join(directory, "task.json");
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  const call = (input) => handleServiceRequest(input, { cwd: project, env: {} });
+  const list = () => main(["jobs", "--summary", "--project", project]);
+  const status = () => main(["status", "--summary", "--project", project, "--job", id]);
+  const invalid = await call({ action: "status", id: "https://media.invalid/?token=PRIVATE_LINK" });
+  assert.equal(invalid.error.code, "INVALID_JOB");
+  assert.doesNotMatch(JSON.stringify(invalid.error), /PRIVATE_|media\.invalid|jobId/);
+  const record = {
+    id, schemaVersion: 1, status: "completed", attempt: 2, source: "cli", createdAt: 100, updatedAt: 300,
+    request: {}, url: "https://media.invalid/?token=PRIVATE_LINK", outputDirectory: project,
+  };
+  const invalidUtf8 = Buffer.concat([
+    Buffer.from(JSON.stringify(record).slice(0, -1) + ',"title":"'), Buffer.from([0xff]), Buffer.from('"}'),
+  ]);
+  for (const bytes of [null, Buffer.from('{"url":"PRIVATE_LINK","field":broken}'), invalidUtf8]) {
+    const code = bytes ? "INVALID_RECORD" : "ENOENT";
+    if (bytes) await writeFile(task, bytes, { mode: 0o600 });
+    for (const reply of [await list(), await call({ action: "list" })]) {
+      assert.equal(reply.ok, true);
+      assert.equal(reply.result.project, project);
+      assert.deepEqual(reply.result.jobs, []);
+      assert.deepEqual(reply.result.warnings, [{ id, code }]);
+    }
+    const reply = await call({ action: "status", id });
+    assert.equal(reply.ok, false);
+    assert.equal(reply.error.code, code);
+    assert.doesNotMatch(JSON.stringify(reply.error), /PRIVATE_|media\.invalid/);
+    assert.equal(reply.error.jobId, id);
+    await assert.rejects(status(), { code, jobId: id, message: reply.error.message });
+    if (bytes) assert.deepEqual(await readFile(task), bytes);
+  }
+  await writeFile(task, JSON.stringify(record));
+  const recovered = await list();
+  assert.equal(recovered.result.jobs[0].id, id);
+  assert.equal(recovered.result.warnings, undefined);
+  assert.deepEqual((await status()).result, recovered.result.jobs[0]);
+  assert.equal((await call({ action: "status", id })).result.attempt, 2);
+  assert.deepEqual(await readdir(directory), ["task.json"]);
+});
+
+test(
+  "an unreadable jobs directory fails both panel and CLI reads until repaired",
+  { skip: !supported || process.getuid?.() === 0 },
+  async (t) => {
+    const project = await realpath(await mkdtemp(join(tmpdir(), "PRIVATE_PATH-")));
+    t.after(() => rm(project, { recursive: true, force: true }));
+    const jobs = join(project, ".mimi-download-cli", "jobs");
+    await mkdir(jobs, { recursive: true, mode: 0o700 });
+    const list = () => main(["jobs", "--summary", "--project", project]);
+    const panelList = () => handleServiceRequest({ action: "list" }, { cwd: project, env: {} });
+    await chmod(jobs, 0);
+    try {
+      const denied = await panelList();
+      assert.equal(denied.ok, false);
+      assert.equal(denied.error.code, "EACCES");
+      assert.doesNotMatch(denied.error.message, /PRIVATE_PATH/);
+      await assert.rejects(list(), { code: "EACCES", message: denied.error.message });
+    } finally {
+      await chmod(jobs, 0o700);
+    }
+    for (const reply of [await list(), await panelList()]) {
+      assert.equal(reply.ok, true);
+      assert.deepEqual(reply.result.jobs, []);
+      assert.equal(reply.result.warnings, undefined);
+    }
+  },
+);
 
 test("service validates complete input before state changes and read-only calls create nothing", async (t) => {
   const f = await fixture(t);

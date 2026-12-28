@@ -20,6 +20,23 @@ function snapshot(value) {
   return value;
 }
 
+export function projectIdentity(scope) {
+  if (!scope || typeof scope !== "object" || Array.isArray(scope) || scope.version !== 1)
+    return undefined;
+  const fields = [scope.environmentId, scope.projectId, scope.rootId];
+  if (
+    fields.some(
+      (value) =>
+        typeof value !== "string" ||
+        !value.trim() ||
+        value.length > 256 ||
+        /[\u0000-\u001f\u007f]/u.test(value),
+    )
+  )
+    return undefined;
+  return JSON.stringify([1, ...fields]);
+}
+
 export function projectStorageMode(context, hasPanel = true) {
   const methods = context.availableMethods;
   const has = (...names) =>
@@ -36,6 +53,7 @@ export function projectStorageMode(context, hasPanel = true) {
 
 export function createProjectStorage({ panel, key, ready, getContext, getScope, envelope = true }) {
   let initialScope;
+  let initialIdentity;
   let storageMode;
   let loaded = false;
   let revision = null;
@@ -45,26 +63,33 @@ export function createProjectStorage({ panel, key, ready, getContext, getScope, 
   function scopeNow() {
     const scope = getScope();
     const context = getContext();
+    const identity = projectIdentity(context.projectScope);
     if (
       !scope ||
-      (initialScope && initialScope !== scope) ||
+      (initialScope && (initialScope !== scope || initialIdentity !== identity)) ||
       (context.cwd && context.cwd !== scope)
     )
       throw new Error("项目已变化，请重新打开面板。");
     initialScope = scope;
-    return { scope, context };
+    initialIdentity = identity;
+    return { scope, context, identity };
   }
 
   async function location() {
     await ready;
-    const { scope, context } = scopeNow();
+    const { scope, context, identity } = scopeNow();
     const mode = projectStorageMode(context, Boolean(panel));
     const versioned = mode === "versioned",
       host = mode !== "browser";
     if (storageMode && storageMode !== mode)
       throw storageError("Host 存储能力已变化，请重新打开面板。", "STORAGE_MODE_CHANGED");
     storageMode = mode;
-    return { scope, host, versioned };
+    // The Host owns its namespace. Browser data must distinguish identical
+    // paths on different execution roots, even for projects with the same name.
+    if (!host && context.projectScope !== undefined && !identity)
+      throw storageError("项目身份不完整，无法读取或保存本地记录。请重新打开面板。", "STORAGE_SCOPE_INVALID");
+    const browserKey = identity ? `${key}:project:${identity}:${scope}` : `${key}:${scope}`;
+    return { scope, host, versioned, browserKey };
   }
 
   function serial(operation) {
@@ -82,7 +107,7 @@ export function createProjectStorage({ panel, key, ready, getContext, getScope, 
   return {
     load() {
       return serial(async () => {
-        const { scope, host, versioned } = await location();
+        const { scope, host, versioned, browserKey } = await location();
         let record;
         if (versioned) {
           const current = await readSnapshot();
@@ -93,7 +118,7 @@ export function createProjectStorage({ panel, key, ready, getContext, getScope, 
         } else
           record = host
             ? await panel.call("storage.get", { key })
-            : JSON.parse(localStorage.getItem(`${key}:${scope}`) || "null");
+            : JSON.parse(localStorage.getItem(browserKey) || "null");
         scopeNow();
         return envelope ? (record?.scope === scope ? record.value : null) : record;
       });
@@ -107,7 +132,7 @@ export function createProjectStorage({ panel, key, ready, getContext, getScope, 
         return Promise.reject(error);
       }
       return serial(async () => {
-        const { scope, host, versioned } = await location();
+        const { scope, host, versioned, browserKey } = await location();
         const record = envelope ? { scope, value: copy } : copy;
         if (versioned) {
           if (blocked) throw blocked;
@@ -168,7 +193,10 @@ export function createProjectStorage({ panel, key, ready, getContext, getScope, 
           }
           revision = current.revision;
         } else if (host) await panel.call("storage.set", { key, value: record });
-        else localStorage.setItem(`${key}:${scope}`, JSON.stringify(record));
+        else {
+          scopeNow();
+          localStorage.setItem(browserKey, JSON.stringify(record));
+        }
         scopeNow();
       });
     },

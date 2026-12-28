@@ -27,6 +27,24 @@ function fixture(context = { cwd: "/workspace", sessionId: "session-a", host: "h
   };
 }
 
+test("closing a page detaches pending receipts, context events and tools without a project warning", async () => {
+  const f = fixture();
+  await f.binding.panel.getContext();
+  const pending = deferred();
+  f.host.call = (method) => { f.calls.push(method); return pending.promise; };
+  const read = f.binding.panel.call("tasks.list", {});
+  f.binding.panel.registerTool("start", () => f.binding.panel.call("tasks.start", {}));
+  f.binding.close();
+  f.emit("context.changed", { cwd: "/other" });
+  pending.resolve([]);
+  await assert.rejects(read, { code: "PROJECT_CLOSED" });
+  await assert.rejects(f.binding.panel.getContext(), { code: "PROJECT_CLOSED" });
+  assert.throws(() => f.tools.get("start")(), { code: "PROJECT_CLOSED" });
+  assert.equal(f.binding.invalidated, true);
+  assert.equal(f.invalidations, 0);
+  assert.deepEqual(f.calls, ["tasks.list"]);
+});
+
 test("same-path session changes stop saves and tool submissions permanently", async () => {
   const f = fixture();
   await f.binding.panel.getContext();
@@ -278,6 +296,27 @@ for (const outcome of ["resolve", "reject"]) {
     assert.throws(() => f.tools.get("read-async")(), { code: "PROJECT_CHANGED" });
   });
 }
+
+test("structured process receipts stay scoped and cannot fall through to a second invocation", async () => {
+  const f = fixture(stableContext());
+  const initial = await f.binding.panel.getContext();
+  const pending = deferred(), methods = [];
+  f.host.callResult = async (method) => {
+    methods.push(method);
+    if (method === "process.cancel")
+      return { ok: false, error: { code: "REVOKED", message: "revoked" } };
+    if (method === "process.end") return { error: { code: "RATE_LIMITED", retryAfterMs: 0 } };
+    return pending.promise;
+  };
+  await assert.rejects(f.binding.panel.call("process.cancel", {}), { code: "REVOKED", message: REVOKED_MESSAGE });
+  await assert.rejects(f.binding.panel.call("process.end", {}), { code: "INVALID_PROCESS_RECEIPT" });
+  const result = f.binding.panel.call("process.spawn", {});
+  f.emit("context.changed", { projectScope: { ...initial.projectScope, rootId: "root-b" } });
+  pending.resolve({ ok: true, value: { processId: "stale" } });
+  await assert.rejects(result, { code: "PROJECT_CHANGED" });
+  assert.deepEqual(methods, ["process.cancel", "process.end", "process.spawn"]);
+  assert.deepEqual(f.calls, []);
+});
 
 test("Host REVOKED errors keep their code but explain trust and binding in Chinese", async () => {
   const f = fixture();

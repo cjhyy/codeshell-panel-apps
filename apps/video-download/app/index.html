@@ -105,6 +105,22 @@
           </section>
           <p id="environment-cache-status" class="library-status" role="status"></p>
         </details>
+        <details id="project-details" hidden>
+          <summary>
+            当前项目 <bdi></bdi> <span>目录与标识</span>
+            <i class="disclosure-arrow" aria-hidden="true">⌄</i>
+          </summary>
+          <dl></dl>
+          <div class="project-cli" hidden>
+            <span id="project-cli-usage"></span>
+            <code
+              id="project-cli-example"
+              tabindex="0"
+              aria-describedby="project-cli-usage project-cli-select"
+            ></code>
+            <span id="project-cli-select">点击或按 Tab 选中</span>
+          </div>
+        </details>
       </header>
 
       <nav class="panel-tabs" role="tablist" aria-label="Mimi Download 页面">
@@ -165,6 +181,9 @@
       </nav>
 
       <p id="project-binding-notice" class="project-binding-notice" role="alert" hidden></p>
+      <p id="legacy-storage-notice" class="library-status" role="status" hidden>
+        旧版记录缺少项目标识，已原样保留。请在原环境核对归属，再复制需要的链接或查询词。
+      </p>
 
       <div
         id="page-search"
@@ -487,7 +506,28 @@
           <p id="shared-service-status" class="task-guidance" role="status">
             正在连接当前项目的下载任务…
           </p>
-          <div id="task-overview-list" class="task-overview-list" aria-label="全部下载任务"></div>
+          <div id="task-tools" class="history-tools" hidden>
+            <label>
+              <span class="history-visually-hidden">搜索下载任务</span>
+              <input id="task-search" type="search" maxlength="300" placeholder="标题、来源或任务 ID" />
+            </label>
+            <label>
+              <span class="history-visually-hidden">筛选任务状态</span>
+              <select id="task-filter">
+                <option value="all">全部状态</option>
+                <option value="active">下载中</option>
+                <option value="waiting">等待开始</option>
+                <option value="paused">暂停或中断</option>
+                <option value="finished">已结束</option>
+              </select>
+            </label>
+          </div>
+          <div id="task-filter-info" class="download-filter-info" hidden>
+            <span id="task-filter-status" role="status"></span>
+            <button id="task-history-link" class="text-button" type="button" hidden>查看下载记录</button>
+            <button id="task-reset" class="text-button" type="button">清除筛选</button>
+          </div>
+          <div id="task-overview-list" class="task-overview-list" aria-label="下载任务列表"></div>
           <div id="task-overview-empty" class="task-empty">
             <span class="empty-state-icon" aria-hidden="true">↓</span>
             <strong>从链接或聊天开始下载</strong>
@@ -501,11 +541,12 @@
               <span id="task-state-icon" class="task-state-icon" data-state="idle">↓</span>
               <div>
                 <span id="task-kicker" class="step-label">任务详情</span>
-                <h2 id="task-title">还没有下载任务</h2>
+                <h2 id="task-title" tabindex="-1" aria-describedby="task-identity task-status">还没有下载任务</h2>
               </div>
             </div>
             <span id="task-percent" class="task-percent">—</span>
           </div>
+          <p id="task-identity" class="shared-identity" hidden></p>
           <p id="task-guidance" class="task-guidance">
             添加视频后，可在这里查看进度、取消下载或处理失败任务。
           </p>
@@ -525,6 +566,12 @@
             <span><i>状态</i><b id="task-status">等待开始</b></span>
           </div>
           <div class="task-actions">
+            <button id="task-back" class="secondary-button" type="button" aria-keyshortcuts="Escape" hidden>
+              返回任务列表
+            </button>
+            <button id="task-show-history" class="secondary-button" type="button" hidden>
+              查看下载记录
+            </button>
             <button id="task-add-download" class="secondary-button" type="button">添加下载</button>
             <button id="pause-button" class="secondary-button" type="button" hidden>
               暂停下载
@@ -598,8 +645,12 @@
             <button id="queue-clear" class="text-button" type="button" disabled>清除已结束</button>
           </div>
           <p id="library-status" class="library-status" role="status" aria-live="polite"></p>
+          <p id="queue-filter-note" class="queue-resume-note" hidden>
+            仅开始匹配的待下载任务。暂停、继续和并发设置仍作用于整个队列。
+          </p>
           <div id="shared-queue-controls" class="shared-queue-controls" hidden>
             <p id="shared-queue-state" class="queue-summary" role="status"></p>
+            <p id="shared-queue-feedback" class="queue-summary" role="status" hidden></p>
             <div id="shared-queue-actions" class="queue-toolbar-actions" hidden>
               <button id="shared-start-pending" class="secondary-button" type="button" disabled>
                 开始待下载任务
@@ -693,7 +744,7 @@
                 id="history-search"
                 type="search"
                 maxlength="300"
-                placeholder="搜索标题或文件名…"
+                placeholder="标题、文件名、来源或任务 ID"
               />
             </label>
             <label class="history-filter-field">
@@ -708,6 +759,13 @@
               </select>
             </label>
           </div>
+          <div id="history-filter-info" class="download-filter-info" hidden>
+            <span>检查和清除仅作用于筛选结果</span>
+            <button id="history-reset" class="text-button" type="button">清除筛选</button>
+          </div>
+          <p id="history-service-notice" class="history-jump-status" role="status" hidden>
+            共享记录尚未同步，请到「任务」页刷新后再检查、重试或清除。
+          </p>
           <p id="history-jump-status" class="history-jump-status" role="status"></p>
           <p
             id="history-action-status"

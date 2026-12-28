@@ -45,7 +45,7 @@ function source(scope, imported = false, largeLayers = false) {
         justifyContent: "start", gridColumns: 1, clipContent: false,
         children: Array.from({ length: 996 }, (_, index) =>
           node(`bulk-${index}`, "rectangle", `Bulk ${index}`, 110, 110, 10, 10,
-            index === 0 ? { notes: "Search-only note" } : {})),
+            index === 0 ? { notes: "Search-only note · 结算按钮" } : {})),
       })] : [])] }, { id: "page-2", name: "Details", children: [] },
     ],
   }));
@@ -262,9 +262,15 @@ test("layer comments save before submitting stable target context and the exact 
   await f.page.keyboard.press("c");
   await clickCanvasNode(f.page, "heading");
   assert.match(await f.page.locator("#element-comment-target").textContent(), /Card \/ Heading.*heading/);
-  await f.page.locator("#element-comment-request").fill("让标题更突出");
-  await f.page.locator("#element-comment-request").press("Control+Enter");
+  const comment = f.page.locator("#element-comment-request");
+  await comment.fill("候选");
+  await comment.dispatchEvent("keydown", { key: "Enter", code: "Enter", ctrlKey: true, keyCode: 229 });
+  assert.equal(await f.page.locator("#submit-element-comment").isDisabled(), false);
+  assert.equal(f.calls.some(call => ["workspace.writeText", "agent.submitPrompt"].includes(call.method)), false);
+  await comment.fill("让标题更突出");
+  await comment.press("Control+Enter");
   await f.page.waitForFunction(() => !document.querySelector("#element-comment").open);
+  assert.equal(f.calls.filter(call => call.method === "agent.submitPrompt").length, 1);
   const submitted = f.calls.find(call => call.method === "agent.submitPrompt");
   assert.ok(submitted); assert.equal(submitted.displayText, "让标题更突出");
   assert.match(submitted.prompt, /Home \(page-1\)/); assert.match(submitted.prompt, /"id": "heading"/);
@@ -435,3 +441,187 @@ test("pixel line-height inspector edits retain units through font changes, undo,
   assert.equal(await f.page.locator("#prop-line-height").getAttribute("max"), "3");
   assert.deepEqual(f.errors, []);
 });
+
+const layerRow = (page, id) => page.locator(`#layers-list .layer-row[data-id="${id}"]`);
+const focusedLayer = (page) => page.evaluate(() => document.activeElement?.dataset.id);
+
+test("layer browser keeps focus across clicks and rapid arrow navigation without nudging canvas objects", async t => {
+  const f = await fixture(t);
+  const { page } = f;
+  const initial = await canvasNodes(page);
+  await layerRow(page, "card").click();
+  assert.equal(await focusedLayer(page), "card");
+  await page.keyboard.press("ArrowRight");
+  assert.equal(await focusedLayer(page), "body");
+  await page.keyboard.press("ArrowDown");
+  assert.equal(await focusedLayer(page), "heading");
+  await page.keyboard.press("ArrowRight");
+  assert.equal(await focusedLayer(page), "heading");
+  await page.keyboard.press("Control+ArrowDown");
+  assert.equal(await focusedLayer(page), "heading");
+  await page.keyboard.press("ArrowLeft");
+  assert.equal(await focusedLayer(page), "card");
+  await page.keyboard.press("ArrowLeft");
+  assert.equal(await layerRow(page, "body").count(), 0);
+  await page.keyboard.press("ArrowRight");
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("End");
+  assert.equal(await focusedLayer(page), "heading");
+  await page.keyboard.press("Alt+ArrowUp");
+  assert.equal(await focusedLayer(page), "heading");
+  assert.equal(await page.locator("#layers-list .layer-row").nth(1).getAttribute("data-id"), "heading");
+  await page.keyboard.press("Alt+ArrowDown");
+  assert.deepEqual(await canvasNodes(page), initial);
+  assert.deepEqual(f.errors, []);
+});
+
+test("layer browser search preserves fold state, opens a result by keyboard and clears on project change", async t => {
+  const f = await fixture(t);
+  const { page } = f;
+  const filter = page.locator("#layer-filter");
+  const disclosure = layerRow(page, "card").locator(".layer-disclosure");
+  await disclosure.click();
+  await filter.fill("a");
+  assert.equal(await disclosure.isEnabled(), false);
+  await filter.press("Escape");
+  assert.equal(await filter.inputValue(), "");
+  assert.equal(await disclosure.getAttribute("aria-expanded"), "false");
+  await filter.fill("heading");
+  await filter.press("ArrowDown");
+  assert.equal(await focusedLayer(page), "heading");
+  await page.keyboard.press("Escape");
+  assert.equal(await filter.inputValue(), "");
+  assert.equal(await disclosure.getAttribute("aria-expanded"), "true");
+  assert.equal(await focusedLayer(page), "heading");
+  await filter.fill("some-private-name");
+  assert.equal(await page.locator("#layers-list .layer-row").count(), 0);
+  await page.evaluate(() => window.switchProject("B"));
+  await waitCanvasText(page, "heading", "B heading");
+  assert.equal(await filter.inputValue(), "");
+  assert.equal(await page.locator("#layers-list .layer-row").count(), 3);
+  assert.deepEqual(f.errors, []);
+});
+
+test("layer browser touch scroll keeps the filter visible and explicit controls reorder just one sibling", async t => {
+  const f = await fixture(t, { largeLayers: true, mobile: true });
+  const { page } = f;
+  await page.locator("#toggle-layers").tap();
+  const list = page.locator("#layers-list");
+  const box = await list.boundingBox();
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send("Input.synthesizeScrollGesture", {
+    x: box.x + box.width / 2, y: box.y + box.height * 0.8, yDistance: -220,
+    gestureSourceType: "touch", preventFling: true, speed: 500,
+  });
+  assert.ok(await list.evaluate(el => el.scrollTop > 100));
+  assert.equal(await page.locator("#layer-filter").isVisible(), true);
+  await layerRow(page, "bulk-980").tap();
+  const up = page.getByRole("button", { name: "上移所选图层", exact: true });
+  const down = page.getByRole("button", { name: "下移所选图层", exact: true });
+  assert.equal(await up.isVisible(), true);
+  assert.ok((await up.boundingBox()).height >= 44);
+  await up.tap();
+  await page.waitForFunction(() => document.querySelector('[data-id="bulk-980"]').nextElementSibling?.dataset.id === "bulk-981");
+  await down.tap();
+  await page.waitForFunction(() => document.querySelector('[data-id="bulk-980"]').previousElementSibling?.dataset.id === "bulk-981");
+  await page.locator("#layer-filter").fill("bulk-980");
+  assert.equal(await up.isDisabled(), true);
+  assert.equal(await down.isDisabled(), true);
+  assert.deepEqual(f.errors, []);
+});
+
+test("layer browser opens with the filter tappable on a short screen and locates a Chinese search result", async t => {
+  const f = await fixture(t, { mobile: true, largeLayers: true });
+  const { page } = f;
+  await page.setViewportSize({ width: 320, height: 320 });
+  await page.locator("#toggle-layers").tap();
+  const filter = page.locator("#layer-filter");
+  const up = page.locator("#move-layer-up"), down = page.locator("#move-layer-down");
+  // Check the very first touch. Locator.tap() alone could wait for an overlay to expire.
+  const box = await filter.boundingBox();
+  await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2);
+  assert.equal(await page.evaluate(() => document.activeElement.id), "layer-filter");
+  await page.keyboard.insertText("结算");
+  assert.equal(await page.locator("#layers-list .layer-row").count(), 1);
+  await layerRow(page, "bulk-0").tap();
+  assert.equal(await up.isDisabled(), true);
+  assert.equal(await down.isDisabled(), true);
+  await page.locator("#locate-layer").tap();
+  assert.equal(await filter.inputValue(), "");
+  const selected = layerRow(page, "bulk-0");
+  assert.equal(await selected.getAttribute("aria-selected"), "true");
+  assert.equal(await selected.evaluate(row => {
+    const list = row.parentElement.getBoundingClientRect(), item = row.getBoundingClientRect();
+    return item.top >= list.top && item.bottom <= list.bottom;
+  }), true);
+  assert.equal(await down.isDisabled(), true);
+  await up.tap();
+  assert.equal(await selected.evaluate(row => row.nextElementSibling?.dataset.id), "bulk-1");
+  await down.tap();
+  assert.equal(await selected.evaluate(row => row.previousElementSibling?.dataset.id), "bulk-1");
+  assert.deepEqual(f.errors, []);
+});
+
+test("layer browser leaves room for touch targets on a short landscape display with many pages", async t => {
+  const f = await fixture(t, { mobile: true, indexed: true });
+  const { page } = f;
+  const list = page.locator("#layers-list");
+  for (const size of [{ width: 844, height: 390 }, { width: 720, height: 320 }]) {
+    await page.setViewportSize(size);
+    await page.waitForFunction(() => document.querySelector("#layers-list").getBoundingClientRect().width > 0);
+    const box = await list.boundingBox();
+    assert.ok(box.height >= 44, `Layer list height at ${size.width}: ${box.height}px`);
+  }
+  await layerRow(page, "heading").tap();
+  await page.locator("#move-layer-up").tap();
+  assert.equal(await list.locator(".layer-row").nth(1).getAttribute("data-id"), "heading");
+  const pages = page.locator("#active-page");
+  assert.equal(await pages.isVisible(), true);
+  await pages.selectOption("page-2");
+  await page.waitForFunction(() => !document.querySelector("#layers-list .layer-row"));
+  await pages.selectOption("page-1");
+  await layerRow(page, "heading").waitFor();
+  assert.deepEqual(f.errors, []);
+});
+
+for (const cancel of [true, false]) {
+  test(`layer browser can ${cancel ? "cancel" : "finish"} dragging a sibling beyond the visible list`, async t => {
+    const f = await fixture(t, { largeLayers: true });
+    const { page } = f;
+    const list = page.locator("#layers-list");
+    const box = await list.boundingBox();
+    const item = await layerRow(page, "bulk-995").locator(".layer-title").boundingBox();
+    const x = item.x + item.width / 2;
+    const lastVisible = await list.evaluate(el => {
+      const bottom = el.getBoundingClientRect().bottom;
+      return [...el.children].findIndex(row => row.getBoundingClientRect().top >= bottom) - 1;
+    });
+    await page.mouse.move(x, item.y + item.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(x, box.y + box.height - 10, { steps: 10 });
+    await page.waitForFunction(() => document.querySelector("#layers-list").scrollTop > 180, undefined, { timeout: 3000 });
+    let expected = 1;
+    if (cancel) {
+      await page.keyboard.press("Escape");
+    } else {
+      // Move twice over the destination to generate dragenter and dragover.
+      await page.mouse.move(x, box.y + box.height - 80, { steps: 4 });
+      const point = await list.evaluate(el => {
+        const bottom = el.getBoundingClientRect().bottom - 80;
+        const row = [...el.children].find(row => row.getBoundingClientRect().top >= bottom);
+        return row.getBoundingClientRect().top + 6;
+      });
+      await page.mouse.move(x, point);
+      await page.mouse.move(x + 1, point);
+      expected = await list.evaluate(el => {
+        const target = el.querySelector(".layer-row[data-drop]");
+        return [...el.children].indexOf(target) - (target?.dataset.drop === "above" ? 1 : 0);
+      });
+      assert.ok(expected > lastVisible);
+    }
+    await page.mouse.up();
+    assert.equal(await list.locator("[data-drop]").count(), 0);
+    assert.equal(await list.locator(".layer-row").nth(expected).getAttribute("data-id"), "bulk-995");
+    assert.deepEqual(f.errors, []);
+  });
+}

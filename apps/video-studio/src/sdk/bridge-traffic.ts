@@ -9,7 +9,7 @@ export function createBridgeTraffic(
   timing: {
     now?: () => number;
     sleep?: (ms: number) => Promise<void>;
-    beforeDispatch?: (method?: string) => void;
+    beforeDispatch?: (method?: string, input?: unknown) => void;
   } = {},
 ): { bridge: PanelBridge; dispose(): void } {
   const now = timing.now ?? Date.now;
@@ -25,9 +25,9 @@ export function createBridgeTraffic(
     limits = context?.capabilities?.bridge ?? context?.capabilities?.limits ?? {};
     return context;
   };
-  const check = (method?: string) => {
+  const check = (method?: string, input?: unknown) => {
     if (disposed) throw runtimeCancelled();
-    timing.beforeDispatch?.(method);
+    timing.beforeDispatch?.(method, input);
   };
   async function initialize(method: string) {
     check(method);
@@ -82,13 +82,13 @@ export function createBridgeTraffic(
     await operation;
     check(method);
   }
-  async function send<T>(method: string, action: () => Promise<T>): Promise<T> {
+  async function send<T>(method: string, action: () => Promise<T>, input?: unknown): Promise<T> {
     for (let attempt = 0; ; attempt++) {
       if (method === "tasks.cancel" || method === "process.cancel") {
         check(method);
         ordinary.push(now());
       } else await reserve(method);
-      check(method);
+      check(method, input);
       try {
         return await action();
       } catch (error) {
@@ -120,7 +120,7 @@ export function createBridgeTraffic(
       throw Object.assign(new Error(result.error.message), result.error, {
         name: "PanelBridgeError",
       });
-    });
+    }, input);
   };
   return {
     bridge: {

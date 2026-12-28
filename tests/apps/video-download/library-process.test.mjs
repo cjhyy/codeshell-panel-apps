@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createLibraryProcess } from "../../../apps/video-download/app/library-process.js";
+import { createProjectBinding } from "../../../apps/video-download/app/project-binding.js";
 
 function event(sequence, stream, text) {
   return { sequence, event: "process.output", payload: { processId: "helper-1", stream, text } };
@@ -39,6 +40,29 @@ function fixture(handlers = {}) {
   return { process, calls, busy };
 }
 const args = { executableHandle: "node-handle", directoryHandle: "directory-handle" };
+
+test("a revoked command stops before the next send while an accepted EOF keeps its receipt", async () => {
+  for (const boundary of ["process.spawn", "process.write", "process.end"]) {
+    let trusted = true;
+    const app = fixture({
+      [boundary]() {
+        trusted = false;
+        return boundary === "process.spawn" ? { processId: "helper-1" } : { ok: true };
+      },
+    });
+    const pending = app.process.run({
+      ...args, input: { action: "retry" },
+      beforeDispatch() {
+        if (!trusted) throw new Error("trust changed");
+      },
+    });
+    if (boundary === "process.end") assert.equal((await pending).code, 0);
+    else await assert.rejects(pending, /trust changed/);
+    const methods = app.calls.map((call) => call.method);
+    assert.deepEqual(methods.slice(methods.indexOf(boundary) + 1),
+      [boundary === "process.end" ? "process.get" : "process.cancel"]);
+  }
+});
 
 test("CLI task listing uses the reviewed library entry and accepts only its bounded protocol", async () => {
   const jobs = {
@@ -132,6 +156,70 @@ test("a full 30-call Host window delays stdin EOF without spawning or submitting
   assert.equal(app.process.busy, false);
 });
 
+test("a structured Host receipt preserves EOF backoff when cloned Errors lose rate details", async () => {
+  const calls = [];
+  // Ordinary calls cover startup (27), a concurrent read and the project grant.
+  // Spawn takes slot 30. Input chunks have a separate budget.
+  let ordinary = 29,
+    input = "",
+    ended = false;
+  const host = {
+    async callResult(method, params) {
+      calls.push(method);
+      if (method !== "process.write" && method !== "process.get" && ++ordinary > 30) {
+        // An immediate cancellation would be rejected by the same window.
+        setTimeout(() => { ordinary = 0; }, 1);
+        return {
+          ok: false,
+          error: { code: "RATE_LIMITED", message: "Panel App rate limit exceeded", retryAfterMs: 1 },
+        };
+      }
+      if (method === "process.spawn") return { ok: true, value: { processId: "helper-1" } };
+      if (method === "process.write") input += params.text;
+      if (method === "process.end") ended = true;
+      if (method === "process.get") return { ok: true, value: receipt([]) };
+      return { ok: true, value: {} };
+    },
+    async call(method, params) {
+      const result = await host.callResult(method, params);
+      if (!result.ok)
+        throw structuredClone(Object.assign(new Error(result.error.message), result.error));
+      return result.value;
+    },
+  };
+  const processes = createLibraryProcess(createProjectBinding(host).panel);
+  await processes.run({ ...args, input: { action: "list" } });
+  assert.equal(ended, true);
+  assert.deepEqual(JSON.parse(input), { action: "list" });
+  assert.deepEqual(calls, [
+    "process.spawn", "process.write", "process.end", "process.end", "process.get",
+  ]);
+  assert.equal(processes.busy, false);
+});
+
+test("a rejected input chunk can be retried without repeating earlier chunks or skipping EOF", async () => {
+  let received = "", rejected = false;
+  const input = { action: "list", fixture: "中".repeat(5000) };
+  const app = fixture({
+    "process.write": ({ text }) => {
+      if (received && !rejected) {
+        rejected = true;
+        throw rateLimited(0);
+      }
+      received += text;
+      return { written: text.length };
+    },
+    "process.end": () => {
+      assert.deepEqual(JSON.parse(received), input);
+      return { ended: true };
+    },
+  });
+  await app.process.run({ ...args, input });
+  assert.deepEqual(app.calls.map(({ method }) => method), [
+    "process.spawn", "process.write", "process.write", "process.write", "process.end", "process.get",
+  ]);
+});
+
 test("a known pre-dispatch rate rejection may retry spawn once without duplicating a helper", async () => {
   const budget = windowBudget();
   budget.fill();
@@ -192,6 +280,11 @@ test("unknown lifecycle replies are never replayed and cleanup uncertainty prese
     });
     await assert.rejects(app.process.run({ ...args, input: {} }), (error) => error === unknown);
     assert.equal(app.calls.filter((call) => call.method === method).length, 1);
+    if (method === "process.write") {
+      assert.deepEqual(app.calls.map((call) => call.method), [
+        "process.spawn", "process.write", "process.cancel",
+      ], "unknown input must be cancelled without dispatching a potentially incomplete request");
+    }
   }
   const original = new Error("invalid native result"),
     cleanup = new Error("cancel reply lost");
@@ -405,6 +498,27 @@ test("file checks reuse only the reviewed entry handles and parse the native JSO
     app.calls.find(({ method }) => method === "process.resolveEntry").params.name,
     "download-library",
   );
+});
+
+test("a rejected file helper grant is discarded without repeating the open action", async () => {
+  let generation = 1;
+  const app = fixture({
+    "process.resolveEntry": () => ({ handle: `entry-${generation}` }),
+    "process.spawn": ({ entryHandle }) => {
+      if (entryHandle !== `entry-${generation}`) throw new Error("expired grant");
+      return { processId: "helper-1" };
+    },
+    "process.get": () => receipt([event(1, "stdout", JSON.stringify({
+      files: [{ path: "video.mp4", status: "present", bytes: 10, modifiedAt: 100 }],
+    }))]),
+  });
+  const open = () => app.process.files({ handle: "dir" }, "open", [{ path: "video.mp4" }]);
+  await open();
+  generation++;
+  await assert.rejects(open(), /expired grant/);
+  assert.equal(app.calls.filter(({ method }) => method === "process.spawn").length, 2);
+  await open();
+  assert.equal(app.calls.filter(({ method }) => method === "process.write").length, 2);
 });
 
 test("video search runs only the reviewed native entry with bounded query input", async () => {

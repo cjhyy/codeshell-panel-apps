@@ -4,6 +4,7 @@ import { access, lstat, mkdir, open, realpath, rename, rm } from "node:fs/promis
 import { createHash, randomUUID } from "node:crypto";
 import { delimiter, isAbsolute, join, parse, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
+import { entryInput } from "./entry-input.mjs";
 
 const FORMAT = "mimi-download.environment";
 const SCHEMA = 1;
@@ -648,7 +649,7 @@ if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.m
     if (process.argv.length !== 2) throw fail("INVALID_ARGUMENT", "环境入口不接受命令行参数。");
     const chunks = [];
     let bytes = 0;
-    for await (const chunk of process.stdin) {
+    for await (const chunk of entryInput(process.stdin, controller.signal)) {
       bytes += chunk.length;
       if (bytes > CACHE_LIMIT) throw fail("INVALID_ARGUMENT", "环境请求过大。");
       chunks.push(chunk);

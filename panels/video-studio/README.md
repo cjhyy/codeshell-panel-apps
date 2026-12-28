@@ -1,5 +1,11 @@
 # Video Studio · 视频工作台 0.11.0（未发布候选）
 
+## 素材库操作（开发中）
+
+- 打开素材库后按 `/` 聚焦搜索，窄屏会展开素材栏。名称、相对路径和类型都可搜索，多个关键词用空格分隔，例如 `采访 视频`。
+- 在搜索框按 `Esc` 或点「清除筛选」恢复全部素材，保留排序、视图和当前勾选。切换工程时清空搜索词。
+- 勾选的素材被筛选隐藏时，工具栏会显示隐藏数量，删除前会再次确认。点「仅保留可见勾选」可在批量粗剪或删除前缩小选择范围，原文件与时间轴不受此操作影响。
+
 ## 0.11.0：预览时补连云端素材
 
 - **新素材不再卡在“素材待重连”**：上传到云端或 Host 托管的素材，如果第一次读取播放授权时遇到短暂的连接中断，之前会一直显示“素材待重连”，只能刷新面板。现在点开预览会重新读取一次授权，读到后直接播放；引用本机原文件的素材仍走“重新连接原文件”。
@@ -567,7 +573,7 @@ Host 提供 `resources.recordAudio`、`resources.list/get/open` 时，录制页�
 
 安装包自带 `app/tools/video-studio.mjs`，Node.js 20.10+ 可直接执行。
 `project-runtime` Runtime Skill 从当前项目所选的安装包解析入口，支持
-`ops`、`init`、`inspect`、`validate`、`edit`（别名 `apply`）、`plan`、`import`、`export`，
+`ops`、`overview`、`init`、`inspect`、`validate`、`edit`（别名 `apply`）、`plan`、`import`、`export`，
 以及出片相关的 `add-media`、`render`、`voices`、`setup-voice`、`voiceover`、`transcribe`、`frames`。
 命令输出一行 JSON，耗时命令在 stderr 输出进度；`ops` 提供当前输入契约。源码维护于
 `native/project-cli.ts`、`native/project-media.ts` 和 `native/project-store.ts`，构建时随其他
@@ -575,22 +581,69 @@ Host 提供 `resources.recordAudio`、`resources.list/get/open` 时，录制页�
 
 ```sh
 node "<package>/app/tools/video-studio.mjs" ops
+node "<package>/app/tools/video-studio.mjs" overview --project "<project>"
 node "<package>/app/tools/video-studio.mjs" init --project "<project>"
 node "<package>/app/tools/video-studio.mjs" inspect --project "<project>"
 node "<package>/app/tools/video-studio.mjs" edit --project "<project>" --input-file "<request.json>"
 ```
 
+安装常驻 CLI 后，在面板顶部点“打开工程”，展开“常驻 CLI 只读命令与工程交换”。点按命令框或按
+Tab 聚焦可选中 `overview`，再自行复制到视频工作台的常驻 CLI 运行。
+选中命令不会自动复制或执行，也不会打开文件选择器。
+桌面端确认未安装常驻 CLI 时，这里只显示“与独立命令行工具交换工程”，可按上面的
+`node` 示例核对工程并手动交换 JSON。旧宿主未提供安装信息时保留原有命令提示。
+
+常驻控制台的 `:help` 返回 `result.example`，可将 `["overview"]` 整行粘贴运行。
+用 `:commands --read-only 工程 ID` 查找核对命令。单个命令帮助中的 `result.inputExample`
+是请求文件内容。在已有 CLI 工程中，将 `:help inspect` 的示例对象保存为 `asset.json`，
+再执行 `inspect --input-file asset.json` 可读第一个素材条目。
+
+在空目录里也可以直接执行 `overview`。它只读指定目录的 CLI 工程，无需请求文件、
+素材或模型。`result.exists` 为 `false` 时，可按需执行 `init` 新建工程。已有工程时，
+`overview` 返回版本、素材数和活动序列的画幅、帧率、片段数与时长，可用 `inspect`
+分页查看详情。此处只统计工程记录，不检查原素材能否读取。
+
+查看当前序列时，将 `overview` 返回的 `result.inspectInput` 对象单独保存为 `page.json`，
+在常驻控制台执行 `inspect --input-file page.json`。该对象的 `path` 和 `expectedRevision`
+分别取自 `result.activeSequencePath` 和 `result.revision`。路径按数组位置定位，版本变化后
+请重新执行 `overview` 并核对路径。翻页时保留版本，将 `result.page.nextOffset` 填入
+`offset`，遇到 `null` 就停止。省略 `path` 会读取工程根目录，可能显示其他素材的详情。
+窄终端可用 `{"path":"/assets","limit":1}` 分页查看素材，或将路径改为
+`/sequences` 查看序列。重名时按 ID 区分，普通项看 `entry.value.id`，折叠项看 `entry.id`。
+
 CLI 使用项目内独立的 `video-studio-cli.json`，不会自动读取、替换面板当前工程或
 Host 私有任务。文件是正式 schema-2 编辑文档，时间为每秒 240000 ticks 与有理帧率。
 初始化仅创建缺失工程；分页读取、字幕、磁吸/自由时间线、分组、多机位与剪辑批次
-复用编辑器领域模块。编辑需要最近 `inspect` 返回的 `expectedRevision` 和
-`{label,steps}`，一次成功批次仅增加一个文档修订。已审批旁白依赖改变时撤销旧审批。
+复用编辑器领域模块。使用 `edit` 时提交 `{expectedRevision,label,steps}`，
+其中 `expectedRevision` 取自最近一次 `inspect` 返回的 `result.revision`。
+一次成功批次仅增加一个文档修订。已审批旁白依赖改变时撤销旧审批。
 
-`validate` 可验证当前槽位或显式 `documentFile`。`import` 接受
-`{expectedRevision,documentFile}`，将明确指定的 schema-2 JSON 导入 CLI 槽位。
-`export` 接受 `{output:"exports/project-v2.json",expectedRevision?}`，在项目内以
-仅新建方式导出 JSON。可用面板“工程备份”与“打开”操作显式交换这些文件；JSON 不含
-原媒体，不授予资源 ID 的访问权限，也不等于含媒体的 `.mimiproject` 工程包。
+`validate` 默认校验当前 CLI 工程。核对面板下载的 JSON 时，可将
+`{"documentFile":"面板工程.video-project.json"}` 中的文件名换成实际路径，保存为
+`check.json`，在常驻控制台执行 `validate --input-file check.json`。即使尚未初始化
+CLI 工程，也可读取文件的 `result.id` 和 `result.documentRevision`。这一步不会导入文件，
+也不会返回目标 CLI 版本。运行 `overview` 核对目标目录（顶层 `project`）和工程 ID。
+
+面板顶部的“打开工程”提供两个 JSON 交接入口。即使打开了同名文件，面板自动保存也只更新面板副本。
+已有工程与所选 JSON 同名时，若工程 ID 不同，或同一工程的文件修订号较小，
+面板会在切换前显示文件名、工程 ID 和文档修订号供核对。取消会保留当前内容。
+空白的未命名项目仍可直接打开备份。
+
+- **从 CLI 到面板**　将 `{"output":"exports/project-v2.json"}` 保存为
+  `export.json`，也可加 `expectedRevision` 核对版本。在常驻控制台执行
+  `export --input-file export.json`，导出只会在项目目录中新建文件。
+  在面板点“打开工程 JSON”选择导出的文件。
+- **从面板到 CLI**　点“下载当前工程 JSON”。在 CLI 执行 `overview` 核对目标目录，
+  若 `result.exists` 为 `false` 且需要新建工程，先执行 `init`。
+  同名工程可用面板帮助中的工程 ID 与目标 CLI 的 `result.id` 核对。
+  新建请求文件 `import.json`，`documentFile` 填下载的 schema-2 JSON 文件路径，
+  `expectedRevision` 填目标 CLI 的 `overview` 或 `init` 返回的 `result.revision`
+  字符串，不能填面板的数字修订号或 `result.documentRevision`。
+  在常驻控制台执行 `import --input-file import.json` 会替换 CLI 工程。
+  版本冲突时重新核对目标工程和改动，再决定是否替换。
+
+JSON 不含原媒体，也不会授予资源 ID 的访问权限。需要一起携带媒体时请使用
+`.mimiproject` 工程包。
 
 `plan` 校验导出配置、原序列范围、帧数与音轨计划；输出明确区分请求范围样本数和
 完整序列音轨统计，不生成成片。`render` 在本机实际渲染并校验成片。录制、多机位同步和

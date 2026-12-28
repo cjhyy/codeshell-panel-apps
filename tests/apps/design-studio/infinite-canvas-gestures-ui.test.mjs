@@ -181,3 +181,120 @@ test("resizing an auto-layout frame rejects the entire gesture when final reflow
   assert.equal((await node(f, "child")).x, 999900);
   assert.deepEqual(f.errors, []);
 });
+
+const layer = (page, id) => page.locator(`#layers-list .layer-row[data-id="${id}"]`);
+const stack = page => page.locator("#layers-list .layer-row").evaluateAll(rows => rows.map(row => row.dataset.id));
+
+test("canvas selection reveals folded, offscreen layers without stealing focus or snapping back on redraw", async t => {
+  const f = await setup(t, [
+    board("card", 40, 40, "#ffffff", [shape("leaf", 90, 90, 80, 60, "#ef4444")]),
+    ...Array.from({length: 45}, (_, i) => shape(`filler-${i}`, 400, 40 + i * 9, 80, 8, "#cccccc")),
+  ]);
+  const { page } = f;
+  const list = page.locator("#layers-list");
+  await layer(page, "card").locator(".layer-disclosure").click();
+  assert.equal(await layer(page, "leaf").count(), 0);
+  await list.evaluate(el => el.scrollTop = 0);
+  const p = await canvasPoint(page, { x: 120, y: 118 });
+  const click = async () => { await page.mouse.click(p.x, p.y); await frames(page); };
+  await click();
+  const visible = () => list.evaluate(el => {
+    const row = el.querySelector('[data-id="leaf"][aria-selected="true"]');
+    if (!row || el.contains(document.activeElement)) return false;
+    const a = row.getBoundingClientRect(), b = el.getBoundingClientRect();
+    return b.top <= a.top && a.bottom <= b.bottom + 1 && el.scrollTop > 0;
+  });
+  assert.equal(await visible(), true);
+  await list.evaluate(el => el.scrollTop = 0);
+  await layer(page, "filler-44").locator(".layer-visibility").click();
+  assert.equal(await list.evaluate(el => el.scrollTop), 0);
+  await click();
+  assert.equal(await visible(), true);
+  await page.locator("#layer-filter").fill("filler");
+  assert.equal(await layer(page, "leaf").count(), 0);
+  await page.locator("#locate-layer").click();
+  assert.equal(await page.locator("#layer-filter").inputValue(), "");
+  assert.equal(await visible(), true);
+  assert.deepEqual(f.errors, []);
+});
+
+test("drag reorders sibling trees, persists and undoes once, refusing cross-parent and locked moves", async t => {
+  const f = await setup(t, [
+    board("card", 40, 40, "#ffffff", [shape("leaf", 90, 90, 80, 60, "#ef4444")]),
+    shape("middle", 400, 40, 100, 80, "#cccccc"),
+    shape("top", 400, 140, 100, 80, "#cccccc", { locked: true }),
+  ]);
+  const { page } = f;
+  const initial = ["top", "middle", "card", "leaf"];
+  assert.deepEqual(await stack(page), initial);
+  const drag = (a, b, y) => layer(page, a).locator(".layer-title").dragTo(layer(page, b), { targetPosition: { x: 80, y } });
+  await drag("leaf", "top", 4);
+  await drag("top", "card", 26);
+  assert.deepEqual(await stack(page), initial);
+  await drag("card", "top", 4);
+  assert.deepEqual(await stack(page), ["card", "leaf", "top", "middle"]);
+  assert.equal(await layer(page, "card").getAttribute("aria-selected"), "true");
+  await page.keyboard.press("Control+z");
+  assert.deepEqual(await stack(page), initial);
+  await page.keyboard.press("Control+Shift+z");
+  await page.waitForFunction(() => document.querySelector("#save-state").textContent === "已保存", undefined, { timeout: 4000 });
+  await page.reload();
+  await page.waitForFunction(() => !document.querySelector(".workspace").inert);
+  assert.deepEqual(await stack(page), ["card", "leaf", "top", "middle"]);
+  await layer(page, "card").press("Alt+ArrowDown");
+  assert.deepEqual(await stack(page), ["top", "card", "leaf", "middle"]);
+  await drag("card", "middle", 26);
+  assert.deepEqual(await stack(page), initial);
+  await page.locator("#layer-filter").fill("card");
+  assert.equal(await layer(page, "card").getAttribute("draggable"), "false");
+  assert.deepEqual(f.errors, []);
+});
+
+test("space drag pans without moving the selection and a regular drag moves both selected nodes", async t => {
+  const f = await setup(t, [
+    shape("a", 40, 40, 100, 80, "#ef4444"),
+    shape("b", 220, 40, 100, 80, "#cccccc"),
+  ]);
+  const { page } = f;
+  await select(f, "a");
+  await layer(page, "b").click({modifiers:["Shift"]});
+  const hoverPoint = await canvasPoint(page, { x: 90, y: 80 });
+  await page.mouse.move(hoverPoint.x, hoverPoint.y);
+  const before = await viewport(page);
+  const drag = async () => {
+    const p = await canvasPoint(page, { x: 90, y: 80 });
+    await page.mouse.move(p.x, p.y);
+    await page.mouse.down();
+    await page.mouse.move(p.x + 42, p.y + 24, { steps: 4 });
+    await page.mouse.up();
+    await frames(page);
+  };
+  await page.keyboard.down("Space");
+  await drag();
+  await page.keyboard.up("Space");
+  const after = await viewport(page);
+  near(after.pan.x - before.pan.x, 42);
+  near(after.pan.y - before.pan.y, 24);
+  assert.deepEqual((await nodes(f)).map(n => n.x), [40, 220]);
+  await drag();
+  const [a, b] = await nodes(f);
+  assert.ok(a.x > 40 && a.y > 40);
+  near(b.x - a.x, 180);
+  near(b.y - a.y, 0);
+  assert.deepEqual(f.errors, []);
+});
+
+test("deeply nested layer titles and visibility controls stay in the sidebar", async t => {
+  let root = shape("leaf", 100, 100, 90, 70, "#ef4444");
+  for (let depth = 0; depth < 16; depth++) {
+    root = board(`group-${depth}`, 40, 40, "#ffffff", [root]);
+  }
+  const f = await setup(t, [root]);
+  const leaf = layer(f.page, "leaf");
+  const list = f.page.locator("#layers-list");
+  assert.equal(await list.evaluate(el => el.scrollWidth <= el.clientWidth), true);
+  assert.ok((await leaf.locator(".layer-title").boundingBox()).width > 40);
+  await leaf.locator(".layer-visibility").click();
+  assert.equal(await leaf.getAttribute("data-hidden"), "true");
+  assert.deepEqual(f.errors, []);
+});

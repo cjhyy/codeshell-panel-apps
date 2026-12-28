@@ -481,7 +481,8 @@ function snapshotDelta(previous, next) {
 }
 
 function deltaLabel(change) {
-  if (!change || change.first) return "首份快照";
+  if (!change) return "暂无快照";
+  if (change.first) return "首份快照";
   const parts = [];
   if (change.indexes.size) parts.push(`指数 ${change.indexes.size}`);
   if (change.sectors.size) parts.push(`板块 ${change.sectors.size}`);
@@ -490,9 +491,14 @@ function deltaLabel(change) {
   return parts.length ? parts.join(" · ") : "本轮无结构变化";
 }
 
-function freshnessLabel(snapshot, instant) {
-  if (!snapshot) return "等待首份快照";
-  const displayPhase = displayedAShareSessionPhase(snapshot, instant);
+// A calendar rollover cannot turn an unfinished intraday sample into a close.
+function marketDisplayPhase(snapshot, instant) {
+  const phase = displayedAShareSessionPhase(snapshot, instant);
+  return phase === "previous-close" && snapshot?.session.provisional ? "close-pending" : phase;
+}
+
+function freshnessLabel(snapshot, instant, displayPhase) {
+  if (!snapshot) return "暂无行情时点";
   if (displayPhase === "settling") return "收盘结算中 · 保留最后盘中数据";
   if (displayPhase === "close-pending") return "等待完整收盘 · 保留最后盘中数据";
   if (snapshot.session.phase !== "intraday") {
@@ -505,8 +511,17 @@ function freshnessLabel(snapshot, instant) {
   return `行情 ${formatClock(snapshot.asOf, true)}`;
 }
 
+// Assigning even the same text removes the existing text node and its selection.
+function setLabel(node, text) {
+  if (node.textContent !== text) node.textContent = text;
+}
+
 export function createLiveMarketController({
   hostCall,
+  autoRefresh = true,
+  realtimeVisible = true,
+  automaticAllowed = () => true,
+  onActivity = () => undefined,
   onHostEvent,
   elements,
   now = () => new Date(),
@@ -517,6 +532,9 @@ export function createLiveMarketController({
 }) {
   let snapshot = null;
   let loading = false;
+  let localRead = false;
+  let networkLoading = false;
+  let manualRefresh = false;
   let active = false;
   let timer = null;
   let uiTimer = null;
@@ -526,11 +544,23 @@ export function createLiveMarketController({
   let lastRefreshFailed = false;
   let runtime = null;
   let activeProcessId = null;
+  let launches = new AbortController();
   let generation = 0;
   let selectedRanking = "gainers";
   let retryDelayMs = 0;
+  let emptyRetryAt = null;
   let selectedIndexSymbol = null;
   let selectedSectorId = null;
+  const indexLists = [[elements.overviewIndexes, "liveIndexSymbol"], [elements.indexes, "liveIndexSymbol"]];
+  const sectorLists = [[elements.overviewSectors, "overviewSector"], [elements.sectors, "liveSector"]];
+  const initialLabels = [
+    elements.eyebrow, elements.title, elements.sectorsTitle, elements.rankingsTitle,
+    elements.headlinesEyebrow, elements.headlinesTitle, elements.attentionEyebrow,
+    elements.attentionTitle, elements.attentionSummary, elements.homeAttentionTitle,
+    elements.homeAttentionSummary, elements.anomalyTitle, elements.anomalyDisclosure,
+    elements.overviewIndexDetailName, elements.overviewIndexDetailTrend, elements.overviewIndexDetailRisk,
+    elements.overviewSectorDetailName, elements.overviewSectorDetailLeader, elements.overviewSectorDetailNote,
+  ].filter(Boolean).map(node => [node, node.textContent]);
   const processRecords = new Map();
   const finalizedProcessIds = new Set();
 
@@ -578,26 +608,30 @@ export function createLiveMarketController({
     uiTimer = null;
   }
 
+  function refreshInterval(instant) {
+    const clock = chinaMarketClock(instant);
+    const displayPhase = displayedAShareSessionPhase(snapshot, instant);
+    return Math.max(retryDelayMs, clock.open || displayPhase === "settling" ? OPEN_REFRESH_MS : CLOSED_REFRESH_MS);
+  }
+
   function scheduleRefresh() {
     clearRefreshTimer();
-    if (!active) {
+    if (!active || !autoRefresh || !automaticAllowed()) {
       renderRealtime();
       return;
     }
     const instant = now();
-    const clock = chinaMarketClock(instant);
-    const displayPhase = displayedAShareSessionPhase(snapshot, instant);
-    const delay = Math.max(retryDelayMs, clock.open || displayPhase === "settling" ? OPEN_REFRESH_MS : CLOSED_REFRESH_MS);
+    const delay = emptyRetryAt == null ? refreshInterval(instant) : Math.max(0, emptyRetryAt - instant.getTime());
     refreshDelayMs = delay;
-    nextRefreshAt = now().getTime() + delay;
-    timer = window.setTimeout(() => void load(), delay);
+    nextRefreshAt = instant.getTime() + delay;
+    timer = window.setTimeout(() => { timer = null; void load(); }, delay);
     renderRealtime();
   }
 
   function renderRealtime() {
     if (!elements.realtime) return;
     const instant = now();
-    const displayPhase = displayedAShareSessionPhase(snapshot, instant);
+    const displayPhase = marketDisplayPhase(snapshot, instant);
     const availableSources = snapshot
       ? SOURCE_STATUS_KEYS.filter((key) => snapshot.sourceStatus[key]).length
       : 0;
@@ -609,32 +643,41 @@ export function createLiveMarketController({
         : lastRefreshFailed || degraded
           ? "warning"
           : "ready";
-    elements.realtime.dataset.state = state;
-    elements.clock.textContent = formatClock(instant);
-    elements.coverage.textContent = `${availableSources} / ${SOURCE_STATUS_KEYS.length}`;
-    elements.delta.textContent = deltaLabel(lastDelta);
-    elements.age.textContent = freshnessLabel(snapshot, instant);
-    if (state === "connecting") {
-      elements.connection.textContent = "正在连接公开行情";
-      elements.countdown.textContent = "首份快照读取中";
+    if (elements.realtime.dataset.state !== state) elements.realtime.dataset.state = state;
+    setLabel(elements.clock, formatClock(instant));
+    setLabel(elements.coverage, `${availableSources} / ${SOURCE_STATUS_KEYS.length}`);
+    setLabel(elements.delta, deltaLabel(lastDelta));
+    setLabel(elements.age, !autoRefresh && snapshot?.session.provisional
+      ? `${snapshot.marketDate} 盘中快照 · 未确认收盘`
+      : freshnessLabel(snapshot, instant, displayPhase));
+    let connection, countdown;
+    if (loading && !networkLoading) {
+      connection = "正在读取本地行情";
+      countdown = "读取快照中";
+    } else if (!autoRefresh && !loading) {
+      connection = lastRefreshFailed ? "本次刷新失败" : snapshot ? "已保留行情快照" : "暂无本地行情快照";
+      countdown = "自动刷新已关闭";
+    } else if (state === "connecting") {
+      connection = "正在连接公开行情";
+      countdown = "首份快照读取中";
     } else if (state === "refreshing") {
-      elements.connection.textContent = "正在采集并校验";
-      elements.countdown.textContent = "旧快照继续显示";
+      connection = "正在采集并校验";
+      countdown = "旧快照继续显示";
     } else if (state === "error") {
-      elements.connection.textContent = "行情刷新失败";
-      elements.countdown.textContent = "可手动重试";
+      connection = "行情刷新失败";
+      countdown = "可手动重试";
     } else if (state === "waiting") {
-      elements.connection.textContent = "等待行情连接";
-      elements.countdown.textContent = "准备更新";
+      connection = "等待行情连接";
+      countdown = "准备更新";
     } else if (!active) {
-      elements.connection.textContent = degraded ? "行情可用 · 辅助源降级" : "行情快照已就绪";
-      elements.countdown.textContent = "返回本页后续更";
+      connection = degraded ? "行情可用 · 辅助源降级" : "行情快照已就绪";
+      countdown = "返回本页后续更";
     } else if (lastRefreshFailed) {
-      elements.connection.textContent = "刷新失败 · 已保留旧快照";
+      connection = "刷新失败 · 已保留旧快照";
     } else if (degraded) {
-      elements.connection.textContent = "行情可用 · 辅助源降级";
+      connection = "行情可用 · 辅助源降级";
     } else {
-      elements.connection.textContent = displayPhase === "settling"
+      connection = displayPhase === "settling"
         ? "收盘数据结算中"
         : displayPhase === "close-pending"
           ? "等待完整收盘快照"
@@ -642,22 +685,23 @@ export function createLiveMarketController({
             ? "盘中更新正常"
             : "收盘更新正常";
     }
-    if (["ready", "warning"].includes(state) && active) {
+    let width = "0%";
+    if (["ready", "warning"].includes(state) && active && autoRefresh) {
       const remainingMs = Math.max(0, (nextRefreshAt ?? instant.getTime()) - instant.getTime());
       const minutes = Math.floor(remainingMs / 60_000);
       const seconds = Math.floor((remainingMs % 60_000) / 1_000);
-      elements.countdown.textContent = `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")} 后刷新`;
+      countdown = `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")} 后刷新`;
       const ratio = refreshDelayMs ? Math.min(1, Math.max(0, 1 - remainingMs / refreshDelayMs)) : 0;
-      elements.progress.style.width = `${(ratio * 100).toFixed(2)}%`;
-    } else {
-      elements.progress.style.width = "0%";
+      width = `${Number((ratio * 100).toFixed(2))}%`;
     }
+    setLabel(elements.connection, connection);
+    setLabel(elements.countdown, countdown);
+    if (elements.progress.style.width !== width) elements.progress.style.width = width;
   }
 
   function startUiTimer() {
-    clearUiTimer();
     renderRealtime();
-    if (!active) return;
+    if (!active || !realtimeVisible || !elements.realtime || uiTimer != null) return;
     uiTimer = window.setInterval(renderRealtime, 1_000);
   }
 
@@ -699,7 +743,7 @@ export function createLiveMarketController({
     if (["settling", "close-pending"].includes(displayPhase)) {
       const settling = displayPhase === "settling";
       elements.eyebrow.textContent = settling ? "CLOSE SETTLEMENT · A SHARE" : "CLOSE SNAPSHOT PENDING · A SHARE";
-      elements.title.textContent = settling ? "A 股收盘结算中" : "A 股等待收盘快照";
+      elements.title.textContent = !autoRefresh ? "A 股盘中快照" : settling ? "A 股收盘结算中" : "A 股等待收盘快照";
       elements.refresh.textContent = "重试收盘数据";
       elements.sectorsTitle.textContent = "收盘前最后板块温度";
       elements.rankingsTitle.textContent = "收盘前最后排行";
@@ -763,23 +807,23 @@ export function createLiveMarketController({
     elements.overviewIndexes.replaceChildren();
     elements.overviewSectors.replaceChildren();
     if (!snapshot) {
-      selectedSectorId = null;
-      if (elements.overviewSectorDetail) elements.overviewSectorDetail.hidden = true;
-      elements.overviewSession.textContent = loading ? "正在读取行情" : "等待行情";
+      renderIndexDetail();
+      renderSectorDetail();
+      elements.overviewSession.textContent = loading ? "正在读取行情" : "暂无行情快照";
       elements.overviewIndexes.append(
         ...Array.from({ length: 4 }, () => element("div", "market-home-skeleton")),
       );
-      elements.overviewSectors.append(element("p", "", "正在扫描板块…"));
+      elements.overviewSectors.append(element("p", "", loading ? "正在读取板块…" : "暂无板块数据"));
       elements.overviewNews.disabled = true;
       delete elements.overviewNews.dataset.liveHeadlineUrl;
       elements.overviewNews.replaceChildren(
         element("span", "", "快讯"),
-        element("b", "", "正在读取多源市场要闻…"),
+        element("b", "", loading ? "正在读取多源市场要闻…" : "暂无市场要闻"),
         element("i", "", "—"),
       );
       return;
     }
-    const displayPhase = displayedAShareSessionPhase(snapshot, now());
+    const displayPhase = marketDisplayPhase(snapshot, now());
     const phaseLabel = displayPhase === "settling"
       ? "收盘结算中"
       : displayPhase === "close-pending"
@@ -789,7 +833,9 @@ export function createLiveMarketController({
           : displayPhase === "previous-close"
             ? "最近收盘"
             : "当日收盘";
-    elements.overviewSession.textContent = `${phaseLabel} · ${snapshot.marketDate} ${formatClock(snapshot.asOf)}`;
+    const snapshotLabel = snapshot.session.provisional ? "盘中快照" : "收盘快照";
+    const label = loading || !autoRefresh || lastRefreshFailed ? snapshotLabel : phaseLabel;
+    elements.overviewSession.textContent = `${label} · ${snapshot.marketDate} ${formatClock(snapshot.asOf)}`;
     for (const index of snapshot.indexes) {
       const button = element("button", "market-home-index");
       button.type = "button";
@@ -843,11 +889,16 @@ export function createLiveMarketController({
     if (!elements.overviewSectorDetail) return;
     const sector = snapshot?.sectors.find((item) => item.id === selectedSectorId) ?? null;
     if (!sector) {
+      selectedSectorId = null;
       elements.overviewSectorDetail.hidden = true;
+      elements.overviewSectorDetailStats.replaceChildren();
+      elements.overviewSectorDetailStock.disabled = true;
+      delete elements.overviewSectorDetailStock.dataset.liveSectorStock;
+      delete elements.overviewSectorDetailSelection.dataset.liveSectorSelection;
       return;
     }
     elements.overviewSectorDetail.hidden = false;
-    const displayPhase = displayedAShareSessionPhase(snapshot, now());
+    const displayPhase = marketDisplayPhase(snapshot, now());
     elements.overviewSectorDetailName.textContent = sector.name;
     elements.overviewSectorDetailStats.replaceChildren();
     for (const [label, value] of [
@@ -879,7 +930,9 @@ export function createLiveMarketController({
     if (!elements.overviewIndexDetail) return;
     const index = snapshot?.indexes.find((item) => item.symbol === selectedIndexSymbol) ?? null;
     if (!index) {
+      selectedIndexSymbol = null;
       elements.overviewIndexDetail.hidden = true;
+      elements.overviewIndexDetailStats.replaceChildren();
       return;
     }
     const reportItem = snapshot.report.items.find((item) =>
@@ -904,10 +957,19 @@ export function createLiveMarketController({
     elements.overviewIndexDetailRisk.textContent = reportItem?.risk ?? "没有合格历史时不估算均线、阶段或长期位置。";
   }
 
+  function markSelection(lists, selected) {
+    for (const [list, key] of lists) {
+      for (const button of list.querySelectorAll("button")) {
+        button.setAttribute("aria-pressed", String(button.dataset[key] === selected));
+      }
+    }
+  }
+
   function selectIndex(symbol) {
     if (!snapshot?.indexes.some((item) => item.symbol === symbol)) return false;
     selectedIndexSymbol = symbol;
-    renderOverview();
+    markSelection(indexLists, symbol);
+    renderIndexDetail();
     elements.overviewIndexDetail?.scrollIntoView({ behavior: "smooth", block: "nearest" });
     onIndex(snapshot.indexes.find((item) => item.symbol === symbol));
     return true;
@@ -916,7 +978,8 @@ export function createLiveMarketController({
   function selectSector(id) {
     if (!snapshot?.sectors.some((item) => item.id === id)) return false;
     selectedSectorId = id;
-    render();
+    markSelection(sectorLists, id);
+    renderSectorDetail();
     elements.overviewSectorDetail?.scrollIntoView({ behavior: "smooth", block: "nearest" });
     return true;
   }
@@ -925,9 +988,10 @@ export function createLiveMarketController({
     renderOverview();
     elements.root.setAttribute("aria-busy", String(loading));
     elements.refresh.disabled = loading;
+    onActivity(loading ? "loading" : lastRefreshFailed ? "failed" : "idle");
     if (!snapshot) {
       elements.root.dataset.state = loading ? "loading" : elements.status.dataset.tone === "error" ? "error" : "empty";
-      elements.badge.textContent = loading ? "正在连接" : "等待行情";
+      elements.badge.textContent = loading ? networkLoading ? "正在连接" : "读取本地数据" : lastRefreshFailed ? "刷新失败" : "暂无快照";
       elements.refresh.textContent = loading ? "连接中…" : "立即刷新";
       delete elements.badge.dataset.phase;
       elements.indexes.replaceChildren(
@@ -942,25 +1006,26 @@ export function createLiveMarketController({
       elements.time.textContent = "行情时点待获取";
       elements.summary.textContent = "行情就绪后，这里直接显示两句盘面摘要。";
       renderRanking();
-      elements.headlines.replaceChildren(element("p", "market-terminal-empty", "正在读取财经快讯…"));
+      elements.headlines.replaceChildren(element("p", "market-terminal-empty", loading ? "正在读取财经快讯…" : "暂无财经快讯"));
       elements.headlinesTime.textContent = "快讯 / 资讯 / 官方";
-      elements.dragonTiger.replaceChildren(element("p", "market-terminal-empty", "正在读取最新榜单…"));
+      elements.dragonTiger.replaceChildren(element("p", "market-terminal-empty", loading ? "正在读取最新榜单…" : "暂无榜单数据"));
       elements.dragonTigerDate.textContent = "最近完整交易日";
-      elements.attention.replaceChildren(element("p", "market-terminal-empty", "正在生成盘中关注线索…"));
+      elements.attention.replaceChildren(element("p", "market-terminal-empty", loading ? "正在读取盘中关注线索…" : "暂无关注线索"));
       if (elements.anomalyBoard) {
         elements.anomalyBoard.dataset.state = "empty";
         elements.anomalySummary.textContent = "等待行情";
         elements.anomalyTypes.replaceChildren();
-        elements.anomalyList.replaceChildren(element("p", "market-terminal-empty", "正在按交易时段识别异动…"));
+        elements.anomalyList.replaceChildren(element("p", "market-terminal-empty", loading ? "正在按交易时段识别异动…" : "暂无异动数据"));
       }
       renderRealtime();
       return;
     }
     const { breadth } = snapshot;
-    const displayPhase = displayedAShareSessionPhase(snapshot, now());
+    const displayPhase = marketDisplayPhase(snapshot, now());
     elements.root.dataset.state = loading ? "refreshing" : elements.status.dataset.tone === "warning" ? "warning" : "ready";
     elements.badge.textContent = loading
       ? "正在刷新"
+      : !autoRefresh ? "行情快照"
       : displayPhase === "settling"
         ? "收盘结算中"
         : displayPhase === "close-pending"
@@ -1137,7 +1202,7 @@ export function createLiveMarketController({
       button.title = source.label;
       elements.sources.append(button);
     }
-    const refreshLabel = displayPhase === "settling"
+    const refreshLabel = !autoRefresh ? "手动刷新" : displayPhase === "settling"
       ? "结算期每 3 分钟"
       : displayPhase === "close-pending"
         ? "等待收盘每 15 分钟"
@@ -1231,7 +1296,7 @@ export function createLiveMarketController({
       entryHandle,
       directoryHandle: handles.directoryHandle,
       args: liveMarketRuntimeArgs(handles.name, runtimeMode),
-    });
+    }, { signal: launches.signal });
     if (typeof started?.processId !== "string") throw new Error("行情程序未能启动");
     const processId = started.processId;
     if (fetchGeneration !== generation) { void hostCall("process.cancel", { processId }).catch(() => {}); throw new Error("项目或请求已切换"); }
@@ -1247,30 +1312,65 @@ export function createLiveMarketController({
     return parseLiveMarketSnapshot(record.stdout);
   }
 
+  function showLocalStatus() {
+    elements.status.dataset.tone = "warning";
+    elements.status.textContent = snapshot
+      ? `已保留 ${snapshot.marketDate} 行情快照，可手动联网刷新。`
+      : "暂无可用的本地行情快照，可手动联网刷新。";
+  }
+
+  function cancelLoad() {
+    generation += 1;
+    // Stop queued calls as well as processes that already have a Host ID.
+    launches.abort();
+    launches = new AbortController();
+    if (activeProcessId) {
+      void hostCall("process.cancel", { processId: activeProcessId }).catch(() => undefined);
+      const record = processRecords.get(activeProcessId);
+      if (record && !record.exit) {
+        record.exit = { code: null, signal: "cancelled" };
+        record.resolve?.(record);
+      }
+    }
+    activeProcessId = null;
+    loading = false;
+    networkLoading = false;
+  }
+
   async function load({ manual = false } = {}) {
-    if (loading) return snapshot;
+    if (loading || (!manual && (!autoRefresh || !automaticAllowed()) && localRead)) return snapshot;
     const loadGeneration = generation;
     clearRefreshTimer();
+    emptyRetryAt = null;
     loading = true;
+    manualRefresh = manual;
+    networkLoading = Boolean(snapshot);
     elements.status.dataset.tone = "active";
     elements.status.textContent = snapshot
       ? "正在刷新公开行情；现有数据会保留到新快照通过校验。"
-      : "正在连接公开行情；首次使用会请你确认一次本机只读行情程序。";
+      : "正在读取本地行情快照。首次使用可能需确认只读行情程序。";
     render();
     try {
       if (!snapshot) {
         const cached = await fetchSnapshot("read-local").catch(() => null);
-        if (cached && loadGeneration === generation) {
+        if (loadGeneration !== generation) return snapshot;
+        localRead = true;
+        if (cached) {
           lastDelta = snapshotDelta(snapshot, cached);
           snapshot = cached;
           lastRefreshFailed = false;
           elements.status.dataset.tone = "warning";
-          elements.status.textContent = `已载入 ${cached.marketDate} 本地行情快照，正在后台核验最新数据。`;
           onUpdate(cached, { source: "cache" });
-          render();
         }
       }
       if (loadGeneration !== generation) return snapshot;
+      if (!manual && (!autoRefresh || !automaticAllowed())) {
+        showLocalStatus();
+        return snapshot;
+      }
+      networkLoading = true;
+      elements.status.textContent = snapshot ? `已载入 ${snapshot.marketDate} 行情快照，正在核验最新数据。` : "正在连接公开行情。";
+      render();
       const next = await fetchSnapshot();
       if (loadGeneration !== generation) return snapshot;
       const futureMs = Date.parse(next.asOf) - now().getTime();
@@ -1282,10 +1382,10 @@ export function createLiveMarketController({
       const localPersistence = (await ensureRuntime()).persistent;
       if (loadGeneration !== generation) return snapshot;
       const degraded = Object.values(next.sourceStatus).some((available) => !available) || next.validationWarnings.length > 0;
-      const nextDisplayPhase = displayedAShareSessionPhase(next, now());
+      const nextDisplayPhase = marketDisplayPhase(next, now());
       elements.status.dataset.tone = degraded ? "warning" : "active";
       elements.status.textContent = [
-        `已自动读取 ${next.breadth.total.toLocaleString("zh-CN")} 只沪深股票，耗时 ${(next.elapsedMs / 1_000).toFixed(1)} 秒。`,
+        `${manual ? "已读取" : "已自动读取"} ${next.breadth.total.toLocaleString("zh-CN")} 只沪深股票，耗时 ${(next.elapsedMs / 1_000).toFixed(1)} 秒。`,
         nextDisplayPhase === "settling"
           ? "交易已结束，15:00–15:10 为收盘数据汇总期；当前保留最后盘中快照，暂不冒充完整收盘。"
           : nextDisplayPhase === "close-pending"
@@ -1307,6 +1407,12 @@ export function createLiveMarketController({
       const message = friendlyMarketFailure(error instanceof Error ? error.message : "公开行情刷新失败");
       lastRefreshFailed = true;
       retryDelayMs = /频率限制/u.test(message) ? CLOSED_REFRESH_MS : Math.min(CLOSED_REFRESH_MS, Math.max(OPEN_REFRESH_MS, retryDelayMs * 2));
+      // Hiding the panel clears its timer, but must not turn a failed first
+      // read into a new cold start each time the Host shows the same project.
+      if (!snapshot) {
+        const instant = now();
+        emptyRetryAt = instant.getTime() + refreshInterval(instant);
+      }
       elements.status.dataset.tone = snapshot ? "warning" : "error";
       elements.status.textContent = snapshot
         ? `本次刷新失败：${message}。已保留上一次通过校验的行情。`
@@ -1316,6 +1422,7 @@ export function createLiveMarketController({
     } finally {
       if (loadGeneration === generation) {
         loading = false;
+        networkLoading = false;
         render();
         scheduleRefresh();
       }
@@ -1333,29 +1440,31 @@ export function createLiveMarketController({
     const button = event.target.closest("[data-live-instrument]");
     if (button) onStock(button.dataset.liveInstrument);
   });
-  elements.indexes.addEventListener("click", (event) => {
-    const button = event.target.closest("[data-live-index-symbol]");
-    if (button) selectIndex(button.dataset.liveIndexSymbol);
-  });
-  elements.overviewIndexes.addEventListener("click", (event) => {
-    const button = event.target.closest("[data-live-index-symbol]");
-    if (button) selectIndex(button.dataset.liveIndexSymbol);
-  });
-  elements.overviewIndexDetailClose?.addEventListener("click", () => {
+  function bindDetail(lists, select, closeButton, clear) {
+    // Remember only the originating list. A later snapshot may replace or reorder its buttons.
+    let origin = lists[0][0];
+    for (const [list, key] of lists) {
+      list.addEventListener("click", event => {
+        const value = event.target.closest("button")?.dataset[key];
+        if (!value || !select(value)) return;
+        origin = list;
+        if (event.detail === 0) closeButton?.focus({ preventScroll: true });
+      });
+    }
+    closeButton?.addEventListener("click", () => {
+      const selected = origin.querySelector('button[aria-pressed="true"]');
+      clear();
+      markSelection(lists, null);
+      selected?.focus();
+    });
+  }
+  bindDetail(indexLists, selectIndex, elements.overviewIndexDetailClose, () => {
     selectedIndexSymbol = null;
-    renderOverview();
+    renderIndexDetail();
   });
-  elements.overviewSectors.addEventListener("click", (event) => {
-    const button = event.target.closest("[data-overview-sector]");
-    if (button) selectSector(button.dataset.overviewSector);
-  });
-  elements.sectors.addEventListener("click", (event) => {
-    const button = event.target.closest("[data-live-sector]");
-    if (button) selectSector(button.dataset.liveSector);
-  });
-  elements.overviewSectorDetailClose?.addEventListener("click", () => {
+  bindDetail(sectorLists, selectSector, elements.overviewSectorDetailClose, () => {
     selectedSectorId = null;
-    render();
+    renderSectorDetail();
   });
   elements.overviewSectorDetailStock?.addEventListener("click", () => {
     const subject = elements.overviewSectorDetailStock.dataset.liveSectorStock;
@@ -1417,38 +1526,65 @@ export function createLiveMarketController({
     refreshOnce() {
       return load();
     },
+    // Other home sections use the same market data. Pause only the display
+    // clock, leaving the snapshot refresh deadline and in-flight work intact.
+    setRealtimeVisible(visible) {
+      if (realtimeVisible === visible) return;
+      realtimeVisible = visible;
+      if (!visible) clearUiTimer();
+      else if (active) startUiTimer();
+    },
+    setAutoRefresh(enabled) {
+      if (autoRefresh === enabled) return;
+      autoRefresh = enabled;
+      if (!enabled) {
+        clearRefreshTimer();
+        if (networkLoading && !manualRefresh) cancelLoad();
+        if (!loading) showLocalStatus();
+      } else if (active && !loading) void load();
+      render();
+    },
     setActive(next) {
       active = Boolean(next);
+      // A queued launch may still be resolving its reviewed Host entry.
+      if (networkLoading && !manualRefresh && !activeProcessId && !automaticAllowed()) {
+        cancelLoad();
+        showLocalStatus();
+        render();
+      }
       if (!active) {
         clearRefreshTimer();
         clearUiTimer();
         renderRealtime();
       } else {
+        if (snapshot && elements.badge.dataset.phase !== marketDisplayPhase(snapshot, now())) render();
         startUiTimer();
-        if (!loading && !snapshot) void load();
-        else if (!loading) scheduleRefresh();
+        if (loading || timer != null) return;
+        if (!snapshot && (emptyRetryAt == null || now().getTime() >= emptyRetryAt)) void load();
+        else scheduleRefresh();
       }
     },
     reset() {
       runtime = null;
-      generation += 1;
+      active = false;
+      localRead = false;
+      retryDelayMs = 0;
+      emptyRetryAt = null;
+      cancelLoad();
       clearRefreshTimer();
-      if (activeProcessId) {
-        void hostCall("process.cancel", { processId: activeProcessId }).catch(() => undefined);
-      }
-      activeProcessId = null;
+      clearUiTimer();
       snapshot = null;
       onUpdate(null, { source: "reset" });
-      selectedSectorId = null;
+      for (const [node, text] of initialLabels) setLabel(node, text);
       lastDelta = null;
       lastRefreshFailed = false;
       loading = false;
       elements.status.dataset.tone = "active";
-      elements.status.textContent = "工作区已切换，正在重新连接公开行情。";
+      elements.status.textContent = "工作区已切换，等待读取本地行情快照。";
       render();
     },
     dispose() {
-      generation += 1;
+      cancelLoad();
       clearRefreshTimer();
       clearUiTimer();
       unsubscribeOutput?.();

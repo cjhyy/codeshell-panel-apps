@@ -250,11 +250,11 @@
     },
     "download-service": {
       "entry": "app/tools/service.mjs",
-      "sha256": "99083f289df006d77ba32160e7a2bfe660d14fbd5920eac82b6b4e3cb019e953"
+      "sha256": "c0932ac191025be80f73758e28b75c5293e0fa9fc565f0a94606a29cfe5b9414"
     },
     "download-environment": {
       "entry": "app/tools/environment.mjs",
-      "sha256": "d08fe89a67844091eb19c7da37d9ce099753e6147939c21b27bb32f4f58ae744"
+      "sha256": "a98092de7a805107d8d8def505b9ac1e4569b5af6b7ca60052cfe4ccceac1b6e"
     }
   }
 }

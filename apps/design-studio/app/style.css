@@ -584,6 +584,13 @@ textarea:focus-visible {
   padding: 5px;
 }
 
+@media (max-height: 500px) {
+  /* The page selector remains available above the layer list. */
+  .sidebar-pages-list {
+    display: none;
+  }
+}
+
 .sidebar-page {
   display: grid;
   grid-template-columns: 10px minmax(0, 1fr) auto;
@@ -631,8 +638,10 @@ textarea:focus-visible {
 }
 
 .sidebar-layers {
+  display: grid;
+  grid-template-rows: auto auto minmax(0, 1fr);
   min-height: 0;
-  overflow: auto;
+  overflow: hidden;
 }
 
 .tool {
@@ -675,6 +684,7 @@ textarea:focus-visible {
 
 .stage-wrap {
   position: relative;
+  container-type: inline-size;
   min-width: 0;
   min-height: 0;
   overflow: hidden;
@@ -687,13 +697,17 @@ textarea:focus-visible {
   top: 46%;
   left: 50%;
   transform: translate(-50%, -50%);
-  color: var(--muted);
+  width: max-content;
+  max-width: calc(100% - 24px);
+  padding: 12px 16px;
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
   font-size: 16px;
   text-align: center;
-  white-space: nowrap;
   pointer-events: none;
 }
-.infinite-canvas-hint span { display: block; margin-top: 10px; font-size: 12px; }
+.infinite-canvas-hint span { display: block; margin-top: 8px; color: var(--muted); font-size: 12px; }
 .infinite-canvas-hint[hidden], #canvas-dimensions[hidden] { display: none; }
 .canvas-mode-upgrade { width: 100%; margin-bottom: 12px; }
 
@@ -723,7 +737,7 @@ textarea:focus-visible {
 
 #browser-surface[hidden] { display: none; }
 
-#renderer-mode { max-width: 170px; font: inherit; color: inherit; background: var(--surface); }
+#renderer-mode { max-width: 170px; font: inherit; color: inherit; background-color: var(--surface); }
 
 .stage-wrap[data-grid="true"] {
   background-image: radial-gradient(circle at 1px 1px, #323232 0.7px, transparent 0.8px);
@@ -805,6 +819,7 @@ textarea:focus-visible {
 .canvas-meta button {
   min-width: 26px;
   height: 24px;
+  white-space: nowrap;
   border-radius: 5px;
   padding: 0 6px;
   color: var(--muted);
@@ -820,6 +835,28 @@ textarea:focus-visible {
 #zoom-value {
   min-width: 47px;
   font-variant-numeric: tabular-nums;
+}
+
+/* Both desktop sidebars can leave less canvas space than a narrow webview. */
+@container (max-width: 448px) {
+  .canvas-meta {
+    display: grid;
+    grid-template-columns: 1fr auto 1fr 1px 46px 46px;
+    width: min(254px, calc(100% - 24px));
+    gap: 4px;
+  }
+  #renderer-mode, #renderer-state { grid-column: span 3; min-width: 0; max-width: none; }
+  #renderer-state { padding: 0; text-align: center; }
+  #renderer-state + .meta-divider { display: none; }
+  .canvas-meta .meta-divider { margin: 0; }
+}
+
+@container (max-width: 239px) {
+  .canvas-meta { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+  #renderer-mode, #renderer-state { grid-column: 1 / -1; }
+  .canvas-meta .meta-divider { display: none; }
+  .canvas-meta button, #zoom-value { grid-column: span 2; min-width: 0; padding: 0; }
+  #toggle-grid, #toggle-snap { grid-column: span 3; }
 }
 
 .meta-divider {
@@ -1300,8 +1337,54 @@ kbd {
 
 .layers-list {
   display: grid;
+  align-content: start;
+  overflow: auto;
+  overscroll-behavior: contain;
   gap: 1px;
   padding: 5px;
+}
+
+#locate-layer {
+  margin-left: auto;
+}
+
+.layer-touch-step {
+  display: none;
+}
+
+@media (any-pointer: coarse) {
+  .sidebar-layers .layers-heading {
+    flex-wrap: wrap;
+    padding: 2px;
+  }
+
+  .sidebar-layers .layers-heading button {
+    min-width: 44px;
+    height: 44px;
+    padding: 0 3px;
+    font-size: 12px;
+  }
+
+  .layer-touch-step {
+    display: block;
+  }
+}
+
+.layer-row[draggable="true"] {
+  cursor: grab;
+  user-select: none;
+}
+
+.layer-row[data-drop="above"] {
+  box-shadow: inset 0 2px var(--blue);
+}
+
+.layer-row[data-drop="below"] {
+  box-shadow: inset 0 -2px var(--blue);
+}
+
+.layer-row:focus-visible {
+  outline: 2px solid var(--blue);
 }
 
 .delivery-panel {
@@ -1429,7 +1512,7 @@ kbd {
   gap: 4px;
   min-height: 30px;
   border-radius: 6px;
-  padding: 0 3px 0 calc(6px + var(--layer-depth, 0) * 12px);
+  padding: 0 3px 0 min(32%, calc(6px + var(--layer-depth, 0) * 12px));
   color: var(--muted);
 }
 
@@ -1784,7 +1867,8 @@ dialog::backdrop {
 
 .repo-files-panel {
   display: grid;
-  grid-template-rows: auto auto minmax(0, 1fr) auto;
+  grid-template-rows: auto auto minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr);
   overflow: hidden;
 }
 
@@ -1795,42 +1879,19 @@ dialog::backdrop {
 .repo-files-heading {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+  gap: 5px;
   border-bottom: 1px solid var(--line);
-  padding: 11px 10px;
-}
-
-.repo-files-heading div {
-  min-width: 0;
-}
-
-.repo-files-heading strong,
-.repo-files-heading span {
-  display: block;
-}
-
-.repo-files-heading strong {
-  font-size: 12px;
-}
-
-.repo-files-heading span {
-  margin-top: 3px;
-  overflow: hidden;
-  color: var(--faint);
-  font-size: 10px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  padding: 8px;
 }
 
 .repo-files-heading button {
   flex: 0 0 auto;
-  height: 26px;
+  height: 34px;
   border-radius: 6px;
   padding: 0 7px;
-  color: var(--muted);
+  color: var(--text);
   background: var(--surface-2);
-  font-size: 10px;
+  font-size: 12px;
 }
 
 .repo-files-heading button:hover {
@@ -1840,34 +1901,19 @@ dialog::backdrop {
 
 .repo-files-summary {
   border-bottom: 1px solid var(--line);
-  padding: 8px 10px;
+  padding: 6px 10px;
   color: var(--muted);
-  font-size: 10px;
+  font-size: 11px;
   line-height: 1.4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .repo-files-list {
   align-content: start;
   grid-auto-rows: min-content;
   min-height: 0;
-}
-
-.repo-files-footer {
-  display: grid;
-  gap: 7px;
-  border-top: 1px solid var(--line);
-  padding: 9px 10px 10px;
-}
-
-.repo-files-footer button {
-  width: 100%;
-}
-
-.repo-files-footer span {
-  color: var(--faint);
-  font-size: 10px;
-  line-height: 1.4;
-  text-align: center;
 }
 
 .dialog-card footer {
@@ -2040,6 +2086,7 @@ dialog::backdrop {
   right: 14px;
   bottom: 54px;
   max-width: min(340px, calc(100% - 28px));
+  overflow-wrap: anywhere;
   border: 1px solid var(--line-strong);
   border-radius: 9px;
   padding: 9px 11px;
@@ -2133,7 +2180,7 @@ dialog::backdrop {
 
   .document-switcher {
     max-width: 100%;
-    height: 23px;
+    height: 28px;
     padding: 0 3px;
   }
 
@@ -2154,6 +2201,7 @@ dialog::backdrop {
 
   .topbar {
     z-index: 10;
+    grid-template-columns: auto minmax(0, 1fr) auto;
     gap: 5px;
     padding: 0 5px;
   }
@@ -2168,6 +2216,8 @@ dialog::backdrop {
 }
 
 @media (max-width: 500px) {
+  .toast { bottom: 84px; }
+
   .comparison-metrics,
   .comparison-previews {
     grid-template-columns: 1fr;

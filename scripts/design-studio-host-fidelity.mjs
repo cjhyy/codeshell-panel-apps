@@ -20,7 +20,7 @@ export const DESIGN_STUDIO_SAMPLE_FLAG = "--design-studio-sample";
 export const DESIGN_STUDIO_PROBE_FLAG = "--design-studio-probe";
 export const DESIGN_STUDIO_FORCE_DSF_FLAG = "--design-studio-force-dsf";
 export const DESIGN_STUDIO_DISABLE_GPU_RASTER_FLAG = "--design-studio-disable-gpu-raster";
-const USAGE = "usage: node scripts/check-panel-desktop.mjs <built-host-checkout> [new-report.json] [--app <panel-id>] | " +
+const USAGE = "usage: node scripts/check-panel-desktop.mjs <built-host-checkout> [new-report.json] [--app <panel-id> | --startup] | " +
   `<built-host-checkout> ${DESIGN_STUDIO_FIDELITY_FLAG} [${DESIGN_STUDIO_SAMPLE_FLAG} <absolute.codesign.json>]`;
 
 /** Build outputs hashed by the existing desktop gate (unchanged list). */
@@ -51,6 +51,7 @@ export const FIDELITY_HOST_FILES = Object.freeze([...REQUIRED_HOST_FILES]);
  */
 export function parsePanelDesktopArguments(argv, _environment = {}) {
   const [hostArgument, ...rest] = argv;
+  let checkLauncherStartup = false;
   let reportArgument, selectedApp, fidelity = false, samplePath = null, sampleSeen = false, probe = false, forceDeviceScaleFactor = null, disableGpuRasterization = false;
   if (!hostArgument || hostArgument.startsWith("--"))
     throw new Error(`a built Host checkout path is required; ${USAGE}`);
@@ -59,6 +60,9 @@ export function parsePanelDesktopArguments(argv, _environment = {}) {
     if (value === "--app") {
       if (selectedApp || !rest[index + 1] || rest[index + 1].startsWith("--")) throw new Error("--app requires one Panel id");
       selectedApp = rest[++index];
+    } else if (value === "--startup") {
+      if (checkLauncherStartup) throw new Error("--startup given twice");
+      checkLauncherStartup = true;
     } else if (value === DESIGN_STUDIO_FIDELITY_FLAG) {
       if (fidelity) throw new Error(`${DESIGN_STUDIO_FIDELITY_FLAG} given twice`);
       fidelity = true;
@@ -90,6 +94,10 @@ export function parsePanelDesktopArguments(argv, _environment = {}) {
   if (forceDeviceScaleFactor !== null && !fidelity) throw new Error(`${DESIGN_STUDIO_FORCE_DSF_FLAG} requires ${DESIGN_STUDIO_FIDELITY_FLAG}`);
   // Single-variable raster-backend control for the owned Electron only; probes only.
   if (disableGpuRasterization && !probe) throw new Error(`${DESIGN_STUDIO_DISABLE_GPU_RASTER_FLAG} requires ${DESIGN_STUDIO_PROBE_FLAG}`);
+  if (checkLauncherStartup) {
+    if (fidelity || selectedApp) throw new Error("--startup requires all six panels and cannot be combined with --app or fidelity");
+    return { hostArgument, reportArgument, selectedApp, designStudioFidelity: null, checkLauncherStartup };
+  }
   if (!fidelity) return { hostArgument, reportArgument, selectedApp, designStudioFidelity: null };
   // Breaking for this opt-in only: outputs are created by the harness itself in the
   // root-owned system temp directory and written through held handles.
@@ -936,19 +944,19 @@ function serializeFailure(failure, depth = 0) {
  * (useExternalRuntimeModels → externalRuntime:models → ExternalRuntimeModelService
  * .list → discoverCodexModels), which spawns `codex app-server` from PATH when the
  * user-scope feature flag external_agent_runtime (default true) is on. That is a
- * Host provider integration, not a Design Studio rendering/persistence path, so the
- * fidelity opt-in turns the Host's own flag off in its private CODE_SHELL_HOME.
+ * Host provider integration. Both fidelity and mock-keychain tests turn the
+ * Host's own flag off in their private CODE_SHELL_HOME.
  * No provider is mocked and no check is skipped: NativeEntry custody still verifies
  * every started entry, and the legacy no-flag gate keeps its settings unchanged.
  */
 export const EXTERNAL_AGENT_RUNTIME_BOUNDARY = Object.freeze({
   status: "NOT_APPLICABLE",
   setting: "featureFlags.external_agent_runtime=false in the private fixture CODE_SHELL_HOME/settings.json (Host user scope)",
-  reason: "Host startup model discovery spawns `codex app-server` from PATH; external agent runtimes are a Host provider integration, not a Design Studio fidelity surface",
+  reason: "Host startup model discovery spawns `codex app-server` from PATH. Provider discovery is outside the offline panel test scope.",
   legacyGate: "the no-flag desktop gate is unchanged and still exercises (and reports) this Host behaviour",
 });
-export function desktopFixtureSettings({ fidelity = false } = {}) {
-  return fidelity ? { autoUpdates: false, featureFlags: { external_agent_runtime: false } } : { autoUpdates: false };
+export function desktopFixtureSettings({ fidelity = false, mockKeychain = false } = {}) {
+  return fidelity || mockKeychain ? { autoUpdates: false, featureFlags: { external_agent_runtime: false } } : { autoUpdates: false };
 }
 
 export function buildFidelityFailurePartial({ stage, failure, fidelityReport, artifacts = [], cleanup, boundaries = null }) {

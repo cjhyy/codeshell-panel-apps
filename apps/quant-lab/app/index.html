@@ -111,7 +111,16 @@
             <div>
               <span class="eyebrow">A-SHARE SELECTION</span>
               <h1 id="module-today-title" tabindex="-1">A 股选股</h1>
-              <p>系统每天发现主题与板块，你也可以长期关注自己的板块和个股；所有时机都附带公告、新闻、风险与失效条件。</p>
+              <p id="market-network-notice">
+                本项目的盘面与选股联网设置不影响持仓报价。
+                <button class="ghost-button" type="button" data-module-link="holdings">持仓行情设置</button>
+              </p>
+              <div class="selection-refresh-settings">
+                <label><input id="selection-auto-refresh" type="checkbox" disabled aria-describedby="selection-refresh-status">自动联网刷新</label>
+                <button id="selection-refresh-once" type="button" class="ghost-button" disabled>联网刷新一次</button>
+                <button id="selection-refresh-reload" type="button" class="ghost-button" hidden>重读设置</button>
+                <span id="selection-refresh-status" role="status">正在读取本项目设置…</span>
+              </div>
             </div>
             <button class="stock-page-entry" type="button" data-module-link="stock">
               <span>个股数据与诊断</span>
@@ -322,7 +331,7 @@
               </div>
             </header>
             <p id="selection-status" class="selection-status" role="status" aria-live="polite">
-              正在读取板块历史、成分股、复权行情、公告与新闻；首次运行可能需要确认本机只读程序。
+              正在读取本地选股快照，首次运行可能需要确认本机只读程序。
             </p>
             <p id="selection-scan-progress" class="selection-scan-progress" role="status" aria-live="polite" hidden></p>
             <section id="selection-scan-coverage" class="selection-scan-coverage" aria-label="本轮选股范围" hidden>
@@ -761,7 +770,7 @@
               <div id="market-insight-empty" class="market-insight-empty">
                 <div>
                   <b>看行情不需要先做诊断</b>
-                  <span>上方盘面会自动刷新；需要复盘时，再把一次解读保存到当前项目。</span>
+                  <span>盘面刷新方式由本项目的选股设置控制。需要复盘时，可保存一次盘面解读。</span>
                 </div>
                 <button type="button" data-market-command="market-overview">保存首份盘面解读</button>
               </div>
@@ -1181,6 +1190,22 @@
           <p id="portfolio-status" class="portfolio-status" role="status" aria-live="polite">
             正在读取交易记录…
           </p>
+          <section class="portfolio-service" aria-label="持仓和自选行情后台服务">
+            <div class="portfolio-service-controls">
+              <label for="portfolio-background-updates">行情启动方式</label>
+              <select id="portfolio-background-updates" aria-describedby="portfolio-service-hint portfolio-service-scope" disabled>
+                <option value="" disabled>等待确认</option>
+                <option value="on-demand">打开面板时更新</option>
+                <option value="always">跟随 CodeShell 启动</option>
+                <option value="off">关闭自动更新</option>
+              </select>
+              <strong id="portfolio-service-state" role="status">读取中…</strong>
+              <button id="portfolio-quote-stop" class="ghost-button" type="button" disabled>暂停行情</button>
+              <button id="portfolio-service-refresh" class="ghost-button" type="button" disabled>刷新状态</button>
+            </div>
+            <p id="portfolio-service-hint" aria-live="polite"></p>
+            <p id="portfolio-service-scope">暂停或关闭后，持仓和关注停止自动报价，持仓历史仅使用本地数据。选股、资讯和研究页仍可独立联网。</p>
+          </section>
           <article id="portfolio-empty" class="stage-empty" hidden>
             <span class="stage-label">GET STARTED</span>
             <h2>还没有持仓记录</h2>
@@ -1202,8 +1227,6 @@
 
               </dl>
               <p id="portfolio-quote-status" role="status">等待持仓行情…</p>
-              <label class="portfolio-background-option"><input id="portfolio-background-updates" type="checkbox">后台更新：CodeShell 运行期间持续更新，关闭面板也继续</label>
-              <button id="portfolio-quote-stop" class="ghost-button" type="button">暂停行情</button>
               <p id="portfolio-summary-note">补齐最新价格和汇率后显示人民币总资产。</p>
               <details class="portfolio-data-details">
                 <summary>查看估值数据来源</summary>
@@ -1242,7 +1265,7 @@
               </details>
               <footer class="performance-footer">
                 <span>按北京时间日终估值；收益率按资金进出调整后逐日复合。</span>
-                <button id="portfolio-history-sync" class="ghost-button" type="button">补齐历史行情</button>
+                <button id="portfolio-history-sync" class="ghost-button" type="button">联网补齐历史行情</button>
               </footer>
               <p id="portfolio-history-status" role="status"></p>
             </section>
@@ -1415,7 +1438,6 @@
                   placeholder="阈值"
                   hidden
                 />
-                <button id="watch-add" class="ghost-button" type="button">添加</button>
                 <div id="watch-compound-editor" class="watch-compound-editor" hidden>
                   <div class="watch-compound-mode">
                     <span>组合方式</span>
@@ -1444,6 +1466,7 @@
                   </label>
                   <small>组合提醒由本地引擎直接判断；价格、RSI 与回撤均取同一份最新行情。</small>
                 </div>
+                <button id="watch-add" class="ghost-button" type="button">添加</button>
               </div>
               <div id="watchlist-items" class="watchlist-items"></div>
               <section class="watch-event-panel" aria-labelledby="watch-event-title">
@@ -2329,13 +2352,17 @@
             <div>
               <span class="eyebrow">LOCAL DECISION RECORD</span>
               <h1 id="module-notes-title" tabindex="-1">笔记</h1>
-              <p>记录当时的判断、依据和复盘结果；可关联标的、交易、资讯或规则。</p>
+              <p>记录判断与复盘，关联标的、交易、资讯或规则。<span id="notes-project-hint" hidden>在「数据源」核对项目目录<span id="notes-console-hint">或查看 CLI 命令</span>。</span></p>
             </div>
-            <button id="notes-new" type="button" class="primary-button">新建笔记</button>
+            <div class="notes-actions">
+              <button id="notes-reload" type="button" class="ghost-button">重新读取</button>
+              <button id="notes-new" type="button" class="primary-button">新建笔记</button>
+            </div>
           </header>
           <p id="notes-live" class="notes-live" role="status" aria-live="polite">正在读取本地笔记…</p>
           <form id="notes-form" class="notes-form" hidden>
             <input id="notes-edit-id" type="hidden" />
+            <p id="notes-edit-status" role="status" hidden></p>
             <label>标题 <input id="notes-title" maxlength="160" required /></label>
             <label>正文（纯文本） <textarea id="notes-body" rows="6" maxlength="100000"></textarea></label>
             <label>标签（逗号分隔） <input id="notes-tags" maxlength="300" placeholder="AAPL, 复盘" /></label>
@@ -2347,6 +2374,7 @@
             </div>
           </form>
           <div class="notes-filters" aria-label="笔记筛选">
+            <label>笔记 ID <input id="notes-filter-id" type="search" autocomplete="off" placeholder="粘贴完整 ID，可带双引号" /></label>
             <label>标的 <input id="notes-filter-instrument" maxlength="80" autocomplete="off" list="a-share-stock-options" placeholder="名称或代码" /></label>
             <label>标签 <input id="notes-filter-tag" placeholder="全部" /></label>
             <label>关联类型 <select id="notes-filter-link"><option value="all">全部</option><option value="instrument">标的</option><option value="transaction">交易</option><option value="news">资讯</option><option value="rule">规则</option></select></label>
@@ -2415,6 +2443,17 @@
     <dialog id="data-sources-dialog" aria-labelledby="sources-title">
       <div class="dialog-card sources-dialog-card">
         <header><div><span class="eyebrow">DATA SOURCES</span><h2 id="sources-title">数据源管理</h2></div><button id="sources-close" type="button" aria-label="关闭数据源">关闭</button></header>
+        <details id="sources-project-check" hidden>
+          <summary>核对项目目录</summary>
+          <p id="sources-console-hint">在常驻 CLI 输入 <code>:status</code>，核对 <code>result.project</code> 与下方目录。</p>
+          <pre id="sources-project-path" dir="ltr"></pre>
+        </details>
+        <div id="sources-notes-example" hidden>
+          <label for="sources-notes-command">面板 CLI · 只读笔记查询</label>
+          <input id="sources-notes-command" type="text" readonly value="notes --summary" autocomplete="off" spellcheck="false" aria-describedby="sources-notes-help sources-notes-status" />
+          <small id="sources-notes-help">点击或用 Tab 全选，复制到常驻 CLI 后回车。<br>按更新时间列出最多 5 条笔记的 ID 和标题。</small>
+          <small id="sources-notes-status" role="status" hidden></small>
+        </div>
         <p>按数据用途接入。这里显示实际支持的能力，行情时点和来源故障单独保留。</p>
         <form id="sources-form">
           <label for="sources-industry">行业分类与成分</label>

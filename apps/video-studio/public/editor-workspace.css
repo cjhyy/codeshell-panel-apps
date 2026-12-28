@@ -750,7 +750,7 @@
 
 /* The unified workbench's pages are tabs in the top bar, not a column beside the panels. */
 .topbar:has(> .rail-top) {
-  gap: 16px;
+  gap: 10px;
 }
 .topbar:has(> .rail-top) .project-breadcrumb {
   flex: 0 1 auto;
@@ -761,10 +761,10 @@
 }
 .rail.rail-top {
   display: flex;
-  flex: 1 1 auto;
+  flex: 1 0 auto;
   flex-direction: row;
   align-items: center;
-  justify-content: center;
+  justify-content: safe center;
   gap: 2px;
   min-width: 0;
   padding: 0;
@@ -773,7 +773,8 @@
   overflow-x: auto;
   scrollbar-width: none;
 }
-.rail-top .rail-item {
+.rail-top .rail-item,
+.topbar > .rail-new {
   flex: 0 0 auto;
   flex-direction: row;
   min-height: 30px;
@@ -783,21 +784,25 @@
   font-size: 12px;
   white-space: nowrap;
 }
-.rail-top .rail-bottom {
-  flex-direction: row;
-  margin: 0 0 0 6px;
-  padding-left: 8px;
-  border-left: 1px solid var(--line, #282b2e);
-}
-.rail-top .rail-bottom > span {
+.open-projects > span {
   display: none;
 }
+@media (min-width: 901px) and (max-width: 1040px) {
+  .topbar:has(> .rail-top) .editor-export-jobs-label {
+    display: none;
+  }
+  .topbar:has(> .rail-top) .rail-top .rail-item {
+    padding-inline: 5px;
+  }
+}
 /* Below this the tabs keep only their icons; names stay readable and in title tooltips. */
-@media (max-width: 1320px) {
-  .rail-top .rail-item {
+@media (max-width: 1400px) {
+  .rail-top .rail-item,
+  .topbar > .rail-new {
     padding-inline: 7px;
   }
-  .rail-top .rail-item > span {
+  .rail-top .rail-item > span,
+  .topbar > .rail-new > span {
     position: absolute;
     width: 1px;
     height: 1px;
@@ -822,11 +827,53 @@
     padding-inline: 8px;
     border-top: 1px solid var(--line, #282b2e);
   }
-  .rail-top .rail-item > span {
+  .rail-top .rail-item > span,
+  .topbar > .rail-new > span {
     position: static;
     width: auto;
     height: auto;
     clip-path: none;
+  }
+}
+
+/* Project actions stay outside the horizontally scrolling page tabs. */
+@media (max-width: 620px) {
+  .topbar:has(> .rail-top) {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto auto;
+    gap: 2px 5px;
+    padding-top: 4px;
+  }
+  .topbar > .rail-top {
+    grid-row: 3;
+  }
+  .topbar > .rail-top,
+  .topbar:has(> .rail-top) .header-actions {
+    grid-column: 1 / -1;
+  }
+  .topbar:has(> .rail-top) .header-actions {
+    margin-left: 0;
+  }
+  .topbar:has(> .rail-top) .save-indicator {
+    display: flex;
+    margin-right: auto;
+    font-size: 11px;
+  }
+  .topbar > .rail-new {
+    color: var(--accent);
+    background: #b7eec812;
+    min-height: 33px;
+  }
+  .topbar > .rail-new:hover {
+    background: #b7eec824;
+  }
+  .topbar:has(> .rail-top) .open-projects {
+    width: auto;
+    gap: 5px;
+    border-color: #373b3f;
+  }
+  .topbar:has(> .rail-top) .open-projects > span {
+    display: inline;
   }
 }
 

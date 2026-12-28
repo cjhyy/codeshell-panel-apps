@@ -248,6 +248,33 @@ and no provider credentials. It also checks the declared Runtime Skill points
 to the bundled CLI. Add domain-specific subprocess tests to the owning app suite
 for actual reads/writes, malformed inputs, revision conflicts and prerequisites.
 
+The optional interactive entry lives at `app/tools/console.mjs`. Delegate to the
+same package's public CLI with a fixed project root. Reserve stdin for one line
+per request, keep progress on stderr, and never execute shell source or replay
+failed writes. Update `shared/panel-console.mjs` once, run
+`node scripts/sync-panel-console.mjs`, then rebuild Video Studio. The offline
+gate checks all six copies. Document terminal use in the package's Runtime Skill.
+See [panel startup](docs/panel-startup.md) for lifetime and authorization boundaries.
+
+To check the built CodeShell CLI against every installed package, run
+`npm run test:host-console -- /absolute/path/to/codeshell` after both builds.
+The Host must include `panel startup --json`. The test checks each installed
+console as the directory default, reads the checked selection, runs the
+foreground command and clears the selection after removing bindings. It also
+installs two copies of Starter with identical titles and versions to verify
+that selecting one by ID and opening the other preserves the chosen default.
+The check also binds a copy without the interactive entry and verifies
+that its one-shot tool cannot become a terminal or desktop startup choice.
+The check installs into a temporary home, binds the apps to a disposable project,
+executes the real `code-shell panel list` and `panel console` commands, and unbinds
+the fixtures. No provider account is required.
+
+Append `--tty` to exercise the built Host in a real terminal using Desktop's
+`node-pty` dependency. The optional gate picks Starter in a Chinese startup menu,
+launches the bare CLI, checks `:status` in every installed console, and returns
+through `:switch` and the English menu without changing the startup choice.
+Run it on a checkout with that native dependency available to the Node executable.
+
 ## System boundary
 
 This repository is exclusively for Desktop Panel Apps. Packages must not
@@ -365,6 +392,39 @@ the captured Electron ChildProcess has exited before deleting its temporary HOME
 an unverified live process retains that directory and fails the gate. Fallback
 termination uses only that captured child handle. Final reports are written only
 after verified shutdown and successful directory cleanup.
+
+For an isolated local run on a Host with mock keychain support, set
+`CODESHELL_E2E_MOCK_KEYCHAIN=1`. The runner checks the actual Electron
+bootstrap receipt for the owned PID, acceptance app name and mock switch.
+It disables external agent discovery in the private test home to keep unrelated
+providers on the local PATH out of the run. All native process receipts are
+still required. This mode does not exercise production credential storage. When the Host
+exposes terminal preferences, the standard six-app gate additionally checks
+project isolation, same-version package changes, exact restore and reset.
+
+On Hosts that report `capabilities.packageAssets.hasConsole`, the desktop
+check removes the interactive entry from each temporary update while keeping
+the one-shot tools. It checks the installed UI in both projects, restores one
+project at a time, and rechecks that console hints follow the selected package.
+
+Append `--startup` to the full gate to verify all six restored packages in one
+project on a Host with launcher startup controls and the Terminal → Panel CLI
+menu. The same isolated Electron instance enables all six switches in Extensions, stars Starter,
+seeds a synthetic conversation through the Host fixture, and reloads the
+renderer. The report records each guest's visibility and whether its manifest
+allows session context. It verifies command palette selection and opens all
+six installed consoles alongside the original shell. It checks the project
+with `:status` and returns to each live tab from the menu, command palette,
+launcher and startup settings. The startup card must preserve the search,
+offer the matching existing tab before a new launch, and accept a fresh
+`:format` query without starting another process. The test exits each console
+with `:quit` and reopens one in place. It then verifies opt-in for all six
+desktop CLIs, checks the settings from the host CLI, reloads, and turns
+automatic startup off while the running consoles are still usable.
+Only local control commands run in those PTYs. The test checks for duplicate
+guests or conversations and changes to the terminal default, then runs the
+normal process cleanup checks. Use a new report filename for each run.
+The option cannot be combined with `--app` or `--design-studio-fidelity`.
 
 ## Read-only release ZIP verification
 

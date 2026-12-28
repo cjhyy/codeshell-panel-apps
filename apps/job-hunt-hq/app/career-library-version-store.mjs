@@ -19,18 +19,29 @@ function scopedCalls(scope, beforeOperation = async () => {}) {
   };
 }
 
+async function readVersionDocument(call, path, label) {
+  let file;
+  try {
+    file = await call("workspace.readText", { path });
+  } catch (error) {
+    if (!error.path) throw error;
+    throw Object.assign(new Error(`无法读取${label}，请检查文件和权限`), { code: error.code });
+  }
+  // JSON.parse may quote the candidate's historical answers in its error message.
+  try { return JSON.parse(file.content); }
+  catch { throw new Error(`${label}不是有效 JSON`); }
+}
+
 export async function readCareerLibraryVersion(versionInput, { scope, beforeOperation } = {}) {
   const version = normalizeCareerLibraryVersion(versionInput);
   if (!version) throw new Error("知识库版本索引无效");
   const call = scopedCalls(scope, beforeOperation);
-  const file = await call("workspace.readText", { path: version.path });
-  const manifest = JSON.parse(file.content);
+  const manifest = await readVersionDocument(call, version.path, "知识库版本清单");
   if (manifest?.format !== FORMAT || manifest.schemaVersion !== 1 || manifest.version?.id !== version.id || manifest.version?.path !== version.path || !/^[0-9a-f]{64}$/.test(manifest.sha256 || "") || (version.sha256 && version.sha256 !== manifest.sha256) || (version.updateSha256 && version.updateSha256 !== manifest.version?.updateSha256)) throw new Error("知识库版本清单无效或已变化");
   const documents = new Map();
   for (const descriptor of projectSnapshotShardDescriptors(manifest.root)) {
     if (!fields.has(descriptor.field) || manifest.root.artifactStorage?.schemaVersion !== 2) throw new Error("知识库版本含无关或可变分片");
-    const shard = await call("workspace.readText", { path: descriptor.path });
-    documents.set(descriptor.path, JSON.parse(shard.content));
+    documents.set(descriptor.path, await readVersionDocument(call, descriptor.path, `知识库版本分片 ${descriptor.path}`));
   }
   const snapshot = createCareerLibrarySnapshot(hydrateProjectSnapshotDocuments(manifest.root, documents));
   if (await digest(snapshot) !== manifest.sha256) throw new Error("知识库版本内容校验失败，历史内容未被采用");

@@ -46,7 +46,11 @@ if (mode === 'unresponsive') {
   });
 }
 `);
-  return { sandbox, entry, options: { args: [entry, sandbox, mode], env: {}, timeoutMs: 500,
+  // Only these fixtures intentionally hang. Importing Node under load can
+  // take longer than 500 ms, swallowing the normal exit or primary failure
+  // that the other fixtures need to observe before requesting shutdown.
+  const hangs = ["timeout", "close-failure", "hung-close", "unresponsive"].includes(mode);
+  return { sandbox, entry, options: { args: [entry, sandbox, mode], env: {}, timeoutMs: hangs ? 500 : 5_000,
     graceMs: 600, killMs: 150 } };
 }
 
@@ -134,7 +138,7 @@ test("real worker timeout requests async close, preserves timeout failure and de
 test("actual captured worker SIGTERM awaits close and sends a receipt", async t => {
   const { sandbox, options } = await fixture(t, "signal");
   let child;
-  const running = runOwnedUpgradeWorker({ ...options, timeoutMs: 5_000, onChild: owned => { child = owned; } });
+  const running = runOwnedUpgradeWorker({ ...options, onChild: owned => { child = owned; } });
   for (let attempt = 0; attempt < 100; attempt++) {
     if (await access(join(sandbox, "ready")).then(() => true, () => false)) break;
     await delay(10);

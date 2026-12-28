@@ -73,11 +73,14 @@ function normalizedHeader(value) {
 }
 
 export function isSafeCsvPath(value) {
+  return isSafeProjectPath(value) && value.toLowerCase().endsWith(".csv");
+}
+
+export function isSafeProjectPath(value) {
   if (
     typeof value !== "string" ||
     value.length === 0 ||
     value.length > 512 ||
-    !value.toLowerCase().endsWith(".csv") ||
     value.startsWith("/") ||
     value.includes(":") ||
     value.includes("\\") ||

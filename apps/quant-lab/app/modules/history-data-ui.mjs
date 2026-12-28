@@ -12,7 +12,7 @@ import {
   historySourceLabel,
   validateHistoryDataSourceDefinition,
 } from "../market-data-sources.mjs";
-import { fingerprintBars, parseOhlcvCsv } from "../engine.mjs";
+import { fingerprintBars, isSafeCsvPath, isSafeProjectPath, parseOhlcvCsv } from "../engine.mjs";
 
 const DATA_DIRECTORY = "data/market";
 const META_SUFFIX = ".meta.json";
@@ -687,6 +687,16 @@ export function parseHistoryDatasetMeta(text, path, csvPaths = new Set()) {
   });
 }
 
+function verifyHistoryCsv(csv, meta) {
+  const bars = parseOhlcvCsv(csv);
+  if (
+    bars.length !== meta.bars ||
+    bars[0]?.date !== meta.from ||
+    bars.at(-1)?.date !== meta.to ||
+    fingerprintBars(bars) !== meta.fingerprint
+  ) throw new Error("单股回测数据正文与元数据校验不一致，请先备份并检查 CSV 及其元数据");
+}
+
 export function parseHistorySyncBundle(value, input) {
   const request = normalizeHistoryRequest(input);
   if (typeof value === "string") {
@@ -722,13 +732,7 @@ export function parseHistorySyncBundle(value, input) {
     meta.adjust !== request.adjust ||
     (request.source !== AUTO_DATA_SOURCE_ID && meta.source !== request.source)
   ) throw new Error("单股回测数据与请求口径不一致");
-  const bars = parseOhlcvCsv(value.csv);
-  if (
-    bars.length !== meta.bars ||
-    bars[0]?.date !== meta.from ||
-    bars.at(-1)?.date !== meta.to ||
-    fingerprintBars(bars) !== meta.fingerprint
-  ) throw new Error("单股回测数据正文与元数据校验不一致");
+  verifyHistoryCsv(value.csv, meta);
   return Object.freeze({
     request,
     csv: value.csv,
@@ -760,6 +764,9 @@ export function createHistoryDataController(options) {
   const onHistorySummary = options.onHistorySummary ?? (() => undefined);
   const monotonicNow = options.monotonicNow ?? (() => performance.now());
   let datasets = [];
+  // Local files are loaded on demand only. They must never join managed sync.
+  let localCsvPaths = [];
+  let listingTruncated = false;
   let skippedDatasets = 0;
   let loading = false;
   let sourcePreferences = { cn: AUTO_DATA_SOURCE_ID, us: AUTO_DATA_SOURCE_ID };
@@ -792,6 +799,30 @@ export function createHistoryDataController(options) {
   const projectFillSymbols = new Map();
   let automaticProjectFillInFlight = null;
   const historyProcessRecords = new Map();
+  // History maintenance belongs to the whole visible panel, across all tabs.
+  // Keep at most one delayed recheck. A directory reload also verifies status.
+  let maintenance = new AbortController();
+  let deferredCheck = null;
+  let disposed = false;
+  const available = () => contextState().trusted === true && contextState().visible !== false && document.visibilityState !== "hidden";
+  function mayContinue(signal, retry = load) {
+    if (!signal || (!signal.aborted && available())) return true;
+    if (!deferredCheck || retry === load) deferredCheck = retry;
+    return false;
+  }
+  function syncActivity() {
+    if (disposed) return;
+    if (!available()) {
+      maintenance.abort();
+      return;
+    }
+    if (maintenance.signal.aborted) maintenance = new AbortController();
+    if (!deferredCheck || loading || historyStatusPromise || historyInitializing ||
+        automaticFillInFlight || automaticProjectFillInFlight) return;
+    const retry = deferredCheck;
+    deferredCheck = null;
+    void retry();
+  }
 
   function renderSourceRegistry() {
     if (!elements.sourceList) return;
@@ -1360,9 +1391,9 @@ export function createHistoryDataController(options) {
     if (epoch !== currentEpoch()) throw new Error("项目已切换；历史请求已停止提交");
   }
 
-  async function epochCall(epoch, method, params) {
+  async function epochCall(epoch, method, params, signal) {
     checkEpoch(epoch);
-    const result = await hostCall(method, params);
+    const result = await hostCall(method, params, signal ? { signal } : undefined);
     checkEpoch(epoch);
     return result;
   }
@@ -1457,8 +1488,11 @@ export function createHistoryDataController(options) {
     } });
 
   async function initializeHistoryLibrary({ automatic = false } = {}) {
+    const signal = automatic ? maintenance.signal : undefined;
+    if (!mayContinue(signal)) return;
     if (historyStatusChecking) return;
     if (historyInitializing) {
+      if (automatic) return;
       historyCancelled = true;
       renderHistoryBootstrap();
       await historyBatch.cancel().catch(() => undefined);
@@ -1478,14 +1512,15 @@ export function createHistoryDataController(options) {
         : "core";
       const source = historyLibrarySource(elements.bootstrapSource.value);
       await restoreLibrary(); checkEpoch(epoch);
-      const task = await historyBatch.run({ scope, source: source.id, maxItems: 20, ...libraryRequest() });
-      if (epoch !== currentEpoch()) return;
+      if (!mayContinue(signal)) return;
+      const task = await historyBatch.run({ scope, source: source.id, maxItems: 20, ...libraryRequest() }, { signal });
+      if (epoch !== currentEpoch() || !mayContinue(signal)) return;
       if (historyCancelled) { historyMessage = "历史批次已停止；已提交的数据会在下一批复用。"; return; }
       if (task.status !== "succeeded") throw new Error(`${task.error?.code ? `${task.error.code}: ` : ""}${task.error?.message ?? "历史批次未完成，请检查任务状态后显式继续"}`);
       const summary = parseHistoryLibrarySummary(task.result?.result ?? task.result);
       historySummary = summary;
       syncBootstrapScopeToSummary();
-      await epochCall(epoch, "storage.set", { key: historyStatusKey(), value: summary }).catch(() => undefined);
+      await epochCall(epoch, "storage.set", { key: historyStatusKey(), value: summary }, signal).catch(() => undefined);
       checkEpoch(epoch);
       const onlyUnavailable = historyOnlyUnavailable(summary);
       historyMessageTone = summary.remaining > 0 || summary.failed > 0 ? "warning" : "idle";
@@ -1501,7 +1536,7 @@ export function createHistoryDataController(options) {
         ? onlyUnavailable ? "历史数据已核对，个别股票暂不可用" : "历史基础库部分完成，可继续核验"
         : automatic ? "A 股历史基础库已自动补齐" : "A 股历史基础库初始化完成");
     } catch (error) {
-      if (epoch === currentEpoch() && !historyCancelled) {
+      if (epoch === currentEpoch() && !historyCancelled && mayContinue(signal)) {
         historyMessageTone = "error";
         historyMessage = error instanceof Error ? error.message : "历史基础库初始化失败";
         if (/HISTORY_LEGACY_PROTOCOL|旧.*协议|旧版.*历史/u.test(historyMessage)) historyMessage += " 点击「使用本项目隔离历史库」即可继续补齐；原库保留只读，不混写或删除。";
@@ -1511,11 +1546,15 @@ export function createHistoryDataController(options) {
         historyInitializing = false;
         historyStartedAt = null;
         renderHistoryBootstrap();
+        syncActivity();
       }
     }
   }
 
-  async function refreshHistorySummaryFromLocal() {
+  async function refreshHistorySummaryFromLocal({ manual = false } = {}) {
+    const signal = manual ? undefined : maintenance.signal;
+    const allowed = () => mayContinue(signal, refreshHistorySummaryFromLocal);
+    if (!allowed()) return null;
     if (historyInitializing) return historySummary;
     if (historyStatusPromise) return historyStatusPromise;
     const epoch = currentEpoch();
@@ -1526,10 +1565,11 @@ export function createHistoryDataController(options) {
       let processId = null;
       try {
         await restoreLibrary(); checkEpoch(epoch);
+        if (!allowed()) return null;
         const runtime = await ensureHistoryRuntime();
         checkEpoch(epoch);
         const entryHandle = await reviewedEntry(hostCall, "initialize-a-share-history", runtime.executableHandle);
-        if (epoch !== currentEpoch()) return null;
+        if (epoch !== currentEpoch() || !allowed()) return null;
         const started = await hostCall("process.spawn", {
           executableHandle: runtime.executableHandle,
           entryHandle,
@@ -1540,24 +1580,24 @@ export function createHistoryDataController(options) {
             "status",
             historySummary?.source ?? HISTORY_LIBRARY_DEFAULT_SOURCE,
           ), ...(librarySelection.id ? ["--library-id", librarySelection.id] : [])],
-        });
+        }, signal ? { signal } : undefined);
         if (typeof started?.processId !== "string") return historySummary;
         processId = started.processId;
         if (epoch !== currentEpoch()) { void hostCall("process.cancel", { processId }).catch(() => {}); return null; }
         historyProcessId = processId;
         const record = await waitForHistoryExit(processId);
-        if (epoch !== currentEpoch()) return null;
+        if (epoch !== currentEpoch() || !allowed()) return null;
         if (record.exit?.code !== 0) throw new Error(historyProcessError(record.stderr));
         historySummary = parseHistoryLibrarySummary(record.stdout);
         historyStatusRecoveryFailed = false;
         syncBootstrapScopeToSummary();
-        await epochCall(epoch, "storage.set", { key: historyStatusKey(), value: historySummary }).catch(() => undefined);
+        await epochCall(epoch, "storage.set", { key: historyStatusKey(), value: historySummary }, signal).catch(() => undefined);
         checkEpoch(epoch);
         historyMessage = "";
         historyMessageTone = historySummary.remaining > 0 || historySummary.failed > 0 ? "warning" : "idle";
         return historySummary;
       } catch (error) {
-        if (epoch !== currentEpoch()) return null;
+        if (epoch !== currentEpoch() || !allowed()) return null;
         historyStatusRecoveryFailed = true;
         historyMessageTone = "error";
         historyMessage = `本地历史库状态恢复失败：${error instanceof Error ? error.message : "状态解析失败"}。已保留已有文件，请重新读取状态；这不代表历史库未初始化。`;
@@ -1576,15 +1616,20 @@ export function createHistoryDataController(options) {
     try {
       return await task;
     } finally {
-      if (historyStatusPromise === task) historyStatusPromise = null;
+      if (historyStatusPromise === task) {
+        historyStatusPromise = null;
+        syncActivity();
+      }
     }
   }
 
-  async function autoFillThrough(marketDate, sessionPhase) {
+  async function autoFillThrough(marketDate, sessionPhase, verified) {
     if (!isoDate(String(marketDate ?? "")) || !["close", "previous-close"].includes(sessionPhase)) {
       return historySummary;
     }
     if (automaticFillInFlight) return automaticFillInFlight;
+    const signal = maintenance.signal;
+    if (!mayContinue(signal)) return null;
     const checkedAt = now().getTime();
     const previousAttemptAt = automaticFillAttempts.get(marketDate) ?? 0;
     const resumeAt = Date.parse(String(historySummary?.resumeAfter ?? ""));
@@ -1597,8 +1642,8 @@ export function createHistoryDataController(options) {
     }
     const epoch = currentEpoch();
     const task = (async () => {
-      const summary = await refreshHistorySummaryFromLocal();
-      if (epoch !== currentEpoch()) return null;
+      const summary = verified && verified === historySummary ? verified : await refreshHistorySummaryFromLocal();
+      if (epoch !== currentEpoch() || !mayContinue(signal)) return null;
       if (
         !summary ||
         summary.running ||
@@ -1622,7 +1667,11 @@ export function createHistoryDataController(options) {
     try {
       return await task;
     } finally {
-      if (automaticFillInFlight === task) automaticFillInFlight = null;
+      if (automaticFillInFlight === task) {
+        automaticFillInFlight = null;
+        if (signal.aborted) automaticFillAttempts.delete(marketDate);
+        syncActivity();
+      }
     }
   }
 
@@ -1725,9 +1774,13 @@ export function createHistoryDataController(options) {
   }
 
   function render() {
-    elements.count.textContent = `${datasets.length} 份单股回测数据`;
+    elements.count.textContent = `${datasets.length} 份单股回测数据` +
+      (localCsvPaths.length ? ` · ${localCsvPaths.length} 份本地 CSV 待校验` : "");
     elements.list.replaceChildren();
-    if (datasets.length === 0) {
+    if (listingTruncated) {
+      elements.list.append(textElement("p", "仅显示部分目录。可在「高级：载入项目 CSV」中输入完整的项目相对路径。", "history-dataset-warning"));
+    }
+    if (!datasets.length && !localCsvPaths.length && !listingTruncated) {
       elements.list.append(
         textElement(
           "p",
@@ -1835,10 +1888,28 @@ export function createHistoryDataController(options) {
       card.append(heading, facts, footer);
       elements.list.append(card);
     }
+    for (const path of localCsvPaths) {
+      const card = document.createElement("article");
+      card.className = "history-dataset-card";
+      const heading = document.createElement("header");
+      const identity = textElement("div", "", "history-dataset-identity");
+      identity.append(textElement("b", path.slice(DATA_DIRECTORY.length + 1)), textElement("span", "本地 CSV · 来源和复权口径待确认"));
+      identity.title = path;
+      heading.append(identity);
+      const footer = document.createElement("footer");
+      const loadButton = textElement("button", "校验并载入");
+      loadButton.type = "button";
+      loadButton.dataset.historyLoad = path;
+      loadButton.setAttribute("aria-label", `校验并载入 ${path}`);
+      footer.append(loadButton);
+      card.append(heading, footer);
+      elements.list.append(card);
+    }
   }
 
   async function load() {
     const epoch = currentEpoch();
+    const signal = maintenance.signal;
     void restoreLibrary().then(() => { checkEpoch(epoch); return historyBatch.restore(libraryRequest()); }).then(task => {
       if (epoch === currentEpoch() && task?.status === "succeeded") { historySummary = parseHistoryLibrarySummary(task.result?.result ?? task.result); renderHistoryBootstrap(); }
     }).catch(() => {});
@@ -1857,36 +1928,36 @@ export function createHistoryDataController(options) {
       // directory. Always reconcile with that directory on load so a new
       // conversation does not mistake a missing UI cache for a missing
       // library. Status mode is read-only and never contacts a market source.
-      await refreshHistorySummaryFromLocal();
+      const verified = mayContinue(signal) ? await refreshHistorySummaryFromLocal() : null;
       if (epoch !== currentEpoch()) return;
       if (
-        historySummary &&
+        verified && !historyStatusRecoveryFailed &&
         ["close", "previous-close"].includes(historySummary.sessionPhase) &&
         historyAutofillNeeded(historySummary, historySummary.marketDate, now())
       ) {
         autofillTarget = Object.freeze({
+          verified,
           marketDate: historySummary.marketDate,
           sessionPhase: historySummary.sessionPhase,
         });
       }
-      const directory = await hostCall("workspace.list", { path: DATA_DIRECTORY });
-      if (epoch !== currentEpoch()) return;
-      const entries = Array.isArray(directory?.entries) ? directory.entries : [];
-      const csvPaths = new Set(
-        entries
-          .filter((entry) => entry?.kind === "file" && String(entry.path).endsWith(".csv"))
-          .map((entry) => String(entry.path)),
-      );
-      const metaPaths = entries
-        .filter((entry) => entry?.kind === "file" && String(entry.path).endsWith(META_SUFFIX))
-        .map((entry) => String(entry.path))
-        .sort();
+      const directory = await epochCall(epoch, "workspace.list", { path: DATA_DIRECTORY });
+      if (!Array.isArray(directory?.entries)) throw new Error("历史数据目录读取失败");
+      const paths = directory.entries
+        .filter(entry => entry?.kind === "file" && isSafeProjectPath(entry.path) &&
+          entry.path.startsWith(`${DATA_DIRECTORY}/`) && entry.path.split("/").length === 3)
+        .map(entry => entry.path);
+      const csvPaths = new Set(paths.filter(isSafeCsvPath));
+      const metaPaths = paths.filter(path => path.endsWith(META_SUFFIX)).sort();
+      // A malformed, unrelated or differently cased sidecar must not make
+      // its CSV appear to be an independent file without provenance.
+      const paired = new Set(paths.filter(path => path.toLowerCase().endsWith(META_SUFFIX))
+        .map(path => path.slice(0, -META_SUFFIX.length).toLowerCase()));
       const next = [];
       let skipped = 0;
       for (const path of metaPaths) {
         try {
-          const file = await hostCall("workspace.readText", { path });
-          if (epoch !== currentEpoch()) return;
+          const file = await epochCall(epoch, "workspace.readText", { path });
           let candidate;
           try {
             candidate = JSON.parse(file.content);
@@ -1900,9 +1971,12 @@ export function createHistoryDataController(options) {
           if (candidate?.format !== "codeshell.quant-dataset") continue;
           next.push(parseHistoryDatasetMeta(file.content, path, csvPaths));
         } catch {
+          if (epoch !== currentEpoch()) return;
           skipped += 1;
         }
       }
+      listingTruncated = directory.truncated === true;
+      localCsvPaths = [...csvPaths].filter(path => !paired.has(path.slice(0, -4).toLowerCase())).sort();
       skippedDatasets = skipped;
       datasets = next.sort((left, right) =>
         `${left.market}:${left.symbol}`.localeCompare(`${right.market}:${right.symbol}`),
@@ -1911,6 +1985,8 @@ export function createHistoryDataController(options) {
     } catch (error) {
       if (epoch !== currentEpoch()) return;
       datasets = [];
+      localCsvPaths = [];
+      listingTruncated = false;
       skippedDatasets = 0;
       render();
       setState(error instanceof Error ? error.message : "历史数据目录读取失败", "error");
@@ -1922,10 +1998,11 @@ export function createHistoryDataController(options) {
         // the Today tab. A saved Research/Watch tab still starts the same
         // reviewed local incremental runner after status reconciliation.
         void (async () => {
+          if (!mayContinue(signal)) { syncActivity(); return; }
           if (autofillTarget) {
-            await autoFillThrough(autofillTarget.marketDate, autofillTarget.sessionPhase);
+            await autoFillThrough(autofillTarget.marketDate, autofillTarget.sessionPhase, autofillTarget.verified);
           }
-          if (epoch === currentEpoch()) await autoFillProjectDatasets(latestKnownProjectDate());
+          if (epoch === currentEpoch() && !signal.aborted) await autoFillProjectDatasets(latestKnownProjectDate());
         })();
       }
     }
@@ -1933,19 +2010,34 @@ export function createHistoryDataController(options) {
 
   async function existingDatasetFiles(request, epoch) {
     const listing = await epochCall(epoch, "workspace.list", { path: DATA_DIRECTORY });
-    const entries = Array.isArray(listing?.entries) ? listing.entries : [];
+    if (!Array.isArray(listing?.entries)) {
+      throw new Error("项目数据目录不完整，无法确认已有文件，已停止导出");
+    }
+    const entries = listing.entries;
     const metaPath = request.csvPath.replace(/\.csv$/u, META_SUFFIX);
     const csvEntry = entries.find((entry) => entry?.kind === "file" && entry.path === request.csvPath) ?? null;
     const metaEntry = entries.find((entry) => entry?.kind === "file" && entry.path === metaPath) ?? null;
+    if (listing.truncated && (!csvEntry || !metaEntry)) {
+      throw new Error("项目数据目录不完整，无法确认已有文件，已停止导出");
+    }
     if (Boolean(csvEntry) !== Boolean(metaEntry)) {
       throw new Error("现有单股数据不完整；请先检查 CSV 与元数据文件，再重新导出");
     }
-    if (!csvEntry) return { csv: null, meta: null, parsed: null };
+    if (!csvEntry) {
+      const reserved = new Set([request.csvPath.toLowerCase(), metaPath.toLowerCase()]);
+      if (entries.some(entry => reserved.has(String(entry?.path).toLowerCase()))) {
+        throw new Error("已有同名文件或目录，请先检查大小写，已停止导出");
+      }
+      return { csv: null, meta: null, parsed: null };
+    }
     const [csv, meta] = await Promise.all([
       epochCall(epoch, "workspace.readText", { path: request.csvPath }),
       epochCall(epoch, "workspace.readText", { path: metaPath }),
     ]);
     const parsed = parseHistoryDatasetMeta(meta.content, metaPath, new Set([request.csvPath]));
+    // The user may have edited the local CSV since the last successful sync.
+    // Revision checks alone only protect edits after this snapshot.
+    verifyHistoryCsv(csv.content, parsed);
     if (parsed.adjust !== request.adjust) {
       throw new Error(`${request.symbol} 已使用 ${parsed.adjust} 口径；为避免污染回测，不会覆盖为 ${request.adjust}`);
     }
@@ -1987,6 +2079,7 @@ export function createHistoryDataController(options) {
 
   async function submit(requestInput, behavior = {}) {
     const automaticProject = behavior.automaticProject === true;
+    const signal = automaticProject ? maintenance.signal : undefined;
     if (contextState().trusted !== true) {
       if (!automaticProject) setState("请先信任当前工作区，再导出单股回测数据", "error");
       return Object.freeze({ status: "skipped", reason: "workspace-untrusted" });
@@ -2023,13 +2116,13 @@ export function createHistoryDataController(options) {
       const runtime = await ensureHistoryRuntime();
       checkEpoch(epoch);
       const entryHandle = await reviewedEntry(hostCall, "fetch-market-data", runtime.executableHandle);
-      if (epoch !== currentEpoch()) return;
+      if (epoch !== currentEpoch() || !mayContinue(signal)) return;
       const started = await hostCall("process.spawn", {
         executableHandle: runtime.executableHandle,
         entryHandle,
         directoryHandle: runtime.directoryHandle,
         args: historyDataRuntimeArgs(runtime.name, effectiveRequest),
-      });
+      }, signal ? { signal } : undefined);
       if (typeof started?.processId !== "string") throw new Error("单股回测数据程序未能启动");
       processId = started.processId;
       if (epoch !== currentEpoch()) { void hostCall("process.cancel", { processId }).catch(() => {}); return; }
@@ -2037,7 +2130,7 @@ export function createHistoryDataController(options) {
       const record = await waitForHistoryExit(processId);
       if (record.exit?.code !== 0) throw new Error(historyProcessError(record.stderr));
       const bundle = parseHistorySyncBundle(record.stdout, effectiveRequest);
-      if (epoch !== currentEpoch()) return;
+      if (epoch !== currentEpoch() || !mayContinue(signal)) return;
       await writeVerifiedProjectBundle(request, bundle, existing, epoch);
       if (epoch !== currentEpoch()) return;
       setState(
@@ -2052,6 +2145,7 @@ export function createHistoryDataController(options) {
       return Object.freeze({ status: "updated", meta: bundle.meta });
     } catch (error) {
       if (epoch !== currentEpoch()) return Object.freeze({ status: "skipped", reason: "workspace-changed" });
+      if (!mayContinue(signal)) return;
       const message = error instanceof Error ? error.message : "单股回测数据导出失败";
       setState(automaticProject ? `${request.symbol} 自动补齐失败：${message}` : message, "error");
       return Object.freeze({ status: "failed", reason: message });
@@ -2080,11 +2174,13 @@ export function createHistoryDataController(options) {
     );
     if (!stale.length) return null;
     const epoch = currentEpoch();
+    const signal = maintenance.signal;
+    if (!mayContinue(signal)) return null;
     const task = (async () => {
       let updated = 0;
       let failed = 0;
       for (const dataset of stale) {
-        if (epoch !== currentEpoch()) break;
+        if (epoch !== currentEpoch() || !mayContinue(signal)) break;
         const attemptKey = `${dataset.symbol}:${targetDate}`;
         automaticProjectFillAttempts.add(attemptKey);
         const outcome = await submit({
@@ -2099,6 +2195,11 @@ export function createHistoryDataController(options) {
           reloadAfter: false,
           loadDataset: false,
         });
+        if (epoch !== currentEpoch()) return null;
+        if (!mayContinue(signal)) {
+          if (outcome?.status !== "updated") automaticProjectFillAttempts.delete(attemptKey);
+          return null;
+        }
         if (outcome?.status === "updated") updated += 1;
         else if (outcome?.status === "failed") failed += 1;
       }
@@ -2118,7 +2219,10 @@ export function createHistoryDataController(options) {
     try {
       return await task;
     } finally {
-      if (automaticProjectFillInFlight === task) automaticProjectFillInFlight = null;
+      if (automaticProjectFillInFlight === task) {
+        automaticProjectFillInFlight = null;
+        syncActivity();
+      }
     }
   }
 
@@ -2154,7 +2258,7 @@ export function createHistoryDataController(options) {
   elements.bootstrapSource?.addEventListener("change", renderHistoryBootstrap);
   elements.bootstrapAction?.addEventListener("click", () => {
     if (historyStatusRecoveryFailed && !historySummary) {
-      return refreshHistorySummaryFromLocal().then((summary) => {
+      return refreshHistorySummaryFromLocal({ manual: true }).then((summary) => {
         if (summary) return autoFillThrough(summary.marketDate, summary.sessionPhase);
       });
     } else return initializeHistoryLibrary();
@@ -2191,7 +2295,7 @@ export function createHistoryDataController(options) {
       historySummary = null; historySummaryLoaded = false; historyMessage = "";
       historyStatusRecoveryFailed = false; historyRuntime = null;
       await restoreLibrary(); checkEpoch(epoch);
-      await refreshHistorySummaryFromLocal(); checkEpoch(epoch);
+      await refreshHistorySummaryFromLocal({ manual: true }); checkEpoch(epoch);
       await initializeHistoryLibrary();
     } catch (error) { if (epoch === currentEpoch()) { historyMessageTone = "error"; historyMessage = error.message; renderHistoryBootstrap(); } }
     finally { if (epoch === currentEpoch()) elements.librarySelect.disabled = false; }
@@ -2203,8 +2307,13 @@ export function createHistoryDataController(options) {
 
   return {
     load,
+    syncActivity,
+    reloadWhenVisible() { if (!loading && mayContinue(maintenance.signal)) void load(); },
     ensureLibraryId: restoreLibrary,
     reset() {
+      deferredCheck = null;
+      maintenance.abort();
+      maintenance = new AbortController();
       librarySelection.reset();
       clearHistoryCooldownTimer();
       clearHistoryBackgroundPollTimer();
@@ -2237,6 +2346,8 @@ export function createHistoryDataController(options) {
       sourcePreferences = { cn: AUTO_DATA_SOURCE_ID, us: AUTO_DATA_SOURCE_ID };
       sourcePreferencesLoaded = false;
       datasets = [];
+      localCsvPaths = [];
+      listingTruncated = false;
       skippedDatasets = 0;
       automaticFillAttempts.clear();
       automaticProjectFillAttempts.clear();
@@ -2253,6 +2364,9 @@ export function createHistoryDataController(options) {
     autoFillThrough,
     autoFillProjectDatasets,
     dispose() {
+      disposed = true;
+      deferredCheck = null;
+      maintenance.abort();
       clearHistoryCooldownTimer();
       clearHistoryBackgroundPollTimer();
       unsubscribeHistoryOutput?.();

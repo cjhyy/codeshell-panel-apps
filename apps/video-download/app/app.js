@@ -14,8 +14,8 @@ import {
   MAX_HISTORY,
   configurationKey,
 } from "./download-library.js";
-import { createProjectStorage } from "./project-storage.js";
-import { createProjectBinding } from "./project-binding.js";
+import { createProjectStorage, projectStorageMode } from "./project-storage.js";
+import { createProjectBinding, projectIdentity } from "./project-binding.js";
 import { createLibraryProcess, ENVIRONMENT_NOT_CONFIRMED_MESSAGE } from "./library-process.js";
 import { createDownloadService } from "./download-service.js";
 import {
@@ -23,6 +23,8 @@ import {
   getHistoryRecords,
   normalizeCliRecord,
   downloadSourceLabel,
+  downloadLookupId,
+  downloadSearch,
   FINISHED_DOWNLOAD_STATUSES,
 } from "./download-records.js";
 import { createEnvironmentClient } from "./environment-client.js";
@@ -48,6 +50,7 @@ const panel = projectBinding?.panel;
 const previewMode = !panel;
 
 const elements = {
+  projectDetails: document.querySelector("#project-details"),
   tabs: [...document.querySelectorAll(".panel-tab")],
   tabPages: [...document.querySelectorAll("[data-tab-page]")],
   taskTabIndicator: document.querySelector("#task-tab-indicator"),
@@ -112,6 +115,7 @@ const elements = {
   analyzeErrorLabel: document.querySelector("#analyze-error-label"),
   errorAnalysisResult: document.querySelector("#error-analysis-result"),
   taskTitle: document.querySelector("#task-title"),
+  taskBack: document.querySelector("#task-back"),
   taskKicker: document.querySelector("#task-kicker"),
   taskStateIcon: document.querySelector("#task-state-icon"),
   taskPercent: document.querySelector("#task-percent"),
@@ -170,6 +174,7 @@ const TAB_NAMES = ["download", "search", "task", "history"];
 
 // currentJob is the task selected in the detail pane, not the only running task.
 let currentJob = null;
+let taskOrigin = null;
 let startingDownload = null;
 let maxConcurrent = 3;
 let highlightedHistoryId = null;
@@ -188,6 +193,7 @@ let inspectedVideo = null;
 let inspectedBatch = new Map();
 let inspectionFailures = new Map();
 let context = { apiVersion: 0 };
+let trustRevision = 0;
 let durableDownloads = null;
 let durableTimer = null;
 let dependenciesChecked = false;
@@ -196,6 +202,17 @@ let dependencyErrorActive = false;
 let initializationPromise;
 let initializationPending = false;
 let initializationFailed = false;
+// A preloaded, hidden page can restore its project without asking to run Node.
+// Queue reads must not wait for a slow environment probe on first use.
+let requestFirstUse, finishFirstList, forceInitialProbe = false;
+const firstUse = new Promise((resolve) => {
+  requestFirstUse = resolve;
+});
+const firstList = new Promise((resolve) => {
+  finishFirstList = resolve;
+});
+const hiddenStartup = () =>
+  initializationPending && (!context.apiVersion || context.visible === false);
 let environmentProgress = null;
 let environmentCheckError = "";
 // Set only from the structured EXECUTION_NOT_CONFIRMED code: tools unverified, not missing.
@@ -227,6 +244,7 @@ let history = [];
 let dependencyProbeJob = null;
 let versionRefreshPending = false;
 let pendingLatestLookups = 0;
+let deferredLatestLookup = false;
 let versionRefreshError = "";
 let taskModelCatalog = { defaultModel: "", models: [] };
 let taskModelsLoading = false;
@@ -260,19 +278,25 @@ const directoryGrants = new Map();
 const historyActionsPending = new Set();
 let openingDirectory = false;
 const libraryKey = "video-download.library.v2";
+const searchArchiveKey = "video-download.search-archive.v1";
+const searchPendingKey = "video-download.search-pending.v2";
+function storageContext() {
+  projectBinding?.assertCurrent();
+  return context;
+}
 const libraryStorage = createProjectStorage({
   panel,
   key: libraryKey,
   envelope: false,
-  getContext: () => context,
+  getContext: storageContext,
   getScope: () => libraryScope,
 });
 const searchArchiveStorage = createProjectStorage({
   panel,
-  key: "video-download.search-archive.v1",
+  key: searchArchiveKey,
   envelope: false,
   ready: searchScopeReady,
-  getContext: () => context,
+  getContext: storageContext,
   getScope: () => libraryScope,
 });
 const libraryStatus = document.querySelector("#library-status");
@@ -331,14 +355,34 @@ function renderServiceConfirmationNotice() {
   if (serviceConfirmationError)
     document.querySelector("#shared-service-status").textContent =
       "运行未获确认，自动刷新已暂停。已知任务与历史保留；点击「手动重试」重新发起确认。";
+  else if (downloadService?.stale && sharedObservationError)
+    document.querySelector("#shared-service-status").textContent =
+      `共享任务同步中断：${sharedObservationError.message}。` +
+      (sharedServiceReady ? "仅显示上次读取的记录，请刷新核对。" : "请刷新任务后核对。");
 }
 let sharedServiceReady = false;
+const sharedServiceUsable = () =>
+  sharedServiceReady && !downloadService?.stale && !serviceConfirmationError;
 let sharedObservationUpdatedAt = null;
 let sharedObservationError = null;
 let sharedObservationTruncated = false;
 let sharedObservationWarnings = [];
 let sharedQueue = null;
 let sharedListNotice = "";
+const sharedListIncomplete = () => sharedObservationTruncated || sharedObservationWarnings.length > 0;
+const unreadableTaskIds = new Set();
+// Older Hosts omit this flag. It only describes the resident console, not
+// the standalone tool or the shared queue.
+const hasResidentConsole = () => context.capabilities?.packageAssets?.hasConsole !== false;
+function incompleteLookupMessage(query) {
+  if (unreadableTaskIds.has(downloadLookupId(query)))
+    return "这条任务记录无法读取。请在「任务」页刷新核对，避免重复提交。";
+  return hasResidentConsole()
+    ? "当前列表范围内没有匹配项。可在终端用 status --summary --job <完整任务 ID> 核对。"
+    : "当前列表范围内没有匹配项。请核对项目和完整任务 ID，再到「任务」页刷新。";
+}
+let previousSharedTaskId = null;
+let restoreSharedSelection = true;
 const pendingSubmissions = new Map();
 const cliDisplayCache = new Map();
 function cliFileSignature(file) {
@@ -386,18 +430,43 @@ function rememberCliDisplay(item) {
   if (cliDisplayCache.size > MAX_HISTORY)
     cliDisplayCache.delete(cliDisplayCache.keys().next().value);
 }
+function captureDownloadTrust() {
+  const revision = trustRevision;
+  return () => {
+    if (context.trusted === false || revision !== trustRevision)
+      throw Object.assign(new Error("项目信任状态已变化，请核对任务后重新操作。"), {
+        code: "TRUST_CHANGED", confirmed: true,
+      });
+  };
+}
 const downloadService = panel
   ? createDownloadService({
       panel,
       processes: serviceProcesses,
       getContext: () => context,
+      captureMutationGuard: captureDownloadTrust,
       assertCurrent: () => projectBinding?.assertCurrent(),
-      onChanged(_records, result) {
+      onChanged(records, result, { sameIdleList = false } = {}) {
         if (!libraryReady) return;
+        // Replacing the history rows drops selected UUIDs and interrupts keyboard focus.
+        // Keep observing freshness and refresh relative dates when the local day changes.
+        const keepHistory =
+          sameIdleList &&
+          sharedServiceReady &&
+          !sharedObservationError &&
+          !sharedListIncomplete() &&
+          new Date(sharedObservationUpdatedAt).toDateString() === new Date().toDateString();
         if (Array.isArray(result?.jobs)) {
           sharedObservationUpdatedAt = Date.now();
           sharedObservationError = null;
           sharedObservationTruncated = result.truncated === true;
+          // Keep IDs from the whole bounded scan for disambiguation, independently
+          // of the smaller diagnostic sample sent to Chat.
+          unreadableTaskIds.clear();
+          for (const warning of (result.warnings || []).slice(0, 1000)) {
+            const id = downloadLookupId(warning.id);
+            if (id) unreadableTaskIds.add(id);
+          }
           sharedObservationWarnings = (result.warnings || []).slice(0, 20).map((warning) => ({
             id: typeof warning.id === "string" ? warning.id.slice(0, 160) : null,
             code: typeof warning.code === "string" ? warning.code.slice(0, 100) : "RECORD_UNREADABLE",
@@ -407,25 +476,40 @@ const downloadService = panel
           sharedListNotice = [
             result.truncated ? "任务较多，列表仅显示当前范围。" : "",
             result.warnings?.length
-              ? `${result.warnings.length} 条记录无法读取，原文件已保留。`
+              ? `${result.warnings.length} 条记录无法读取。`
               : "",
           ]
             .filter(Boolean)
             .join(" ");
         sharedServiceReady = true;
         sharedQueue = downloadService.queue;
-        let selected =
-          currentJob?.backend === "cli"
-            ? allTasks().find((job) => job.queueId === currentJob.queueId) ||
-              allHistory().find((job) => job.queueId === currentJob.queueId)
-            : null;
-        if (currentJob?.backend === "cli" && !selected) {
+        const active = allTasks().filter((job) => job.backend === "cli");
+        syncSharedIdentities(records, active);
+        let selectedId = currentJob?.backend === "cli" ? currentJob.queueId : previousSharedTaskId;
+        if (restoreSharedSelection && Array.isArray(result?.jobs)) {
+          restoreSharedSelection = false;
+          if (!currentJob) selectedId = storedSharedTaskId();
+        }
+        let selected = selectedId
+          ? active.find((job) => job.queueId === selectedId) ||
+            allHistory().find((job) => job.queueId === selectedId)
+          : null;
+        if (selectedId && !selected && (!currentJob || currentJob.backend === "cli")) {
+          // Keep a missing selection visible by ID, even on a complete startup list.
+          previousSharedTaskId = selectedId;
           currentJob = null;
-          updateTask({ state: "idle", title: "请选择下载任务", status: "记录已归档。" });
           elements.taskLog.textContent = "";
         }
-        if (!currentJob) selected = allTasks().find((job) => job.backend === "cli") || null;
+        if (currentJob && currentJob.backend !== "cli") selected = null;
+        if (result?.archivedAt && previousSharedTaskId === `cli:${result.id}`) {
+          // Only a confirmed archive by this panel clears its saved choice.
+          if (storedSharedTaskId() === previousSharedTaskId) saveSharedTaskId(null);
+          previousSharedTaskId = null;
+        }
+        if (!currentJob && !previousSharedTaskId && !selected)
+          selected = active.find((job) => job.running) || active[0];
         if (selected) {
+          previousSharedTaskId = null;
           currentJob = selected;
           updateTask({
             state: selected.status,
@@ -437,18 +521,26 @@ const downloadService = panel
             selected.error || selected.progress?.message || "任务状态已同步。";
         }
         renderQueue();
-        renderHistory();
+        if (!keepHistory) renderHistory();
         renderSharedQueue();
         setControlsBusy(false);
         document.querySelector("#shared-service-status").textContent =
-          "与聊天、终端自动同步 · 关闭面板仍继续下载。" + sharedListNotice;
+          "与聊天、终端自动同步 · 关闭面板仍继续下载。" + sharedListNotice +
+          (previousSharedTaskId
+            ? `本次未找到所选任务 ${previousSharedTaskId.slice(4)}，请刷新核对或选择其他任务。`
+            : "");
         renderServiceConfirmationNotice();
       },
       onError(error) {
         sharedObservationError = {
           code: error.code || "SERVICE_READ_FAILED",
-          message: error.message || String(error),
+          message: sanitizeDiagnosticText(error.message || String(error), 500),
         };
+        if (!sharedServiceUsable()) {
+          renderQueue();
+          renderHistory();
+          setControlsBusy(false);
+        }
         document.querySelector("#shared-service-status").textContent =
           `下载任务同步失败：${error.message}。请刷新后核对，不要重复提交。`;
         renderServiceConfirmationNotice();
@@ -488,11 +580,33 @@ function usesSharedRuntime(item) {
   );
 }
 async function refreshSharedQueue() {
-  if (!sharedServiceReady) return;
+  if (!sharedServiceReady || projectBinding?.invalidated) return;
   sharedQueue = await downloadService.getQueue();
   renderSharedQueue();
 }
+let startingSharedBatch = false;
+let sharedQueuePending = false;
+let displayedQueuePaused;
+function showSharedQueueFeedback(message) {
+  if (projectBinding?.invalidated) return;
+  const feedback = document.querySelector("#shared-queue-feedback");
+  feedback.textContent = message;
+  feedback.hidden = !message;
+}
+const slotCheckHint = () => hasResidentConsole()
+  ? "运行 doctor --slots"
+  : "用独立工具 video-download.mjs 运行 doctor --slots（用 --project 指定项目）";
+function sharedQueueWarning(warning) {
+  if (!hasResidentConsole()) {
+    if (warning.code === "OUTPUT_AUTHORIZATION_REQUIRED")
+      return "项目外保存任务仍在等待授权。请先核对保存位置，如确认允许写入，可用独立工具 video-download.mjs 执行 pump --allow-outside-project，并用 --project 指定项目。";
+    if (warning.code === "INVALID_SLOT")
+      return "损坏槽位已隔离并继续占用容量，原记录未删除。请" + slotCheckHint() + " 核查。";
+  }
+  return warning.message || warning.code;
+}
 function renderSharedQueue() {
+  if (projectBinding?.invalidated) return;
   const controls = document.querySelector("#shared-queue-controls");
   controls.hidden = !sharedServiceReady;
   document.querySelector("#shared-queue-settings").hidden = !sharedServiceReady;
@@ -500,30 +614,40 @@ function renderSharedQueue() {
     sharedServiceReady && !downloadQueue.length && !elements.cookieSelect.value;
   if (!sharedServiceReady) return;
   const queue = sharedQueue || downloadService.queue;
+  const tasks = allTasks();
   if (queue) {
+    const unavailable = sharedQueuePending || !sharedServiceUsable();
+    document.querySelector("#shared-concurrency").disabled = unavailable;
+    const toggle = document.querySelector("#shared-queue-toggle");
+    if (displayedQueuePaused !== undefined && displayedQueuePaused !== queue.paused)
+      releaseChangedAction(toggle, document.querySelector("#queue-section"));
+    displayedQueuePaused = queue.paused;
+    toggle.disabled = unavailable;
     document.querySelector("#shared-concurrency").value = String(queue.maxConcurrent);
-    document.querySelector("#shared-queue-toggle").textContent = queue.paused
-      ? "恢复队列"
-      : "暂停队列";
-    document.querySelector("#shared-queue-pump").disabled = queue.paused;
-    document.querySelector("#shared-queue-state").textContent = queue.warnings?.length
-      ? queue.warnings.map(warning => warning.message || warning.code).join(" · ")
+    toggle.textContent = queue.paused ? "恢复队列" : "暂停队列";
+    document.querySelector("#shared-queue-pump").disabled = unavailable || queue.paused;
+    const state = document.querySelector("#shared-queue-state");
+    const message = !sharedServiceUsable()
+      ? "上次同步的队列 · 刷新成功后可继续操作"
+      : queue.warnings?.length
+      ? queue.warnings.map(sharedQueueWarning).join(" · ")
       : queue.stalled
-      ? `${queue.stalled} 个执行槽位停滞（stalled）；请运行 doctor --slots 核查并按精确 token 恢复，继续队列不会自动释放未知进程。`
+      ? `${queue.stalled} 个执行槽位停滞（stalled）。请${slotCheckHint()} 核查并按精确 token 恢复，继续队列不会自动释放未知进程。`
       : queue.paused
       ? "队列已暂停 · 当前下载继续，新任务等待"
       : "聊天、终端和面板的任务自动同步";
+    // Polls must not clear a selected diagnostic or repeat an unchanged live announcement.
+    if (state.textContent !== message) state.textContent = message;
     document.querySelector("#queue-settings-summary").textContent =
       `同时下载 ${queue.maxConcurrent} 项${queue.paused ? " · 已暂停" : ""}`;
     document.querySelector("#shared-queue-actions").hidden =
-      !allTasks().some((job) => job.backend === "cli") && !queue.paused;
+      !tasks.some((job) => job.backend === "cli") && !queue.paused;
   }
-  const hasPending = allTasks().some((job) => job.backend === "cli" && job.status === "pending");
-  document.querySelector("#shared-start-pending").disabled = !hasPending;
-  document.querySelector("#shared-start-pending").hidden = !hasPending;
+  updatePendingStart(tasks);
 }
 const sharedActionsPending = new Set();
 async function sharedTaskAction(item, action) {
+  if (projectBinding?.invalidated || !sharedServiceUsable()) return;
   if (sharedActionsPending.has(item.queueId) || item.cancelRequested) return;
   sharedActionsPending.add(item.queueId);
   renderQueue();
@@ -531,11 +655,11 @@ async function sharedTaskAction(item, action) {
   try {
     if (action === "start") await downloadService.start(item.cliJobId, item.attempt);
     else if (action === "retry") await downloadService.retry(item.cliJobId, item.attempt);
-    else if (action === "cancel") await downloadService.cancel(item.cliJobId);
-    else if (action === "archive") await downloadService.archive(item.cliJobId);
+    else if (action === "cancel") await downloadService.cancel(item.cliJobId, item.attempt);
+    else if (action === "archive") await downloadService.archive(item.cliJobId, item.attempt);
     await refreshSharedQueue();
   } catch (error) {
-    showError(error.message);
+    showSharedQueueFeedback(sanitizeDiagnosticText(error.message, 500));
   } finally {
     sharedActionsPending.delete(item.queueId);
     renderQueue();
@@ -549,6 +673,31 @@ function storedTab() {
     return TAB_NAMES.includes(saved) ? saved : "download";
   } catch {
     return "download";
+  }
+}
+
+function sharedSelectionKey() {
+  const identity = projectIdentity(context.projectScope);
+  return identity ? `video-download.selected-task.v1:${identity}` : null;
+}
+
+function storedSharedTaskId() {
+  try {
+    const key = sharedSelectionKey();
+    const id = key && localStorage.getItem(key);
+    return /^cli:[a-f0-9-]{36}$/i.test(id) ? id : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveSharedTaskId(id) {
+  try {
+    const key = sharedSelectionKey();
+    if (key && id) localStorage.setItem(key, id);
+    else if (key) localStorage.removeItem(key);
+  } catch {
+    // Task selection is optional; a sandbox may deny browser storage.
   }
 }
 
@@ -873,7 +1022,7 @@ function renderVersionInfo() {
   } else if (comparison === -1) {
     state = "update";
     label = "有更新";
-  } else if (!latest) {
+  } else if (!latest && !deferredLatestLookup) {
     state = pendingLatestLookups ? "checking" : "error";
     label = pendingLatestLookups ? "检查中" : "检查失败";
   }
@@ -931,23 +1080,20 @@ function renderVersionInfo() {
   }
 }
 
-function loadHistory() {
+function hasUnattributedRecords() {
+  // Inspect key names only. An unscoped record cannot prove which project owns it.
   try {
-    const saved = JSON.parse(localStorage.getItem("video-download.history.v1") || "[]");
-    return Array.isArray(saved)
-      ? saved
-          .filter(
-            (item) =>
-              item &&
-              typeof item === "object" &&
-              typeof item.url === "string" &&
-              Number.isFinite(item.finishedAt),
-          )
-          .slice(0, 8)
-      : [];
+    const keys = new Set(["video-download.history.v1", "video-download.search-pending.v1"]);
+    if (context.projectScope !== undefined || projectStorageMode(context, Boolean(panel)) !== "browser") {
+      for (const key of [libraryKey, searchArchiveKey, searchPendingKey]) keys.add(`${key}:${libraryScope}`);
+    }
+    for (let i = 0; i < localStorage.length; i++) {
+      if (keys.has(localStorage.key(i))) return true;
+    }
   } catch {
-    return [];
+    // A Host-backed project can load without access to browser storage.
   }
+  return false;
 }
 
 function saveHistory() {
@@ -955,6 +1101,7 @@ function saveHistory() {
 }
 
 function reportLibraryError(error) {
+  if (projectBinding?.invalidated) return;
   const recovery = ["STORAGE_CONFLICT", "STORAGE_UNCERTAIN"].includes(error?.code)
     ? "队列已暂停；请先复制需要保留的链接，再重新打开面板。"
     : "队列已暂停，请重试或清理记录。";
@@ -994,8 +1141,10 @@ async function saveLibrary() {
 
 async function loadLibrary() {
   libraryScope = context.cwd || runtime.directory?.path || "preview";
+  document.querySelector("#legacy-storage-notice").hidden = !hasUnattributedRecords();
   try {
     const raw = await libraryStorage.load();
+    projectBinding?.assertCurrent();
     const saved = restoreLibrary(raw, libraryScope);
     if (saved) {
       downloadQueue = saved.queue;
@@ -1003,7 +1152,7 @@ async function loadLibrary() {
       queuePaused = saved.queuePaused;
       directoryPreference = saved.directoryPreference;
       maxConcurrent = saved.maxConcurrent;
-    } else history = loadHistory().map(storedRecord).filter(Boolean);
+    }
     if (
       directoryPreference?.path &&
       directoryIdentity(directoryPreference) !== directoryIdentity(runtime.directory)
@@ -1018,6 +1167,7 @@ async function loadLibrary() {
           // Older Hosts and changed directories still offer explicit re-selection.
         }
       }
+      projectBinding?.assertCurrent();
       setDestination(
         restored?.handle && directoryIdentity(restored) === directoryIdentity(directoryPreference)
           ? { ...restored, kind: "chosen" }
@@ -1035,6 +1185,7 @@ async function loadLibrary() {
     renderQueue();
     renderHistory();
   } catch (error) {
+    if (projectBinding?.invalidated) return;
     libraryStatus.textContent = `无法读取下载记录，请重新打开面板：${error.message}`;
   } finally {
     searchScopeReadyResolve();
@@ -1094,6 +1245,7 @@ async function checkFiles(item, allowPick = false) {
       checked.push(
         ...(await auxiliary.files(directory, "check", item.files.slice(index, index + 8))),
       );
+    projectBinding?.assertCurrent();
     item.files = checked.map((file, index) => ({
       ...file,
       ...resourceFileFields(item.files[index]),
@@ -1104,11 +1256,13 @@ async function checkFiles(item, allowPick = false) {
     }));
     item.checkError = "";
   } catch (error) {
+    projectBinding?.assertCurrent();
     item.files = (item.files || []).map((file) => ({ ...file, status: "unavailable" }));
     item.checkError = error.message;
+  } finally {
+    releaseAuxiliaryGroup();
   }
   item.checkedAt = Date.now();
-  releaseAuxiliaryGroup();
   return fileInventoryState(item);
 }
 
@@ -1204,6 +1358,7 @@ async function prepareItem(item, allowPick = false) {
 }
 
 async function enqueueCandidates(candidates, { copy = false, start = true } = {}) {
+  const checkTrust = captureDownloadTrust();
   if (!libraryReady) throw new Error("下载记录尚未准备好，请稍后重试。");
   if (
     queueSubmissionPending ||
@@ -1246,6 +1401,7 @@ async function enqueueCandidates(candidates, { copy = false, start = true } = {}
       throw new Error("请至少选择一集。");
     const credentialId = elements.cookieSelect.value || "";
     for (const candidate of candidates) {
+      checkTrust();
       const url = videoUrl(typeof candidate === "string" ? candidate : candidate.url);
       if (!url) throw new Error("请输入完整的 http 或 https 视频链接。");
       const isSnapshot = Boolean(candidate?.configuration && candidate?.directory);
@@ -1322,7 +1478,8 @@ async function enqueueCandidates(candidates, { copy = false, start = true } = {}
         }
       }
       if (usesSharedRuntime(item)) {
-        if (!sharedServiceReady) throw new Error("共享下载服务尚未就绪，请在任务页刷新后再提交。");
+        checkTrust();
+        if (!sharedServiceUsable()) throw new Error("共享下载服务尚未就绪，请在任务页刷新后再提交。");
         const { cookieAccount: _cookie, ...configuration } = item.configuration;
         const request = {
           url: item.url,
@@ -1358,6 +1515,7 @@ async function enqueueCandidates(candidates, { copy = false, start = true } = {}
         // Cookie grants are scoped by site; the first link is already validated by the form.
         item.fileArgumentHandles = await cookieFileArguments(normalizedUrl());
       } else await prepareItem(item, false);
+      checkTrust();
       accepted.push(item);
     }
     downloadQueue.push(...accepted.filter((item) => item.backend !== "cli"));
@@ -1411,8 +1569,11 @@ async function enqueueCandidates(candidates, { copy = false, start = true } = {}
 
 async function restoreQueue(items = null) {
   if (items?.some((item) => item.backend === "cli")) {
-    for (const item of items.filter((item) => item.backend === "cli"))
+    const revision = trustRevision;
+    for (const item of items.filter((item) => item.backend === "cli")) {
       await sharedTaskAction(item, item.status === "pending" ? "start" : "retry");
+      if (projectBinding?.invalidated || revision !== trustRevision) return;
+    }
     items = items.filter((item) => item.backend !== "cli");
     if (!items.length) return;
   }
@@ -1434,7 +1595,6 @@ async function restoreQueue(items = null) {
       }
       for (const item of selected) {
         if (!item.nativeTaskId && !item.nativeRequestKey) await prepareItem(item, true);
-        item.status = "queued";
         await durableDownloads.resume(item);
       }
       await durableDownloads.configure(false, maxConcurrent);
@@ -2388,25 +2548,233 @@ function currentConfiguration() {
   };
 }
 
-function invalidateProjectBinding(message) {
+function projectDisplayText(value) {
+  // Match the console's :status JSON string when a field could hide a line
+  // break or change text direction. Never feed this spelling back to the Host.
+  const controls = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/gu;
+  if (!controls.test(value)) return value;
+  return JSON.stringify(value).replace(
+    controls,
+    (character) => "\\u" + character.charCodeAt(0).toString(16).padStart(4, "0"),
+  );
+}
+
+function selectCodeOnFocus(code, available) {
+  code.onfocus = code.onclick = () => {
+    if (document.activeElement === code && available())
+      window.getSelection()?.selectAllChildren(code);
+  };
+  // Chromium can collapse an existing selection after dispatching click.
+  code.onmouseup = (event) => {
+    if (event.button === 0 && document.activeElement === code) event.preventDefault();
+  };
+  function clear() {
+    const selection = window.getSelection();
+    if (selection && code.contains(selection.anchorNode) && code.contains(selection.focusNode))
+      selection.removeAllRanges();
+  }
+  code.onblur = clear;
+  return clear;
+}
+
+let syncProjectDetails;
+function bindProjectDetails({ cwd, projectScope }) {
+  // A task's output directory and a user-selected destination can both differ
+  // from the Host project. Only identify the project from its bound context.
+  if (projectBinding.invalidated || typeof cwd !== "string" || !cwd.trim()) return;
+  const details = elements.projectDetails;
+  const summary = details.querySelector("summary");
+  const name = summary.querySelector("bdi");
+  const label = summary.querySelector("span");
+  const list = details.querySelector("dl");
+  const cli = details.querySelector(".project-cli");
+  const example = details.querySelector("#project-cli-example");
+  const usage = details.querySelector("#project-cli-usage");
+  // cli-store's checkedDirectory rejects C0 controls. :status can still
+  // confirm the directory without opening a job store.
+  const verifyOnly = /[\u0000-\u001f]/u.test(cwd);
+  const hint = verifyOnly
+    ? "目录含控制字符，无法查询任务。可在常驻 CLI 中核对项目。"
+    : "在本项目的下载面板常驻 CLI 中只读查询任务";
+  const clearExampleSelection = selectCodeOnFocus(
+    example,
+    () => details.open && !details.hidden && !cli.hidden,
+  );
+  // Backslashes are ordinary filename characters on a POSIX project root.
+  const parts = cwd.startsWith("/") ? cwd.split("/") : cwd.split(/[\\/]/);
+  const projectName = projectDisplayText(parts.filter(Boolean).at(-1) || "根目录");
+  syncProjectDetails = () => {
+    // Older Hosts omit trusted. A denial or hide must clear the DOM now,
+    // without waiting for the browser's asynchronous, coalesced toggle event.
+    const hide = projectBinding.invalidated || context.trusted === false ||
+      context.visible === false || document.hidden;
+    if (hide && details.hidden && !details.open) return;
+    if (hide) {
+      releaseChangedAction(summary);
+      if (details.contains(document.activeElement)) {
+        // Repeated Ctrl+Enter would otherwise move to the page after blur.
+        interruptPanelInput();
+        document.activeElement.blur();
+      }
+    }
+    // Package availability can change without rebinding the project. Keep
+    // the user's open directory, UUID selection and unrelated focus intact.
+    const hideCli = hide || !hasResidentConsole();
+    if (cli.hidden !== hideCli) {
+      if (hideCli && document.activeElement === example) {
+        interruptPanelInput();
+        summary.focus({ preventScroll: true });
+      }
+      clearExampleSelection();
+      cli.hidden = hideCli;
+      label.textContent = hideCli ? "目录与标识" : "目录、标识与 CLI";
+      usage.textContent = hideCli ? "" : hint;
+      example.textContent = hideCli ? "" : verifyOnly ? ":status" : "jobs --summary";
+    }
+    if (!hide && !details.hidden) return;
+    details.open = false;
+    list.replaceChildren();
+    name.textContent = hide ? "" : projectName;
+    details.hidden = hide;
+  };
+  syncProjectDetails();
+  details.ontoggle = () => {
+    syncProjectDetails();
+    if (details.hidden) return;
+    list.replaceChildren();
+    if (!details.open) return clearExampleSelection();
+    function field(label, value) {
+      const key = document.createElement("dt");
+      const text = document.createElement("dd");
+      const shown = projectDisplayText(value);
+      key.textContent = shown === value ? label : label + " · JSON";
+      text.textContent = shown;
+      list.append(key, text);
+    }
+    field("项目目录", cwd);
+    if (projectIdentity(projectScope)) {
+      field("执行环境", projectScope.environmentId);
+      field("项目 ID", projectScope.projectId);
+      field("根目录 ID", projectScope.rootId);
+    } else field("项目标识", "未提供，请另行核对执行环境。");
+  };
+}
+
+function closeProjectRuntime() {
+  deferredLatestLookup = false;
+  releaseTaskIdentity();
+  syncProjectDetails?.();
+  panelComposition = null;
+  requestFirstUse();
   downloadService?.destroy();
   environmentClient?.destroy();
   libraryReady = false;
+  ++queueControlRevision;
   queuePaused = true;
   durableDownloads?.close();
   clearInterval(durableTimer);
   clearTimeout(cookieReloadTimer);
   cookieRequestId++;
   videoSearch.destroy();
+  searchScopeReadyResolve();
+}
+
+function invalidateProjectBinding(message) {
+  closeProjectRuntime();
   const notice = document.querySelector("#project-binding-notice");
   notice.hidden = false;
   notice.textContent = message;
   libraryStatus.textContent = message;
+  updateActionAvailability();
+}
+
+function updateDurableTimer(refreshNow = false) {
+  clearInterval(durableTimer);
+  durableTimer = null;
+  if (!durableDownloads || !libraryReady || context.visible === false) return;
+  const poll = () => {
+    if (!libraryReady || context.visible === false) return;
+    void durableDownloads.refresh().catch((error) => showError(error.message));
+  };
+  durableTimer = setInterval(poll, 10000);
+  if (refreshNow) poll();
+}
+
+// Chromium can deliver a button click on release after a Host hide/show or a window blur.
+// Only discard the interrupted gestures. Chat requests and admitted jobs remain independent.
+const pressedKeys = new Set();
+let interruptedPointer = false;
+let pressedButton = null;
+let panelComposition = null;
+function interruptPanelInput() {
+  releaseTaskIdentity();
+  pressedKeys.clear();
+  panelComposition = null;
+  pressedButton = null;
+  interruptedPointer = true;
+}
+
+function releaseChangedAction(button, fallback) {
+  // Moving focus stops Enter, but Chromium can still click the same DOM button on release.
+  if (pressedButton === button) interruptedPointer = true;
+  if (document.activeElement === button) fallback?.focus({ preventScroll: true });
+}
+
+function watchBatchAction(button, entries, fallback) {
+  let targets;
+  const capture = () => {
+    targets = new Map(entries().map((item) => [item.queueId, item.attempt ?? 0]));
+  };
+  button.addEventListener("focus", capture);
+  button.addEventListener("pointerdown", capture);
+  return (next) => {
+    if (!targets) return;
+    if (document.activeElement !== button && pressedButton !== button) {
+      targets = null;
+      return;
+    }
+    // A filter can still match the same count after another client replaced a task.
+    // Reordering and progress alone must leave the keyboard target in place.
+    if (
+      targets.size === next.length &&
+      next.every((item) => targets.get(item.queueId) === (item.attempt ?? 0))
+    ) return;
+    targets = null;
+    releaseChangedAction(button, fallback);
+  };
 }
 
 function updateSessionContext(next) {
+  if (projectBinding?.invalidated) return;
+  const previous = context;
+  const wasVisible = context.visible !== false;
+  const hadConsole = hasResidentConsole();
   context = { ...context, ...(next || {}) };
-  updateActionAvailability();
+  const visible = context.visible !== false;
+  // A new grant cannot complete a press or an unsent command from the old one.
+  if ((previous.trusted === false) !== (context.trusted === false)) {
+    trustRevision++;
+    interruptPanelInput();
+  }
+  syncProjectDetails?.();
+  if (hadConsole !== hasResidentConsole() && sharedListIncomplete()) {
+    const empty = elements.historyList.querySelector(".empty-history");
+    if (empty) empty.textContent = incompleteLookupMessage(historySearch.value);
+  }
+  if (wasVisible && !visible) interruptPanelInput();
+  if (next?.visible === true) requestFirstUse();
+  downloadService?.setVisible(visible);
+  if (visible && !wasVisible) resumeLatestLookup();
+  if (visible !== wasVisible) updateDurableTimer(visible);
+  // The Host can send freshly cloned snapshots of the same context. Only
+  // changes affecting the controls warrant rewriting the task list.
+  if (
+    visible !== wasVisible || hadConsole !== hasResidentConsole() ||
+    previous.trusted !== context.trusted || previous.apiVersion !== context.apiVersion ||
+    previous.cwd !== context.cwd ||
+    previous.availableMethods?.includes("process.resolveEntry") !==
+      context.availableMethods?.includes("process.resolveEntry")
+  ) updateActionAvailability();
 }
 
 function panelScopeIsBinding(error) {
@@ -2430,6 +2798,9 @@ async function getInitialPanelContext() {
 }
 
 function showError(message) {
+  // The project notice already explains invalidation. A late task failure is
+  // unrelated to the user's link and must not mark the form invalid.
+  if (projectBinding?.invalidated) return;
   elements.formError.textContent = message;
   elements.formError.hidden = !message;
   elements.urlInput.dataset.invalid = message ? "true" : "false";
@@ -2648,7 +3019,7 @@ function updateActionAvailability() {
   const ready =
     dependencyReady(runtime.ytDlp) &&
     Boolean(runtime.directory?.handle) &&
-    (!publicNeedsService || sharedServiceReady);
+    (!publicNeedsService || sharedServiceUsable());
   const validUrl = Boolean(normalizedUrl());
   const linkCount = parseVideoLinks(elements.urlInput.value).urls.length;
   const multipleUrls = linkCount > 1;
@@ -2685,7 +3056,7 @@ function updateActionAvailability() {
           ? "正在检查下载环境，完成后即可操作。"
           : !dependencyReady(runtime.ytDlp)
             ? "请展开「下载环境」安装或复检下载器。"
-            : publicNeedsService && !sharedServiceReady
+            : publicNeedsService && !sharedServiceUsable()
               ? "共享下载服务尚未就绪，请在任务页刷新后重试。"
               : !runtime.directory?.handle
                 ? "请在「更多选项」选择保存目录。"
@@ -2825,6 +3196,7 @@ function setControlsBusy(busy, operation = "download") {
     busy && operation === "inspect" ? "正在获取…" : "获取视频信息";
   elements.cancelButton.hidden = !currentJob?.running;
   elements.cancelButton.disabled = Boolean(
+    (currentJob?.backend === "cli" && !sharedServiceUsable()) ||
     currentJob?.cancelRequested ||
     currentJob?.pauseRequested ||
     sharedActionsPending.has(currentJob?.queueId),
@@ -2868,7 +3240,92 @@ function setDestination(directory) {
   updateDownloadAvailability();
 }
 
+const sharedActionStates = new Map();
+const duplicateSuffixes = new Set();
+const panelVisible = () => context.visible !== false && !document.hidden;
+const panelHasFocus = () => panelVisible() && document.hasFocus();
+function syncSharedIdentities(records, tasks) {
+  const active = document.activeElement;
+  const row = active?.closest(".task-overview-item, .queue-item, .history-item, #task-card");
+  const id = row?.dataset.taskId || row?.dataset.queueId || row?.dataset.historyId ||
+    (row?.id === "task-card" && currentJob?.queueId);
+  const previous = sharedActionStates.get(id);
+  sharedActionStates.clear();
+  duplicateSuffixes.clear();
+  const seen = new Set([...unreadableTaskIds].map((id) => id.slice(-6)));
+  for (const record of records) {
+    sharedActionStates.set(`cli:${record.id}`, {
+      attempt: record.attempt,
+      pending: record.status === "pending",
+    });
+    const suffix = record.id.slice(-6).toLowerCase();
+    if (seen.has(suffix)) duplicateSuffixes.add(suffix);
+    seen.add(suffix);
+  }
+  // Move away before the old row is removed or hidden. A different job can
+  // match the same search by the time the refreshed list is rendered.
+  if (previous && row.matches(".task-overview-item, .queue-item")) {
+    const task = tasks.find((item) => item.queueId === id);
+    if (!task || !filteredTasks([task]).length) {
+      if (panelHasFocus()) {
+        releaseChangedAction(active, taskSearch);
+        taskSearch.scrollIntoView({ block: "center" });
+      }
+      return;
+    }
+  }
+  // Enter must not target a newer attempt or cancel a task another client just started.
+  const next = sharedActionStates.get(id);
+  if (!previous || !next || (previous.attempt === next.attempt && previous.pending === next.pending))
+    return;
+  if (active.matches(".shared-identity code")) {
+    if (previous.attempt === next.attempt) return;
+  } else if (!active.matches(".task-overview-actions button, .queue-actions button, .history-item button, #cancel-button"))
+    return;
+  const anchor = row.querySelector(".task-overview-open, .queue-open, .history-row-heading, #task-identity");
+  row.querySelector(".history-menu")?.removeAttribute("open");
+  if (anchor?.id === "task-identity") anchor.tabIndex = -1;
+  releaseChangedAction(active, anchor);
+}
+
+function sharedTaskSuffix(item) {
+  if (item.backend !== "cli") return "";
+  const suffix = item.cliJobId.slice(-6);
+  // A filtered CLI lookup can reveal suffix peers outside this panel's window.
+  const id = sharedObservationTruncated || duplicateSuffixes.has(suffix.toLowerCase())
+    ? item.cliJobId : `#${suffix}`;
+  return ` · ${id}${item.attempt > 1 ? ` · 第 ${item.attempt} 次` : ""}`;
+}
+
+function releaseTaskIdentity() {
+  if (document.activeElement?.matches(".shared-identity code")) document.activeElement.blur();
+}
+
+function renderSharedIdentity(element, item) {
+  element.hidden = item?.backend !== "cli";
+  if (element.hidden) {
+    element.replaceChildren();
+    return;
+  }
+  const label = `${downloadSourceLabel(item)} · 第 ${item.attempt} 次 · 任务 ID `;
+  // Keep the selectable UUID intact while the worker publishes progress.
+  if (element.textContent === label + item.cliJobId) return;
+  const id = document.createElement("code");
+  id.textContent = item.cliJobId;
+  id.tabIndex = 0;
+  id.title = "点击或按 Tab 选中完整任务 ID";
+  selectCodeOnFocus(id, () => panelHasFocus() && context.trusted !== false && !projectBinding?.invalidated);
+  element.replaceChildren(label, id);
+}
+
 function updateTask({ state, title, percent, speed, eta, status }) {
+  if (taskOrigin && currentJob?.queueId !== taskOrigin.id) {
+    taskOrigin = null;
+    elements.taskBack.hidden = true;
+  }
+  renderSharedIdentity(document.querySelector("#task-identity"), currentJob);
+  document.querySelector("#task-show-history").hidden =
+    currentJob?.backend !== "cli" || !FINISHED_DOWNLOAD_STATUSES.has(currentJob.status);
   elements.taskStateIcon.dataset.state = state;
   elements.taskStateIcon.textContent =
     state === "completed"
@@ -2881,7 +3338,10 @@ function updateTask({ state, title, percent, speed, eta, status }) {
             ? "Ⅱ"
             : "↓";
   elements.taskTitle.textContent = title;
-  elements.taskKicker.textContent = state === "running" ? "任务详情 · 正在下载" : "任务详情";
+  elements.taskKicker.textContent =
+    currentJob?.backend === "cli" && currentJob.cancelRequested
+      ? "任务详情 · 正在取消"
+      : state === "running" ? "任务详情 · 正在下载" : "任务详情";
   document.querySelector("#task-guidance").hidden = state !== "idle";
   const progress = elements.progressBar.parentElement;
   if (Number.isFinite(percent))
@@ -3421,8 +3881,10 @@ function defaultTaskTitle(url) {
 
 function queueStatusText(item) {
   if (item.backend === "cli") {
+    if (item.heartbeatExpired) return "心跳已过期，请先确认原进程已退出";
     if (item.status === "cancelling" || item.cancelRequested) return "正在取消，等待进程退出";
-    if (item.status === "queued") return "等待后台队列空位";
+    if (item.status === "queued")
+      return sharedQueue?.paused ? "队列已暂停，等待恢复" : "等待后台队列空位";
     if (item.status === "pending") return "待开始 · 手动下载";
     if (item.status === "running")
       return [
@@ -3484,28 +3946,62 @@ function updateDownloadTask(job, display) {
   }
 }
 
-function selectDownloadTask(job) {
+function selectDownloadTask(job, opener) {
+  if (projectBinding?.invalidated) return;
+  if (previousSharedTaskId && !sharedObservationError && !serviceConfirmationError)
+    document.querySelector("#shared-service-status").textContent =
+      "与聊天、终端自动同步 · 关闭面板仍继续下载。" + sharedListNotice;
+  previousSharedTaskId = null;
+  restoreSharedSelection = false;
+  saveSharedTaskId(job.backend === "cli" ? job.queueId : null);
   currentJob = job;
   lastDownloadDirectory = job.directory;
   updateTask(
     job.display
       ? { ...job.display, title: job.title }
       : {
-          state: job.running
-            ? "running"
-            : ["paused", "pending"].includes(job.status)
-              ? job.status
-              : "idle",
+          state: job.backend === "cli" || ["paused", "pending"].includes(job.status)
+            ? job.status
+            : job.running ? "running" : "idle",
           title: job.title,
           percent: job.percent,
           status: queueStatusText(job),
         },
   );
-  elements.taskLog.textContent = job.log?.join("\n") || "任务尚未启动。";
+  elements.taskLog.textContent =
+    job.log?.join("\n") || job.error || job.progress?.message || "任务尚未启动。";
   if (job.status === "failed") showDownloadFailure(job);
   else clearFailure();
   setControlsBusy(false);
   activateTab("task");
+  taskOrigin = null;
+  elements.taskBack.hidden = true;
+  // Keep the list focused when the details are already visible.
+  // A long, single-column list can put the selected task several screens away.
+  if (!opener || !elements.taskTitle.getClientRects().length) return;
+  const tabs = document.querySelector(".panel-tabs").getBoundingClientRect();
+  if (
+    elements.taskTitle.getBoundingClientRect().top >= tabs.bottom &&
+    elements.taskStatus.getBoundingClientRect().bottom <= innerHeight
+  ) return;
+  const queue = Boolean(opener.closest(".queue-item"));
+  taskOrigin = { id: job.queueId, queue };
+  elements.taskBack.textContent = queue ? "返回队列明细" : "返回任务列表";
+  elements.taskBack.hidden = false;
+  elements.taskTitle.focus({ preventScroll: true });
+  document.querySelector("#task-card").scrollIntoView({ block: "start" });
+}
+
+function returnToTask() {
+  if (projectBinding?.invalidated || !currentJob || taskOrigin?.id !== currentJob.queueId) return;
+  const row = taskOrigin.queue
+    ? [...elements.queueList.children].find((node) => node.dataset.queueId === taskOrigin.id)
+    : taskOverviewRow(currentJob);
+  const open = row?.querySelector(".queue-open, .task-overview-open");
+  // The selected job may have finished or left the filter while reading its details.
+  const target = open?.getClientRects().length ? open : taskSearch;
+  target.focus({ preventScroll: true });
+  target.scrollIntoView({ block: "center" });
 }
 
 function clearHistoryHighlight() {
@@ -3548,10 +4044,11 @@ function updateTaskOverviewItem(job, row) {
     (job.backend === "cli" && job.status === "interrupted");
   const open = row.querySelector(".task-overview-open");
   open.setAttribute("aria-pressed", String(selected));
-  open.setAttribute("aria-label", `${finished ? "查看下载记录" : "查看任务详情"}：${job.title}`);
+  const suffix = sharedTaskSuffix(job);
+  open.setAttribute("aria-label", `${finished ? "查看下载记录" : "查看任务详情"}：${job.title}${suffix}`);
   row.querySelector(".task-overview-title").textContent = job.title;
   row.querySelector(".task-overview-title").title = job.title;
-  row.querySelector(".task-overview-source").textContent = downloadSourceLabel(job);
+  row.querySelector(".task-overview-source").textContent = downloadSourceLabel(job) + suffix;
   row.querySelector(".task-overview-status").textContent = queueStatusText(job);
   row.querySelector(".task-overview-selection").textContent = selected
     ? "当前详情"
@@ -3611,9 +4108,12 @@ function updateTaskOverviewItem(job, row) {
   primary.setAttribute("aria-label", `${primary.textContent}：${job.title}`);
   if (job.backend === "cli") {
     primary.disabled =
-      job.status === "cancelling" || job.cancelRequested || sharedActionsPending.has(job.queueId);
+      !sharedServiceUsable() ||
+      job.status === "cancelling" ||
+      job.cancelRequested ||
+      sharedActionsPending.has(job.queueId);
     if (job.cancelRequested) primary.textContent = "正在取消…";
-    primary.setAttribute("aria-label", `${primary.textContent}：${job.title}`);
+    primary.setAttribute("aria-label", `${primary.textContent}：${job.title}${suffix}`);
     secondary.hidden = true;
     return;
   }
@@ -3623,6 +4123,106 @@ function updateTaskOverviewItem(job, row) {
   secondary.textContent = job.status === "failed" ? "查看错误" : job.running ? "取消" : "移除";
   secondary.disabled = Boolean(job.finishing || job.pauseRequested || job.cancelRequested);
   secondary.setAttribute("aria-label", `${secondary.textContent}：${job.title}`);
+}
+
+const taskSearch = document.querySelector("#task-search");
+const taskFilter = document.querySelector("#task-filter");
+const taskStates = {
+  active: ["running", "cancelling"],
+  waiting: ["pending", "queued"],
+  paused: ["paused", "restored", "interrupted"],
+  finished: ["completed", "failed", "cancelled"],
+};
+
+const isSharedPending = (job) => job.backend === "cli" && job.status === "pending";
+const reconcilePendingStart = watchBatchAction(
+  document.querySelector("#shared-start-pending"),
+  () => filteredTasks(allTasks()).filter(isSharedPending),
+  taskSearch,
+);
+const taskFilterActive = () => Boolean(taskStates[taskFilter.value] || taskSearch.value.trim());
+function filteredTasks(tasks) {
+  if (!taskFilterActive()) return tasks;
+  const states = taskStates[taskFilter.value];
+  const matches = downloadSearch(taskSearch.value);
+  return tasks.filter((job) => (!states || states.includes(job.status)) && matches(job));
+}
+
+function updatePendingStart(tasks, matches = filteredTasks(tasks)) {
+  if (!sharedServiceReady || projectBinding?.invalidated) return;
+  const button = document.querySelector("#shared-start-pending");
+  const pending = matches.filter(isSharedPending);
+  reconcilePendingStart(pending);
+  const count = pending.length;
+  button.hidden = !tasks.some(isSharedPending);
+  button.disabled = !sharedServiceUsable() || !count || startingSharedBatch || sharedQueuePending;
+  button.textContent = !taskFilterActive()
+    ? "开始待下载任务"
+    : count ? `开始匹配的 ${count} 项` : "没有匹配的待下载任务";
+}
+
+function applyTaskFilter(tasks = allTasks()) {
+  const matches = filteredTasks(tasks);
+  const filtering = taskFilterActive();
+  updatePendingStart(tasks, matches);
+  const info = document.querySelector("#task-filter-info");
+  const wasFiltered = !info.hidden;
+  // A shared task leaves the active list as soon as it finishes. Keep its
+  // terminal ID searchable even when the project has only history left.
+  const historyLink = document.querySelector("#task-history-link");
+  const status = document.querySelector("#task-filter-status");
+  const records = matches.length ? [] : allHistory();
+  const hasHistory = records.length > 0;
+  const partial = sharedListIncomplete();
+  historyLink.hidden = !hasHistory;
+  historyLink.textContent = taskSearch.value.trim() ? "在下载记录中查找" : "查看下载记录";
+  // An empty snapshot can arrive between deleting the old query and typing its replacement.
+  const tools = document.querySelector("#task-tools");
+  tools.hidden = !tasks.length && !filtering && !hasHistory && !partial && !tools.contains(document.activeElement);
+  document.querySelector("#task-reset").hidden = !filtering;
+  info.hidden = !filtering && !hasHistory;
+  document.querySelector("#queue-filter-note").hidden = !filtering;
+  document.querySelector("#task-overview-empty").hidden =
+    tasks.length > 0 || filtering || hasHistory || partial ||
+    Boolean(previousSharedTaskId || currentJob || downloadService?.stale);
+  const count = document.querySelector("#task-overview-count");
+  const details = document.querySelector("#task-card");
+  if (!filtering) {
+    if (wasFiltered) {
+      for (const row of elements.taskOverviewList.children) row.hidden = false;
+      for (const row of elements.queueList.children) row.hidden = false;
+    }
+    details.hidden = !currentJob;
+    count.textContent = `${tasks.length} 项`;
+    const message = partial ? "当前列表内没有进行中的任务。" : "当前没有进行中的任务。";
+    if (hasHistory && status.textContent !== message) status.textContent = message;
+    return;
+  }
+  // Keep the underlying queue, admission settings and agent receipts unfiltered.
+  const visible = new Set(matches.map((job) => job.queueId));
+  for (const row of elements.taskOverviewList.children) row.hidden = !visible.has(row.dataset.taskId);
+  for (const row of elements.queueList.children) row.hidden = !visible.has(row.dataset.queueId);
+  details.hidden = !currentJob || !visible.has(currentJob.queueId);
+  count.textContent = tasks.length ? `${visible.size} / ${tasks.length} 项` : "0 项";
+  const lookupId = hasHistory && downloadLookupId(taskSearch.value);
+  let message;
+  if (visible.size) message = `已筛选出 ${visible.size} 项任务`;
+  else if (lookupId && records.some((item) => item.cliJobId?.toLowerCase() === lookupId))
+    message = "已在下载记录中找到这个任务 ID。";
+  else if (partial) message = incompleteLookupMessage(taskSearch.value);
+  else message = "没有匹配的任务，可在下载记录中查找已结束的任务。";
+  if (status.textContent !== message) status.textContent = message;
+}
+
+function placeTaskRow(list, row, index) {
+  const before = list.children[index] || null;
+  if (before === row) return;
+  // insertBefore temporarily detaches an existing row and drops its keyboard focus.
+  if (row.parentNode === list && list.moveBefore) return list.moveBefore(row, before);
+  const focused = document.activeElement;
+  list.insertBefore(row, before);
+  if (row.contains(focused) && document.activeElement === document.body && panelHasFocus())
+    focused.focus({ preventScroll: true });
 }
 
 function renderTaskOverview() {
@@ -3648,43 +4248,45 @@ function renderTaskOverview() {
         <button type="button" class="text-button task-overview-secondary"></button>
       </div>`;
     }
-    // Reuse cards so incoming progress and other task updates preserve keyboard focus.
-    if (list.children[index] !== row) list.insertBefore(row, list.children[index] || null);
+    placeTaskRow(list, row, index);
     updateTaskOverviewItem(job, row);
   });
   const count = (status) => tasks.filter((job) => status.includes(job.status)).length;
-  document.querySelector("#task-overview-count").textContent = `${tasks.length} 项`;
   document.querySelector("#task-overview-summary").textContent = tasks.length
     ? [
-        [count(["running", "cancelling"]), "项下载中"],
-        [count(["pending", "queued", "restored", "interrupted"]), "项等待"],
-        [count(["paused"]), "项已暂停"],
-        [count(["completed", "failed", "cancelled"]), "项已结束"],
+        [count(taskStates.active), "项下载中"],
+        [count(taskStates.waiting), "项等待"],
+        [count(taskStates.paused), "项暂停或中断"],
+        [count(taskStates.finished), "项已结束"],
       ]
         .filter(([amount]) => amount)
         .map(([amount, label]) => `${amount} ${label}`)
         .join(" · ")
-    : "任务会自动同步，无需保持面板打开。";
-  document.querySelector("#task-overview-empty").hidden = tasks.length > 0;
-  document.querySelector("#task-card").hidden = !currentJob;
+    : sharedListIncomplete()
+      ? "任务清单不完整，请先刷新任务或用完整 ID 核对。"
+      : "任务会自动同步，无需保持面板打开。";
+  applyTaskFilter(tasks);
+}
+
+function taskOverviewRow(job) {
+  return [...elements.taskOverviewList.children].find((row) => row.dataset.taskId === job.queueId);
 }
 
 function updateQueueProgress(job = currentJob) {
   if (!job) return;
-  updateTaskOverviewItem(
-    job,
-    [...elements.taskOverviewList.children].find((row) => row.dataset.taskId === job.queueId),
-  );
+  if (taskSearch.value.trim() || taskFilter.value !== "all") applyTaskFilter();
+  updateTaskOverviewItem(job, taskOverviewRow(job));
   const row = [...elements.queueList.children].find((item) => item.dataset.queueId === job.queueId);
   if (!row) return;
   row.querySelector(".queue-status").textContent = queueStatusText(job);
   row.querySelector(".queue-copy strong").textContent = job.title;
-  row.querySelector(".queue-open").setAttribute("aria-label", `查看任务进度：${job.title}`);
+  row.querySelector(".queue-open").setAttribute("aria-label", `查看任务进度：${job.title}${sharedTaskSuffix(job)}`);
   const bar = row.querySelector(".queue-progress span");
   if (bar) bar.style.width = `${Math.min(100, Math.max(0, Number(job.percent) || 0))}%`;
 }
 
 function updateQueueControls() {
+  if (projectBinding?.invalidated) return;
   renderTaskOverview();
   renderSharedQueue();
   const waiting = downloadQueue.filter((item) =>
@@ -3729,6 +4331,7 @@ function updateQueueControls() {
 }
 
 function renderQueue() {
+  if (projectBinding?.invalidated) return;
   const tasks = allTasks();
   const waiting = tasks.filter((item) =>
     ["pending", "queued", "restored", "interrupted"].includes(item.status),
@@ -3765,7 +4368,8 @@ function renderQueue() {
     const finished = ["completed", "failed", "cancelled", "interrupted"].includes(item.status);
     copy.dataset.queueAction = "open";
     copy.dataset.queueId = item.queueId;
-    copy.setAttribute("aria-label", `${finished ? "查看下载记录" : "查看任务进度"}：${item.title}`);
+    const suffix = sharedTaskSuffix(item);
+    copy.setAttribute("aria-label", `${finished ? "查看下载记录" : "查看任务进度"}：${item.title}${suffix}`);
     const title = document.createElement("strong");
     title.textContent = item.title;
     const meta = document.createElement("small");
@@ -3778,7 +4382,7 @@ function renderQueue() {
     status.textContent = queueStatusText(item);
     const source = document.createElement("span");
     source.className = "queue-source";
-    source.textContent = downloadSourceLabel(item);
+    source.textContent = downloadSourceLabel(item) + suffix;
     copy.append(source, title, meta, status);
     if (item.nativeTaskId) {
       const version = document.createElement("small");
@@ -3860,11 +4464,12 @@ function renderQueue() {
       button.dataset.queueId = item.queueId;
       button.textContent = { start: "开始下载", cancel: "取消", retry: "重试" }[name];
       button.disabled =
+        !sharedServiceUsable() ||
         item.status === "cancelling" ||
         item.cancelRequested ||
         sharedActionsPending.has(item.queueId);
       if (item.cancelRequested) button.textContent = "正在取消…";
-      button.setAttribute("aria-label", `${button.textContent}：${item.title}`);
+      button.setAttribute("aria-label", `${button.textContent}：${item.title}${suffix}`);
       actions.append(button);
     }
     row.append(copy, actions);
@@ -3912,10 +4517,9 @@ function renderQueue() {
       });
       for (const button of [...previousActions.children]) if (!keep.has(button)) button.remove();
     }
-    const target = previous || row;
-    if (elements.queueList.children[index] !== target)
-      elements.queueList.insertBefore(target, elements.queueList.children[index] || null);
+    placeTaskRow(elements.queueList, previous || row, index);
   }
+  if (taskSearch.value.trim() || taskFilter.value !== "all") applyTaskFilter(tasks);
   updateTabIndicators();
 }
 
@@ -4321,6 +4925,27 @@ function historyIcon(name) {
   return icon;
 }
 
+let historyBulkAction = null;
+const historySearch = document.querySelector("#history-search");
+const historyNotice = document.querySelector("#history-service-notice");
+const staleHistoryNotice = historyNotice.textContent.trim();
+const reconcileHistoryClear = watchBatchAction(elements.clearHistory, filteredHistory, historySearch);
+const reconcileHistoryCheck = watchBatchAction(
+  document.querySelector("#history-check"),
+  filteredHistory,
+  historySearch,
+);
+function filteredHistory(records = allHistory()) {
+  const matches = downloadSearch(historySearch.value);
+  const filter = document.querySelector("#history-filter").value;
+  return records.filter(
+    (item) =>
+      matches(item) &&
+      (filter === "all" ||
+        (filter === "missing" ? fileInventoryState(item) === "missing" : item.status === filter)),
+  );
+}
+
 function renderHistory() {
   const active = document.activeElement;
   const focusedRow = active?.closest?.(".history-item");
@@ -4332,9 +4957,12 @@ function renderHistory() {
         fileIndex: active.dataset.fileIndex,
         menu: active.matches(".history-menu > summary"),
         summary: active.matches(".history-row-heading"),
+        identity: active.matches(".shared-identity code"),
         row: active === focusedRow,
       }
     : null;
+  const previousBox = focused?.identity && active.getBoundingClientRect();
+  const keepIdInView = previousBox && previousBox.top >= 0 && previousBox.bottom <= innerHeight;
   const openMenus = new Set(
     [...elements.historyList.querySelectorAll(".history-menu[open]")].map(
       (node) => node.closest(".history-item").dataset.historyId,
@@ -4347,28 +4975,43 @@ function renderHistory() {
   );
   elements.historyList.replaceChildren();
   updateTabIndicators();
-  const query = document.querySelector("#history-search").value.trim().toLowerCase();
-  const filter = document.querySelector("#history-filter").value;
   const records = allHistory();
-  const entries = records.filter(
-    (item) =>
-      (!query ||
-        `${item.title} ${item.url} ${item.directory?.path || ""} ${(item.files || []).map((file) => file.path).join(" ")}`
-          .toLowerCase()
-          .includes(query)) &&
-      (filter === "all" ||
-        (filter === "missing" ? fileInventoryState(item) === "missing" : item.status === filter)),
+  const entries = filteredHistory(records);
+  reconcileHistoryClear(entries);
+  reconcileHistoryCheck(entries);
+  const filtering = Boolean(
+    historySearch.value.trim() ||
+    document.querySelector("#history-filter").value !== "all",
   );
+  document.querySelector("#history-filter-info").hidden = !filtering;
+  const partial = sharedListIncomplete();
+  const notice = downloadService?.stale || serviceConfirmationError
+    ? staleHistoryNotice
+    : partial && entries.length ? sharedListNotice + "操作前请核对完整任务 ID。" : "";
+  if (historyNotice.textContent !== notice) historyNotice.textContent = notice;
+  historyNotice.hidden = !notice;
+  elements.clearHistory.textContent = filtering ? "清除结果" : partial ? "清除所列记录" : "清空记录";
+  const unavailable = Boolean(
+    historyBulkAction ||
+    projectBinding?.invalidated ||
+    !entries.length ||
+    (!sharedServiceUsable() && entries.some((item) => item.backend === "cli")),
+  );
+  elements.clearHistory.disabled = unavailable;
+  document.querySelector("#history-check").disabled = unavailable;
   const fileCount = entries.reduce((total, item) => total + (item.files?.length || 0), 0);
   document.querySelector("#history-count").textContent =
     `${entries.length}${entries.length !== records.length ? ` / ${records.length}` : ""} 条记录${fileCount ? ` · ${fileCount} 个文件` : ""}`;
   if (!entries.length) {
     const empty = document.createElement("p");
     empty.className = "empty-history";
-    empty.textContent = records.length
-      ? "没有找到相关记录，试试其他关键词或状态。"
-      : "还没有下载记录，完成后会显示在这里。";
+    empty.textContent = partial
+      ? incompleteLookupMessage(historySearch.value)
+      : filtering
+        ? "没有找到相关记录，试试其他关键词或状态。"
+        : "还没有下载记录，完成后会显示在这里。";
     elements.historyList.append(empty);
+    if (focused) document.querySelector("#history-search").focus({ preventScroll: true });
     return;
   }
   for (const item of entries) {
@@ -4420,7 +5063,8 @@ function renderHistory() {
     information.textContent = `${quality} · ${files.length} 个文件`;
     const source = document.createElement("span");
     source.className = "history-source-label";
-    source.textContent = downloadSourceLabel(item);
+    const suffix = sharedTaskSuffix(item);
+    source.textContent = downloadSourceLabel(item) + suffix;
     const time = document.createElement("time");
     time.className = "history-time";
     time.textContent = historyTimeLabel(item.finishedAt);
@@ -4450,6 +5094,12 @@ function renderHistory() {
           : "文件待检查";
     if (!item.filesComplete) inventoryNote.textContent += " · 文件清单不完整";
     body.append(destination, inventoryNote);
+    if (item.backend === "cli") {
+      const identity = document.createElement("p");
+      identity.className = "shared-identity";
+      renderSharedIdentity(identity, item);
+      body.append(identity);
+    }
     if (item.nativeTaskId) {
       const version = document.createElement("p");
       version.className = "history-package";
@@ -4472,10 +5122,16 @@ function renderHistory() {
       node.title = label;
       node.dataset[shortcut ? "historyShortcut" : "historyAction"] = action;
       node.dataset.historyId = item.queueId;
-      node.disabled = historyActionsPending.has(item.queueId);
+      node.disabled = Boolean(
+        projectBinding?.invalidated ||
+        historyActionsPending.has(item.queueId) ||
+        (item.backend === "cli" &&
+          !sharedServiceUsable() &&
+          ["delete", "retry", "check"].includes(action)),
+      );
       node.setAttribute(
         "aria-label",
-        `${label}：${index === undefined ? item.title : historyFileName(files[index]?.path)}`,
+        `${label}：${index === undefined ? item.title : historyFileName(files[index]?.path)}${suffix}`,
       );
       if (index !== undefined) node.dataset.fileIndex = String(index);
       return node;
@@ -4548,7 +5204,7 @@ function renderHistory() {
     menu.open = openMenus.has(item.queueId);
     const menuTrigger = document.createElement("summary");
     menuTrigger.className = "history-icon-button";
-    menuTrigger.setAttribute("aria-label", `更多操作：${item.title || "未命名视频"}`);
+    menuTrigger.setAttribute("aria-label", `更多操作：${item.title || "未命名视频"}${suffix}`);
     menuTrigger.title = "更多操作";
     menuTrigger.append(historyIcon("more"));
     const menuBody = document.createElement("div");
@@ -4573,7 +5229,8 @@ function renderHistory() {
       (node) => node.dataset.historyId === focused.id,
     );
     let target;
-    if (focused.menu) target = row?.querySelector(".history-menu > summary");
+    if (focused.identity) target = row?.querySelector(".shared-identity code");
+    else if (focused.menu) target = row?.querySelector(".history-menu > summary");
     else if (focused.summary) target = row?.querySelector(".history-row-heading");
     else if (focused.row) {
       target = row;
@@ -4585,7 +5242,8 @@ function renderHistory() {
           button.dataset.historyShortcut === focused.shortcut &&
           button.dataset.fileIndex === focused.fileIndex,
       );
-    if (target?.getClientRects().length && !target.disabled) target.focus({ preventScroll: true });
+    if (target?.getClientRects().length && !target.disabled) target.focus({ preventScroll: !keepIdInView });
+    else if (!row) document.querySelector("#history-search").focus({ preventScroll: true });
   }
 }
 
@@ -4601,7 +5259,7 @@ async function handleHistoryAction(event) {
   const action = button.dataset.historyAction || button.dataset.historyShortcut;
   const fileAction = ["play", "open", "reveal"].includes(action);
   const feedback = document.querySelector("#history-action-status");
-  if (!fileAction && (auxiliaryBusy || queueSubmissionPending)) {
+  if (!fileAction && (historyBulkAction || auxiliaryBusy || queueSubmissionPending)) {
     feedback.textContent = "正在处理文件或保存任务，请稍后再试。播放和定位文件仍可使用。";
     return;
   }
@@ -4616,11 +5274,33 @@ async function handleHistoryAction(event) {
     const menu = button.closest(".history-menu");
     if (menu) menu.open = false;
     if (item.backend === "cli" && ["delete", "retry", "check"].includes(action)) {
-      if (action === "delete") await downloadService.archive(item.cliJobId);
+      if (action === "delete") await downloadService.archive(item.cliJobId, item.attempt);
       else if (action === "retry") await downloadService.retry(item.cliJobId, item.attempt);
-      else if (projectContains(item.directory?.path)) await downloadService.check(item.cliJobId);
+      else if (projectContains(item.directory?.path))
+        await downloadService.check(item.cliJobId, item.attempt);
       else await checkFiles(item, true);
-      if (action === "retry") activateTab("task");
+      // Disabling the retry button normally leaves focus on the body. If
+      // the user moved to the Host or another control, only sync the queue.
+      if (
+        action === "retry" &&
+        !projectBinding?.invalidated &&
+        panelHasFocus() &&
+        (document.activeElement === document.body || document.activeElement === button) &&
+        !document.querySelector("#page-history").hidden
+      ) {
+        const retried = allTasks().find((job) => job.queueId === item.queueId);
+        if (retried) {
+          if (!filteredTasks([retried]).length) {
+            taskSearch.value = "";
+            taskFilter.value = "all";
+          }
+          selectDownloadTask(retried);
+          // The history button has disappeared and this task may be far down the queue.
+          const row = taskOverviewRow(retried);
+          row?.querySelector(".task-overview-open").focus({ preventScroll: true });
+          row?.scrollIntoView({ block: "center" });
+        }
+      }
       renderHistory();
       return;
     }
@@ -4636,7 +5316,9 @@ async function handleHistoryAction(event) {
       if (highlightedHistoryId === item.queueId) clearHistoryHighlight();
       renderHistory();
     } else if (action === "retry") {
+      const checkTrust = captureDownloadTrust();
       await directoryFor(item, true);
+      checkTrust();
       const result = await enqueueCandidates([item]);
       activateTab("download");
       if (result.pending) duplicateReview.scrollIntoView({ block: "nearest" });
@@ -4690,6 +5372,7 @@ async function handleHistoryAction(event) {
         : `${action === "reveal" ? "已在文件夹中定位" : `已交给${result.player || "系统默认应用"}打开`}：${item.title || "下载文件"}`;
     }
   } catch (error) {
+    if (projectBinding?.invalidated) return;
     item.checkError = error.message;
     rememberCliDisplay(item);
     feedback.textContent = error.message;
@@ -4701,7 +5384,6 @@ async function handleHistoryAction(event) {
   } finally {
     historyActionsPending.delete(item.queueId);
     renderHistory();
-    button.disabled = false;
   }
 }
 
@@ -4907,7 +5589,7 @@ function activityForAgent() {
   const ready =
     dependencyReady(runtime.ytDlp) &&
     Boolean(runtime.directory?.handle) &&
-    (!publicNeedsService || (sharedServiceReady && !serviceConfirmationError));
+    (!publicNeedsService || sharedServiceUsable());
   const validUrl = Boolean(normalizedUrl());
   reason(inspectionJob?.running, "inspection_running", "视频信息仍在获取，请继续查询状态。");
   reason(
@@ -4931,7 +5613,7 @@ function activityForAgent() {
   );
   reason(!runtime.directory?.handle, "directory_required", "保存目录需要选择或重新授权。");
   reason(
-    publicNeedsService && !sharedServiceReady,
+    publicNeedsService && (!sharedServiceReady || downloadService?.stale),
     "service_unavailable",
     "共享下载服务尚未就绪，请检查 sharedObservation。",
   );
@@ -5024,7 +5706,7 @@ function videoContextForAgent({ queueId } = {}) {
     inspection: inspectionForAgent(),
     activity: activityForAgent(),
     sharedObservation: {
-      ready: sharedServiceReady,
+      ready: sharedServiceUsable(),
       updatedAt: sharedObservationUpdatedAt,
       refreshing: serviceProcesses.busy,
       error: sharedObservationError,
@@ -5206,7 +5888,7 @@ async function cancelDownloadForAgent({ queueId } = {}) {
     : cancellable.find((item) => item.queueId === currentJob?.queueId) || cancellable[0];
   if (!job) throw new Error("当前没有对应的运行中下载任务");
   if (job.backend === "cli") {
-    const result = await downloadService.cancel(job.cliJobId);
+    const result = await downloadService.cancel(job.cliJobId, job.attempt);
     return {
       cancelRequested:
         Boolean(result.cancelRequestedAt) || ["cancelling", "cancelled"].includes(result.status),
@@ -6387,13 +7069,25 @@ function applyEnvironmentSnapshot(snapshot) {
   renderDependencyHealth();
 }
 
-async function refreshVersionInfo({ force = false } = {}) {
+function resumeLatestLookup() {
+  if (deferredLatestLookup && panelVisible() && !projectBinding?.invalidated && !directSetupRunning)
+    void refreshVersionInfo({ automatic: true });
+}
+
+async function refreshVersionInfo({ force = false, automatic = false } = {}) {
+  deferredLatestLookup = false;
   if (!previewMode && context.availableMethods?.includes("process.resolveEntry")) {
     if (!runtime.ytDlp?.handle) return { installed: null, latest: null };
     pendingLatestLookups++;
     updateActionAvailability();
     try {
-      const snapshot = await environmentClient.read({ refresh: force, includeLatest: true });
+      const snapshot = await environmentClient.read({
+        refresh: force, includeLatest: true, canStart: automatic ? panelVisible : undefined,
+      });
+      if (!snapshot) {
+        deferredLatestLookup = true;
+        return;
+      }
       runtime.latestYtDlpVersion = snapshot.latest?.version || null;
       versionRefreshError = runtime.latestYtDlpVersion ? "" : "可以直接运行更新，重新查询官方版本。";
       renderVersionInfo();
@@ -6577,7 +7271,7 @@ async function refreshRuntimeDependencies({ force = false, initialization = fals
       applyEnvironmentSnapshot(snapshot);
       versions = { installed: runtime.ytDlp?.version || null, latest: runtime.latestYtDlpVersion };
       // Remote update discovery has an independent cache and never blocks local readiness.
-      if (!directSetupRunning) void refreshVersionInfo();
+      if (!directSetupRunning) void refreshVersionInfo({ automatic: initialization && !force });
     } else versions = await refreshVersionInfo();
     const ready = runtime.ytDlp?.verified === true && runtime.ffmpeg?.verified === true;
     if (!ready) setupTaskResult = "";
@@ -6632,7 +7326,15 @@ async function refreshRuntimeDependencies({ force = false, initialization = fals
 
 function registerAgentTools() {
   if (!panel?.registerTool) return;
-  panel.registerTool("inspect_video", inspectVideoForAgent);
+  const onUse = (handler, listOnly = false) => async (...args) => {
+    if (hiddenStartup()) {
+      requestFirstUse();
+      await (listOnly ? firstList : initializationPromise);
+      projectBinding?.assertCurrent();
+    }
+    return handler(...args);
+  };
+  panel.registerTool("inspect_video", onUse(inspectVideoForAgent));
   panel.registerTool("get_video_download_context", async (args = {}) => {
     if (
       !args ||
@@ -6644,6 +7346,22 @@ function registerAgentTools() {
     ) {
       throw new Error("get_video_download_context 只接受可选的 queueId 字符串");
     }
+    // A Chat read wakes idle observation or refreshes a hidden panel. Neither
+    // path may replay work or bypass an execution refusal.
+    if (hiddenStartup()) {
+      requestFirstUse();
+      await firstList;
+      projectBinding?.assertCurrent();
+    } else if (
+      libraryReady &&
+      !initializationPending &&
+      context.availableMethods?.includes("process.resolveEntry") &&
+      !serviceConfirmationError
+    ) {
+      if (context.visible === false)
+        await downloadService.refresh().catch(() => {}); // reported in sharedObservation.error
+      else await downloadService.wake();
+    }
     return videoContextForAgent(args);
   });
   panel.registerTool("refresh_video_download_dependencies", async (args = {}) => {
@@ -6651,9 +7369,14 @@ function registerAgentTools() {
       throw new Error("refresh_video_download_dependencies 不接受参数");
     }
     if (directSetupRunning) return { ready: false, error: "正在安装或更新依赖，请等待复检。" };
+    if (hiddenStartup() && !dependencyRefreshPending) {
+      forceInitialProbe = true;
+      requestFirstUse();
+      return (await initializationPromise) || { ready: false, error: environmentCheckError };
+    }
     return refreshRuntimeDependencies({ force: true });
   });
-  panel.registerTool("update_video_download_dependencies", async (args = {}) => {
+  panel.registerTool("update_video_download_dependencies", onUse(async (args = {}) => {
     if (!args || typeof args !== "object" || Array.isArray(args) || Object.keys(args).length) {
       throw new Error("update_video_download_dependencies 不接受参数");
     }
@@ -6661,14 +7384,14 @@ function registerAgentTools() {
     if (setupProcessBusy()) return { status: "busy", pollAfterMs: 1000 };
     void requestDirectSetup({ resumeQueue: false });
     return directSetupReceipt;
-  });
-  panel.registerTool("apply_video_download_config", async (args = {}) => applyConfiguration(args));
-  panel.registerTool("start_video_download", async () => startDownloadForAgent());
-  panel.registerTool("cancel_video_download", async (args) => cancelDownloadForAgent(args));
-  panel.registerTool("find_videos", async (args = {}) => {
+  }));
+  panel.registerTool("apply_video_download_config", onUse((args = {}) => applyConfiguration(args)));
+  panel.registerTool("start_video_download", onUse(startDownloadForAgent));
+  panel.registerTool("cancel_video_download", onUse(cancelDownloadForAgent, true));
+  panel.registerTool("find_videos", onUse(async (args = {}) => {
     activateTab("search");
     return videoSearch.startFromChat(args);
-  });
+  }));
   panel.registerTool("get_video_search_results", async () => {
     await videoSearch.ready;
     const state = videoSearch.getState();
@@ -6697,6 +7420,8 @@ function registerAgentTools() {
 function initializeRuntime() {
   if (initializationPromise) return initializationPromise;
   initializationPromise = initializeRuntimeOnce().finally(() => {
+    finishFirstList();
+    forceInitialProbe = false;
     initializationPending = false;
     initializationPromise = null;
     updateActionAvailability();
@@ -6727,10 +7452,12 @@ async function initializeRuntimeOnce() {
     updateActionAvailability();
     return;
   }
+  let initialProbe;
   try {
     setEnvironmentProgress("host", "正在连接宿主…");
     const initialContext = await getInitialPanelContext();
     updateSessionContext(initialContext);
+    bindProjectDetails(initialContext);
     if (Number(initialContext.apiVersion) < 8) {
       throw new Error("Mimi Download requires CodeShell Panel API v8 or newer.");
     }
@@ -6752,6 +7479,7 @@ async function initializeRuntimeOnce() {
       const directory = await panel.call("filesystem.getKnownDirectory", { name: "project" });
       setDestination({ ...directory, kind: "project" });
     } catch (error) {
+      if (projectBinding?.invalidated) return;
       // Never silently write to Downloads when the requested project grant is unavailable.
       setDestination(null);
       const detail = error instanceof Error ? error.message : String(error);
@@ -6829,13 +7557,16 @@ async function initializeRuntimeOnce() {
     }
     setEnvironmentProgress("library", "正在读取下载记录…");
     await loadLibrary();
+    if (projectBinding?.invalidated) return;
     if (durableDownloads) {
       clearInterval(durableTimer);
       await durableDownloads.refresh();
-      durableTimer = setInterval(
-        () => void durableDownloads.refresh().catch((error) => showError(error.message)),
-        10000,
-      );
+      if (projectBinding?.invalidated) return;
+      updateDurableTimer();
+    }
+    if (context.visible === false) {
+      await firstUse;
+      if (projectBinding?.invalidated) return;
     }
     if (context.availableMethods?.includes("process.resolveEntry")) {
       try {
@@ -6845,14 +7576,17 @@ async function initializeRuntimeOnce() {
         await downloadService.startObserving();
         sharedServiceReady = true;
       } catch (error) {
+        if (projectBinding?.invalidated) return;
         document.querySelector("#shared-service-status").textContent =
           `共享任务暂不可用：${error.message}；账号与旧版任务保留。`;
         renderServiceConfirmationNotice();
       }
     }
-    await refreshRuntimeDependencies({ initialization: true });
+    finishFirstList();
+    initialProbe = await refreshRuntimeDependencies({ initialization: true, force: forceInitialProbe });
     await refreshCookieAccounts();
   } catch (error) {
+    if (projectBinding?.invalidated) return;
     initializationFailed = true;
     environmentProgress = null;
     environmentCheckError = sanitizeDiagnosticText(error?.message || String(error), 500);
@@ -6863,6 +7597,7 @@ async function initializeRuntimeOnce() {
   }
   searchScopeReadyResolve();
   updateDownloadAvailability();
+  return initialProbe;
 }
 
 elements.urlInput.addEventListener("input", () => {
@@ -6914,6 +7649,16 @@ document.querySelector("#cancel-inspect").addEventListener("click", () => void c
 document
   .querySelector("#retry-inspect")
   .addEventListener("click", () => void inspectVideo({ retryFailed: true }));
+elements.taskBack.addEventListener("click", returnToTask);
+document.querySelector("#task-card").addEventListener("keydown", (event) => {
+  if (event.key !== "Escape" || event.defaultPrevented || elements.taskBack.hidden) return;
+  event.preventDefault();
+  returnToTask();
+});
+document.querySelector("#task-show-history").addEventListener("click", () => {
+  if (currentJob?.backend === "cli" && FINISHED_DOWNLOAD_STATUSES.has(currentJob.status))
+    showDownloadHistory(currentJob);
+});
 document.querySelector("#task-add-download").addEventListener("click", () => {
   activateTab("download", { focus: true });
   elements.urlInput.focus();
@@ -7031,10 +7776,10 @@ function handleDownloadAction(event) {
       (item.backend === "cli" && item.status === "interrupted")
     )
       showDownloadHistory(item);
-    else selectDownloadTask(item);
+    else selectDownloadTask(item, button);
   }
   if (action === "retry-account") void retryWithSelectedAccount(item);
-  if (action === "details") selectDownloadTask(item);
+  if (action === "details") selectDownloadTask(item, button);
   if (action === "history") showDownloadHistory(item);
   if (action === "cancel") void cancelCurrentJob(item);
   if (action === "pause") void pauseDownload(item);
@@ -7068,15 +7813,14 @@ async function retryServiceObservation() {
   button.disabled = true;
   const wasPaused = Boolean(serviceConfirmationError);
   serviceConfirmationError = null;
-  environmentCheckError = "";
   setEnvironmentProgress("service", "正在准备下载任务查询…");
   renderServiceConfirmationNotice();
   try {
     await downloadService.startObserving();
-    await refreshSharedQueue();
     environmentProgress = null;
     if (wasPaused) await refreshRuntimeDependencies({ force: true });
   } catch (error) {
+    if (projectBinding?.invalidated || downloadService.stale) return;
     environmentCheckError = sanitizeDiagnosticText(error?.message || String(error), 500);
     showError(error.message);
   } finally {
@@ -7089,30 +7833,57 @@ async function retryServiceObservation() {
 document.querySelector("#shared-refresh").addEventListener("click", () => {
   void retryServiceObservation();
 });
-document.querySelector("#shared-start-pending").addEventListener("click", async (event) => {
-  event.currentTarget.disabled = true;
-  for (const item of allTasks().filter((job) => job.backend === "cli" && job.status === "pending"))
-    await sharedTaskAction(item, "start");
-  renderSharedQueue();
-});
-async function configureSharedQueue(change) {
-  if (!sharedServiceReady) return;
+document.querySelector("#shared-start-pending").addEventListener("click", async () => {
+  if (startingSharedBatch || projectBinding?.invalidated) return;
+  const revision = trustRevision;
+  startingSharedBatch = true;
   try {
-    const queue = downloadService.queue || (await downloadService.getQueue());
-    sharedQueue = await downloadService.configure({
+    for (const item of filteredTasks(allTasks()).filter(isSharedPending)) {
+      if (projectBinding?.invalidated || !sharedServiceUsable() || revision !== trustRevision) break;
+      await sharedTaskAction(item, "start");
+    }
+  } finally {
+    startingSharedBatch = false;
+    renderSharedQueue();
+  }
+});
+async function runSharedQueueAction(action) {
+  if (!sharedServiceUsable() || sharedQueuePending) return;
+  sharedQueuePending = true;
+  showSharedQueueFeedback("正在更新队列…");
+  renderSharedQueue();
+  try {
+    await action();
+    showSharedQueueFeedback("");
+  } catch (error) {
+    if (projectBinding?.invalidated) return;
+    if (error.code === "QUEUE_CONFLICT") {
+      // Another client owns the newer revision. Only read it back.
+      const refreshed = await downloadService.refresh().then(() => true, () => false);
+      showSharedQueueFeedback(
+        "其他窗口或终端已修改队列，本次设置未应用。" +
+        (refreshed ? "已显示最新设置，请核对后再操作。" : "请刷新任务后核对。"),
+      );
+    } else showSharedQueueFeedback(sanitizeDiagnosticText(error.message, 500));
+  } finally {
+    sharedQueuePending = false;
+    renderSharedQueue();
+  }
+}
+function configureSharedQueue(change) {
+  const queue = downloadService?.queue;
+  if (!queue) return;
+  return runSharedQueueAction(() =>
+    downloadService.configure({
       expectedRevision: queue.revision,
       paused: queue.paused,
       maxConcurrent: queue.maxConcurrent,
       ...change,
-    });
-  } catch (error) {
-    showError(error.message);
-    await refreshSharedQueue().catch(() => {});
-  }
-  renderSharedQueue();
+    }),
+  );
 }
 document.querySelector("#shared-queue-pump").addEventListener("click", () => {
-  void downloadService?.pump().then(refreshSharedQueue).catch((error) => showError(error.message));
+  void runSharedQueueAction(() => downloadService.pump());
 });
 document.querySelector("#shared-queue-toggle").addEventListener("click", () => {
   void configureSharedQueue({ paused: !downloadService?.queue?.paused });
@@ -7167,23 +7938,41 @@ elements.toggleLog.addEventListener("click", () => {
   elements.toggleLog.textContent = elements.taskLog.hidden ? "查看日志" : "隐藏日志";
 });
 elements.clearHistory.addEventListener("click", async () => {
-  elements.clearHistory.disabled = true;
+  if (historyBulkAction || auxiliaryBusy || queueSubmissionPending) return;
+  const entries = filteredHistory();
+  if (!entries.length) return;
+  historyBulkAction = "clear";
+  renderHistory();
+  const checkTrust = captureDownloadTrust();
   try {
-    for (const item of allHistory().filter((item) => item.backend === "cli"))
-      await downloadService.archive(item.cliJobId);
-    const previous = history;
-    history = [];
-    try {
-      await saveLibrary();
-    } catch (error) {
-      history = previous;
-      throw error;
+    for (const item of entries.filter((item) => item.backend === "cli")) {
+      checkTrust();
+      await downloadService.archive(item.cliJobId, item.attempt);
+      if (projectBinding?.invalidated) return;
+    }
+    // Only remove the host records present at click time. Other jobs can finish
+    // while the service archives the selected CLI records.
+    const selected = new Set(entries.filter((item) => item.backend !== "cli"));
+    if (selected.size) {
+      checkTrust();
+      const previous = history;
+      history = history.filter((item) => !selected.has(item));
+      try {
+        await saveLibrary();
+      } catch (error) {
+        const retained = new Set(history.map((item) => item.queueId));
+        history = [...history, ...previous.filter((item) => !retained.has(item.queueId))];
+        throw error;
+      }
     }
     clearHistoryHighlight();
+    document.querySelector("#history-action-status").textContent =
+      `已清除 ${entries.length} 条记录，下载文件已保留。`;
   } catch (error) {
-    document.querySelector("#history-action-status").textContent = error.message;
+    if (!projectBinding?.invalidated)
+      document.querySelector("#history-action-status").textContent = error.message;
   } finally {
-    elements.clearHistory.disabled = false;
+    historyBulkAction = null;
     renderHistory();
   }
 });
@@ -7204,6 +7993,7 @@ elements.qualitySelect.addEventListener("change", () => {
 document.addEventListener("keydown", (event) => {
   if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
     event.preventDefault();
+    if (elements.projectDetails.contains(event.target)) return;
     if (
       document.querySelector('[data-tab="download"]').getAttribute("aria-selected") === "true" &&
       !elements.downloadButton.disabled
@@ -7213,6 +8003,32 @@ document.addEventListener("keydown", (event) => {
 });
 
 queueRestore.addEventListener("click", () => void restoreQueue());
+taskSearch.addEventListener("input", () => applyTaskFilter());
+taskFilter.addEventListener("change", () => applyTaskFilter());
+document.querySelector("#task-history-link").addEventListener("click", () => {
+  const search = document.querySelector("#history-search");
+  search.value = taskSearch.value;
+  document.querySelector("#history-filter").value = "all";
+  clearHistoryHighlight();
+  activateTab("history");
+  renderHistory();
+  search.focus();
+});
+document.querySelector("#task-reset").addEventListener("click", () => {
+  taskSearch.value = "";
+  taskFilter.value = "all";
+  applyTaskFilter();
+  if (taskSearch.getClientRects().length) taskSearch.focus();
+  else document.querySelector("#shared-refresh").focus();
+});
+document.querySelector("#history-reset").addEventListener("click", () => {
+  const search = document.querySelector("#history-search");
+  search.value = "";
+  document.querySelector("#history-filter").value = "all";
+  clearHistoryHighlight();
+  renderHistory();
+  search.focus();
+});
 elements.historyList.addEventListener("click", handleHistoryAction);
 document.addEventListener("click", (event) => {
   for (const menu of elements.historyList.querySelectorAll(".history-menu[open]"))
@@ -7235,25 +8051,30 @@ document.querySelector("#history-filter").addEventListener("change", () => {
   clearHistoryHighlight();
   renderHistory();
 });
-document.querySelector("#history-check").addEventListener("click", async (event) => {
-  if (auxiliaryBusy || queueSubmissionPending) return;
-  const button = event.currentTarget;
-  button.disabled = true;
+document.querySelector("#history-check").addEventListener("click", async () => {
+  if (historyBulkAction || auxiliaryBusy || queueSubmissionPending) return;
+  const entries = filteredHistory();
+  if (!entries.length) return;
+  historyBulkAction = "check";
+  renderHistory();
   holdAuxiliaryGroup();
   try {
-    for (const item of allHistory())
+    for (const item of entries)
       if (item.files?.length) {
+        if (projectBinding?.invalidated) return;
         if (item.backend === "cli" && projectContains(item.directory?.path))
-          await downloadService.check(item.cliJobId);
+          await downloadService.check(item.cliJobId, item.attempt);
         else await checkFiles(item);
       }
     await saveLibrary();
-    renderHistory();
   } catch (error) {
-    reportLibraryError(error);
+    if (error.code === "ATTEMPT_CONFLICT")
+      document.querySelector("#history-action-status").textContent = error.message;
+    else reportLibraryError(error);
   } finally {
     releaseAuxiliaryGroup();
-    button.disabled = false;
+    historyBulkAction = null;
+    renderHistory();
   }
 });
 for (const [id, selected] of [
@@ -7281,9 +8102,9 @@ const videoSearch = mountVideoSearch({
   },
   pendingStorage: createProjectStorage({
     panel,
-    key: "video-download.search-pending.v2",
+    key: searchPendingKey,
     ready: searchScopeReady,
-    getContext: () => context,
+    getContext: storageContext,
     getScope: () => libraryScope,
   }),
   archiveStorage: {
@@ -7324,6 +8145,106 @@ const videoSearch = mountVideoSearch({
 });
 
 if (panel) {
+  let blurred = false;
+  let interruptedSpace = null;
+  const background = () => blurred || document.hidden || context.visible === false;
+  const inputKey = ({ key, code }) => key === "Control" || key === "Meta" ? key : code || key;
+  const discard = (event) => {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  };
+  window.addEventListener("blur", () => {
+    blurred = true;
+    interruptPanelInput();
+  });
+  window.addEventListener("focus", () => { blurred = false; });
+  document.addEventListener("visibilitychange", () => {
+    syncProjectDetails?.();
+    if (document.hidden) interruptPanelInput();
+    else resumeLatestLookup();
+  });
+  document.addEventListener("compositionstart", ({ target: field }) => {
+    if (background() || projectBinding.invalidated) return;
+    panelComposition = { field };
+    const { selectionStart: start, selectionEnd: end } = field;
+    if (start < end && field.matches("textarea, input[type=search]"))
+      panelComposition.selection = { start, end, direction: field.selectionDirection, value: field.value };
+  });
+  document.addEventListener("input", (event) => {
+    const selection = panelComposition?.selection;
+    if (!selection || event.target !== panelComposition.field) return;
+    if (!event.isComposing || event.inputType !== "insertCompositionText") {
+      // An independent edit supersedes the original selection, including a deletion.
+      panelComposition.selection = null;
+      return;
+    }
+    if (event.data) selection.hadCandidate = true;
+    selection.emptied = selection.hadCandidate && !event.data;
+  }, true);
+  const endComposition = (event) => {
+    if (event.target !== panelComposition?.field) return;
+    const { field, selection } = panelComposition;
+    panelComposition = null;
+    // Chromium can delete the selected text along with the abandoned candidate.
+    // Restore only the exact gap left by that cancellation in the same editor.
+    if (
+      event.type !== "compositionend" || event.data !== "" || !selection?.emptied ||
+      projectBinding.invalidated || background() || document.activeElement !== field
+    ) return;
+    const { start, end, direction, value } = selection;
+    if (
+      field.selectionStart !== start || field.selectionEnd !== start ||
+      field.value !== value.slice(0, start) + value.slice(end)
+    ) return;
+    field.setRangeText(value.slice(start, end), start, start);
+    field.setSelectionRange(start, end, direction);
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+  };
+  document.addEventListener("compositionend", endComposition);
+  document.addEventListener("focusout", endComposition);
+  window.addEventListener("keydown", (event) => {
+    const key = inputKey(event);
+    const staleShortcut = event.key === "Enter" &&
+      ((event.ctrlKey && !pressedKeys.has("Control")) || (event.metaKey && !pressedKeys.has("Meta")));
+    if (background() || staleShortcut || (event.repeat && !pressedKeys.has(key))) return discard(event);
+    pressedKeys.add(key);
+    if (event.isComposing || event.keyCode === 229 || event.target === panelComposition?.field) {
+      // Leave candidate selection to the IME, outside the panel's keyboard shortcuts.
+      event.stopPropagation();
+      // Chromium otherwise clears even the committed part of a search field on Escape.
+      if (event.key === "Escape" && event.target instanceof HTMLInputElement && event.target.type === "search")
+        event.preventDefault();
+    }
+  }, true);
+  window.addEventListener("keyup", (event) => {
+    if (pressedKeys.delete(inputKey(event)) && !background()) return;
+    if (event.key !== " " || !(event.target instanceof HTMLButtonElement)) return discard(event);
+    // Let Chromium clear :active on keyup, then discard just its synthesized click.
+    event.stopImmediatePropagation();
+    interruptedSpace = event.target;
+    setTimeout(() => { interruptedSpace = null; }, 0);
+  }, true);
+  // A fresh pointer press can precede the Host's visible event on a preloaded view.
+  window.addEventListener("pointerdown", (event) => {
+    pressedButton = event.target.closest?.("button, #project-details > summary");
+    interruptedPointer = false;
+  }, true);
+  window.addEventListener("click", (event) => {
+    pressedButton = null;
+    if (event.detail > 0 ? interruptedPointer : background() || event.target === interruptedSpace)
+      discard(event);
+  }, true);
+  const wakeTaskPolling = (event) => {
+    // Selecting the terminal example is local, even after a long idle period.
+    if (event.isTrusted && !elements.projectDetails.contains(event.target)) {
+      requestFirstUse();
+      void downloadService.wake();
+    }
+  };
+  // Let the chosen action run before refreshing. A pointer-down refresh
+  // could replace a history button before its corresponding click.
+  document.addEventListener("click", wakeTaskPolling);
+  document.addEventListener("keyup", wakeTaskPolling);
   panel.on("context.changed", (payload) => updateSessionContext(payload));
   panel.on("tasks.changed", (payload) => durableDownloads?.observe(payload));
   panel.on("agent.task.changed", (payload) => {
@@ -7484,8 +8405,6 @@ updateConditionalOptions();
 void initializeRuntime();
 
 window.addEventListener("pagehide", () => {
-  downloadService?.destroy();
-  environmentClient?.destroy();
-  clearInterval(durableTimer);
-  durableDownloads?.close();
+  projectBinding?.close();
+  closeProjectRuntime();
 });

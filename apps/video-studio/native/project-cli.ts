@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { realpath } from "node:fs/promises";
+import { pathToFileURL } from "node:url";
 import { resolve } from "node:path";
 import { createEditorAgentTools, compileEditorSteps } from "../src/editor/agent-tools.js";
 import { compileAudioPlan } from "../src/editor/audio-plan.js";
@@ -8,7 +10,11 @@ import { applyEditorOperations } from "../src/editor/operations.js";
 import { reconcileEditorProduction } from "../src/editor/production-guard.js";
 import { EditorSession } from "../src/editor/session.js";
 import { ticksToFrame, ticksToSeconds } from "../src/editor/time.js";
-import { validateEditorDocument } from "../src/editor/validation.js";
+import {
+  EditorDocumentDataError,
+  sequenceDuration,
+  validateEditorDocument,
+} from "../src/editor/validation.js";
 import { exportSettings, mediaCommands, runMediaCommand } from "./project-media.js";
 import {
   cliError,
@@ -23,13 +29,35 @@ import {
 const plain = (value: unknown): value is Record<string, any> =>
   !!value && typeof value === "object" && !Array.isArray(value);
 function fields(value: unknown, allowed: string[]): Record<string, any> {
-  if (!plain(value) || Object.keys(value).some((key) => !allowed.includes(key)))
-    throw cliError("INVALID_INPUT", "请求须为仅包含当前操作字段的 JSON 对象");
+  if (!plain(value)) throw cliError("INVALID_INPUT", "--input-file 请求须为 JSON 对象");
+  if (Object.keys(value).some((key) => !allowed.includes(key)))
+    throw cliError("INVALID_INPUT", `--input-file 包含未知字段，可用字段为 ${allowed.join("、") || "无"}`);
   return value;
+}
+function validateFileDocument(value: unknown, source: typeof PROJECT_FILE | "documentFile") {
+  try {
+    return validateEditorDocument(value);
+  } catch (error) {
+    // A schema error can identify an offending field without printing a private name or ID.
+    const detail =
+      error instanceof EditorDocumentDataError
+        ? error.locator
+        : error instanceof Error && error.constructor === Error
+          ? error.message
+          : "请检查工程 JSON 字段类型与结构";
+    throw cliError("OPERATION_FAILED", `${source} 工程校验失败：${detail}`);
+  }
+}
+async function suppliedDocument(path: string) {
+  const { data } = await readJsonFile(path, DOCUMENT_BYTES, "documentFile");
+  return validateFileDocument(data, "documentFile");
 }
 function expected(value: unknown): string {
   if (typeof value !== "string" || !/^sha256:[a-f0-9]{64}$/.test(value))
-    throw cliError("INVALID_INPUT", "写入需要 inspect 返回的 expectedRevision");
+    throw cliError(
+      "INVALID_INPUT",
+      "expectedRevision 须使用 overview 或 inspect 返回的 result.revision 字符串。documentRevision 是文档修订号。",
+    );
   return value;
 }
 function bounded<T>(value: T): T {
@@ -45,7 +73,16 @@ const objectSchema = (properties: Record<string, unknown>, required: string[] = 
   additionalProperties: false,
 });
 const stringSchema = { type: "string", minLength: 1 };
+const projectNote =
+  "CLI 工程与桌面面板工程分开保存。通过 import 和 export 交换工程 JSON，文件不含原素材。";
 const commands = [
+  {
+    name: "overview",
+    readOnly: true,
+    inputSchema: objectSchema({}),
+    description:
+      "直接执行 overview，只读查看 CLI 工程摘要、当前序列和素材数量。核对项目目录（顶层 project）和工程 ID（result.id）。文档修订号是 result.documentRevision，导入时 expectedRevision 使用 CLI 版本字符串 result.revision。空目录也可用，不创建文件，不读取桌面面板工程或原素材。",
+  },
   {
     name: "init",
     readOnly: false,
@@ -71,13 +108,15 @@ const commands = [
       limit: { type: "integer", minimum: 1, maximum: 100 },
       format: { enum: ["tree", "json"] },
     }),
-    description: "Bounded editor-domain JSON pointer pages; retain expectedRevision across pages.",
+    description:
+      "只读分页查看 CLI 工程。直接执行 inspect 会读取根节点，可能显示素材明细。将 overview 的 result.inspectInput 单独保存为 page.json，执行 inspect --input-file page.json 查看当前序列。path 取自 result.activeSequencePath，版本 expectedRevision 取自 result.revision。inputExample 是读取 /assets 首项的请求文件内容，改用 /sequences 可查看序列。翻页时保持版本一致，nextOffset 为 null 时停止。",
   },
   {
     name: "validate",
     readOnly: true,
     inputSchema: objectSchema({ documentFile: stringSchema }),
-    description: "Validate the saved project, or an explicitly supplied schema-2 JSON file.",
+    description:
+      "只读校验当前 CLI 工程。验证面板下载的工程 JSON 时，将 inputExample 中的 documentFile 改为文件路径，把该对象另存为 check.json，执行 validate --input-file check.json。可在空目录核对文件的工程 ID（result.id）和文档修订号（result.documentRevision）。指定文件时不会导入或返回 CLI 版本。Validate the saved project, or an explicitly supplied schema-2 JSON file.",
   },
   {
     name: "edit",
@@ -140,7 +179,7 @@ const commands = [
       ),
     }),
     description:
-      "Validate export settings, rational frame count, encoder names and the audio-plan summary. Planning produces no media.",
+      "只读核对导出设置、帧数、编码器和音频计划，不渲染视频。Validate export settings, rational frame count, encoder names and the audio-plan summary. Planning produces no media.",
   },
   {
     name: "import",
@@ -240,23 +279,22 @@ function parse(argv: string[]) {
   if (command !== "ops" && !commands.some((item) => item.name === command))
     throw cliError(
       "INVALID_ARGUMENT",
-      "用法：video-studio.mjs ops | init|inspect|validate|edit|apply|plan|import|export|add-media|render|voices|setup-voice|voiceover|transcribe|frames --project <dir> [--input-file <json>]",
+      "用法：video-studio.mjs ops | overview|init|inspect|validate|edit|apply|plan|import|export|add-media|render|voices|setup-voice|voiceover|transcribe|frames --project <dir> [--input-file <json>]",
     );
   const options: Record<string, string> = {};
   while (remaining.length) {
     const flag = remaining.shift()!,
       value = remaining.shift();
-    if (
-      !["--project", "--input-file"].includes(flag) ||
-      options[flag] ||
-      !value ||
-      value.startsWith("--")
-    )
-      throw cliError("INVALID_ARGUMENT", `参数无效：${flag}`);
+    if (!["--project", "--input-file"].includes(flag))
+      throw cliError("INVALID_ARGUMENT", "参数无效，请使用 --project 或 --input-file");
+    if (options[flag] || !value || value.startsWith("--"))
+      throw cliError("INVALID_ARGUMENT", `${flag} 重复或缺少有效值`);
     options[flag] = value;
   }
   if (command === "ops" && Object.keys(options).length)
     throw cliError("INVALID_ARGUMENT", "ops 不接受项目或请求文件参数");
+  if (command === "overview" && options["--input-file"])
+    throw cliError("INVALID_ARGUMENT", "overview 仅读取当前 CLI 工程，不接受 --input-file");
   if (
     ["edit", "import", "export", ...[...media.keys()].filter((name) => name !== "voices")].includes(
       command,
@@ -268,6 +306,9 @@ function parse(argv: string[]) {
 }
 
 export async function runProjectCli(argv: string[], cwd = process.cwd()): Promise<unknown> {
+  const [major, minor] = process.versions.node.split(".").map(Number);
+  if (major < 20 || (major === 20 && minor < 10))
+    throw cliError("NODE_VERSION", "Video Studio CLI 需要 Node.js 20.10 或更新版本");
   const { command, options } = parse(argv);
   if (command === "ops")
     return {
@@ -288,6 +329,10 @@ export async function runProjectCli(argv: string[], cwd = process.cwd()): Promis
         time: "240000 ticks/second; frameRate is {numerator,denominator}. Media commands take seconds.",
         media:
           "add-media registers local files read in place (video-studio-media.json); render/voiceover/transcribe/frames run on this device with FFmpeg, Chrome, voice engines and Whisper. Device state lives in VIDEO_STUDIO_CLI_HOME or ~/.cache/video-studio-cli.",
+        inputExamples: {
+          inspect: { path: "/assets", limit: 1 },
+          validate: { documentFile: "面板工程.video-project.json" },
+        },
         editExample: {
           expectedRevision: "<inspect revision>",
           label: "重命名",
@@ -298,9 +343,10 @@ export async function runProjectCli(argv: string[], cwd = process.cwd()): Promis
       },
     };
   const raw = options["--input-file"]
-    ? (await readJsonFile(resolve(cwd, options["--input-file"]), REQUEST_BYTES)).data
+    ? (await readJsonFile(resolve(cwd, options["--input-file"]), REQUEST_BYTES, "--input-file")).data
     : {};
   const allowed: Record<string, string[]> = {
+    overview: [],
     init: ["name", "width", "height", "frameRate"],
     inspect: ["expectedRevision", "view", "path", "offset", "limit", "format"],
     validate: ["documentFile"],
@@ -314,9 +360,7 @@ export async function runProjectCli(argv: string[], cwd = process.cwd()): Promis
   if (command === "validate" && input.documentFile !== undefined) {
     if (typeof input.documentFile !== "string" || !input.documentFile)
       throw cliError("INVALID_INPUT", "documentFile 须为明确指定的 JSON 文件路径");
-    const document = validateEditorDocument(
-      (await readJsonFile(resolve(cwd, input.documentFile), DOCUMENT_BYTES)).data,
-    );
+    const document = await suppliedDocument(resolve(cwd, input.documentFile));
     return { ok: true, result: { valid: true, ...summary(document), mediaChecked: false } };
   }
   const store = await createProjectStore(resolve(cwd, options["--project"] ?? "."));
@@ -348,7 +392,7 @@ export async function runProjectCli(argv: string[], cwd = process.cwd()): Promis
         return result({
           initialized: false,
           revision: existing.revision,
-          ...summary(validateEditorDocument(existing.data)),
+          ...summary(validateFileDocument(existing.data, PROJECT_FILE)),
         });
       const document = initialDocument(input),
         receipt = { initialized: true, ...summary(document) };
@@ -358,15 +402,60 @@ export async function runProjectCli(argv: string[], cwd = process.cwd()): Promis
     });
   const execute = async () => {
     const stored = await store.read();
+    if (command === "overview" && !stored)
+      return result({
+        exists: false,
+        note: projectNote,
+        next: "如需在此目录创建 CLI 工程，请执行 init。已有桌面工程可先在面板下载工程 JSON。",
+      });
     if (!stored)
       throw cliError("PROJECT_NOT_INITIALIZED", `当前项目缺少 ${PROJECT_FILE}，请先执行 init`);
-    const document = validateEditorDocument(stored.data);
+    const document = validateFileDocument(stored.data, PROJECT_FILE);
+    if (command === "overview") {
+      const index = document.sequences.findIndex((item) => item.id === document.activeSequenceId);
+      const sequence = document.sequences[index]!;
+      const activeSequencePath = `/sequences/${index}`;
+      return result({
+        exists: true,
+        ...summary(document),
+        activeSequencePath,
+        inspectInput: { path: activeSequencePath, expectedRevision: stored.revision },
+        revision: stored.revision,
+        activeSequence: {
+          name: sequence.name,
+          width: sequence.width,
+          height: sequence.height,
+          frameRate: sequence.frameRate,
+          clipCount: sequence.clips.length,
+          durationSeconds: ticksToSeconds(sequenceDuration(sequence)),
+        },
+        mediaChecked: false,
+        note: projectNote,
+        next: "将 result.inspectInput 单独保存为 page.json，执行 inspect --input-file page.json 查看当前序列。编辑或导入时，将最新的 result.revision 填入 expectedRevision。",
+      });
+    }
     if (
       input.expectedRevision !== undefined &&
       expected(input.expectedRevision) !== stored.revision
     )
-      throw cliError("REVISION_CONFLICT", "工程已变化，请重新读取并重新规划");
+      throw cliError(
+        "REVISION_CONFLICT",
+        command === "inspect"
+          ? "工程版本已变化，请重新执行 overview，核对路径和 result.revision 后再读取。"
+          : "工程已变化，请重新读取并重新规划",
+      );
     if (command === "inspect") {
+      // The editor defaults nullish selectors. In a copied JSON request that can
+      // expose the entire root or restart paging after the last nextOffset.
+      if (input.path === null)
+        throw cliError(
+          "INVALID_INPUT",
+          "path 须为 JSON 指针字符串。当前序列可用 overview 的 result.activeSequencePath。",
+        );
+      if (input.offset === null)
+        throw cliError("INVALID_INPUT", "offset 须为非负整数。nextOffset 为 null 表示已到最后一页。");
+      if (input.limit === null)
+        throw cliError("INVALID_INPUT", "limit 须为 1 到 100 的整数。使用默认分页大小时请省略此字段。");
       const { expectedRevision: _, ...request } = input;
       const session = await EditorSession.open({
         read: async () => ({ data: document, revision: 1 }),
@@ -384,8 +473,19 @@ export async function runProjectCli(argv: string[], cwd = process.cwd()): Promis
             throw new Error("只读");
           },
         });
-        const read = tools.read_editor_project(request);
-        return result({ revision: stored.revision, ...summary(document), page: read.page });
+        const { page } = tools.read_editor_project(request);
+        // A collapsed item has no value.id. Preserve its identity without expanding
+        // media metadata or clip data. Keys are absolute array indices across pages.
+        const items =
+          page.path === "/sequences"
+            ? document.sequences
+            : page.path === "/assets"
+              ? document.assets
+              : undefined;
+        if (items && page.entries)
+          for (const entry of page.entries)
+            if (entry.expanded === false) entry.id = items[Number(entry.key)]!.id;
+        return result({ revision: stored.revision, ...summary(document), page });
       } finally {
         await session.close();
       }
@@ -425,9 +525,7 @@ export async function runProjectCli(argv: string[], cwd = process.cwd()): Promis
       expected(input.expectedRevision);
       if (typeof input.documentFile !== "string" || !input.documentFile)
         throw cliError("INVALID_INPUT", "documentFile 须为明确指定的 JSON 文件路径");
-      const imported = validateEditorDocument(
-          (await readJsonFile(resolve(cwd, input.documentFile), DOCUMENT_BYTES)).data,
-        ),
+      const imported = await suppliedDocument(resolve(cwd, input.documentFile)),
         receipt = { imported: true, ...summary(imported), mediaCopied: false };
       bounded(receipt);
       const saved = await store.write(imported, stored.revision);
@@ -483,22 +581,24 @@ export async function runProjectCli(argv: string[], cwd = process.cwd()): Promis
   return ["edit", "import", "export"].includes(command) ? store.withLock(execute) : execute();
 }
 
-try {
-  const [major, minor] = process.versions.node.split(".").map(Number);
-  if (major < 20 || (major === 20 && minor < 10))
-    throw cliError("NODE_VERSION", "Video Studio CLI 需要 Node.js 20.10 或更新版本");
-  process.stdout.write(`${JSON.stringify(bounded(await runProjectCli(process.argv.slice(2))))}\n`);
-} catch (error) {
-  const rawCode = (error as { code?: unknown })?.code,
-    code = typeof rawCode === "string" ? rawCode.slice(0, 100) : "OPERATION_FAILED";
-  process.stdout.write(
-    `${JSON.stringify({ ok: false, error: { code, message: error instanceof Error ? error.message.slice(0, 1000) : "CLI 操作未完成" } })}\n`,
-  );
-  process.exitCode = ["INVALID_INPUT", "INVALID_ARGUMENT", "INPUT_LIMIT"].includes(code)
-    ? 2
-    : code === "REVISION_CONFLICT" || code === "OUTPUT_EXISTS"
-      ? 3
-      : code === "PROJECT_BUSY"
-        ? 4
-        : 1;
+const invoked = process.argv[1] && (await realpath(process.argv[1]).catch(() => null));
+if (invoked && pathToFileURL(invoked).href === import.meta.url) {
+  try {
+    process.stdout.write(
+      `${JSON.stringify(bounded(await runProjectCli(process.argv.slice(2))))}\n`,
+    );
+  } catch (error) {
+    const rawCode = (error as { code?: unknown })?.code,
+      code = typeof rawCode === "string" ? rawCode.slice(0, 100) : "OPERATION_FAILED";
+    process.stdout.write(
+      `${JSON.stringify({ ok: false, error: { code, message: error instanceof Error ? error.message.slice(0, 1000) : "CLI 操作未完成" } })}\n`,
+    );
+    process.exitCode = ["INVALID_INPUT", "INVALID_ARGUMENT", "INPUT_LIMIT"].includes(code)
+      ? 2
+      : code === "REVISION_CONFLICT" || code === "OUTPUT_EXISTS"
+        ? 3
+        : code === "PROJECT_BUSY"
+          ? 4
+          : 1;
+  }
 }

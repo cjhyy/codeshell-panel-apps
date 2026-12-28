@@ -53,6 +53,7 @@ export function createLibraryProcess(
     args = [],
     input,
     signal,
+    beforeDispatch,
     timeout = 90_000,
     onPhase: reportPhase = onPhase,
   }) {
@@ -78,6 +79,9 @@ export function createLibraryProcess(
           // A concurrent helper may have been refused while this spawn waited
           // for rate capacity. Recheck the panel's local pause before retrying.
           if (method === "process.spawn") beforeStart();
+          // Recheck before each send, including a rate retry. After EOF the
+          // command is owned by the service. Keep reading its receipt normally.
+          if (!cleanup) beforeDispatch?.();
           return await panel.call(method, params);
         } catch (error) {
           const retryAfter = error?.retryAfterMs;
@@ -125,6 +129,9 @@ export function createLibraryProcess(
         if (ids.size > 500) ids.delete(ids.values().next().value);
         reportPhase("running");
       } catch (cause) {
+        // A failed spawn can be the first sign that the Host replaced its
+        // grants. Only the next explicit operation may resolve a new entry.
+        if (entryHandle) entryPromises.clear();
         // Current Hosts share this exact pre-spawn rejection for refusal and
         // confirmation expiry. Other operation/network errors are not consent.
         if (
@@ -149,7 +156,9 @@ export function createLibraryProcess(
           let end = Math.min(json.length, offset + 4096);
           if (end < json.length && /[\uD800-\uDBFF]/.test(json[end - 1])) end--;
           if (signal?.aborted) throw new Error("已取消");
-          await panel.call("process.write", { processId: id, text: json.slice(offset, end) });
+          // Only an explicit pre-dispatch rate rejection can retry this chunk.
+          // For unknown write results, cancel without sending EOF.
+          await lifecycle("process.write", { processId: id, text: json.slice(offset, end) });
           offset = end;
         }
         await lifecycle("process.end", { processId: id });

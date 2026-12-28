@@ -1,7 +1,7 @@
 import { createResumePdfTasks, resumePdfReceipt } from "./resume-pdf-tasks.mjs";
 
-export function createResumePdfUI({ root, scope, saveReceipts, notify }) {
-  const tasks = createResumePdfTasks({ call: scope.call, check: scope.check });
+export function createResumePdfUI({ root, scope, polling, saveReceipts, notify }) {
+  const tasks = createResumePdfTasks({ call: polling.call, check: scope.check });
   const section = document.createElement("section");
   section.className = "resume-pdf-tasks";
   const title = document.createElement("h3"); title.textContent = "PDF 导出任务";
@@ -12,7 +12,7 @@ export function createResumePdfUI({ root, scope, saveReceipts, notify }) {
   const more = document.createElement("button"); more.type = "button"; more.textContent = "更早的任务"; more.hidden = true;
   more.className = "button button-quiet";
   section.append(title, status, refreshButton, list, more); root.append(section);
-  let closed = false, timer, pending, nextOffset = null;
+  let closed = false, nextOffset = null;
   const jobs = new Map();
   const labels = { queued: "排队中", running: "正在生成", cancelling: "正在取消", succeeded: "已保存到项目", failed: "生成失败", cancelled: "已取消", interrupted: "已中断，可重试" };
   const active = () => !closed && scope.active();
@@ -41,29 +41,22 @@ export function createResumePdfUI({ root, scope, saveReceipts, notify }) {
     }
     more.hidden = nextOffset === null;
   }
-  function refresh({ older = false } = {}) {
-    if (pending) return pending;
-    if (!active()) return Promise.resolve();
-    clearTimeout(timer);
-    pending = (async () => {
-      const page = await tasks.list({ offset: older ? nextOffset || 0 : 0, limit: 20 });
-      if (!active()) return;
-      if (!older) jobs.clear();
-      for (const job of page.jobs) jobs.set(job.id, job);
-      nextOffset = page.nextOffset;
-      render();
-      const receipts = page.jobs.map(resumePdfReceipt).filter(Boolean);
-      await saveReceipts(receipts);
-      if (active()) status.textContent = jobs.size ? "关闭页面后任务仍由项目执行；中断的任务需要手动重试。" : "暂无云端 PDF 任务。";
-    })().catch((error) => { if (active()) status.textContent = `读取或保存任务记录失败：${error.message}。可刷新重试。`; })
-      .finally(() => {
-        pending = null;
-        if (active() && [...jobs.values()].some((job) => ["queued", "running", "cancelling"].includes(job.status)))
-          timer = setTimeout(() => void refresh(), 5000);
-      });
-    return pending;
+  function report(error) {
+    if (active()) status.textContent = `读取或保存任务记录失败：${error.message}。可刷新重试。`;
   }
-  refreshButton.addEventListener("click", () => void refresh());
+  const load = polling.watch(jobs, async ({ older = false, retry = false }, current) => {
+    const page = await tasks.list({ offset: older ? nextOffset || 0 : 0, limit: 20 }, current);
+    if (!current() || !active()) return;
+    if (!older) jobs.clear();
+    for (const job of page.jobs) jobs.set(job.id, job);
+    nextOffset = page.nextOffset;
+    render();
+    const receipts = page.jobs.map(resumePdfReceipt).filter(Boolean);
+    const saved = await saveReceipts(receipts, retry);
+    if (current() && saved !== false) status.textContent = jobs.size ? "关闭页面后任务仍由项目执行；中断的任务需要手动重试。" : "暂无云端 PDF 任务。";
+  }, report);
+  const refresh = options => load(options).catch(report);
+  refreshButton.addEventListener("click", () => void refresh({ retry: true }));
   more.addEventListener("click", () => void refresh({ older: true }));
   return {
     refresh,
@@ -74,6 +67,6 @@ export function createResumePdfUI({ root, scope, saveReceipts, notify }) {
       await refresh();
       return job;
     },
-    close() { closed = true; clearTimeout(timer); section.remove(); },
+    close() { closed = true; section.remove(); },
   };
 }

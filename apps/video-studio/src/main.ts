@@ -3,6 +3,7 @@ import { randomId } from "./ids.js";
 import {
   applyOperations,
   createProject,
+  DEFAULT_PROJECT_NAME,
   formatTime,
   timelineClips,
   timelineDuration,
@@ -63,6 +64,8 @@ import { createVoiceLibraryBridge, type VoiceLibraryProgress } from "./voice-lib
 import { createFolderImport } from "./folder-import";
 import { planEditorAssetRemoval } from "./editor/asset-removal";
 import {
+  defaultMediaLibraryPreferences,
+  handleMediaNavigation,
   readMediaLibraryPreferences,
   saveMediaLibraryPreferences,
   visibleMedia,
@@ -98,7 +101,7 @@ import {
   editorClipIdForLegacyAudio,
   type LegacyProjectView,
 } from "./editor/legacy-adapter";
-import { createEditorHostStorage, type EditorHostStorage } from "./editor/host-storage";
+import { createEditorHostStorage, publishesCurrentDocument, type EditorHostStorage } from "./editor/host-storage";
 import { createWorkspaceDocumentBridge } from "./workspace-document-bridge";
 import type { EditorDocument } from "./editor/types";
 import { applyEditorOperations, type EditorOperation } from "./editor/operations";
@@ -220,11 +223,19 @@ if (
   window.history.replaceState(window.history.state, "", entry.href);
 }
 
+let checkBinding = (_method?: string) => {};
+let captureProjectAccess: () => () => void = () => checkBinding;
+let checkReplacement: (() => void) | undefined;
 if (panel) {
-  let checkBinding = (_method?: string) => {};
-  const traffic = createBridgeTraffic(panel, { beforeDispatch: (method) => checkBinding(method) });
+  const traffic = createBridgeTraffic(panel, {
+    beforeDispatch(method, input) {
+      checkBinding(method);
+      if (checkReplacement && publishesCurrentDocument(method, input)) checkReplacement();
+    },
+  });
   const documents = createWorkspaceDocumentBridge(traffic.bridge);
   checkBinding = documents.assertActive;
+  captureProjectAccess = documents.captureDocumentAccess;
   const mediaBridge = createMediaTaskBridge(documents, { confirmRecovery: confirmMediaRequestRecovery });
   setPanelBridge(mediaBridge.bridge);
   window.addEventListener("pagehide", () => {
@@ -323,6 +334,8 @@ const previewQualityPreference = {
 };
 const library = new MediaLibrary({ resolveManagedUrl: (id) => resourcePreviewUrl(panel, id) });
 let panelVisible = true;
+let hostVisibilityReceived = false;
+let hasConsole = true;
 let thumbnailObserver: IntersectionObserver | undefined;
 const visibleThumbnailCards = new Set<HTMLElement>();
 let sharedVoiceLibraryAvailable = false;
@@ -348,13 +361,18 @@ let sourceAssetId = "";
 let sourceFrame = 0;
 let mediaPreview = false;
 const selectedMedia = new Set<string>();
-const mediaPreferences = readMediaLibraryPreferences();
+const mediaPreferences = { ...defaultMediaLibraryPreferences };
 let mediaSelectionAnchor: { id: string; scope: string } | undefined;
 let mediaCheckboxActivation: {
   input: HTMLInputElement; scope: string; click: MouseEvent; timer: number;
 } | undefined;
 let mediaMenuGeneration = -1;
-let pendingMediaDeletion: { project: Project; generation: number; ids: string[] } | undefined;
+let pendingMediaDeletion: {
+  identity: SessionIdentity;
+  generation: number;
+  ids: string[];
+  sources: string;
+} | undefined;
 const mediaMenu = createMediaLibraryMenu({
   items: (id) => {
     const asset = project.assets.find((item) => item.id === id)!;
@@ -471,6 +489,7 @@ let taskProjectId = "";
 let taskRequestToken = "";
 let taskStarting = false;
 let generation = 0;
+let planDialogRequest = 0;
 let inspectorDraftKey = "";
 let renderedProjectId = "";
 let renderedGeneration = -1;
@@ -483,7 +502,6 @@ const processedTasks = new Set<string>();
 let playback: AbortController | null = null;
 let exporting: AbortController | null = null;
 let mediaImporting = false;
-let reconnectAssetId = "";
 let projectSwitching = false;
 let aiApplying = false;
 let productionBooted = false;
@@ -1382,25 +1400,30 @@ const spoken = createSpokenUI({
   toast,
 });
 
+async function readProjectHistory(read: (storage: EditorHostStorage) => Promise<unknown>) {
+  if (!editorStorage) throw new Error("工程存储尚未恢复");
+  const check = captureProjectAccess();
+  check();
+  const value = await read(editorStorage);
+  check();
+  return value;
+}
+
 const { sceneDialog, versionsDialog, handleJobAction } = createProductionUI(
   production,
   {
     project: () => project,
+    claimPlanDialog,
+    beginPlanDialogRead,
     commit,
     replace,
     restoreMedia: restoreManagedMedia,
     toast,
     render,
     versions: () => editorStorage?.versions() ?? Promise.resolve([]),
-    readVersion: (revision) => {
-      if (!editorStorage) return Promise.reject(new Error("工程存储尚未恢复"));
-      return editorStorage.readVersion(revision);
-    },
+    readVersion: (revision) => readProjectHistory((storage) => storage.readVersion(revision)),
     upgradeBackups: () => editorStorage?.upgradeBackups() ?? Promise.resolve([]),
-    readUpgradeBackup: (digest) => {
-      if (!editorStorage) return Promise.reject(new Error("工程存储尚未恢复"));
-      return editorStorage.readUpgradeBackup(digest);
-    },
+    readUpgradeBackup: (digest) => readProjectHistory((storage) => storage.readUpgradeBackup(digest)),
     exportUpgradeBackup: (value, name) =>
       download(
         new Blob([JSON.stringify(value, null, 2)], { type: "application/json" }),
@@ -1518,6 +1541,7 @@ function views() {
     tab,
     libraryTab: showingMediaLibrary() ? "media" : tab,
     unifiedWorkspace: !legacyWorkspacePreview,
+    hasConsole,
     narrowPanel,
     zoom,
     snapping,
@@ -1527,6 +1551,7 @@ function views() {
     taskStarting,
     mediaImporting,
     saveText,
+    saveConflict: editorSession?.getState().saveState === "conflict",
     projectError,
     aiPrompt,
     aiMessage,
@@ -1667,6 +1692,8 @@ function updateSave(): void {
     $("#save-state").textContent = saveText;
     $("#save-state").title = projectError;
   }
+  const current = studio.querySelector("[data-project-json-status]");
+  if (current) current.textContent = `面板工程　${project.name} · 修订 ${project.revision} · ${saveText}`;
 }
 function refreshEditorSaveStatus(): void {
   const state = editorSession?.getState();
@@ -1681,6 +1708,8 @@ function refreshEditorSaveStatus(): void {
     } as const
   )[state.saveState];
   projectError = state.error?.message ?? "";
+  const warning = studio.querySelector<HTMLElement>("[data-save-conflict]");
+  if (warning) warning.hidden = state.saveState !== "conflict";
   updateSave();
 }
 function stop(): void {
@@ -1689,7 +1718,112 @@ function stop(): void {
   library.pause();
 }
 
+// Hiding the workspace blurs its inputs. Chromium otherwise dispatches change
+// and saves a half-entered inspector or track value while the panel is away.
+let resumeEditorField: (() => HTMLInputElement | undefined) | undefined;
+const deferredChanges = new WeakMap<Element, { clear: () => boolean; current: () => boolean }>();
+function deferEditorChange(field: HTMLInputElement | HTMLTextAreaElement, current: () => boolean): void {
+  // A further edit produces its own native change. Otherwise the next deliberate
+  // blur (e.g. Tab) still needs the change that was deferred during suspension.
+  const controller = new AbortController();
+  const clear = () => {
+    controller.abort();
+    deferredChanges.delete(field);
+    return current();
+  };
+  deferredChanges.set(field, { clear, current });
+  field.addEventListener("change", clear, { capture: true, signal: controller.signal });
+  field.addEventListener("blur", () => {
+    if (clear()) field.dispatchEvent(new Event("change", { bubbles: true }));
+  }, { signal: controller.signal });
+}
+
+function suspendEditorField(): typeof resumeEditorField {
+  const field = document.activeElement;
+  if (!editorSession || !editorRoot?.contains(field) || projectSwitching ||
+      !(field instanceof HTMLTextAreaElement ||
+        (field instanceof HTMLInputElement && ["text", "number", "search"].includes(field.type)))) return;
+  const session = editorSession, identity = session.getState().identity;
+  const check = captureProjectAccess();
+  const current = () => {
+    if (projectSwitching || editorSession !== session || !editorRoot?.contains(field) ||
+        !sameIdentity(identity, session.getState().identity)) return false;
+    try { check(); return true; } catch { return false; }
+  };
+  const composition = draftCompositions.get(field);
+  const { selectionStart, selectionEnd, selectionDirection } = field;
+  let changed = deferredChanges.get(field)?.clear() ?? false;
+  const defer = (event: Event) => {
+    if (panelVisible && !document.hidden) return;
+    event.stopImmediatePropagation();
+    if (composition) {
+      // A real hide can cancel the candidate but leave its phonetic text in the field.
+      if (current()) {
+        field.value = composition.value;
+        changed = composition.changed;
+      }
+    } else changed = true;
+  };
+  field.addEventListener("change", defer, true);
+  // A quick hide/show need not interrupt the browser's candidate session.
+  if (!composition) {
+    try { field.blur(); } finally { field.removeEventListener("change", defer, true); }
+  }
+  const value = composition?.value ?? field.value;
+  return () => {
+    field.removeEventListener("change", defer, true);
+    if (!current() || field.disabled) return;
+    if (document.activeElement !== field) {
+      if (document.activeElement !== document.body || field.value !== value) return;
+      // A visible iframe may be alongside a focused Host editor. Do not redirect its typing.
+      if (document.hasFocus()) field.focus({ preventScroll: true });
+      if (composition) field.setSelectionRange(composition.start, composition.end, composition.direction);
+      else if (selectionStart !== null && selectionEnd !== null)
+        field.setSelectionRange(selectionStart, selectionEnd, selectionDirection ?? "none");
+    }
+    const input = field instanceof HTMLInputElement ? field : undefined;
+    if (!changed) return input;
+    deferEditorChange(field, current);
+    return input;
+  };
+}
+
+// Chromium can keep a toolbar button pressed across a Host tab switch. Its
+// native click follows pointerup (or Space keyup), even after the panel returns.
+let buttonGeneration = 0;
+const pointerButtons = new WeakMap<HTMLButtonElement, number>();
+let spaceGeneration: number | undefined;
+const pressGeneration = () => panelVisible && !document.hidden ? buttonGeneration : -1;
+document.addEventListener("pointerdown", (event) => {
+  const button = event.target instanceof Element && event.target.closest("button");
+  if (button && event.button === 0) pointerButtons.set(button, pressGeneration());
+}, true);
+document.addEventListener("keydown", (event) => {
+  if (event.key === " " && !event.repeat)
+    spaceGeneration = event.target instanceof HTMLButtonElement && !event.isComposing && event.keyCode !== 229
+      ? pressGeneration() : undefined;
+}, true);
+document.addEventListener("keyup", (event) => {
+  if (event.key !== " ") return;
+  if (event.target instanceof HTMLButtonElement && spaceGeneration !== undefined &&
+      spaceGeneration !== buttonGeneration) event.preventDefault();
+  spaceGeneration = undefined;
+}, true);
+document.addEventListener("click", (event) => {
+  if (!event.isTrusted || !(event.target instanceof Element)) return;
+  const button = event.target.closest("button");
+  if (!button) return;
+  // Keyboard and assistive activation have no pointer press.
+  const press = event.detail ? pointerButtons.get(button) : undefined;
+  if (panelVisible && !document.hidden && (press === undefined || press === buttonGeneration)) return;
+  event.preventDefault();
+  event.stopImmediatePropagation();
+}, true);
+
 function suspendPreview(): void {
+  ++buttonGeneration;
+  if (mediaActionPress) finishMediaActionPress(mediaActionPress, true);
+  resumeEditorField ??= suspendEditorField();
   editorWorkspace?.setVisible(false);
   stop();
   ++seekVersion;
@@ -1698,23 +1832,35 @@ function suspendPreview(): void {
   library.suspend();
 }
 
+// Another hide/show can occur while the Host still has focus. Only a deferred
+// change from the same authorized editor revision can survive the next redraw.
+function backgroundTrackDraft(): HTMLInputElement | undefined {
+  if (document.hasFocus() || document.activeElement !== document.body) return;
+  return [...(editorRoot?.querySelectorAll<HTMLInputElement>("[data-et-track-name],[data-et-track-mix]") ?? [])]
+    .find((input) => !input.disabled && deferredChanges.get(input)?.current());
+}
+
+function resumePreview(): void {
+  // The editor can already accept shortcuts while background jobs are restoring.
+  if (!panelVisible || document.hidden || (!editorWorkspace && !productionBooted)) return;
+  const restore = resumeEditorField;
+  resumeEditorField = undefined;
+  editorWorkspace?.setVisible(editorVisible, restore ?? backgroundTrackDraft);
+  render();
+}
 window.addEventListener("pagehide", () => library.clear(), { once: true });
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) suspendPreview();
-  else if (panelVisible && productionBooted) {
-    editorWorkspace?.setVisible(editorVisible);
-    render();
-  }
+  else resumePreview();
 });
 panel?.on("context.changed", (payload) => {
   const visible = (payload as { visible?: boolean } | undefined)?.visible;
-  if (typeof visible !== "boolean" || visible === panelVisible) return;
+  if (typeof visible !== "boolean") return;
+  hostVisibilityReceived = true;
+  if (visible === panelVisible) return;
   panelVisible = visible;
   if (!visible) suspendPreview();
-  else if (!document.hidden && productionBooted) {
-    editorWorkspace?.setVisible(editorVisible);
-    render();
-  }
+  else resumePreview();
 });
 function assertEditable(): void {
   if (storageDiscoveryError) throw new Error("工程存储尚未连接，请重新打开面板后再编辑");
@@ -1915,6 +2061,14 @@ function renameProject(name: string): void {
   synchronizeLegacyView();
   render();
 }
+/** These inputs live outside the saved document, so even a successful archive loses them. */
+function projectDraftWarnings(): string[] {
+  const warnings: string[] = [];
+  if (aiPrompt.trim()) warnings.push("AI 制作输入框中的文字不会随工程归档，切换后会清空。");
+  if (narrationScriptDraft !== null && narrationScriptDraft !== (project.script ?? ""))
+    warnings.push("尚未保存的口播文稿不会随工程归档，请先保存文稿。");
+  return warnings;
+}
 /**
  * Work that a project switch would interrupt or leave unsaved, in plain words. Blocking work
  * makes the switch refuse outright; warnings only need the person's confirmation.
@@ -1926,6 +2080,7 @@ function newProjectRisks(): { blocking: string[]; warnings: string[] } {
   const saveState = editorSession?.getState().saveState;
   if (saveState === "failed" || saveState === "conflict")
     risks.push("当前工程还有未保存的修改，上次保存没有成功。");
+  risks.push(...projectDraftWarnings());
   if (taskStarting || (task && ["queued", "running", "cancelling"].includes(task.status)))
     risks.push("AI 任务正在进行，新建工程后会停止。");
   const auto = production.auto;
@@ -1945,6 +2100,27 @@ function newProjectRisks(): { blocking: string[]; warnings: string[] } {
     blocking.push("录制还没有结束或保存，请先保存或丢弃这次录制。");
   return { blocking, warnings: risks };
 }
+// Plans, recent projects, history and production previews share one dialog. A newer
+// request owns it even if the user has already closed that newer dialog.
+function claimPlanDialog(): HTMLDialogElement {
+  planDialogRequest++;
+  return $<HTMLDialogElement>("#plan-dialog");
+}
+function beginPlanDialogRead() {
+  const request = ++planDialogRequest;
+  const owner = generation;
+  const current = () =>
+    request === planDialogRequest &&
+    owner === generation &&
+    !projectSwitching &&
+    !document.querySelector("dialog[open]");
+  return {
+    current,
+    onError(error: unknown) {
+      if (current()) throw error;
+    },
+  };
+}
 /** Name an in-page dialog by its first heading, open it, and focus the safe choice. */
 function openDialog(dialog: HTMLDialogElement, focus?: string): void {
   const heading = dialog.querySelector("h2");
@@ -1955,6 +2131,79 @@ function openDialog(dialog: HTMLDialogElement, focus?: string): void {
   dialog.showModal();
   if (focus) dialog.querySelector<HTMLElement>(focus)?.focus();
 }
+/** Keep the project list mounted so cancelling returns to the chosen row or file button. */
+async function confirmProjectOpen(
+  target: Pick<EditorDocument, "name" | "id" | "revision">,
+  check: () => void,
+  fileName?: string,
+): Promise<boolean> {
+  // A late file or recent row cannot justify discarding drafts after a Host switch.
+  check();
+  const warnings = projectDraftWarnings();
+  // The file chooser supplies a basename only. Different CLI projects can share
+  // that name, the visible project title and even the numeric document revision.
+  const visibleName = (name: string) => name.trim().normalize().replace(/\s+/gu, " ");
+  const blank =
+    project.name === DEFAULT_PROJECT_NAME && project.revision === 0 &&
+    !project.assets.length && !project.clips.length && !project.captions.length;
+  const compare = fileName !== undefined && !blank &&
+    visibleName(target.name) === visibleName(project.name) &&
+    (target.id !== project.id || target.revision < project.revision);
+  if (!warnings.length && !compare) return true;
+  const heading = warnings.length ? "放弃草稿并切换工程？"
+    : target.id === project.id ? "打开这份工程副本？" : "切换到同名工程？";
+  const dialog = document.createElement("dialog");
+  dialog.id = "project-switch-dialog";
+  dialog.setAttribute("aria-describedby", "project-switch-details");
+  dialog.innerHTML = html`<div class="dialog-heading">
+      <h2>${heading}</h2>
+    </div>
+    <div id="project-switch-details">
+      <p>将打开「<bdi>${esc(target.name)}</bdi>」</p>
+      ${fileName === undefined ? "" : html`
+        <p>所选文件　<bdi data-project-file>${esc(fileName)}</bdi></p>
+        <p>文件工程 ID · 文档修订 ${target.revision}<code dir="ltr">${esc(target.id)}</code></p>
+        ${compare ? html`<p>当前面板 ID · 文档修订 ${project.revision}<code dir="ltr">${esc(project.id)}</code></p>
+          <p>${target.id === project.id
+            ? "所选文件的修订号较小，可能缺少最近的编辑。"
+            : hasConsole
+              ? "两个工程同名。请对照 CLI 命令 overview 返回的 result.id 核对工程。"
+              : "两个工程同名，请核对文件和面板的工程 ID。"}切换只更新面板副本。</p>` : ""}
+      `}
+      ${warnings.length ? html`<ul class="new-project-risks">
+        ${warnings.map((warning) => `<li>${esc(warning)}</li>`).join("")}
+      </ul>` : ""}
+    </div>
+    <div class="dialog-actions">
+      <button type="button" class="quiet" value="cancel">取消</button>
+      <button type="button" class="primary" value="switch">仍然切换</button>
+    </div>`;
+  for (const choice of dialog.querySelectorAll("button"))
+    choice.addEventListener("click", () => dialog.close(choice.value));
+  document.body.append(dialog);
+  try {
+    openDialog(dialog, '[value="cancel"]');
+    await new Promise<void>((resolve) => dialog.addEventListener("close", () => resolve(), { once: true }));
+    return dialog.returnValue === "switch";
+  } finally {
+    dialog.remove();
+  }
+}
+/** Keep the live alert beside the list or file action that may need a retry. */
+function prepareProjectOpen(trigger: HTMLElement): void {
+  const message = trigger.closest("#plan-dialog[open]")?.querySelector("[data-project-open-error]");
+  if (!message) return;
+  message.textContent = "";
+  const group = trigger.closest(".recent-projects, .dialog-actions");
+  if (group && group.nextElementSibling !== message) group.after(message);
+}
+function projectOpenError(trigger: HTMLElement | null, error: unknown): void {
+  const message = trigger?.closest("#plan-dialog[open]")?.querySelector("[data-project-open-error]");
+  if (!trigger?.isConnected || !message) return fail(error);
+  message.textContent = userFacingError(error);
+  trigger.focus();
+  message.scrollIntoView({ block: "nearest", inline: "nearest" });
+}
 /** Switch at once when nothing is at risk; otherwise ask inside the page first. */
 async function requestNewProject(): Promise<void> {
   const { blocking, warnings } = newProjectRisks();
@@ -1962,7 +2211,7 @@ async function requestNewProject(): Promise<void> {
     await replace(createProject());
     return;
   }
-  const dialog = $<HTMLDialogElement>("#plan-dialog");
+  const dialog = claimPlanDialog();
   const blocked = blocking.length > 0;
   dialog.innerHTML = html`<div class="dialog-heading">
       <h2>${blocked ? "暂时不能新建工程" : "新建工程？"}</h2>
@@ -1995,12 +2244,19 @@ function pristineLegacyDemo(value: unknown): Project | null {
   }
   return migratePristineDemoProject(legacy);
 }
-async function replace(next: unknown, expectedIdentity?: SessionIdentity): Promise<void> {
+/** On a narrow empty canvas the first useful actions are in the hidden library. */
+function showEmptyProjectLibrary(doc: EditorDocument): void {
+  if (tab === "media" && !doc.assets.length && !doc.sequences.some((sequence) => sequence.clips.length))
+    narrowPanel = "library";
+}
+async function replace(
+  next: unknown,
+  expectedIdentity?: SessionIdentity,
+  check = captureProjectAccess(),
+): Promise<void> {
+  check();
   assertEditable();
-  if (
-    expectedIdentity &&
-    JSON.stringify(editorSession?.getState().identity) !== JSON.stringify(expectedIdentity)
-  )
+  if (expectedIdentity && !sameIdentity(editorSession?.getState().identity, expectedIdentity))
     throw new Error("工程已变化，请重新打开工程包");
   recording.assertSafeToLeave();
   if (roughCutAI.busy) await roughCutAI.cancel();
@@ -2025,7 +2281,9 @@ async function replace(next: unknown, expectedIdentity?: SessionIdentity): Promi
   projectSwitching = true;
   try {
     await editorSession.flush();
+    check();
     await editorStorage.archive(editorSession.read());
+    check();
     if (currentGeneration !== generation || currentRevision !== project.revision)
       throw new Error("工程已变化，请重新打开目标工程");
     if (mediaImporting || exporting) throw new Error("请等待当前导入或导出完成");
@@ -2041,7 +2299,16 @@ async function replace(next: unknown, expectedIdentity?: SessionIdentity): Promi
     editorWorkspace?.setVisible(false);
     if ((next as { schemaVersion?: number })?.schemaVersion === 1)
       await editorStorage.backupLegacy(next);
-    await editorSession.replace(validated, { identity: expectedIdentity });
+    if (sameProjectId) await voicePreparation.rememberReference();
+    check();
+    // The session serializes replacements. Recheck after the revision read and
+    // Host admission queue, never after a successful write has been accepted.
+    checkReplacement = check;
+    try {
+      await editorSession.replace(validated, { identity: expectedIdentity });
+    } finally {
+      checkReplacement = undefined;
+    }
     clearToast();
     synchronizeLegacyView();
     library.clear();
@@ -2087,6 +2354,12 @@ async function replace(next: unknown, expectedIdentity?: SessionIdentity): Promi
     sourceAssetId = "";
     mediaPreview = false;
     selectedMedia.clear();
+    mediaSelectionAnchor = undefined;
+    search = "";
+    mediaPreferences.filter = "all";
+    saveMediaLibraryPreferences(mediaPreferences, project.id);
+    showEmptyProjectLibrary(validated);
+    aiPrompt = "";
     pendingMediaDeletion = undefined;
     sourceFrame = 0;
     await roughCutAI.reset();
@@ -2150,6 +2423,108 @@ function patchLegacyZoomBranch(previous: Element, next: Element, input: HTMLInpu
   }
 }
 
+/** Removing a focused name input triggers a native change during render. Keep its header
+ * connected, including the button receiving the click that commits the edit on blur. */
+function refreshStudioHeader(header: Element, next: Element): void {
+  const name = header.querySelector<HTMLInputElement>("#project-name")!;
+  if (name.defaultValue !== project.name) {
+    name.value = project.name;
+    name.defaultValue = project.name;
+  }
+  // Replacing the scrollable row loses keyboard focus and resets it to the first page.
+  const nav = header.querySelector(".rail");
+  if (nav && !nav.querySelector(`[data-tab="${tab}"].active`)) {
+    for (const button of nav.querySelectorAll<HTMLButtonElement>("[data-tab]")) {
+      const active = button.dataset.tab === tab;
+      button.classList.toggle("active", active);
+      button.setAttribute("aria-pressed", String(active));
+    }
+  }
+  const actions = header.querySelector(".header-actions")!;
+  const nextActions = next.querySelector(".header-actions")!;
+  if (unavailable(actions.querySelector('[data-action="export"]')) !==
+      unavailable(nextActions.querySelector('[data-action="export"]')))
+    actions.replaceWith(nextActions);
+  updateSave();
+}
+
+/** Replace the siblings of live controls in order without interrupting native input or menus. */
+function refreshAroundControls(
+  container: Element,
+  next: Element,
+  controls: [ChildNode, ChildNode][],
+): void {
+  for (const child of [...container.childNodes])
+    if (!controls.some(([live]) => live === child)) child.remove();
+  let index = 0;
+  for (const child of [...next.childNodes]) {
+    const pair = controls[index];
+    if (pair?.[1] === child) index++;
+    else container.insertBefore(child, pair?.[0] ?? null);
+  }
+}
+
+const voiceDraftFields = "#voice-prep-transcript, #voice-prep-sample";
+const voiceEditorsSelector =
+  `#voiceover-text, #voiceover-reference-text, #voiceover-instructions, ${voiceDraftFields}`;
+const writingEditors = `#ai-prompt, #narration-script, ${voiceEditorsSelector}`;
+interface DraftComposition {
+  generation: number;
+  changed: boolean;
+  value: string;
+  start: number;
+  end: number;
+  direction: "forward" | "backward" | "none";
+}
+const draftCompositions = new WeakMap<Element, DraftComposition>();
+
+function composingVoiceDraft(field: Element): boolean {
+  return draftCompositions.has(field) && field.matches(voiceDraftFields);
+}
+
+function syncEditorAttributes(field: HTMLTextAreaElement, next: HTMLTextAreaElement): void {
+  for (const attribute of [...field.attributes])
+    if (!next.hasAttribute(attribute.name)) field.removeAttribute(attribute.name);
+  for (const attribute of [...next.attributes])
+    if (field.getAttribute(attribute.name) !== attribute.value)
+      field.setAttribute(attribute.name, attribute.value);
+}
+
+function refreshWritingPanel(container: Element, next: Element, active: Element | null): boolean {
+  // mountCaptionPanel refreshes the rows. Keep both the host and its static
+  // library switch connected so native IME composition and keyboard focus survive.
+  if (container.querySelector(":scope > #caption-panel-host") &&
+      next.querySelector(":scope > #caption-panel-host")) return true;
+  if (!(active instanceof HTMLTextAreaElement) ||
+      !active.matches(writingEditors) ||
+      !container.contains(active)) return false;
+  const replacement = next.querySelector<HTMLTextAreaElement>(`#${active.id}`);
+  if (!replacement || replacement.disabled) return false;
+  // A transcript belongs to one recording. Its pending IME events must stay
+  // with the old node when a different reference is selected.
+  if (active.dataset.referenceAsset !== replacement.dataset.referenceAsset) return false;
+  // Voice drafts may be nested in a disclosure, section and label. Check the entire
+  // path before patching siblings so a real mode change still replaces the panel.
+  const branch: [Element, Element][] = [];
+  let live: Element = active, fresh: Element = replacement;
+  while (live !== container || fresh !== next) {
+    if (live === container || fresh === next || live.tagName !== fresh.tagName ||
+        live.id !== fresh.id || live.className !== fresh.className) return false;
+    branch.push([live, fresh]);
+    live = live.parentElement!;
+    fresh = fresh.parentElement!;
+  }
+  syncEditorAttributes(active, replacement);
+  if (!composingVoiceDraft(active)) {
+    if (active.value !== replacement.value && active.defaultValue !== replacement.value)
+      active.value = replacement.value;
+    active.defaultValue = replacement.value;
+  }
+  for (const [field, nextField] of branch)
+    refreshAroundControls(field.parentElement!, nextField.parentElement!, [[field, nextField]]);
+  return true;
+}
+
 /** Keep the editor mounted while production/library views refresh around it.
  * Detaching its canvas would lose pointer capture, focus and open editor dialogs. */
 function renderStudioShell(): void {
@@ -2171,6 +2546,9 @@ function renderStudioShell(): void {
   const next = document.createElement("div");
   next.innerHTML = markup;
   const nextWorkspace = next.querySelector<HTMLElement>(".workspace")!;
+  const sameDocument = renderedProjectId === project.id && renderedGeneration === generation;
+  const restoreProjectOpener = !sameDocument &&
+    active?.matches('#plan-dialog[open] [data-project], #plan-dialog[open] [data-action="open-project"]');
   workspace.className = nextWorkspace.className;
   workspace.dataset.narrowPanel = nextWorkspace.dataset.narrowPanel;
   for (const child of [...nextWorkspace.children]) {
@@ -2179,6 +2557,8 @@ function renderStudioShell(): void {
     );
     if (previous && liveZoom && previous.contains(liveZoom))
       patchLegacyZoomBranch(previous, child, liveZoom);
+    else if (sameDocument && previous?.classList.contains("library-panel") &&
+        refreshWritingPanel(previous, child, active)) continue;
     else if (showingMediaLibrary() && previous?.classList.contains("library-panel") &&
         previous.querySelector(".library-find #asset-search"))
       renderMediaLibrary(previous as HTMLElement, child.innerHTML);
@@ -2190,9 +2570,15 @@ function renderStudioShell(): void {
     const previous = [...studio.children].find((element) =>
       child.id ? element.id === child.id : element.className === child.className,
     );
-    if (previous) previous.replaceWith(child);
+    if (sameDocument && previous?.matches("#plan-dialog[open], [data-save-conflict]")) continue;
+    if (sameDocument && previous?.classList.contains("topbar")) refreshStudioHeader(previous, child);
+    else if (previous) previous.replaceWith(child);
     else studio.append(child);
   }
+  // A project switch replaces both the dialog and its opener, so the browser
+  // cannot return focus to the original button as it does on Escape.
+  if (restoreProjectOpener && panelVisible && !document.hidden && document.activeElement === document.body)
+    studio.querySelector<HTMLButtonElement>(".open-projects")?.focus({ preventScroll: true });
   renderedLegacyZoomScope = zoomScope;
 }
 
@@ -2238,6 +2624,7 @@ function render(): void {
   );
   const draftKey = JSON.stringify([
     project.id,
+    generation,
     selected,
     inspected?.assetId,
     inspected?.inFrame,
@@ -2253,7 +2640,8 @@ function render(): void {
       : [];
   const scroll = $("#timeline-scroll")?.scrollLeft || 0;
   const sameLibrary =
-    renderedProjectId === project.id && Boolean(studio.querySelector(`[data-tab="${tab}"].active`));
+    renderedProjectId === project.id && renderedGeneration === generation &&
+    Boolean(studio.querySelector(`[data-tab="${tab}"].active`));
   const libraryScroll = sameLibrary ? $(".library-panel")?.scrollTop || 0 : 0;
   const workflowOpen =
     sameLibrary && Boolean(document.querySelector<HTMLDetailsElement>(".workflow-summary")?.open);
@@ -2271,11 +2659,7 @@ function render(): void {
     : undefined;
   const voiceEditors =
     sameLibrary && tab === "voiceover"
-      ? [
-          ...studio.querySelectorAll<HTMLTextAreaElement>(
-            "#voiceover-text, #voiceover-reference-text, #voiceover-instructions, #voice-prep-transcript, #voice-prep-sample",
-          ),
-        ].map((element) => ({
+      ? [...studio.querySelectorAll<HTMLTextAreaElement>(voiceEditorsSelector)].map((element) => ({
           element,
           focused: element === document.activeElement,
           start: element.selectionStart,
@@ -2295,6 +2679,8 @@ function render(): void {
     );
   editorVisible = Boolean(editorWorkspace && (tab === "media" || !legacyWorkspacePreview));
   studio.hidden = false;
+  if (!sameLibrary && !document.activeElement?.matches(".rail-top [data-tab]:not(.active)"))
+    studio.querySelector(".rail-top .active")?.scrollIntoView({ block: "nearest", inline: "nearest" });
   const workspaceElement = studio.querySelector(".workspace")!;
   workspaceElement.classList.toggle("editor-mode", editorVisible);
   workspaceElement.classList.toggle("editor-source-mode", editorVisible && sourcePreviewActive());
@@ -2307,11 +2693,11 @@ function render(): void {
   // Values still come from the new view, including an explicitly loaded replacement or model change.
   for (const draft of voiceEditors) {
     const next = studio.querySelector<HTMLTextAreaElement>(`#${draft.element.id}`);
-    if (!next) continue;
-    for (const attribute of [...draft.element.attributes])
-      if (!next.hasAttribute(attribute.name)) draft.element.removeAttribute(attribute.name);
-    for (const attribute of [...next.attributes])
-      draft.element.setAttribute(attribute.name, attribute.value);
+    if (!next || next === draft.element) continue;
+    // A mode change can detach a field without a matching compositionend.
+    draftCompositions.delete(draft.element);
+    if (draft.element.dataset.referenceAsset !== next.dataset.referenceAsset) continue;
+    syncEditorAttributes(draft.element, next);
     draft.element.value = next.value;
     next.replaceWith(draft.element);
     if (draft.focused) {
@@ -2433,6 +2819,7 @@ function rememberMediaAssetFocus(): (() => void) | undefined {
   ].find((selector) => active.matches(selector));
   return () => {
     if (!showingMediaLibrary() || project.id !== projectId || generation !== ownGeneration) return;
+    if (document.activeElement && document.activeElement !== document.body) return;
     const next = studio.querySelector<HTMLElement>(
       `.library-panel .asset-card[data-asset="${CSS.escape(assetId)}"]`,
     );
@@ -2485,11 +2872,12 @@ function refreshMediaLibrary(): void {
   observeVisibleThumbnails();
 }
 
-/** Keep the native search editor connected while presentation and results refresh. */
+/** Keep the native search editor and any open filter/sort menu connected during refresh. */
 function renderMediaLibrary(container: HTMLElement, markup: string): void {
   const find = container.querySelector<HTMLElement>(".library-find"),
+    toolbar = container.querySelector<HTMLElement>(".media-library-toolbar"),
     input = find?.querySelector<HTMLInputElement>("#asset-search");
-  if (!find || !input || renderedProjectId !== project.id || renderedGeneration !== generation ||
+  if (!find || !input || !toolbar || renderedProjectId !== project.id || renderedGeneration !== generation ||
     !showingMediaLibrary()) {
     container.innerHTML = markup;
     return;
@@ -2497,8 +2885,9 @@ function renderMediaLibrary(container: HTMLElement, markup: string): void {
   const next = document.createElement("div");
   next.innerHTML = markup;
   const nextFind = next.querySelector<HTMLElement>(".library-find"),
+    nextToolbar = next.querySelector<HTMLElement>(".media-library-toolbar"),
     nextInput = nextFind?.querySelector<HTMLInputElement>("#asset-search");
-  if (!nextFind || !nextInput) {
+  if (!nextFind || !nextInput || !nextToolbar) {
     container.innerHTML = markup;
     return;
   }
@@ -2512,14 +2901,12 @@ function renderMediaLibrary(container: HTMLElement, markup: string): void {
     );
     if (replacement) button.setAttribute("aria-pressed", replacement.getAttribute("aria-pressed")!);
   }
-  // Replace siblings around this live island; detaching/reinserting an input can lose native IME.
-  for (const child of [...container.childNodes]) if (child !== find) child.remove();
-  let beforeFind = true;
-  for (const child of [...next.childNodes]) {
-    if (child === nextFind) { beforeFind = false; continue; }
-    if (beforeFind) container.insertBefore(child, find);
-    else container.append(child);
+  for (const selector of ["[data-media-filter]", "[data-media-sort]"]) {
+    const control = toolbar.querySelector<HTMLSelectElement>(selector);
+    const replacement = nextToolbar.querySelector<HTMLSelectElement>(selector);
+    if (control && replacement && control.value !== replacement.value) control.value = replacement.value;
   }
+  refreshAroundControls(container, next, [[find, nextFind], [toolbar, nextToolbar]]);
 }
 
 function mediaSelectionScope(): { key: string; ids: string[] } {
@@ -2598,8 +2985,12 @@ function observeVisibleThumbnails(): void {
   const container = studio.querySelector<HTMLElement>(".library-panel");
   if (!container || !showingMediaLibrary() || !panelVisible || document.hidden) return;
   const ownGeneration = generation;
+  // Results are rebuilt on each search edit. Index once rather than scanning the
+  // whole project for each new card, and ignore callbacks from the old result set.
+  const assets = new Map(project.assets.map((asset) => [asset.id, asset]));
   thumbnailObserver = new IntersectionObserver(
-    (entries) => {
+    (entries, observer) => {
+      if (observer !== thumbnailObserver || ownGeneration !== generation) return;
       for (const entry of entries) {
         const card = entry.target as HTMLElement;
         if (!entry.isIntersecting) {
@@ -2623,7 +3014,7 @@ function observeVisibleThumbnails(): void {
             if (!cover) return;
             const image = cover.querySelector("img") ?? document.createElement("img");
             image.src = thumbnail;
-            image.alt = project.assets.find((asset) => asset.id === id)?.name ?? "素材封面";
+            image.alt = assets.get(id)?.name ?? "素材封面";
             cover.querySelector("svg")?.remove();
             if (!image.parentElement) cover.prepend(image);
           })
@@ -2635,7 +3026,7 @@ function observeVisibleThumbnails(): void {
     { root: container },
   );
   container.querySelectorAll<HTMLElement>(".asset-card[data-asset]").forEach((card) => {
-    const asset = project.assets.find((item) => item.id === card.dataset.asset);
+    const asset = assets.get(card.dataset.asset!);
     if (asset?.kind === "video" && !library.items.get(asset.id)?.thumbnail)
       thumbnailObserver!.observe(card);
   });
@@ -2805,27 +3196,49 @@ async function requestMediaDeletion(id?: string): Promise<void> {
   if (!ids.length) throw new Error("请先选择要删除的素材");
   if (!editorSession) throw new Error("工程尚未恢复");
   const { usage } = planEditorAssetRemoval(editorSession.read(), ids);
-  if (!usage.used) {
+  if (!usage.used && !hiddenMediaCount(ids)) {
     await deleteMedia(ids);
     return;
   }
   showMediaDeletion(ids);
 }
+function hiddenMediaCount(ids: string[]): number {
+  if (!search.trim() && mediaPreferences.filter === "all") return 0;
+  const visible = new Set(mediaSelectionScope().ids);
+  return ids.filter((id) => !visible.has(id)).length;
+}
+/** Local IDs can survive a source replacement. Include file metadata for unbound browser assets. */
+function mediaTargetKey(doc: EditorDocument, ids: string[]): string {
+  const assets = new Map(doc.assets.map((asset) => [asset.id, asset]));
+  return JSON.stringify(ids.map((id) => {
+    const asset = assets.get(id);
+    return asset && [editorSourceKey(asset), asset.name, asset.metadata?.sourcePath,
+      asset.metadata?.size, asset.metadata?.lastModified];
+  }));
+}
 function showMediaDeletion(ids: string[]): void {
   if (!editorSession) throw new Error("工程尚未恢复");
-  const { usage } = planEditorAssetRemoval(editorSession.read(), ids);
+  const doc = editorSession.read();
+  const { usage } = planEditorAssetRemoval(doc, ids);
+  const hidden = hiddenMediaCount(ids);
   stop();
-  pendingMediaDeletion = { project, generation, ids };
+  pendingMediaDeletion = {
+    identity: editorSession.getState().identity,
+    generation,
+    ids,
+    sources: mediaTargetKey(doc, ids),
+  };
   const dialog = $<HTMLDialogElement>("#media-delete-dialog");
   dialog.innerHTML = html`<div class="dialog-heading">
       <h2 id="media-delete-heading">删除 ${ids.length} 份素材？</h2>
       ${tool("close-dialog", "取消", "close")}
     </div>
-    <p>
-      这些素材正在工程中使用。删除后会同时移除 ${usage.clipCount}
-      个画面片段、${usage.audioClipCount} 个音频片段和 ${usage.roughCutCount}
-      个保留段。其余片段的位置保持不变。
-    </p>
+    ${hidden ? `<p>其中 ${hidden} 份不在当前筛选结果中。取消后可先清除筛选，查看所有勾选。</p>` : ""}
+    ${usage.used
+      ? `<p>这些素材正在工程中使用。删除后会同时移除 ${usage.clipCount}
+        个画面片段、${usage.audioClipCount} 个音频片段和 ${usage.roughCutCount}
+        个保留段。其余片段的位置保持不变。</p>`
+      : ""}
     ${usage.multicamClipCount
       ? `<p>其中包含 ${usage.multicamClipCount} 个使用这些素材的多机位片段。</p>`
       : ""}
@@ -2840,7 +3253,7 @@ function showMediaDeletion(ids: string[]): void {
     <div class="dialog-actions">
       ${button("close-dialog", "取消", undefined, "quiet")}${button(
         "confirm-delete-media",
-        "删除素材及使用片段",
+        usage.used ? "删除素材及使用片段" : "删除所选素材",
         "trash",
         "danger",
       )}
@@ -3877,7 +4290,7 @@ async function action(name: string, id?: string): Promise<void> {
     case "media-view":
       if (!["large", "small", "list"].includes(id ?? "")) return;
       mediaPreferences.view = id as typeof mediaPreferences.view;
-      saveMediaLibraryPreferences(mediaPreferences);
+      saveMediaLibraryPreferences(mediaPreferences, project.id);
       mediaMenu.close();
       refreshMediaLibrary();
       break;
@@ -3905,7 +4318,18 @@ async function action(name: string, id?: string): Promise<void> {
       const pending = pendingMediaDeletion;
       if (!pending || pending.generation !== generation)
         throw new Error("工程已变化，请重新选择要删除的素材");
-      if (pending.project !== project) {
+      const identity = editorSession?.getState().identity;
+      if (!sameIdentity(pending.identity, identity)) {
+        if (!editorSession || !sameIdentity(pending.identity, identity, false) ||
+            pending.sources !== mediaTargetKey(editorSession.read(), pending.ids)) {
+          pendingMediaDeletion = undefined;
+          for (const id of pending.ids) selectedMedia.delete(id);
+          mediaSelectionAnchor = undefined;
+          $<HTMLDialogElement>("#media-delete-dialog").close();
+          render();
+          toast("所选素材已变化，未执行删除。请重新选择要删除的素材");
+          break;
+        }
         showMediaDeletion(pending.ids);
         toast("工程已更新，请确认当前删除范围");
         break;
@@ -3922,9 +4346,18 @@ async function action(name: string, id?: string): Promise<void> {
     case "clear-media-filter":
       search = "";
       mediaPreferences.filter = "all";
-      saveMediaLibraryPreferences(mediaPreferences);
+      saveMediaLibraryPreferences(mediaPreferences, project.id);
       refreshMediaLibrary();
+      studio.querySelector<HTMLInputElement>("#asset-search")?.focus();
       break;
+    case "keep-visible-selection": {
+      const visible = new Set(mediaSelectionScope().ids);
+      mediaSelectionAnchor = undefined;
+      for (const id of selectedMedia) if (!visible.has(id)) selectedMedia.delete(id);
+      refreshMediaLibrary();
+      studio.querySelector<HTMLButtonElement>('[data-action="clear-media-selection"]')?.focus();
+      break;
+    }
     case "clear-media-selection":
       mediaSelectionAnchor = undefined;
       selectedMedia.clear();
@@ -3933,7 +4366,6 @@ async function action(name: string, id?: string): Promise<void> {
     case "import":
       assertEditorEditable();
       folderImport.assertImportReady();
-      reconnectAssetId = "";
       if (folderImport.importMode === "reference") {
         await importReferencedMedia();
         break;
@@ -3949,7 +4381,7 @@ async function action(name: string, id?: string): Promise<void> {
           render();
           toast("素材正在持久导入并预处理，关闭面板后任务仍会继续");
         }
-      } else $("#media-input").click();
+      } else chooseMediaFiles();
       break;
     case "reconnect-media":
       assertEditable();
@@ -3969,8 +4401,7 @@ async function action(name: string, id?: string): Promise<void> {
         toast("已重新连接原文件，保留段和成片剪辑仍在");
         break;
       }
-      reconnectAssetId = id;
-      $("#media-input").click();
+      chooseMediaFiles(id);
       break;
     case "demo":
       await replace(createNarratedDemoProject());
@@ -3992,17 +4423,16 @@ async function action(name: string, id?: string): Promise<void> {
       break;
     case "projects": {
       if (!editorStorage) throw new Error("工程存储尚未恢复");
-      const items = await editorStorage.listArchived();
-      const dialog = $<HTMLDialogElement>("#plan-dialog");
+      const read = beginPlanDialogRead();
+      const items = await editorStorage.listArchived().catch(read.onError);
+      if (!items || !read.current()) break;
+      const dialog = claimPlanDialog();
+      const projectTool = hasConsole ? "CLI" : "独立工具";
       dialog.innerHTML = html`<div class="dialog-heading">
-          <h2>最近工程</h2>
+          <h2>最近工程 ${items.length ? `<span class="count-badge" aria-hidden="true">${items.length}</span>` : ""}</h2>
           ${tool("close-dialog", "关闭", "close")}
         </div>
-        <p class="section-description">
-          切换前保留完整工程快照；重要项目也可以下载工程备份。归档空间不足时会保留原数据并提示处理。${production.enabled
-            ? "持久素材会自动恢复。"
-            : "原素材仍需重新连接。"}
-        </p>
+        <p class="section-description">切换前先保存并归档当前工程。归档失败时会保留当前工程。</p>
         <div class="recent-projects">
           ${items.length
             ? items
@@ -4013,13 +4443,71 @@ async function action(name: string, id?: string): Promise<void> {
                 .join("")
             : '<p class="muted">还没有最近工程。</p>'}
         </div>
-        <div class="dialog-actions">
-          ${button("open-project", "打开工程 JSON", "folder", "primary")}
-        </div>`;
+        <p data-project-open-error role="alert"></p>
+        <section class="project-json" aria-label="工程 JSON">
+          <p>面板和 ${projectTool} 分开保存。JSON 不含原素材，打开后可能需要重新连接。</p>
+          <p data-project-json-status role="status">${esc(saveText)}</p>
+          <div class="dialog-actions">
+            ${editorSession ? button("download-current-project", "下载当前工程 JSON", "download") : ""}
+            ${button("open-project", "打开工程 JSON", "folder", "primary")}
+          </div>
+          <details>
+            <summary>${hasConsole ? "常驻 CLI 只读命令与工程交换" : "与独立命令行工具交换工程"}</summary>
+            ${hasConsole ? html`
+              <p id="project-cli-scope">只读 CLI 工程 <code>video-studio-cli.json</code>，不会读取面板自动保存的内容。</p>
+              <div class="project-cli-example">
+                <input type="text" readonly inputmode="none" spellcheck="false" value="overview"
+                  aria-label="常驻 CLI 只读命令" aria-describedby="project-cli-scope project-cli-hint" />
+                <span id="project-cli-hint">点按或用 Tab 全选，复制到 CLI 运行。</span>
+              </div>
+              <p>用结果核对目录和版本。没有 CLI 工程时可用 <code>init</code> 新建。</p>`
+            : html`
+              <p>独立工具 <code>video-studio.mjs</code> 使用 <code>video-studio-cli.json</code>，不会读取面板自动保存的内容。</p>
+              <p>用工具的 <code>overview</code> 命令核对目录和版本。没有工程时可用 <code>init</code> 新建。</p>`}
+            <p>面板工程 ID　<code dir="ltr">${esc(project.id)}</code>。同名时请对照 ${projectTool} 的 <code>result.id</code>。面板修订号不能用作 ${projectTool} 版本。</p>
+            <p><strong>从 ${projectTool} 到面板</strong>　用 <code>export</code> 导出，再点“打开工程 JSON”。</p>
+            <p><strong>从面板到 ${projectTool}</strong>　点“下载当前工程 JSON”。<code>import</code> 会替换 ${projectTool} 工程。<code>documentFile</code> 填文件路径，<code>expectedRevision</code> 填目标 ${projectTool} 的 <code>result.revision</code> 字符串。</p>
+          </details>
+        </section>`;
+      refreshEditorSaveStatus();
+      const help = dialog.querySelector("details")!;
+      const row = help.querySelector(".project-cli-example");
+      if (row) {
+        const example = row.querySelector("input")!;
+        example.addEventListener("focus", () => {
+          example.select();
+          if (!example.matches(":active")) row.scrollIntoView({ block: "nearest", inline: "nearest" });
+        });
+        // Start a fresh pointer selection. Chromium can collapse an old highlight
+        // after click. Keep any range the user selected by dragging.
+        example.addEventListener("mousedown", (event) => {
+          if (event.button !== 0 || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return;
+          example.focus({ preventScroll: true });
+          example.setSelectionRange(0, 0);
+        });
+        example.addEventListener("click", (event) => {
+          if (!event.shiftKey && example.selectionStart === example.selectionEnd) example.select();
+        });
+      }
+      help.addEventListener("toggle", () => {
+        if (help.open && dialog.open && help.isConnected)
+          help.scrollIntoView({ block: "nearest", inline: "nearest" });
+      });
       dialog.querySelectorAll<HTMLElement>("[data-project]").forEach((button) =>
-        button.addEventListener("click", () => {
+        button.addEventListener("click", async () => {
           const target = items.find((item) => item.id === button.dataset.project);
-          if (target) void replace(target).catch(fail);
+          if (!target) return;
+          // Selecting a recent project supersedes any JSON file still being read.
+          clearProjectPick();
+          const identity = editorSession?.getState().identity;
+          const check = captureProjectAccess();
+          prepareProjectOpen(button);
+          try {
+            if ((await confirmProjectOpen(target, check)) && dialog.open && button.isConnected)
+              await replace(target, identity, check);
+          } catch (error) {
+            projectOpenError(button, error);
+          }
         }),
       );
       openDialog(dialog);
@@ -4028,6 +4516,8 @@ async function action(name: string, id?: string): Promise<void> {
     case "open-project":
       $("#project-input").click();
       break;
+    case "save-conflict-copy":
+    case "download-current-project":
     case "save-project":
       download(
         new Blob([JSON.stringify(editorSession?.read() ?? project, null, 2)], {
@@ -4114,7 +4604,7 @@ async function action(name: string, id?: string): Promise<void> {
         await handleTask((await panel.call("agent.task.cancel", { id: task.id })) as PanelTask);
       break;
     case "paste-plan": {
-      const dialog = $<HTMLDialogElement>("#plan-dialog");
+      const dialog = claimPlanDialog();
       dialog.innerHTML = html`<div class="dialog-heading">
           <h2>导入剪辑方案</h2>
           ${tool("close-dialog", "关闭", "close")}
@@ -4588,7 +5078,7 @@ studio.addEventListener("pointerdown", (event) => {
   if (event.button !== 0 || !event.isPrimary) return;
   if (mediaActionPress) finishMediaActionPress(mediaActionPress, true);
   const button = (event.target as Element).closest<HTMLElement>(
-    '.library-panel [data-action="select-media"],.library-panel [data-action="delete-media"]',
+    '.library-panel :is([data-action="select-media"], [data-action="clear-media-filter"], .media-selection-bar button)',
   );
   if (!button || unavailable(button) || !showingMediaLibrary()) return;
   cancelledMediaButtons.delete(button);
@@ -4615,7 +5105,6 @@ window.addEventListener("pagehide", () => {
   deferredMediaRender = undefined;
   cancelMediaActionPress();
 });
-document.addEventListener("visibilitychange", () => { if (document.hidden) cancelMediaActionPress(); });
 
 studio.addEventListener("click", (event) => {
   const target = event.target as HTMLElement;
@@ -4759,27 +5248,95 @@ studio.addEventListener("change", (event) => {
   )
     mediaPreferences.sort = target.value as typeof mediaPreferences.sort;
   else return;
-  saveMediaLibraryPreferences(mediaPreferences);
+  saveMediaLibraryPreferences(mediaPreferences, project.id);
   mediaMenu.close();
   refreshMediaLibrary();
 });
 
+// Clicking the Host can make Chromium end an IME candidate and fire change
+// before the iframe itself loses focus. Hold only that immediate change until
+// the destination is known. Ordinary edits and later blurs keep native handling.
+function guardCompositionBlur(field: HTMLInputElement | HTMLTextAreaElement, draft: DraftComposition) {
+  const value = field.value, session = editorSession, identity = session?.getState().identity;
+  const check = captureProjectAccess();
+  const current = () => {
+    if (!field.isConnected || projectSwitching || draft.generation !== generation || session !== editorSession ||
+        (session && !sameIdentity(identity, session.getState().identity))) return false;
+    try { check(); return true; } catch { return false; }
+  };
+  const controller = new AbortController(), { signal } = controller;
+  let pending = false;
+  const finish = (outside: boolean) => {
+    if (signal.aborted) return;
+    controller.abort();
+    if (!pending || field.value !== value || !current()) return;
+    if (outside) {
+      field.value = draft.value;
+      field.setSelectionRange(draft.start, draft.end, draft.direction);
+      if (draft.changed) deferEditorChange(field, current);
+    } else field.dispatchEvent(new Event("change", { bubbles: true }));
+  };
+  field.addEventListener("change", (event) => {
+    if (!event.isTrusted || document.activeElement === field || field.value !== value) return;
+    event.stopImmediatePropagation();
+    pending = true;
+  }, { capture: true, signal });
+  field.addEventListener("blur", (event) => {
+    if (event instanceof FocusEvent && event.relatedTarget) finish(false);
+  }, { signal });
+  window.addEventListener("blur", () => finish(true), { signal });
+  setTimeout(() => finish(!document.hasFocus() || !panelVisible || document.hidden), 0);
+}
+
+const changeEditors = "#project-name, .ei-input, [data-et-track-name], .ew-dialog input";
+const focusValues = new WeakMap<Element, string>();
+studio.addEventListener("focusin", (event) => {
+  const field = event.target;
+  if ((field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement) && field.matches(changeEditors))
+    focusValues.set(field, field.value);
+});
+studio.addEventListener("compositionstart", (event) => {
+  const field = event.target;
+  if (!(field instanceof HTMLTextAreaElement || field instanceof HTMLInputElement) ||
+      !field.matches(`${changeEditors}, #asset-search, #caption-panel-host textarea, ${writingEditors}`)) return;
+  const { selectionStart: start, selectionEnd: end, selectionDirection } = field;
+  if (start === null || end === null) return;
+  draftCompositions.set(field, {
+    generation, value: field.value, start, end, direction: selectionDirection ?? "none",
+    changed: deferredChanges.has(field) || (focusValues.has(field) && focusValues.get(field) !== field.value),
+  });
+});
+studio.addEventListener("compositionend", (event) => {
+  const field = event.target;
+  if (!(field instanceof HTMLTextAreaElement || field instanceof HTMLInputElement)) return;
+  const draft = draftCompositions.get(field);
+  draftCompositions.delete(field);
+  if (!draft || draft.generation !== generation) return;
+  const { value, start, end, direction } = draft;
+  if (event.data && panelVisible && !document.hidden && field.matches(changeEditors))
+    guardCompositionBlur(field, draft);
+  // Chromium deletes the selected range on IME cancellation. Only restore that
+  // exact deletion, then synchronize in-memory drafts and search results.
+  if (event.data === "" && start < end && field.value === value.slice(0, start) + value.slice(end)) {
+    field.setRangeText(value.slice(start, end), start, start, "select");
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+    field.setSelectionRange(start, end, direction);
+    return;
+  }
+  // Voice preparation persists immediately. Chromium's last input is still
+  // composing, so publish only the finished value here.
+  if (field.matches(voiceDraftFields)) voicePreparation.input(field);
+});
 studio.addEventListener("input", (event) => {
   const sourceScrub = event.target as HTMLInputElement;
+  if (composingVoiceDraft(sourceScrub)) return;
   if (sourceScrub.matches("[data-source-scrub]")) {
     void seekSource(Number(sourceScrub.value)).catch(fail);
     return;
   }
   if (sourceScrub.matches("[data-select-media]")) {
     if (!selectMediaCheckbox(sourceScrub)) return;
-    const scroll = $(".library-panel").scrollTop;
-    renderMediaLibrary($(".library-panel"), views().renderLibrary());
-    $(".library-panel").scrollTop = scroll;
-    studio
-      .querySelector<HTMLInputElement>(
-        `[data-select-media="${CSS.escape(sourceScrub.dataset.selectMedia!)}"]`,
-      )
-      ?.focus({ preventScroll: true });
+    refreshMediaLibrary();
     return;
   }
   if (
@@ -4803,15 +5360,15 @@ studio.addEventListener("input", (event) => {
   }
   if (target.id === "asset-search") {
     search = target.value;
-    reconcileMediaSelectionAnchor();
     const cursor = target.selectionStart;
-    renderMediaLibrary($(".library-panel"), views().renderLibrary());
+    refreshMediaLibrary();
     const input = $<HTMLInputElement>("#asset-search");
     input.focus();
     if (!(event instanceof InputEvent && event.isComposing)) input.setSelectionRange(cursor, cursor);
   }
 });
 studio.addEventListener("change", (event) => {
+  if (composingVoiceDraft(event.target as Element)) return;
   if (
     (tab === "roughcut" && roughcut.input(event.target as HTMLInputElement)) ||
     recording.input(event.target as HTMLInputElement) ||
@@ -4822,7 +5379,10 @@ studio.addEventListener("change", (event) => {
     return;
   const target = event.target as HTMLInputElement;
   try {
-    if (target.id === "project-name") renameProject(target.value);
+    if (target.id === "project-name") {
+      if (projectSwitching || renderedProjectId !== project.id || renderedGeneration !== generation) return;
+      renameProject(target.value);
+    }
     if (target.id === "clip-volume" && selected)
       edit([
         {
@@ -4970,15 +5530,34 @@ studio.addEventListener("drop", (event) => {
   }
 });
 
+// A picker lives outside the studio shell and can outlast an open document.
+// Keep its origin until change/cancel so an old reconnect cannot become a fresh import.
+let mediaPick: { identity: SessionIdentity; reconnectId?: string; source?: string } | undefined;
+function chooseMediaFiles(reconnectId?: string): void {
+  if (!editorSession) throw new Error("工程尚未恢复");
+  mediaPick = {
+    identity: editorSession.getState().identity,
+    reconnectId,
+    source: reconnectId ? mediaTargetKey(editorSession.read(), [reconnectId]) : undefined,
+  };
+  $("#media-input").click();
+}
 $("#media-input").addEventListener("change", (event) => {
   const input = event.target as HTMLInputElement;
-  const reconnectId = reconnectAssetId;
-  reconnectAssetId = "";
-  void importMedia([...(input.files || [])], reconnectId || undefined).catch(fail);
+  const pick = mediaPick;
+  mediaPick = undefined;
+  const files = [...(input.files || [])];
   input.value = "";
+  if (!files.length) return;
+  if (pick && (!editorSession || !sameIdentity(pick.identity, editorSession.getState().identity, false) ||
+      (pick.reconnectId && pick.source !== mediaTargetKey(editorSession.read(), [pick.reconnectId])))) {
+    toast("选择文件期间工程或素材已变化，请在当前工程重新选择素材");
+    return;
+  }
+  void importMedia(files, pick?.reconnectId).catch(fail);
 });
 $("#media-input").addEventListener("cancel", () => {
-  reconnectAssetId = "";
+  mediaPick = undefined;
 });
 $("#folder-input").addEventListener("change", (event) => {
   const input = event.target as HTMLInputElement;
@@ -5024,32 +5603,98 @@ $("#voice-reference-input").addEventListener("change", (event) => {
 $("#voice-reference-input").addEventListener("cancel", () => {
   voiceReferenceImport = undefined;
 });
-$("#project-input").addEventListener("change", async (event) => {
-  const input = event.target as HTMLInputElement;
-  const initialGeneration = generation,
-    initialRevision = project.revision;
+// A background edit may finish while the native picker is still open, before change fires.
+const projectInput = $<HTMLInputElement>("#project-input");
+function startProjectPick(trigger: HTMLButtonElement | null) {
+  return { identity: editorSession?.getState().identity, trigger, check: captureProjectAccess() };
+}
+let projectPick: ReturnType<typeof startProjectPick> | undefined;
+function clearProjectPick(): void {
+  projectInput.value = "";
+  projectPick = undefined;
+}
+projectInput.addEventListener("click", () => {
+  const trigger = studio.querySelector<HTMLButtonElement>('#plan-dialog[open] [data-action="open-project"]');
+  projectPick = startProjectPick(trigger);
+  if (trigger) prepareProjectOpen(trigger);
+});
+projectInput.addEventListener("cancel", clearProjectPick);
+projectInput.addEventListener("change", async () => {
+  const pick = (projectPick ??= startProjectPick(null));
+  const current = () =>
+    projectPick === pick &&
+    (!pick.trigger || (pick.trigger.isConnected && !!pick.trigger.closest("#plan-dialog[open]")));
   try {
-    const file = input.files?.[0];
-    if (!file) return;
+    const file = projectInput.files?.[0];
+    if (!file || !current()) return;
+    pick.check();
     if (file.size > 32 * 1024 * 1024) throw new Error("工程 JSON 不能超过 32 MB");
-    const next = JSON.parse(await file.text());
-    readEditorDocument(next);
-    if (initialGeneration !== generation || initialRevision !== project.revision)
-      throw new Error("读取文件期间工程已变化，请重新打开");
-    await replace(next);
+    const text = await file.text().catch(() => null);
+    if (!current()) return;
+    pick.check();
+    if (text === null)
+      throw new Error("无法读取工程 JSON，请确认文件仍在且有读取权限，再重新选择文件。");
+    if (!pick.identity) throw new Error("工程存储尚未恢复");
+    if (!sameIdentity(pick.identity, editorSession?.getState().identity))
+      throw new Error("选择文件期间工程已变化，已保留当前修改。请重新选择工程 JSON。");
+    let next: unknown;
+    try {
+      next = JSON.parse(text);
+    } catch {
+      throw new Error("文件不是有效的工程 JSON，请重新选择文件。");
+    }
+    const target = readEditorDocument(next);
+    if (!(await confirmProjectOpen(target, pick.check, file.name)) || !current()) return;
+    await replace(next, pick.identity, pick.check);
     toast(
-      production.enabled
-        ? "工程已打开，持久素材已自动恢复"
-        : "工程已打开，请重新选择原素材以恢复预览",
+      "工程已打开。自动保存仅更新面板副本。" +
+        (project.assets.length ? "缺失的原素材需要重新连接。" : ""),
     );
   } catch (error) {
-    fail(error);
+    if (projectPick === pick) projectOpenError(pick.trigger, error);
   } finally {
-    input.value = "";
+    if (projectPick === pick) clearProjectPick();
   }
 });
 document.addEventListener("keydown", (event) => {
-  if (mediaMenu.active || timelineMenu.active) return;
+  // The Host can hide a resident panel before the browser updates visibility or focus.
+  if (!panelVisible || document.hidden || mediaMenu.active || timelineMenu.active) return;
+  if (event.isComposing || event.keyCode === 229) return;
+  if (
+    event.target instanceof HTMLElement &&
+    (event.key === "/" || event.target.matches("#asset-search, .asset-list [data-asset]")) &&
+    showingMediaLibrary() &&
+    !event.defaultPrevented &&
+    !event.metaKey &&
+    !event.ctrlKey &&
+    !event.altKey &&
+    !event.shiftKey &&
+    !document.querySelector("dialog[open]")
+  ) {
+    const searchInput = studio.querySelector<HTMLInputElement>("#asset-search");
+    if (searchInput && handleMediaNavigation(event, searchInput)) return;
+    if (
+      event.key === "/" &&
+      searchInput &&
+      !event.target.closest("input,textarea,select,[contenteditable],[role=textbox]")
+    ) {
+      event.preventDefault();
+      showNarrowPanel("library");
+      searchInput.focus();
+      searchInput.select();
+      return;
+    }
+    if (
+      event.key === "Escape" &&
+      event.target === searchInput &&
+      !event.repeat &&
+      (search || mediaPreferences.filter !== "all")
+    ) {
+      event.preventDefault();
+      void action("clear-media-filter").catch(fail);
+      return;
+    }
+  }
   const menuClip = (event.target as HTMLElement).closest<HTMLElement>(
     "[data-clip],[data-audio-clip]",
   );
@@ -5090,7 +5735,7 @@ document.addEventListener("keydown", (event) => {
     return;
   }
   if (editorVisible && editorWorkspace && !sourcePreviewActive()) {
-    if (event.key === "?" && !event.metaKey && !event.ctrlKey && !event.altKey && !event.isComposing) {
+    if (event.key === "?" && !event.metaKey && !event.ctrlKey && !event.altKey) {
       event.preventDefault();
       if (!event.repeat) void action("timeline-shortcuts").catch(fail);
       return;
@@ -5170,10 +5815,14 @@ document.addEventListener(
   true,
 );
 window.addEventListener("beforeunload", (event) => {
+  // The native name field commits on change, which may not fire before closing a tab.
+  const name = studio.querySelector<HTMLInputElement>("#project-name:focus");
   if (
     exporting ||
     projectSwitching ||
     mediaImporting ||
+    (name && name.value !== name.defaultValue) ||
+    editorSession?.getState().dirty ||
     saveText === "保存中…" ||
     saveText === "保存失败"
   ) {
@@ -5835,7 +6484,7 @@ async function openEditorCaptions(sequenceId: string): Promise<void> {
   await production.refreshStatus();
   await syncEditorCaptionCapabilities();
 }
-/** Every library render rebuilds `.library-panel`; move the one persistent caption section back in. */
+/** Reuse the one persistent caption section, including after navigating back from another tab. */
 function mountCaptionPanel(): void {
   if (!editorCaptionsUI || !editorSession) return;
   const host = studio.querySelector<HTMLElement>("#caption-panel-host");
@@ -6173,6 +6822,7 @@ function mountEditorWorkspace(): void {
   editorRoot = root;
   studio.querySelector(".workspace")!.append(root);
   editorWorkspace = new EditorWorkspace(root, {
+    initiallyVisible: panelVisible && !document.hidden,
     previewQuality: previewQualityPreference,
     showInspector: () => showNarrowPanel("inspector"),
     showShortcuts: () => action("timeline-shortcuts"),
@@ -6415,7 +7065,7 @@ function mountEditorWorkspace(): void {
         folderImport.assertImportReady();
         editorImportUI.choose();
       }
-      else $("#media-input").click();
+      else chooseMediaFiles();
     },
     openProject: () => {
       $("#project-input").click();
@@ -6531,6 +7181,10 @@ async function boot(): Promise<void> {
   let storageDiscovered = !panel;
   try {
     const initialContext = await panel?.getContext();
+    // This is a property of the loaded package. Older Hosts omit the flag.
+    hasConsole = initialContext?.capabilities?.packageAssets?.hasConsole !== false;
+    // A show/hide event may have arrived while the initial Host snapshot was in flight.
+    if (!hostVisibilityReceived) panelVisible = initialContext?.visible !== false;
     hostAudioRecordingAvailable = [
       "resources.recordAudio",
       "resources.list",
@@ -6559,7 +7213,6 @@ async function boot(): Promise<void> {
         hostVideoRecordingCapabilities = undefined;
       }
     }
-    panelVisible = initialContext?.visible !== false;
     sharedVoiceLibraryAvailable =
       Boolean(sharedVoiceLibrary) &&
       [
@@ -6585,6 +7238,7 @@ async function boot(): Promise<void> {
       persistent: hasPersistentStorage(),
       workspace: workspaceDocumentStorage,
       scopeKey: initialContext?.cwd ?? "browser",
+      assertActive: checkBinding,
     });
     const restored = await editorStorage.read();
     editorSession = await EditorSession.open(
@@ -6595,7 +7249,9 @@ async function boot(): Promise<void> {
       },
       { initialDocument: migrateLegacyProject(createProject()) },
     );
-    synchronizeLegacyView();
+    const initialDocument = synchronizeLegacyView();
+    if (initialDocument) showEmptyProjectLibrary(initialDocument);
+    Object.assign(mediaPreferences, readMediaLibraryPreferences(project));
     if ((restored.data as { schemaVersion?: number } | null)?.schemaVersion === 1) {
       const narrated = pristineLegacyDemo(restored.data);
       if (narrated) await saveProject(narrated, "示例工程加入内置旁白");
@@ -6652,7 +7308,10 @@ async function boot(): Promise<void> {
       if (!doc) return;
       if (editorVisible && productionBooted && !projectSwitching) {
         const nameInput = studio.querySelector<HTMLInputElement>("#project-name");
-        if (nameInput && document.activeElement !== nameInput) nameInput.value = project.name;
+        if (nameInput && document.activeElement !== nameInput && nameInput.defaultValue !== project.name) {
+          nameInput.value = project.name;
+          nameInput.defaultValue = project.name;
+        }
         const revision = studio.querySelector("#revision");
         if (revision) revision.textContent = `rev ${project.revision}`;
         const clipCount = studio.querySelector("[data-studio-clip-count]");
@@ -6686,7 +7345,6 @@ async function boot(): Promise<void> {
       )
         render();
     });
-    saveText = "已就绪";
   } catch (error) {
     if (!storageDiscovered || !editorSession) storageDiscoveryError = userFacingError(error);
     projectError = userFacingError(error);

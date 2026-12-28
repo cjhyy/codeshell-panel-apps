@@ -269,6 +269,8 @@ async function directoryLock(directory, name, operation) {
   }
 }
 
+const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+
 function validateRecord(record, id) {
   if (
     !record ||
@@ -280,7 +282,8 @@ function validateRecord(record, id) {
     typeof record.url !== "string" ||
     typeof record.createdAt !== "number" ||
     typeof record.updatedAt !== "number" ||
-    !record.request ||
+    (record.archivedAt != null && (!Number.isFinite(record.archivedAt) || record.archivedAt < 0)) ||
+    !isObject(record.request) ||
     typeof record.outputDirectory !== "string"
   )
     throw cliError("INVALID_RECORD", "任务记录格式无效。");
@@ -321,10 +324,22 @@ const fileFields = [
   "status",
   "checkedAt",
 ];
+// A damaged scalar field must not carry a nested private object through the public allowlist.
+function publicFields(source, keys) {
+  if (!isObject(source)) throw cliError("INVALID_RECORD", "任务记录格式无效。");
+  const result = {};
+  for (const key of keys) {
+    const value = source[key];
+    if (value !== null && typeof value === "object")
+      throw cliError("INVALID_RECORD", "任务记录字段格式无效。");
+    if (value !== undefined) result[key] = value;
+  }
+  return result;
+}
+
 export function publicCliRecord(record, now = Date.now()) {
-  const current = visibleRecord(record, now),
-    result = {};
-  for (const key of [
+  const current = visibleRecord(record, now);
+  const result = publicFields(current, [
     "schemaVersion",
     "id",
     "status",
@@ -342,27 +357,17 @@ export function publicCliRecord(record, now = Date.now()) {
     "archivedAt",
     "checkedAt",
     "requestKey",
-  ])
-    if (current[key] !== undefined) result[key] = current[key];
+  ]);
   result.source = ["cli", "chat", "panel"].includes(current.source) ? current.source : "cli";
-  result.configuration = {};
-  for (const key of configurationFields)
-    if (current.request?.configuration?.[key] !== undefined)
-      result.configuration[key] = current.request.configuration[key];
+  result.configuration = publicFields(current.request?.configuration ?? {}, configurationFields);
   if (typeof current.request?.copySuffix === "string" && current.request.copySuffix)
     result.copySuffix = current.request.copySuffix;
-  if (current.progress && typeof current.progress === "object") {
-    result.progress = {};
-    for (const key of ["stage", "fraction", "message"])
-      if (current.progress[key] !== undefined) result.progress[key] = current.progress[key];
-  }
-  if (current.error) result.error = { code: current.error.code, message: current.error.message };
-  else result.error = null;
-  result.files = (Array.isArray(current.files) ? current.files : []).slice(0, 200).map((file) => {
-    const item = {};
-    for (const key of fileFields) if (file[key] !== undefined) item[key] = file[key];
-    return item;
-  });
+  if (current.progress && typeof current.progress === "object")
+    result.progress = publicFields(current.progress, ["stage", "fraction", "message"]);
+  result.error = current.error ? publicFields(current.error, ["code", "message"]) : null;
+  result.files = (Array.isArray(current.files) ? current.files : [])
+    .slice(0, 200)
+    .map((file) => publicFields(file, fileFields));
   return result;
 }
 
@@ -827,15 +832,25 @@ export async function listCliJobs(project, { limit = 100, includeArchived = fals
   }
   const jobs = [],
     warnings = [];
-  for (const entry of entries.slice(0, 1000)) {
-    if (!UUID.test(entry.name)) continue;
+  const candidates = entries.slice(0, 1000).filter((entry) => UUID.test(entry.name));
+  const readEntry = async (entry) => {
     try {
       if (!entry.isDirectory() || entry.isSymbolicLink())
         throw cliError("UNSAFE_RECORD", "任务目录包含链接。");
       const record = await store.read(entry.name);
-      if (includeArchived || !record.archivedAt) jobs.push(publicCliRecord(record));
+      if (includeArchived || !record.archivedAt) return { job: publicCliRecord(record) };
     } catch (error) {
-      warnings.push({ id: entry.name, code: error.code || "INVALID_RECORD" });
+      return { warning: { id: entry.name, code: error.code || "INVALID_RECORD" } };
+    }
+  };
+  // Overlap a few independent reads without caching records or skipping path checks.
+  // Consume each batch in directory order so warnings stay deterministic.
+  const batchSize = 4;
+  for (let start = 0; start < candidates.length; start += batchSize) {
+    const rows = await Promise.all(candidates.slice(start, start + batchSize).map(readEntry));
+    for (const row of rows) {
+      if (row?.job) jobs.push(row.job);
+      if (row?.warning) warnings.push(row.warning);
     }
   }
   const active = new Set(["pending", "queued", "running", "cancelling"]);
@@ -860,19 +875,26 @@ export async function getCliJob(project, id) {
   return publicCliRecord(await (await createCliStore(project)).read(cliJobId(id)));
 }
 
-export async function requestCliCancellation(project, id) {
+// A retry reuses the ID. Check inside store.update so the same write lock
+// protects the attempt comparison and the mutation.
+export function assertCliAttempt(record, expectedAttempt) {
+  if (expectedAttempt !== undefined && record.attempt !== expectedAttempt)
+    throw cliError("ATTEMPT_CONFLICT", "任务轮次已变化，本次操作未执行。请核对最新任务。");
+}
+
+export async function requestCliCancellation(project, id, expectedAttempt) {
   const store = await createCliStore(project);
-  await store.update(cliJobId(id), (record) =>
-    TERMINAL_STATUSES.has(record.status)
-      ? null
-      : {
-          ...record,
-          ...(!record.workerToken && ["pending", "queued"].includes(record.status)
-            ? { status: "cancelled", finishedAt: Date.now() }
-            : {}),
-          cancelRequestedAt: Date.now(),
-          updatedAt: Date.now(),
-        },
-  );
-  return getCliJob(project, id);
+  const result = await store.update(cliJobId(id), (record) => {
+    assertCliAttempt(record, expectedAttempt);
+    if (TERMINAL_STATUSES.has(record.status)) return null;
+    return {
+      ...record,
+      ...(!record.workerToken && ["pending", "queued"].includes(record.status)
+        ? { status: "cancelled", finishedAt: Date.now() }
+        : {}),
+      cancelRequestedAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+  });
+  return publicCliRecord(result);
 }

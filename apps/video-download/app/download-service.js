@@ -1,3 +1,5 @@
+import { FINISHED_DOWNLOAD_STATUSES } from "./download-records.js";
+
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const statuses = new Set([
   "pending",
@@ -45,18 +47,54 @@ export function createDownloadService({
   processes,
   getContext = () => ({}),
   assertCurrent = () => {},
+  captureMutationGuard,
   onChanged = () => {},
   onError = () => {},
 }) {
   let closed = false,
     invalidated = false,
+    stale = false,
     boundIdentity,
     entryPromise,
     records = [],
     queue = null;
   let tail = Promise.resolve(),
     refreshPromise = null,
+    observingInterval = null,
+    visible = true,
     observingTimer;
+  let idleSnapshot = null,
+    idleReads = 0,
+    skipTicks = 0;
+
+  function resetIdle() {
+    idleSnapshot = null;
+    idleReads = 0;
+    skipTicks = 0;
+  }
+
+  function observeIdle(result) {
+    if (
+      queue.active ||
+      queue.stalled ||
+      queue.warnings?.length ||
+      result.truncated ||
+      result.warnings?.length ||
+      records.some((job) => !FINISHED_DOWNLOAD_STATUSES.has(job.status))
+    )
+      return resetIdle();
+    const snapshot = JSON.stringify([
+      queue.revision,
+      queue.paused,
+      queue.maxConcurrent,
+      records.map(({ id, status, attempt, updatedAt }) => [id, status, attempt, updatedAt]),
+    ]);
+    idleReads = idleSnapshot === snapshot ? Math.min(idleReads + 1, 4) : 1;
+    idleSnapshot = snapshot;
+    // Keep the regular clock. Three matching reads allow one skipped tick,
+    // then at most three (20 seconds between automatic discoveries).
+    skipTicks = idleReads < 3 ? 0 : idleReads === 3 ? 1 : 3;
+  }
 
   async function current() {
     if (closed) throw error("SERVICE_CLOSED", "下载面板已关闭。");
@@ -103,19 +141,27 @@ export function createDownloadService({
     return entryPromise;
   }
 
-  async function request(input, dispatched = () => {}) {
+  async function request(input, { beforeDispatch, onDispatch } = {}) {
+    beforeDispatch?.();
     await current();
     const entry = await handles();
     await current();
     const directory = await panel.call("filesystem.getKnownDirectory", { name: "project" });
     await current();
     if (!directory?.handle) throw error("PROJECT_UNAVAILABLE", "当前项目目录尚未授权。");
-    dispatched();
+    beforeDispatch?.();
+    onDispatch?.();
     const receipt = await processes.run({
       ...entry,
       directoryHandle: directory.handle,
       input,
+      ...(beforeDispatch ? { beforeDispatch } : {}),
       timeout: 30_000,
+    }).catch((failure) => {
+      // A restarted Host may no longer own these handles. Re-resolve on the
+      // next request, without repeating a possibly accepted command.
+      entryPromise = undefined;
+      throw failure;
     });
     await current();
     let response;
@@ -142,6 +188,7 @@ export function createDownloadService({
         "INVALID_ARGUMENT",
         "INVALID_REQUEST",
         "INVALID_INPUT",
+        "INPUT_TIMEOUT",
         "OUTSIDE_PROJECT",
         "QUEUE_CONFLICT",
         "ATTEMPT_CONFLICT",
@@ -157,9 +204,9 @@ export function createDownloadService({
     return response.result;
   }
 
-  function publish(result) {
+  function publish(result, sameIdleList = false) {
     if (closed) return;
-    onChanged(records.slice(), result);
+    onChanged(records.slice(), result, { sameIdleList });
   }
 
   async function readQueue() {
@@ -169,7 +216,7 @@ export function createDownloadService({
     return result;
   }
 
-  async function readList() {
+  async function readSnapshot() {
     const result = await request({ action: "list" });
     if (
       !isObject(result) ||
@@ -182,29 +229,71 @@ export function createDownloadService({
     if (nextQueue === undefined) nextQueue = await readQueue();
     else if (!validQueue(nextQueue)) throw error("SERVICE_INVALID_RECEIPT", "下载队列结果不完整。");
     await current();
+    return { ...result, queue: nextQueue };
+  }
+
+  function failedRead(failure) {
+    // Invalidate before the serialized command behind this read can start.
+    stale = true;
+    resetIdle();
+    throw failure;
+  }
+
+  async function readList() {
+    const previousRecords = records;
+    const previousQueue = queue;
+    const result = await readSnapshot().catch(failedRead);
+    const recovering = stale;
+    stale = false;
     records = result.jobs.slice();
-    queue = nextQueue;
-    publish({ ...result, queue });
-    return { ...result, queue };
+    queue = result.queue;
+    observeIdle(result);
+    // A matching polling signature alone cannot rule out edits to titles or file metadata.
+    // Compare one record at a time without retaining a second serialized history.
+    const sameIdleList =
+      !recovering &&
+      idleReads > 0 &&
+      previousRecords.length === records.length &&
+      JSON.stringify(previousQueue) === JSON.stringify(queue) &&
+      records.every((job, i) => JSON.stringify(job) === JSON.stringify(previousRecords[i]));
+    publish(result, sameIdleList);
+    return result;
   }
 
   function report(failure) {
     if (failure.code === "EXECUTION_NOT_CONFIRMED") pauseObserving();
     if (failure.code === "PROJECT_CHANGED") {
       invalidated = true;
-      clearInterval(observingTimer);
-      observingTimer = undefined;
+      pauseObserving();
     }
-    if (!closed) onError(failure);
+    if (!closed && failure.code !== "SERVICE_STALE") onError(failure);
     return failure;
   }
 
-  function pauseObserving() {
+  function updateTimer() {
     clearInterval(observingTimer);
     observingTimer = undefined;
+    if (!observingInterval || !visible || closed || invalidated) return;
+    observingTimer = setInterval(() => {
+      if (skipTicks > 0) {
+        skipTicks--;
+        return;
+      }
+      // Yield idle checks to the environment probe on this runner. Known
+      // work and incomplete snapshots must still be checked every tick.
+      if (processes.busy && (!queue || idleReads)) return;
+      void refresh({ automatic: true }).catch(() => {});
+    }, observingInterval);
+    observingTimer.unref?.();
   }
 
-  function refresh() {
+  function pauseObserving() {
+    observingInterval = null;
+    updateTimer();
+  }
+
+  function refresh({ automatic = false } = {}) {
+    if (!automatic) resetIdle();
     if (refreshPromise) return refreshPromise;
     const pending = serialize(readList).catch((failure) => {
       throw report(failure);
@@ -227,12 +316,21 @@ export function createDownloadService({
   }
 
   function mutate(input, { queueResult = false } = {}) {
+    resetIdle();
+    // A click made against stale data must not wait for a refresh and then
+    // mutate the newer attempt. Also check after earlier reads have settled.
+    const staleError = () => error("SERVICE_STALE", "任务同步已中断，请先刷新核对最新状态。");
+    if (stale && !closed && !invalidated) return Promise.reject(staleError());
+    // Capture at the gesture, before this command waits behind any slow read.
+    const beforeDispatch = captureMutationGuard?.();
     return serialize(async () => {
+      if (stale && !closed && !invalidated) throw staleError();
       let dispatched = false,
         validated = false;
       try {
-        const result = await request(input, () => {
-          dispatched = true;
+        const result = await request(input, {
+          beforeDispatch,
+          onDispatch() { dispatched = true; },
         });
         if (queueResult) {
           if (!validQueue(result)) throw error("SERVICE_INVALID_RECEIPT", "下载队列结果不完整。");
@@ -247,6 +345,12 @@ export function createDownloadService({
         publish(result);
         return result;
       } catch (failure) {
+        if (failure.code === "ATTEMPT_CONFLICT" && !closed && !invalidated) {
+          // A different client retried this ID. Show the new attempt without
+          // ever replaying the old action against it.
+          await readList();
+          throw failure;
+        }
         if (
           dispatched &&
           !validated &&
@@ -278,7 +382,23 @@ export function createDownloadService({
     });
   }
 
+  function mutateTask(action, id, expectedAttempt) {
+    try {
+      validId(id);
+      if (expectedAttempt === undefined && !["retry", "start"].includes(action))
+        return mutate({ action, id });
+      if (!Number.isSafeInteger(expectedAttempt) || expectedAttempt < 1)
+        throw error("INVALID_ARGUMENT", "请先刷新并核对任务轮次。");
+      return mutate({ action, id, expectedAttempt });
+    } catch (failure) {
+      return Promise.reject(failure);
+    }
+  }
+
   return {
+    get stale() {
+      return stale;
+    },
     get records() {
       return records.slice();
     },
@@ -287,24 +407,35 @@ export function createDownloadService({
     },
     refresh,
     pauseObserving,
+    wake() {
+      if (closed || invalidated || !observingInterval || !visible) return;
+      const sleeping = idleReads >= 3;
+      resetIdle();
+      if (sleeping && (!processes.busy || refreshPromise)) return refresh().catch(() => {});
+    },
+    setVisible(next) {
+      if (closed || invalidated || visible === next) return;
+      visible = next;
+      updateTimer();
+      // A hidden view owns no recurring helper. Reopening only reads the
+      // project, and must not undo an explicit execution refusal.
+      if (visible && observingInterval) void refresh().catch(() => {});
+    },
     startObserving({ intervalMs = 5000 } = {}) {
       if (!Number.isFinite(intervalMs) || intervalMs < 1)
         return Promise.reject(error("INVALID_ARGUMENT", "刷新间隔无效。"));
       if (closed) return Promise.reject(error("SERVICE_CLOSED", "下载面板已关闭。"));
-      if (!observingTimer) {
-        observingTimer = setInterval(() => {
-          void refresh().catch(() => {});
-        }, intervalMs);
-        observingTimer.unref?.();
-      }
+      observingInterval = intervalMs;
+      updateTimer();
       return refresh();
     },
     pump() {
       return mutate({ action: "pump" }, { queueResult: true });
     },
     getQueue() {
+      resetIdle();
       return serialize(async () => {
-        const result = await readQueue();
+        const result = await readQueue().catch(failedRead);
         publish(result);
         return result;
       }).catch((failure) => {
@@ -369,51 +500,24 @@ export function createDownloadService({
         },
       });
     },
-    cancel(id) {
-      try {
-        return mutate({ action: "cancel", id: validId(id) });
-      } catch (failure) {
-        return Promise.reject(failure);
-      }
+    cancel(id, expectedAttempt) {
+      return mutateTask("cancel", id, expectedAttempt);
     },
     retry(id, expectedAttempt) {
-      try {
-        validId(id);
-        if (!Number.isSafeInteger(expectedAttempt) || expectedAttempt < 1)
-          throw error("INVALID_ARGUMENT", "重试前请刷新任务版本。");
-        return mutate({ action: "retry", id, expectedAttempt });
-      } catch (failure) {
-        return Promise.reject(failure);
-      }
+      return mutateTask("retry", id, expectedAttempt);
     },
     start(id, expectedAttempt) {
-      try {
-        validId(id);
-        if (!Number.isSafeInteger(expectedAttempt) || expectedAttempt < 1)
-          throw error("INVALID_ARGUMENT", "开始前请刷新任务版本。");
-        return mutate({ action: "start", id, expectedAttempt });
-      } catch (failure) {
-        return Promise.reject(failure);
-      }
+      return mutateTask("start", id, expectedAttempt);
     },
-    check(id) {
-      try {
-        return mutate({ action: "check", id: validId(id) });
-      } catch (failure) {
-        return Promise.reject(failure);
-      }
+    check(id, expectedAttempt) {
+      return mutateTask("check", id, expectedAttempt);
     },
-    archive(id) {
-      try {
-        return mutate({ action: "archive", id: validId(id) });
-      } catch (failure) {
-        return Promise.reject(failure);
-      }
+    archive(id, expectedAttempt) {
+      return mutateTask("archive", id, expectedAttempt);
     },
     destroy() {
       closed = true;
-      clearInterval(observingTimer);
-      observingTimer = undefined;
+      pauseObserving();
     },
   };
 }

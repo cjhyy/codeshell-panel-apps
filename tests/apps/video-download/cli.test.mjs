@@ -147,6 +147,16 @@ test("ops and read-only empty listing do not create project state; explicit proj
   const f = await fixture(t);
   assert.ok((await main(["ops"])).result.commands.includes("download"));
   assert.deepEqual((await listCliJobs(f.project)).jobs, []);
+  const jobs = ["jobs", "--project", f.project, "--summary"];
+  assert.deepEqual((await main([...jobs, "--status", "failed"])).result.jobs, []);
+  for (const args of [
+    [...jobs, "--summary"],
+    [...jobs, "--status", "unknown"],
+    [...jobs, "--id-suffix", "abc"],
+    ["retry", "--project", f.project, "--summary"],
+    ["cancel", "--project", f.project, "--id-suffix", "789abc"],
+  ])
+    await assert.rejects(main(args), (error) => error.code === "INVALID_ARGUMENT");
   assert.deepEqual(await readdir(f.project), []);
   await assert.rejects(
     main([
@@ -171,6 +181,196 @@ test("ops and read-only empty listing do not create project state; explicit proj
     (error) => error.code === "INVALID_INPUT",
   );
   assert.deepEqual(await readdir(f.project), []);
+});
+
+test("invalid read arguments report a position without echoing private input", async (t) => {
+  const f = await fixture(t);
+  const signed = "https://media.invalid/play?token=PRIVATE_MARKER";
+  for (const args of [
+    ["jobs", '{"unknown":"PRIVATE_MARKER"}'],
+    ["jobs", "--summary", "--PRIVATE_MARKER", "2"],
+    ["status", `--job=${signed}`],
+  ]) {
+    const { json, stdout, stderr } = await f.invoke([...args, "--project", f.project], { expected: 2 });
+    assert.equal(json.error.code, "INVALID_ARGUMENT");
+    assert.match(json.error.message, /第 [12] 个参数/);
+    assert.doesNotMatch(stdout + stderr, /PRIVATE_MARKER|media\.invalid|unknown/);
+  }
+  assert.deepEqual(await readdir(f.project), []);
+});
+
+test("unreadable CLI records keep a safe ID and warning, then recover on the next read", async (t) => {
+  const f = await fixture(t);
+  const project = join(f.root, "PRIVATE_MARKER-project");
+  const id = "12345678-1234-4567-8901-123456789abc";
+  const directory = join(project, ".mimi-download-cli", "jobs", id);
+  await mkdir(directory, { mode: 0o700, recursive: true });
+  const path = join(directory, "task.json");
+  const jobs = ["jobs", "--project", project, "--summary", "--status", "failed"];
+  const status = ["status", "--project", project, "--job", id];
+  const privateData = { PRIVATE_MARKER: "https://media.invalid/?token=PRIVATE_MARKER" };
+  const record = {
+    schemaVersion: 1, id, attempt: 3, status: "failed", source: "cli",
+    url: "https://example.invalid/video", request: { configuration: { format: "1080" } },
+    createdAt: 100, updatedAt: 200, outputDirectory: "/fixture/downloads",
+    error: { code: "NETWORK_ERROR", message: "Offline" }, files: [], ...privateData,
+  };
+  for (const damage of [
+    null, '{"unknown":PRIVATE_MARKER}', { archivedAt: "PRIVATE_MARKER" },
+    { request: "PRIVATE_MARKER" }, { files: [null] }, { title: privateData },
+    { progress: { message: privateData } }, { error: { code: privateData } },
+    { files: [{ path: privateData }] }, { request: { configuration: { format: privateData } } },
+  ]) {
+    const code = damage ? "INVALID_RECORD" : "ENOENT";
+    const text = typeof damage === "string" ? damage : JSON.stringify({ ...record, ...damage });
+    if (damage) await writeFile(path, text, { mode: 0o600 });
+    const { result } = await main(jobs);
+    assert.deepEqual(result.jobs, []);
+    assert.deepEqual(result.warnings, [{ id, code }]);
+    await assert.rejects(main(status), (error) => {
+      assert.equal(error.code, code);
+      assert.equal(error.jobId, id);
+      assert.doesNotMatch(error.message, /PRIVATE_MARKER|media\.invalid|unknown/);
+      return true;
+    });
+    if (damage) assert.equal(await readFile(path, "utf8"), text);
+    else assert.deepEqual(await readdir(directory), []);
+  }
+  await writeFile(path, JSON.stringify(record));
+  const { result } = await main(jobs);
+  assert.equal(result.warnings, undefined);
+  assert.equal(result.jobs[0].attempt, 3);
+  const { json, stdout } = await f.invoke(status, { expected: 1 });
+  assert.deepEqual(json.result.error, record.error);
+  assert.equal(json.result.url, record.url);
+  assert.doesNotMatch(stdout, /PRIVATE_MARKER|media\.invalid/);
+});
+
+test("status summary identifies archived tasks hidden from the current project's jobs", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "video-projects-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const id = "12345678-1234-4567-8901-123456789abc";
+  const record = {
+    id, schemaVersion: 1, status: "failed", attempt: 2, source: "cli", createdAt: 100, updatedAt: 300,
+    request: {}, url: "https://media.invalid/?token=PRIVATE_MARKER", outputDirectory: "/fixture/downloads",
+  };
+  const a = join(root, "项目 A"), b = join(root, "项目 B");
+  for (const project of [a, b]) {
+    const directory = join(project, ".mimi-download-cli", "jobs", id);
+    await mkdir(directory, { recursive: true, mode: 0o700 });
+    const value = project === a ? record : { ...record, archivedAt: 300 };
+    await writeFile(join(directory, "task.json"), JSON.stringify(value), { mode: 0o600 });
+  }
+  const lookup = async (project) =>
+    (await main(["status", "--summary", "--project", project, "--job", id])).result;
+  const active = await lookup(a);
+  assert.equal(Object.hasOwn(active, "archivedAt"), false);
+  assert.deepEqual((await main(["jobs", "--project", b, "--summary"])).result.jobs, []);
+  const archived = await lookup(b);
+  assert.deepEqual(archived, { ...active, archivedAt: 300 });
+  assert.doesNotMatch(JSON.stringify(archived), /PRIVATE_MARKER|media\.invalid/);
+  assert.deepEqual(await lookup(a), active);
+  // The resident console searches the published descriptions for Chinese terms.
+  const { inputSchemas, inputExamples, readOnlyCommands } = (await main(["ops"])).result;
+  for (const name of ["jobs", "status"]) {
+    assert.ok(readOnlyCommands.includes(name));
+    assert.match(inputSchemas[name].description, /摘要/);
+  }
+  assert.match(inputSchemas.jobs.description, /任务.*未归档|未归档.*任务/);
+  assert.match(inputSchemas.jobs.description, /100 条.*保留 #/);
+  for (const term of ["任务列表", "项目目录", "后缀"])
+    assert.ok(inputSchemas.jobs.description.includes(term), term);
+  assert.equal(inputExamples.jobs.bySuffix, "jobs --summary --id-suffix '#789abc'");
+  assert.match(inputSchemas.status.description, /归档.*archivedAt/);
+  assert.match(inputSchemas.status.description, /<full-uuid>.*替换.*完整任务 ID/);
+  assert.equal(inputExamples.status, "status --summary --job <full-uuid>");
+  const command = inputExamples.status.replace("<full-uuid>", id).split(" ");
+  assert.deepEqual((await main([...command, "--project", b])).result, archived);
+});
+
+test("jobs read batches preserve warning order and see external repairs without a new process", async (t) => {
+  const project = await realpath(await mkdtemp(join(tmpdir(), "video-list-")));
+  t.after(() => rm(project, { recursive: true, force: true }));
+  const jobs = join(project, ".mimi-download-cli", "jobs");
+  await mkdir(jobs, { recursive: true, mode: 0o700 });
+  const id = (i) => "12345678-1234-4567-8901-" + String(i).padStart(12, "0");
+  const write = (i, attempt) => writeFile(join(jobs, id(i), "task.json"), JSON.stringify({
+    schemaVersion: 1, id: id(i), attempt, status: "completed", source: "cli",
+    url: "https://example.invalid/video", request: {}, outputDirectory: "/fixture/downloads",
+    createdAt: i, updatedAt: 100, ...(i === 6 ? { archivedAt: 101 } : {}),
+  }), { mode: 0o600 });
+  const errors = new Map([[1, "INVALID_RECORD"], [2, "UNSAFE_RECORD"], [5, "ENOENT"], [8, "INVALID_RECORD"]]);
+  for (let i = 1; i <= 9; i++) {
+    const path = join(jobs, id(i));
+    if (i === 2) {
+      await writeFile(path, "not a directory");
+      continue;
+    }
+    await mkdir(path, { mode: 0o700 });
+    if (errors.get(i) === "INVALID_RECORD") await writeFile(join(path, "task.json"), "{", { mode: 0o600 });
+    if (!errors.has(i)) await write(i, 1);
+  }
+  const expected = (await readdir(jobs, { withFileTypes: true }))
+    .map(({ name }) => ({ id: name, code: errors.get(Number(name.slice(-12))) }))
+    .filter(({ code }) => code);
+  const list = async () => (await main(["jobs", "--summary", "--project", project])).result;
+  const before = await list();
+  assert.deepEqual(before.warnings, expected);
+  assert.deepEqual(before.jobs.map((job) => job.id), [9, 7, 4, 3].map(id));
+  await write(8, 2);
+  await write(9, 3);
+  const after = await list();
+  assert.deepEqual(after.warnings, expected.filter((warning) => warning.id !== id(8)));
+  assert.deepEqual(after.jobs.map((job) => job.id), [9, 8, 7, 4, 3].map(id));
+  assert.deepEqual(after.jobs.slice(0, 2).map((job) => job.attempt), [3, 2]);
+  assert.deepEqual(await readdir(join(project, ".mimi-download-cli")), ["jobs"]);
+});
+
+test("jobs summary narrows duplicate names before truncation and omits private task fields", async (t) => {
+  const f = await fixture(t);
+  const store = await createCliStore(f.project, { create: true });
+  const id = "12345678-1234-4567-8901-123456789abc";
+  const other = "87654321-1234-4567-8901-123456789abc";
+  const url = "https://media.invalid/video?token=private-token";
+  const create = (id) => store.create(
+    { action: "download", url, configuration: {} },
+    join(f.project, "downloads"),
+    { id, title: url, source: "panel", pending: true, requestKey: "private-key" },
+  );
+  await create(id);
+  await store.update(id, (record) => ({
+    ...record, status: "failed", attempt: 3, files: [{ path: "private-file" }],
+    error: { code: "NETWORK_ERROR", message: url },
+  }));
+  await create(other);
+  for (let i = 0; i < 99; i++)
+    await create(`12345678-1234-4567-8901-${String(i).padStart(12, "0")}`);
+  const jobs = ["jobs", "--project", f.project];
+  const full = (await main(jobs)).result;
+  assert.equal(full.truncated, true);
+  assert.equal(full.jobs.length, 100);
+  assert.equal(full.jobs[0].url, url);
+  assert.ok(!full.jobs.some((job) => job.id === id));
+  const summary = [...jobs, "--summary"];
+  const found = (await main([...summary, "--status", "failed"])).result;
+  assert.equal(found.truncated, false);
+  assert.equal(found.jobs.length, 1);
+  assert.equal(found.jobs[0].id, id);
+  assert.equal(found.jobs[0].attempt, 3);
+  assert.equal(found.jobs[0].error.code, "NETWORK_ERROR");
+  assert.doesNotMatch(JSON.stringify(found), /media\.invalid|private-/);
+  const status = ["status", "--job", id, "--project", f.project];
+  assert.equal((await main(status)).result.url, url);
+  const receipt = await f.invoke([...status, "--summary"], { expected: 1 });
+  assert.deepEqual(receipt.json.result, found.jobs[0]);
+  const bySuffix = (await main([...summary, "--id-suffix", "#789ABC"])).result;
+  assert.deepEqual(bySuffix.jobs.map((job) => job.id), [other, id]);
+  assert.doesNotMatch(JSON.stringify(bySuffix), /media\.invalid|private-/);
+  assert.deepEqual(
+    (await main([...summary, "--id-suffix", "789abc", "--status", "failed"])).result,
+    found,
+  );
+  assert.deepEqual((await main(jobs)).result, full);
 });
 
 test(

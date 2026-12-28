@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFile } from "node:fs/promises";
 import { normalizeDesignDocument, serializeDesignDocument } from "../../../apps/design-studio/app/document.mjs";
+import { contrastRatio } from "../../../apps/design-studio/app/audit.mjs";
 import { fixture, initialPath } from "./autosave-ui.fixture.mjs";
 import { canvasCaseSource, infiniteViewport, board, shape } from "./infinite-canvas.fixture.mjs";
 import { canvasPoint, viewport, frames, gpuActive } from "./fixtures/canvas-test-observations.mjs";
@@ -31,6 +32,23 @@ test("new documents start on an infinite workspace with no global width or heigh
   assert.equal(await f.page.locator("#prop-canvas-height").isVisible(), false);
   assert.equal(await f.page.locator("#infinite-canvas-hint").isVisible(), true);
   assert.equal(await f.page.locator("#stage-wrap").getAttribute("data-canvas-mode"), "infinite");
+  await f.page.setViewportSize({ width: 320, height: 568 });
+  for (const colorScheme of ["dark", "light"]) {
+    await f.page.emulateMedia({ colorScheme });
+    const { background, text, hit } = await f.page.locator("#infinite-canvas-hint").evaluate(el => {
+      const style = getComputedStyle(el);
+      const rect = el.getBoundingClientRect();
+      return {
+        background: style.backgroundColor === "rgba(0, 0, 0, 0)" ? getComputedStyle(el.parentElement).backgroundColor : style.backgroundColor,
+        text: [style.color, getComputedStyle(el.querySelector("span")).color],
+        hit: document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2)?.id,
+      };
+    });
+    const hex = rgb => "#" + Buffer.from(rgb.match(/\d+/g).map(Number)).toString("hex");
+    for (const color of text)
+      assert.ok(contrastRatio(hex(color), hex(background)) >= 4.5, `${colorScheme} hint ${color} on ${background}`);
+    assert.equal(hit, "stage", "the hint must not intercept drawing gestures");
+  }
   assert.deepEqual(f.errors, []);
 });
 

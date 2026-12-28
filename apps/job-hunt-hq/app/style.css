@@ -113,6 +113,31 @@ select:focus-visible {
   height: 100%;
 }
 
+@media screen and (min-width: 821px) {
+  body {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .app-shell {
+    min-height: 0;
+    height: auto;
+    flex: 1;
+  }
+}
+
+#skip-to-active-view {
+  position: fixed;
+  z-index: 100;
+  top: 6px;
+  left: 8px;
+  transform: translateY(-150%);
+}
+
+#skip-to-active-view:focus {
+  transform: none;
+}
+
 .topbar {
   z-index: 20;
   grid-area: topbar;
@@ -175,7 +200,7 @@ select:focus-visible {
   font-size: 11px;
 }
 
-.workspace-state span:last-child {
+#workspace-label {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -188,6 +213,14 @@ select:focus-visible {
   border-radius: 50%;
   background: var(--green);
   box-shadow: 0 0 0 4px rgb(128 217 158 / 8%);
+}
+
+.workspace-state.interrupted .signal-dot {
+  background: var(--orange);
+}
+
+.workspace-project:has(bdi:empty) + .workspace-separator {
+  display: none;
 }
 
 .top-actions,
@@ -661,6 +694,8 @@ select:focus-visible {
 
 .today-focus > div {
   position: relative;
+  min-width: 0;
+  overflow-wrap: anywhere;
   max-width: 670px;
 }
 
@@ -669,6 +704,16 @@ select:focus-visible {
   font-size: clamp(22px, 2.5vw, 34px);
   letter-spacing: -0.04em;
   line-height: 1.15;
+}
+
+.today-focus h2,
+.today-focus p,
+.today-task-list strong,
+.today-task-list small {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
 }
 
 .today-focus p {
@@ -698,6 +743,14 @@ select:focus-visible {
   background: var(--surface-1, #ffffff);
 }
 
+#view-today .today-panel {
+  min-height: auto;
+}
+
+.today-research {
+  margin-top: 16px;
+}
+
 .today-panel > header {
   display: flex;
   align-items: center;
@@ -719,6 +772,8 @@ select:focus-visible {
 
 .today-task-list button {
   display: grid;
+  min-width: 0;
+  overflow-wrap: anywhere;
   min-height: 54px;
   grid-template-columns: minmax(0, 1fr) auto;
   grid-template-rows: auto auto;
@@ -738,13 +793,13 @@ select:focus-visible {
 }
 
 .today-task-list strong {
-  font-size: 11px;
+  font-size: 13px;
 }
 
 .today-task-list small {
   grid-column: 1;
   color: var(--muted);
-  font-size: 9px;
+  font-size: 12px;
 }
 
 .today-task-list span {
@@ -1966,9 +2021,14 @@ summary:focus-visible {
   font-size: 17px;
 }
 
+#view-dashboard {
+  min-width: 0;
+}
+
 .workbench {
   display: grid;
   min-height: 620px;
+  height: max(620px, calc(100vh - var(--topbar-height) - 46px));
   grid-template-columns: minmax(280px, 0.8fr) minmax(420px, 1.2fr);
   margin-top: 14px;
   border: 1px solid var(--line);
@@ -2027,6 +2087,7 @@ summary:focus-visible {
 
 .job-search-field {
   display: grid;
+  grid-column: 1 / -1;
   min-width: 0;
   grid-template-columns: auto minmax(0, 1fr);
   align-items: center;
@@ -2052,7 +2113,7 @@ summary:focus-visible {
   color: var(--text);
   background: transparent;
   font: inherit;
-  font-size: 8.5px;
+  font-size: 12px;
   outline: 0;
 }
 
@@ -2069,7 +2130,24 @@ summary:focus-visible {
   color: var(--muted);
   background: #f6f8fb;
   font: inherit;
-  font-size: 8px;
+  font-size: 11px;
+}
+
+.job-stage-field select {
+  width: 100%;
+}
+
+#job-reset-filters {
+  color: var(--accent);
+  font-size: 11px;
+}
+
+.job-filter-empty {
+  margin: 16px 6px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.6;
+  text-align: center;
 }
 
 .filter-row {
@@ -2213,6 +2291,7 @@ summary:focus-visible {
 .job-card {
   position: relative;
   width: 100%;
+  overflow-wrap: anywhere;
   margin-bottom: 0;
   border: 1px solid transparent;
   border-radius: 8px;
@@ -2348,6 +2427,21 @@ summary:focus-visible {
   background: #f7f9fc;
 }
 
+.job-match-estimate {
+  flex: none;
+  border-radius: 6px;
+  padding: 5px 7px;
+  color: var(--muted);
+  background: #e8edf3;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+#job-back-to-list {
+  display: none;
+}
+
 .job-detail-empty {
   display: grid;
   max-width: 330px;
@@ -2393,6 +2487,7 @@ summary:focus-visible {
 
 .job-detail-hero {
   padding: 23px 24px 20px;
+  overflow-wrap: anywhere;
   border-bottom: 1px solid var(--line);
   background: radial-gradient(circle at 100% 0%, rgb(53 109 243 / 7%), transparent 42%), #f7f9fc;
 }
@@ -2402,6 +2497,29 @@ summary:focus-visible {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+}
+
+.job-detail-company-row .status-badge {
+  flex: none;
+}
+
+.record-id {
+  display: block;
+  margin: 6px 0;
+  color: var(--muted);
+  font: 11px/1.5 ui-monospace, monospace;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+.record-id::before {
+  content: "ID ";
+  user-select: none;
+}
+
+.job-detail-hero h1,
+.resume-version-card h2 {
+  overflow-wrap: anywhere;
 }
 
 #job-detail-company {
@@ -2546,6 +2664,7 @@ summary:focus-visible {
 
 .job-detail-actions {
   display: flex;
+  flex-wrap: wrap;
   min-height: 58px;
   align-items: center;
   justify-content: space-between;
@@ -4069,19 +4188,6 @@ summary:focus-visible {
   line-height: 1.75;
 }
 
-.score-ring {
-  display: grid;
-  width: 35px;
-  height: 35px;
-  flex: none;
-  place-items: center;
-  border: 1px solid #4c4c47;
-  border-radius: 50%;
-  color: var(--accent);
-  font-size: 9px;
-  font-weight: 850;
-}
-
 .insight-panel {
   overflow-y: auto;
 }
@@ -4218,6 +4324,34 @@ summary:focus-visible {
   background: linear-gradient(145deg, rgb(116 150 255 / 4%), transparent 55%);
 }
 
+.application-disclosure > summary strong,
+.application-tracker .button {
+  font-size: 13px;
+}
+
+.application-disclosure > summary small,
+.application-disclosure > summary b {
+  font-size: 11px;
+}
+
+.application-tracker .button {
+  min-height: 40px;
+}
+
+#application-draft {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  justify-content: space-between;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+#application-draft button {
+  flex: none;
+  font-size: 12px;
+}
+
 .application-fields {
   display: grid;
   gap: 7px;
@@ -4226,23 +4360,23 @@ summary:focus-visible {
 .application-fields label {
   display: grid;
   gap: 4px;
-  color: var(--faint);
-  font-size: 7px;
+  color: var(--muted);
+  font-size: 12px;
 }
 
 .application-fields input,
 .application-fields select,
 .application-fields textarea {
   width: 100%;
-  min-height: 32px;
+  min-height: 38px;
   resize: vertical;
-  border: 1px solid #30302e;
+  border: 1px solid #cbd5e1;
   border-radius: 6px;
   padding: 7px 8px;
   color: #344054;
   background: #ffffff;
   font: inherit;
-  font-size: 8px;
+  font-size: 13px;
 }
 
 .application-fields textarea {
@@ -4262,11 +4396,12 @@ summary:focus-visible {
   gap: 6px;
   border-top: 1px solid #e3e9f0;
   padding-top: 9px;
+  overflow-wrap: anywhere;
 }
 
 .application-history-empty {
-  color: var(--faint);
-  font-size: 7.5px;
+  color: var(--muted);
+  font-size: 12px;
   line-height: 1.5;
 }
 
@@ -4299,20 +4434,20 @@ summary:focus-visible {
 }
 
 .application-history header strong {
-  color: #c7cac3;
-  font-size: 7.5px;
+  color: var(--text);
+  font-size: 12px;
 }
 
 .application-history header span,
 .application-history small {
-  color: var(--faint);
-  font-size: 6.8px;
+  color: var(--muted);
+  font-size: 11px;
 }
 
 .application-history p {
   margin: 0;
-  color: #9da19a;
-  font-size: 7.5px;
+  color: var(--text);
+  font-size: 13px;
   line-height: 1.5;
 }
 
@@ -4963,25 +5098,39 @@ summary:focus-visible {
 
 .jd-file-chip {
   display: inline-flex;
-  min-height: 26px;
+  max-width: 100%;
   align-items: center;
   gap: 6px;
+  overflow-wrap: anywhere;
   border: 1px solid var(--line);
-  border-radius: 999px;
+  border-radius: 9px;
   padding: 3px 4px 3px 9px;
   color: var(--muted);
   background: #ffffff;
-  font-size: 7.5px;
+  font-size: 10px;
 }
 
 .jd-file-chip button {
   display: grid;
-  width: 18px;
-  height: 18px;
+  flex: none;
+  width: 28px;
+  height: 28px;
   place-items: center;
   border-radius: 50%;
-  color: var(--faint);
+  color: var(--muted);
   background: #eef2f7;
+  font-size: 14px;
+}
+
+#jd-intake-error {
+  color: #ac2334;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+#submit-jd-intake {
+  scroll-margin-bottom: 14px;
 }
 
 .materials-grid {
@@ -5073,6 +5222,7 @@ summary:focus-visible {
 .source-technical-details > summary h2 {
   margin: 3px 0 0;
   font-size: 11px;
+  overflow-wrap: anywhere;
 }
 
 .source-technical-details > summary p {
@@ -5112,6 +5262,52 @@ summary:focus-visible {
 
 .source-technical-details-body {
   padding: 4px 17px 17px;
+}
+
+#project-directory {
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+#project-directory summary {
+  padding: 12px 0;
+  color: var(--accent);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+#project-directory-path {
+  display: block;
+  padding-top: 8px;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  user-select: all;
+}
+
+#project-directory p,
+#project-cli-help {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.project-cli-command {
+  padding: 12px 0;
+  border-bottom: 1px solid var(--line);
+  line-height: 1.5;
+}
+
+.project-cli-command label {
+  color: var(--text);
+  font-size: 12px;
+}
+
+#project-cli-counts {
+  display: block;
+  field-sizing: content;
+  resize: none;
+  margin: 6px 0;
+  font: 11px/1.5 ui-monospace, monospace;
 }
 
 .project-context-row {
@@ -5313,6 +5509,17 @@ textarea::placeholder {
 
 .card-actions {
   gap: 7px;
+}
+
+#resume-version-search {
+  width: min(100%, 360px);
+  min-height: 40px;
+  margin-bottom: 12px;
+  font-size: 13px;
+}
+
+.resume-version-grid > [role="status"] {
+  grid-column: 1 / -1;
 }
 
 .resume-version-grid {
@@ -8268,6 +8475,17 @@ textarea::placeholder {
   margin-bottom: -7px;
 }
 
+.session-bridge[data-target-warning] #session-context-detail {
+  color: var(--danger);
+  font-size: 11px;
+}
+
+.session-bridge[data-target-warning] .session-quick-actions button {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  font-size: 11px;
+}
+
 .session-quick-actions button {
   min-height: 27px;
   border: 1px solid var(--line-strong);
@@ -8838,7 +9056,7 @@ body.panel-interview-focus-active .toast {
   }
 
   .workbench {
-    grid-template-columns: minmax(225px, 0.8fr) minmax(400px, 1.45fr);
+    grid-template-columns: minmax(225px, 0.8fr) minmax(0, 1.45fr);
   }
 
   .workflow-builder-grid {
@@ -9004,9 +9222,32 @@ body.panel-interview-focus-active .toast {
   }
 
   .brand-copy small,
-  .workspace-state,
+  .workspace-separator,
   .top-actions .button-quiet {
     display: none;
+  }
+
+  .workspace-state {
+    flex: 1;
+    padding: 0 6px;
+  }
+
+  #workspace-label {
+    width: 100%;
+    line-height: 1.4;
+  }
+
+  .workspace-project {
+    display: block;
+    overflow: hidden;
+    /* Retain the distinguishing end of a long folder name. The inner bdi
+       preserves the project's own text direction. */
+    direction: rtl;
+    color: var(--text);
+    font-size: 12px;
+    font-weight: 600;
+    text-align: left;
+    text-overflow: ellipsis;
   }
 
   .top-actions .session-trigger-button {
@@ -9201,6 +9442,7 @@ body.panel-interview-focus-active .toast {
   .workbench {
     display: block;
     min-height: 0;
+    height: auto;
     border: 0;
     overflow: visible;
     background: transparent;
@@ -9220,8 +9462,67 @@ body.panel-interview-focus-active .toast {
     min-height: 650px;
   }
 
+  #project-details,
+  #project-details summary,
+  .job-reader-panel {
+    scroll-margin-top: calc(var(--topbar-height) + 58px);
+  }
+
   .job-reader-panel {
     min-height: 680px;
+  }
+
+  .job-reader-header {
+    gap: 6px;
+    padding: 8px 10px;
+  }
+
+  .job-reader-header > div > small {
+    font-size: 10px;
+  }
+
+  #job-back-to-list {
+    display: inline-flex;
+    min-height: 44px;
+    flex-shrink: 0;
+    font-size: 12px;
+  }
+
+  .job-search-field input,
+  .job-pool-toolbar select {
+    min-height: 40px;
+    font-size: 13px;
+  }
+
+  .opportunities-panel .filter-pill,
+  .opportunities-panel .source-filter {
+    min-height: 36px;
+    font-size: 12px;
+  }
+
+  .job-list {
+    max-height: 60vh;
+  }
+
+  .job-company,
+  .job-card .match-pill,
+  .job-card-meta,
+  #job-detail-company,
+  #job-detail-meta {
+    font-size: 12px;
+  }
+
+  .job-card h3,
+  .job-detail-description {
+    font-size: 14px;
+  }
+
+  .job-card-bottom span,
+  .job-detail-badges span,
+  .job-detail-company-row .status-badge,
+  .job-detail-section-heading > span,
+  .job-detail-triage .direct-action-note {
+    font-size: 10px;
   }
 
   .job-detail-actions {
@@ -9248,6 +9549,9 @@ body.panel-interview-focus-active .toast {
 
   .job-detail-actions .button {
     justify-content: center;
+    min-height: 44px;
+    padding: 0 5px;
+    font-size: 12px;
   }
 
   .job-detail-hero,
@@ -9305,7 +9609,15 @@ body.panel-interview-focus-active .toast {
   }
 
   .resume-toolbar > .segmented {
-    margin-left: auto;
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    width: 100%;
+  }
+
+  .resume-toolbar > .segmented button {
+    min-height: 36px;
+    color: var(--muted);
+    font-size: 12px;
   }
 
   .resume-qa-panel > summary,
@@ -9355,6 +9667,11 @@ body.panel-interview-focus-active .toast {
   .resume-editor {
     min-height: 680px;
     padding: 28px 25px;
+  }
+
+  .resume-editor {
+    scroll-margin-top: calc(var(--topbar-height) + 60px);
+    font-size: 13px;
   }
 
   .resume-paper h1,
@@ -9461,6 +9778,19 @@ body.panel-interview-focus-active .toast {
   .materials-grid,
   .resume-version-grid {
     grid-template-columns: 1fr;
+  }
+
+  .resume-version-card .card-session-action {
+    min-height: 36px;
+    border: 1px solid var(--line);
+    border-radius: 7px;
+    padding: 6px 9px;
+    font-size: 12px;
+  }
+
+  .resume-version-card .resume-version-delete-action {
+    margin-left: auto;
+    border-color: transparent;
   }
 
   .research-shell {
@@ -9829,6 +10159,10 @@ body.panel-interview-focus-active .toast {
 
 .interview-workspace-tabs small {
   color: var(--faint);
+}
+
+.resume-workspace-tabs {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 
 .question-bank-header,
@@ -10448,6 +10782,11 @@ body.panel-interview-focus-active .toast {
 }
 
 @media (max-width: 520px) {
+  .job-detail-secondary-actions {
+    grid-auto-flow: row;
+    grid-template-columns: 1fr 1fr;
+  }
+
   .brand-copy {
     display: none;
   }
@@ -10566,7 +10905,17 @@ body.panel-interview-focus-active .toast {
 
   .today-focus {
     min-height: 0;
-    padding: 24px 20px;
+    gap: 16px;
+    padding: 18px;
+  }
+
+  .resume-workspace-tabs button {
+    min-width: 0;
+    text-align: center;
+  }
+
+  .resume-workspace-tabs small {
+    display: none;
   }
 
   .today-focus .button,

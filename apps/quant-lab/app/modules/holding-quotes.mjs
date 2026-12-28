@@ -91,9 +91,9 @@ export function holdingQuoteDelay(items, now) {
   return items.some((item) => item.market === "cn" ? cnOpen : usOpen) ? 15_000 : 5 * 60_000;
 }
 
-export function createHoldingQuoteController({ request, symbols, onUpdate, hostCall, getContext, onHostEvent, now = () => new Date(),
+export function createHoldingQuoteController({ request, symbols, subscriptionsReady, onUpdate, hostCall, getContext, onHostEvent, now = () => new Date(),
   schedule = setTimeout, unschedule = clearTimeout }) {
-  if (hostCall && getContext) return createSharedMarketController({ request, symbols, onUpdate, hostCall, getContext, onHostEvent, now, schedule, unschedule });
+  if (hostCall && getContext) return createSharedMarketController({ request, symbols, subscriptionsReady, onUpdate, hostCall, getContext, onHostEvent, now, schedule, unschedule });
   let active = false;
   let timer = null;
   let generation = 0;

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   downloadSourceLabel,
+  downloadSearch,
   getHistoryRecords,
   getTaskRecords,
   normalizeCliRecord,
@@ -22,6 +23,55 @@ const cli = (overrides = {}) => ({
   attempt: 1,
   source: "chat",
   ...overrides,
+});
+
+test("download search combines terms across display fields but never includes private handles or credentials", () => {
+  const item = {
+    ...normalizeCliRecord(cli({ files: [{ path: "/project/downloads/guide.mp4" }] })),
+    cookieCredentialId: "private-account",
+    requestKey: "operation-key",
+    workerToken: "private-worker",
+    handle: "private-handle",
+  };
+  assert.equal(downloadSearch("  CHAT\tguide.MP4 12345678  ")(item), true);
+  assert.equal(downloadSearch("聊天 fixture  downloads")(item), true);
+  assert.equal(downloadSearch("#789ABC")(item), true);
+  assert.equal(downloadSearch("#789def")(item), false);
+  assert.equal(downloadSearch("面板")({ title: "local task" }), true);
+  for (const query of ["private-account", "private-worker", "private-handle", "operation-key", "聊天 unknown"])
+    assert.equal(downloadSearch(query)(item), false, query);
+});
+
+test("pasted IDs and tagged suffixes only match identities, even inside a multi-term query", () => {
+  const task = normalizeCliRecord(cli());
+  const reference = normalizeCliRecord(cli({
+    id: otherId,
+    title: `CLI video #789abc cli:${id}`,
+    url: `https://example.invalid/watch?v=${id}`,
+    files: [{ path: `/downloads/${id}.mp4` }],
+  }));
+  for (const query of [id, id.toUpperCase(), `cli:${id}`, "#789abc", `聊天 ${id}`]) {
+    assert.equal(downloadSearch(query)(task), true);
+    assert.equal(downloadSearch(query)(reference), false);
+  }
+  assert.equal(downloadSearch(id)({ queueId: id }), true);
+  assert.equal(downloadSearch("video")(reference), true);
+});
+
+test("quoted CLI identities stay exact while other quotes and apostrophes remain literal", () => {
+  const task = normalizeCliRecord(cli({ title: "A guide" }));
+  const reference = normalizeCliRecord(cli({
+    id: otherId,
+    title: `A guide "${id}" 'cli:${id}' "#789abc" '#789abc' "guide" Mimi's`,
+  }));
+  for (const query of [JSON.stringify(id), `聊天 'cli:${id}'`, ' "#789ABC"  ', "guide '#789abc'"]) {
+    assert.equal(downloadSearch(query)(task), true, query);
+    assert.equal(downloadSearch(query)(reference), false, query);
+  }
+  for (const query of ['"guide"', "Mimi's", `"${id}`]) {
+    assert.equal(downloadSearch(query)(task), false, query);
+    assert.equal(downloadSearch(query)(reference), true, query);
+  }
 });
 
 test("CLI records adapt to the shared display shape without inheriting Host grants", () => {

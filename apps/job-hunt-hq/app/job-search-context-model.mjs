@@ -1,11 +1,33 @@
 import { searchCareerLibrary } from "./career-library-model.mjs";
 
+const contextIds = {
+  job_id: "jobId", resume_id: "resumeId", interview_set_id: "interviewSetId",
+  bank_question_id: "bankQuestionId", mock_session_id: "mockSessionId",
+  practice_attempt_id: "practiceAttemptId", source_id: "sourceId",
+  episode_id: "episodeId", qa_id: "qaId", version_id: "versionId",
+};
+
+// JSON Schema measures Unicode code points. Slicing UTF-16 units here can
+// turn a valid ID into the ID of an entirely different private record.
+export function contextIdTooLong(id) {
+  return id.length > 100 && (id.length > 200 || [...id].length > 100);
+}
+
 // One transport mapping for both UI tools and the standalone CLI.
 export function jobSearchContextQuery(args = {}) {
-  const text = (value, limit) => typeof value === "string" ? value.trim().slice(0, limit) : "";
-  const query = { scope: text(args.scope, 40) || "summary" };
-  for (const [input, output] of Object.entries({ job_id: "jobId", resume_id: "resumeId", interview_set_id: "interviewSetId", bank_question_id: "bankQuestionId", mock_session_id: "mockSessionId", practice_attempt_id: "practiceAttemptId", source_id: "sourceId", episode_id: "episodeId", qa_id: "qaId", version_id: "versionId" })) query[output] = text(args[input], 100);
-  return { ...query, status: text(args.status, 40), search: text(args.search, 200), cursor: Number.isInteger(args.cursor) ? args.cursor : 0, limit: Number.isInteger(args.limit) ? args.limit : 25 };
+  const query = { scope: text(args.scope).slice(0, 40) || "summary" };
+  for (const [input, output] of Object.entries(contextIds)) {
+    const id = text(args[input]);
+    if (contextIdTooLong(id)) {
+      throw Object.assign(new Error(`${input} 最多 100 个字符，请核对完整编号`), { code: "INVALID_ARGUMENT" });
+    }
+    // Only omitted IDs may use a selection, the latest answer or the full list.
+    if (Object.hasOwn(args, input) && !id) {
+      throw Object.assign(new Error(`${input} 不能为空白，请填写有效编号`), { code: "INVALID_ARGUMENT" });
+    }
+    query[output] = id;
+  }
+  return { ...query, status: text(args.status).slice(0, 40), search: text(args.search).slice(0, 200), cursor: Number.isInteger(args.cursor) ? args.cursor : 0, limit: Number.isInteger(args.limit) ? args.limit : 25 };
 }
 
 export const JOB_SEARCH_CONTEXT_MAX_BYTES = 224 * 1024;
@@ -440,7 +462,7 @@ function policies(input) {
 
 function exact(items, id, label, getId = (item) => text(item?.id)) {
   const item = items.find((candidate) => getId(candidate) === id);
-  if (!item) throw new Error(`未找到${label}：${id}`);
+  if (!item) throw new Error(`未找到${label}，请核对编号`);
   return item;
 }
 
@@ -601,7 +623,7 @@ export function buildJobSearchContext(input, query = {}) {
                 .includes(search),
         )
         .sort((left, right) => text(right?.createdAt).localeCompare(text(left?.createdAt)));
-      if (versionId && !selected.length) throw new Error(`未找到经历库版本：${versionId}`);
+      if (versionId && !selected.length) throw new Error("未找到经历库版本，请核对 version_id");
       result = {
         ...envelope,
         careerLibraryVersions: page(
@@ -620,7 +642,7 @@ export function buildJobSearchContext(input, query = {}) {
     case "career_episodes":
     case "career_qa": {
       if (versionId && text(input.libraryVersion?.id) !== versionId)
-        throw new Error(`经历库历史快照未加载：${versionId}；不能以当前资料代替历史版本`);
+        throw new Error("经历库历史快照未加载，请核对 version_id，不能以当前资料代替历史版本");
       const sourceId = text(query.sourceId || query.source_id);
       const episodeId = text(query.episodeId || query.episode_id);
       const qaId = text(query.qaId || query.qa_id);
@@ -650,7 +672,7 @@ export function buildJobSearchContext(input, query = {}) {
         cursor,
         limit,
       });
-      if (id && !records.items.length) throw new Error(`未找到职业资料：${id}`);
+      if (id && !records.items.length) throw new Error("未找到职业资料，请核对资料编号和筛选条件");
       result = {
         ...envelope,
         ...(input.libraryVersion
@@ -793,7 +815,7 @@ export function buildJobSearchContext(input, query = {}) {
         requestedQuestionId &&
         !referencedQuestionIds.includes(requestedQuestionId)
       ) {
-        throw new Error(`面试题 ${requestedQuestionId} 不属于题单 ${interviewSetId}`);
+        throw new Error("面试题不属于题单，请核对 bank_question_id 和 interview_set_id");
       }
       const interviewPageLimit = requestedQuestionId ? 1 : Math.min(limit, 5);
       const selectedQuestionIds = requestedQuestionId
@@ -858,14 +880,14 @@ export function buildJobSearchContext(input, query = {}) {
           (item) => text(item?.bankQuestionId || item?.id) === requestedQuestionId,
         )
       ) {
-        throw new Error(`面试题 ${requestedQuestionId} 不属于题单 ${requestedSetId}`);
+        throw new Error("面试题不属于题单，请核对 bank_question_id 和 interview_set_id");
       }
       const requestedSessionId = text(query.mockSessionId);
       const session = requestedSessionId
         ? exact(mockSessions, requestedSessionId, "模拟面试场次")
         : null;
       if (session && !list(session.questionIds).map(text).includes(requestedQuestionId)) {
-        throw new Error(`面试题 ${requestedQuestionId} 不属于模拟面试 ${requestedSessionId}`);
+        throw new Error("面试题不属于模拟面试，请核对 bank_question_id 和 mock_session_id");
       }
       const requestedAttemptId = text(query.practiceAttemptId);
       const questionAttempts = list(question.practiceAttempts);
@@ -877,9 +899,7 @@ export function buildJobSearchContext(input, query = {}) {
         requestedSessionId &&
         text(practiceAttempt.practiceSessionId) !== requestedSessionId
       ) {
-        throw new Error(
-          `已保存回答 ${text(practiceAttempt.id)} 不属于模拟面试 ${requestedSessionId}`,
-        );
+        throw new Error("已保存回答不属于模拟面试，请核对 practice_attempt_id 和 mock_session_id");
       }
       const reviewsForAttempt = list(question.practiceReviews).filter((review) => {
         const reviewAttemptId = text(review?.practiceAttemptId);

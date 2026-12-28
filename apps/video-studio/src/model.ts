@@ -527,7 +527,8 @@ export function validateProject(value: unknown): Project {
   };
 }
 
-export function createProject(name = "未命名项目"): Project {
+export const DEFAULT_PROJECT_NAME = "未命名项目";
+export function createProject(name = DEFAULT_PROJECT_NAME): Project {
   return validateProject({
     schemaVersion: 1,
     id: `project-${randomId()}`,

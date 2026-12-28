@@ -16,6 +16,8 @@ import {
   createCliStore,
   getCliJob,
   listCliJobs,
+  assertCliAttempt,
+  publicCliRecord,
   requestCliCancellation,
   TERMINAL_STATUSES,
   HEARTBEAT_TIMEOUT_MS,
@@ -57,7 +59,7 @@ function argumentsFor(argv) {
   const options = {};
   for (let i = 0; i < rest.length; i++) {
     const flag = rest[i];
-    if (["--background", "--refresh", "--latest", "--slots", "--confirm", "--allow-outside-project"].includes(flag)) {
+    if (["--background", "--refresh", "--latest", "--slots", "--confirm", "--allow-outside-project", "--summary"].includes(flag)) {
       const name = flag.slice(2);
       if (options[name]) throw cliError("INVALID_ARGUMENT", "参数重复。");
       options[name] = true;
@@ -71,6 +73,8 @@ function argumentsFor(argv) {
         "project",
         "input-file",
         "job",
+        "status",
+        "id-suffix",
         "bin-dir",
         "attempt",
         "token",
@@ -84,7 +88,7 @@ function argumentsFor(argv) {
       !value ||
       value.startsWith("--")
     )
-      throw cliError("INVALID_ARGUMENT", `无效参数：${flag || ""}`);
+      throw cliError("INVALID_ARGUMENT", `第 ${i} 个参数无效、重复或缺少值，请运行 help 核对。`);
     options[name] = value;
   }
   if (["help", "ops"].includes(command)) {
@@ -94,13 +98,22 @@ function argumentsFor(argv) {
   if (!options.project || !isAbsolute(options.project))
     throw cliError("INVALID_ARGUMENT", "必须显式提供 --project 完整项目目录。");
   const allowed = new Set(["project"]);
+  if (["jobs", "status"].includes(command)) allowed.add("summary");
+  if (command === "jobs") {
+    allowed.add("status");
+    allowed.add("id-suffix");
+    if (options.status && !["pending", "queued", "running", ...TERMINAL_STATUSES].includes(options.status))
+      throw cliError("INVALID_ARGUMENT", "请使用 pending、queued、running、completed、failed、cancelled 或 interrupted。");
+    if (options["id-suffix"] && !/^#?[0-9a-f]{6}$/iu.test(options["id-suffix"]))
+      throw cliError("INVALID_ARGUMENT", "请使用面板中任务 ID 的末六位，例如 #789abc。");
+  }
   if (["doctor", "inspect", "search", "download", "retry", "start", "pump", "resume", "recover-slot", "_worker"].includes(command))
     allowed.add("bin-dir");
   if (["inspect", "search", "download"].includes(command)) allowed.add("input-file");
   if (["status", "cancel", "retry", "check", "archive", "start", "recover-slot", "_worker"].includes(command))
     allowed.add("job");
   if (["download", "retry", "start"].includes(command)) allowed.add("background");
-  if (["retry", "start"].includes(command)) allowed.add("expected-attempt");
+  if (["retry", "start", "cancel", "archive", "check"].includes(command)) allowed.add("expected-attempt");
   if (command === "download") {
     allowed.add("request-key");
     allowed.add("source");
@@ -873,16 +886,15 @@ function validateTaskInput(input, { requireAttempt = false } = {}) {
     fields(input, [
       "action",
       "id",
-      ...(["retry", "start"].includes(action) ? ["expectedAttempt"] : []),
+      ...(action === "status" ? [] : ["expectedAttempt"]),
     ]);
     cliJobId(input.id);
     if (
-      ["retry", "start"].includes(action) &&
-      ((requireAttempt && input.expectedAttempt === undefined) ||
-        (input.expectedAttempt !== undefined &&
-          (!Number.isSafeInteger(input.expectedAttempt) || input.expectedAttempt < 1)))
+      (requireAttempt && ["retry", "start"].includes(action) && input.expectedAttempt === undefined) ||
+      (input.expectedAttempt !== undefined &&
+        (!Number.isSafeInteger(input.expectedAttempt) || input.expectedAttempt < 1))
     )
-      throw cliError("INVALID_ARGUMENT", "start/retry 需要任务当前的 expectedAttempt。");
+      throw cliError("INVALID_ARGUMENT", "expectedAttempt 需要是任务当前的正整数轮次。");
     return input;
   }
   throw cliError("INVALID_ARGUMENT", "未知下载服务操作。");
@@ -920,6 +932,39 @@ async function validateOutputDirectory(project, value, restricted) {
   return output;
 }
 
+async function readTaskSnapshot(operation, project, signal) {
+  const id = operation.action === "status" ? operation.id : undefined;
+  try {
+    const root = await checkedDirectory(project);
+    signal?.throwIfAborted();
+    if (operation.action === "status") return await getCliJob(root, id);
+    const listed = await listCliJobs(root, {
+      limit: operation.limit ?? 100,
+      includeArchived: operation.includeArchived ?? false,
+    });
+    const queue = await (await createCliStore(root)).getQueue();
+    const blocked = listed.jobs.filter((record) =>
+      record.status === "queued" &&
+      record.outputDirectory !== root &&
+      !record.outputDirectory.startsWith(root + sep),
+    );
+    const warnings = blocked.map((record) => ({
+      id: record.id,
+      code: "OUTPUT_AUTHORIZATION_REQUIRED",
+      message: "项目外保存任务仍在等待授权；请在 CLI 核查后运行 pump --allow-outside-project 明确继续。",
+    }));
+    return { ...listed, queue: { ...queue, warnings: [...(queue.warnings ?? []), ...warnings] } };
+  } catch (error) {
+    // A native diagnostic contains the entire private path. Both clients can
+    // identify a failed lookup by its validated ID and filesystem error code.
+    const failure = error.syscall
+      ? cliError(error.code, "任务记录读取失败，请核对项目、任务 ID 和文件权限后重试。")
+      : error;
+    if (id) failure.jobId = id;
+    throw failure;
+  }
+}
+
 // Shared domain operations. The CLI supplies an explicit project; the reviewed
 // stdin entry supplies only its Host-authorized cwd and always limits outputs.
 export async function runTaskOperation(
@@ -936,21 +981,12 @@ export async function runTaskOperation(
   } = {},
 ) {
   const operation = validateTaskInput(input, { requireAttempt });
+  if (operation.action === "list" || operation.action === "status")
+    return readTaskSnapshot(operation, project, signal);
   const root = await checkedDirectory(project);
   signal?.throwIfAborted();
-  if (operation.action === "list") {
-    const listed = await listCliJobs(root, {
-      limit: operation.limit ?? 100,
-      includeArchived: operation.includeArchived ?? false,
-    });
-    const queue = await (await createCliStore(root)).getQueue();
-    const blocked = listed.jobs.filter(record => record.status === "queued" && record.outputDirectory !== root && !record.outputDirectory.startsWith(root + sep));
-    return { ...listed, queue: { ...queue, warnings: [...(queue.warnings ?? []), ...blocked.map(record => ({ id: record.id,
-      code: "OUTPUT_AUTHORIZATION_REQUIRED", message: "项目外保存任务仍在等待授权；请在 CLI 核查后运行 pump --allow-outside-project 明确继续。" }))] } };
-  }
-  if (operation.action === "status") return getCliJob(root, operation.id);
   if (operation.action === "cancel") {
-    const result = await requestCliCancellation(root, operation.id);
+    const result = await requestCliCancellation(root, operation.id, operation.expectedAttempt);
     await pump(await createCliStore(root), { ...options, background: true, restrictedOutput }, { env });
     return result;
   }
@@ -988,7 +1024,8 @@ export async function runTaskOperation(
   }
   const store = await createCliStore(root);
   if (operation.action === "archive") {
-    await store.update(operation.id, async (record) => {
+    const result = await store.update(operation.id, async (record) => {
+      assertCliAttempt(record, operation.expectedAttempt);
       if (!TERMINAL_STATUSES.has(record.status) && record.status !== "pending")
         throw cliError("JOB_BUSY", "请先取消并等待任务结束，再归档。");
       await store.verifyNoWorker(record.id);
@@ -996,10 +1033,11 @@ export async function runTaskOperation(
         ? null
         : { ...record, archivedAt: Date.now(), updatedAt: Date.now() };
     });
-    return getCliJob(root, operation.id);
+    return publicCliRecord(result);
   }
   if (operation.action === "check") {
-    await store.update(operation.id, async (record) => {
+    const result = await store.update(operation.id, async (record) => {
+      assertCliAttempt(record, operation.expectedAttempt);
       await validateOutputDirectory(root, record.outputDirectory, restrictedOutput);
       if (!TERMINAL_STATUSES.has(record.status))
         throw cliError("JOB_BUSY", "下载结束后才能核查结果文件。");
@@ -1035,7 +1073,7 @@ export async function runTaskOperation(
       }
       return { ...record, files, checkedAt: now, updatedAt: now };
     });
-    return getCliJob(root, operation.id);
+    return publicCliRecord(result);
   }
   const current = await store.read(operation.id);
   const expectedAttempt = operation.expectedAttempt ?? current.attempt;
@@ -1072,7 +1110,9 @@ export async function runTaskOperation(
       const {
         workerToken: _token,
         cancelRequestedAt: _cancel,
+        startedAt: _started,
         finishedAt: _finished,
+        checkedAt: _checked,
         archivedAt: _archive,
         ...rest
       } = record;
@@ -1127,6 +1167,40 @@ export async function handleServiceRequest(
   }
 }
 
+function jobSummary(job) {
+  // Titles, request keys and even progress or error messages can contain signed links.
+  const { id, attempt, status, source, updatedAt, cancelRequestedAt, archivedAt, error } = job;
+  const code = typeof error?.code === "string" && /^[A-Z][A-Z0-9_]{0,63}$/u.test(error.code)
+    ? error.code
+    : "UNKNOWN";
+  return {
+    id, attempt, status, source, updatedAt,
+    ...(Number.isFinite(cancelRequestedAt) ? { cancelRequestedAt } : {}),
+    ...(Number.isFinite(archivedAt) && archivedAt > 0 ? { archivedAt } : {}),
+    ...(error ? { error: { code } } : {}),
+  };
+}
+
+async function readTaskCommand(command, options, signal) {
+  const suffix = options["id-suffix"]?.replace(/^#/u, "").toLowerCase();
+  // Match within the store's bounded scan before applying the CLI's 100-row window.
+  const limit = options.status || suffix ? 1000 : 100;
+  const operation = command === "status"
+    ? { action: "status", id: options.job }
+    : { action: "list", limit };
+  const result = await runTaskOperation(operation, { project: options.project, signal });
+  if (command === "status") return options.summary ? jobSummary(result) : result;
+  const matches = result.jobs.filter((job) =>
+    (!options.status || job.status === options.status) && (!suffix || job.id.endsWith(suffix)),
+  );
+  const page = matches.slice(0, 100);
+  return {
+    ...result,
+    jobs: options.summary ? page.map(jobSummary) : page,
+    truncated: result.truncated || matches.length > page.length,
+  };
+}
+
 export async function main(
   argv,
   { cwd = process.cwd(), env = process.env, signal, fetcher = fetch, onProgress = () => {} } = {},
@@ -1139,8 +1213,21 @@ export async function main(
         format: "mimi-download.cli",
         schemaVersion: 1,
         commands: COMMANDS,
+        readOnlyCommands: ["help", "ops", "jobs", "status"],
+        inputSchemas: {
+          jobs: {
+            description: "当前项目的下载任务列表最多列出 100 条未归档任务和历史记录。jobs --summary 返回含项目目录和任务 UUID 的摘要。可按状态（如失败）或 ID 末六位（后缀）筛选。粘贴后缀到面板查找时请保留 #，以免匹配标题或文件名。",
+          },
+          status: {
+            description: "用下载任务摘要查询状态和轮次。请将示例中的 <full-uuid> 替换为面板显示的完整任务 ID（UUID）或同一项目 jobs --summary 中的 id。已归档记录带有 archivedAt，不再出现在 jobs 中。",
+          },
+        },
+        inputExamples: {
+          jobs: { failed: "jobs --summary --status failed", bySuffix: "jobs --summary --id-suffix '#789abc'" },
+          status: "status --summary --job <full-uuid>",
+        },
         usage:
-          "node video-download.mjs <command> --project /absolute/project [--input-file request.json] [--job UUID] [--background] [--bin-dir /absolute/bin] [--request-key stable-key] [--source cli|chat|panel] [--expected-attempt N] [doctor: --refresh --latest | --slots] [recover-slot: --attempt N --token UUID --confirm] [pump/resume: --allow-outside-project]",
+          "node video-download.mjs <command> --project /absolute/project [--input-file request.json] [--job UUID] [--background] [--bin-dir /absolute/bin] [--request-key stable-key] [--source cli|chat|panel] [--expected-attempt N] [jobs/status: --summary] [jobs: --status STATE --id-suffix HEX6] [doctor: --refresh --latest | --slots] [recover-slot: --attempt N --token UUID --confirm] [pump/resume: --allow-outside-project]",
         inputs: {
           inspect: { url: "HTTP(S) URL", playlist: false },
           search: { query: "keywords", platform: "both", limit: 8 },
@@ -1154,12 +1241,15 @@ export async function main(
           defaultMaxConcurrent: 2,
           maxConcurrent: "1–4",
           configureInput: { expectedRevision: 0, paused: false, maxConcurrent: 2 },
+          expectedAttempt: "Use --expected-attempt N with start, retry, cancel, check or archive to target the observed attempt.",
           pump: "Explicitly continue queued work; read commands never spawn workers; external outputs require reviewed CLI --allow-outside-project",
           recovery: "doctor --slots; recover-slot requires exact id/attempt/token and --confirm; then retry",
         },
         note: "公共 CLI 与面板服务共享项目 .mimi-download-cli/任务和队列；Host账号任务与资源库仍由Host管理。后台进程仍需要运行设备保持在线。",
       },
     };
+  if (command === "jobs" || command === "status")
+    return { ok: true, result: await readTaskCommand(command, options, signal) };
   const project = await checkedDirectory(options.project);
   if (["pump", "resume"].includes(command)) options.restrictedOutput = options["allow-outside-project"] !== true;
   if (options["bin-dir"]) {
@@ -1222,7 +1312,6 @@ export async function main(
   } else if (["pump", "resume"].includes(command)) operation = { action: command };
   else if (command === "recover-slot") operation = { action: command, id: options.job,
     attempt: Number(options.attempt), token: options.token, confirmed: options.confirm === true };
-  else if (command === "jobs") operation = { action: "list" };
   else
     operation = {
       action: command,
@@ -1231,15 +1320,13 @@ export async function main(
         ? {}
         : { expectedAttempt: Number(options["expected-attempt"]) }),
     };
-  return {
-    ok: true,
-    result: await runTaskOperation(operation, {
-      project,
-      env,
-      signal,
-      onProgress,
-      options,
-      background: options.background === true,
-    }),
-  };
+  const result = await runTaskOperation(operation, {
+    project,
+    env,
+    signal,
+    onProgress,
+    options,
+    background: options.background === true,
+  });
+  return { ok: true, result };
 }

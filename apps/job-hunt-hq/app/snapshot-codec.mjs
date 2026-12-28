@@ -69,7 +69,8 @@ function validateSnapshotShape(snapshot) {
     } else if (!Array.isArray(value) || value.some((item) => !plainObject(item))) invalid(field);
   }
   for (const [key, value] of Object.entries(snapshot.profile || {})) {
-    if (typeof value !== "string") invalid(`profile.${key}`);
+    if (typeof value !== "string")
+      invalid(Object.hasOwn(emptyProjectSnapshot().profile, key) ? `profile.${key}` : "profile");
   }
   for (const [index, record] of [snapshot.resume, ...(snapshot.versions || [])].entries()) {
     if (!record) continue;
@@ -188,6 +189,7 @@ export function projectSnapshotPayload(source, { now = new Date().toISOString(),
   if (!payload.discoveryPreferences.keyword) payload.discoveryPreferences.keyword =
     normalizeDiscoveryPreferences(payload.discoveryPreferences, { profile: payload.profile }).keyword;
   const resumeOptions = {
+    strictIds: true,
     profileTarget: payload.profile?.target,
     profileRole: payload.profile?.role,
   };
@@ -196,14 +198,24 @@ export function projectSnapshotPayload(source, { now = new Date().toISOString(),
   return compactProjectSnapshotPayload(payload);
 }
 
+function parseSnapshotDocument(content, label = ROOT) {
+  try {
+    return JSON.parse(content);
+  } catch {
+    // SyntaxError.message may include a snippet of private project content.
+    throw Object.assign(new Error(`${label} 不是有效 JSON，请检查文件后重试`), { code: "INVALID_SNAPSHOT" });
+  }
+}
+
 export function hydrate(rootText, shards = new Map()) {
-  const root = typeof rootText === "string" ? JSON.parse(rootText) : rootText;
+  const root = typeof rootText === "string" ? parseSnapshotDocument(rootText) : rootText;
   validateSnapshotShape(root);
   const snapshot = hydrateProjectSnapshotDocuments(root, shards);
   validateSnapshotShape(snapshot);
   delete snapshot.artifactStorage;
   const hydrated = { ...emptyProjectSnapshot(), ...snapshot };
   const resumeOptions = {
+    strictIds: true,
     profileTarget: hydrated.profile?.target,
     profileRole: hydrated.profile?.role,
   };
@@ -220,20 +232,33 @@ export function hydrate(rootText, shards = new Map()) {
   return Number(hydrated.careerLibraryMigrationVersion) >= 1 || hasCareerRecords ? hydrated : migrateCareerLibrary(hydrated);
 }
 
+async function readSnapshotFile(scope, path) {
+  try {
+    return await scope.call("workspace.readText", { path });
+  } catch (error) {
+    // Only ROOT and validated shard paths reach this point. Node's raw error includes the absolute project path.
+    if (error.code === "INVALID_UTF8") {
+      throw Object.assign(new Error(`${path} 不是有效 UTF-8，请检查文件编码`), { code: "INVALID_SNAPSHOT" });
+    }
+    if (!error.path) throw error;
+    throw Object.assign(new Error(`无法读取 ${path}，请检查文件和权限`), { code: error.code });
+  }
+}
+
 export async function readProjectSnapshot(scope, { allowMissingRoot = false } = {}) {
   scope.check();
   let previousSnapshot;
-  try { previousSnapshot = await scope.call("workspace.readText", { path: ROOT }); }
+  try { previousSnapshot = await readSnapshotFile(scope, ROOT); }
   catch (error) {
     if (!allowMissingRoot || error.code !== "ENOENT") throw error;
     return { snapshot: emptyProjectSnapshot(), previousSnapshot: null };
   }
-  const root = JSON.parse(previousSnapshot.content);
+  const root = parseSnapshotDocument(previousSnapshot.content);
   const shards = new Map();
   for (const descriptor of projectSnapshotShardDescriptors(root)) {
     scope.check();
-    const document = await scope.call("workspace.readText", { path: descriptor.path });
-    shards.set(descriptor.path, JSON.parse(document.content));
+    const document = await readSnapshotFile(scope, descriptor.path);
+    shards.set(descriptor.path, parseSnapshotDocument(document.content, `项目快照分片 ${descriptor.path}`));
   }
   scope.check();
   return { snapshot: hydrate(root, shards), previousSnapshot };

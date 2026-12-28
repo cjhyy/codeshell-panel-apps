@@ -317,8 +317,9 @@ function validateShardPayload(descriptor, payload) {
 
 export function projectSnapshotShardDescriptors(rootInput) {
   const storage = rootInput?.artifactStorage;
-  if (!storage) return [];
+  if (storage === undefined) return [];
   if (
+    !storage ||
     !(
       (storage.schemaVersion === 1 && ["a", "b"].includes(storage.generation)) ||
       (storage.schemaVersion === 2 &&
@@ -332,7 +333,7 @@ export function projectSnapshotShardDescriptors(rootInput) {
     throw new Error("项目快照分片索引无效");
   }
   const seenPaths = new Set();
-  return storage.shards.map((descriptor) => {
+  return storage.shards.map((descriptor, index) => {
     const field = String(descriptor?.field || "");
     const kind = descriptor?.kind;
     const part = Number(descriptor?.part);
@@ -348,7 +349,7 @@ export function projectSnapshotShardDescriptors(rootInput) {
       total <= PROJECT_SNAPSHOT_MAX_SHARDS &&
       path === shardPath(storage.generation, field, part) &&
       !seenPaths.has(path);
-    if (!valid) throw new Error(`项目快照分片索引项无效：${path || field || "unknown"}`);
+    if (!valid) throw new Error(`项目快照分片索引项无效：artifactStorage.shards[${index}]`);
     seenPaths.add(path);
     return { ...descriptor, field, kind, part, total, path };
   });
@@ -357,7 +358,7 @@ export function projectSnapshotShardDescriptors(rootInput) {
 export function hydrateProjectSnapshotDocuments(rootInput, documentsByPath = new Map()) {
   const root = clone(rootInput) || {};
   const storage = root.artifactStorage;
-  if (!storage) return root;
+  if (storage === undefined) return root;
   const descriptors = projectSnapshotShardDescriptors(root);
   const grouped = new Map();
   for (const descriptor of descriptors) {

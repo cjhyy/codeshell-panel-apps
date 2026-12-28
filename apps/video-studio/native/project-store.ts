@@ -26,10 +26,7 @@ export const contentRevision = (bytes: Uint8Array | string) =>
   `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
 
 /** Explicit CLI inputs may be outside the project; they are never Host resource paths. */
-export async function readJsonFile(
-  path: string,
-  limit: number,
-): Promise<{ data: unknown; content: string }> {
+async function readJsonBytes(path: string, limit: number) {
   const file = await open(
     path,
     constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
@@ -53,33 +50,78 @@ export async function readJsonFile(
       after.mtimeMs !== info.mtimeMs
     )
       throw cliError("INPUT_CHANGED", "JSON 文件在读取时变化，请重新读取");
-    try {
-      const content = new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, count));
-      return { data: JSON.parse(content), content };
-    } catch {
-      throw cliError("INVALID_INPUT", "文件不是有效 JSON");
-    }
+    return bytes.subarray(0, count);
   } finally {
     await file.close();
   }
 }
 
+/** Keep the input role and parser location, never the supplied path or a JSON excerpt. */
+export async function readJsonFile(
+  path: string,
+  limit: number,
+  source: "--input-file" | "documentFile" | typeof PROJECT_FILE | typeof MEDIA_FILE,
+): Promise<{ data: unknown; content: string }> {
+  const bytes = await readJsonBytes(path, limit).catch((error: NodeJS.ErrnoException) => {
+    const code = error.code ?? "OPERATION_FAILED";
+    const detail =
+      code === "INPUT_LIMIT" || code === "INPUT_CHANGED"
+        ? error.message
+        : code === "ENOENT"
+          ? "文件不存在，请检查路径"
+          : "读取失败，请检查文件路径和访问权限";
+    throw cliError(code, `${source} ${detail}`);
+  });
+  let content: string;
+  try {
+    content = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    throw cliError("INVALID_INPUT", `${source} 需要 UTF-8 编码的 JSON 文件`);
+  }
+  try {
+    return { data: JSON.parse(content), content };
+  } catch (error) {
+    const location =
+      error instanceof SyntaxError
+        ? / at position (\d{1,8})(?: \(line (\d{1,8}) column (\d{1,8})\))?$/.exec(error.message)
+        : null;
+    const at = location?.[2]
+      ? `，请检查第 ${location[2]} 行第 ${location[3]} 列`
+      : location
+        ? `，请检查字符偏移 ${location[1]}`
+        : "，请检查引号、逗号和括号";
+    throw cliError("INVALID_INPUT", `${source} 文件不是有效 JSON${at}`);
+  }
+}
+
+/** File system diagnostics include the absolute path, even before readJsonFile runs. */
+function projectLookupFailed(
+  error: NodeJS.ErrnoException,
+  source: "--project" | typeof PROJECT_FILE = "--project",
+): never {
+  const code = error.code ?? "OPERATION_FAILED";
+  const detail = code === "ENOENT" || code === "ENOTDIR"
+    ? "工程目录不存在或已移动，请检查目录路径"
+    : "无法访问工程目录，请检查路径和权限";
+  throw cliError(code, `${source} ${detail}`);
+}
+
 /** One independent project slot. Lock ownership and CAS protect concurrent CLI commands. */
 export async function createProjectStore(project: string) {
   const supplied = resolve(project),
-    suppliedInfo = await lstat(supplied);
+    suppliedInfo = await lstat(supplied).catch(projectLookupFailed);
   if (!suppliedInfo.isDirectory() || suppliedInfo.isSymbolicLink())
     throw cliError("UNSAFE_PATH", "CLI 项目须为真实目录，不能是符号链接");
-  const root = await realpath(supplied),
-    identity = await lstat(root);
+  const root = await realpath(supplied).catch(projectLookupFailed),
+    identity = await lstat(root).catch(projectLookupFailed);
   const checkRoot = async () => {
-    const current = await lstat(root);
+    const current = await lstat(root).catch(projectLookupFailed);
     if (
       !current.isDirectory() ||
       current.isSymbolicLink() ||
       current.dev !== identity.dev ||
       current.ino !== identity.ino ||
-      (await realpath(root)) !== root
+      (await realpath(root).catch(projectLookupFailed)) !== root
     )
       throw cliError("UNSAFE_PATH", "CLI 项目目录已改变");
   };
@@ -103,7 +145,11 @@ export async function createProjectStore(project: string) {
       try {
         info = await lstat(current);
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        const failure = error as NodeJS.ErrnoException;
+        if (failure.code !== "ENOENT") {
+          if (path === PROJECT_FILE) projectLookupFailed(failure, PROJECT_FILE);
+          throw error;
+        }
         if (createParents && index < parts.length - 1) {
           await mkdir(current, { mode: 0o700 }).catch(async (failure) => {
             if (failure.code !== "EEXIST") throw failure;
@@ -120,7 +166,7 @@ export async function createProjectStore(project: string) {
   const read = async () => {
     const path = await pathFor(PROJECT_FILE);
     try {
-      const file = await readJsonFile(path, DOCUMENT_BYTES);
+      const file = await readJsonFile(path, DOCUMENT_BYTES, PROJECT_FILE);
       return { ...file, revision: contentRevision(file.content) };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
@@ -264,7 +310,7 @@ export async function createProjectStore(project: string) {
   const readMedia = async () => {
     const path = await pathFor(MEDIA_FILE);
     try {
-      return (await readJsonFile(path, DOCUMENT_BYTES)).data;
+      return (await readJsonFile(path, DOCUMENT_BYTES, MEDIA_FILE)).data;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       return undefined;

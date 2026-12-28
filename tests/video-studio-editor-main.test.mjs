@@ -76,6 +76,7 @@ after(async () => {
 async function openPage(t, options = {}) {
   const context = await browser.newContext({
     viewport: options.viewport ?? { width: 1280, height: 960 },
+    hasTouch: options.hasTouch ?? false,
   });
   const page = await context.newPage(),
     errors = [];
@@ -268,8 +269,9 @@ async function openPage(t, options = {}) {
             cwd: "/isolated/editor-main",
             ...structuredClone(window.__projectContext),
             theme: "dark",
-            visible: true,
+            visible: window.__projectContext.visible ?? true,
             capabilities: {
+              ...structuredClone(window.__projectContext.capabilities),
               tasks: { executionRevision: nativeScope().revision },
               bridge: {
                 maxCallsPerWindow: 10000,
@@ -280,9 +282,9 @@ async function openPage(t, options = {}) {
             availableMethods: [
               "storage.get",
               "storage.set",
-              "media.document.get",
-              "media.document.set",
-              "media.document.versions",
+              ...(options.browserStorage
+                ? []
+                : ["media.document.get", "media.document.set", "media.document.versions"]),
               ...(options.nativeTasks
                 ? ["tasks.start", "tasks.get", "tasks.list", "tasks.cancel", "resources.get"]
                 : []),
@@ -345,8 +347,11 @@ async function openPage(t, options = {}) {
             return findNativeTask(args.requestKey);
           if (options.hostRecording) {
             const asset = options.hostRecording.asset;
-            if (method === "resources.recordVideo.capabilities")
+            if (method === "resources.recordVideo.capabilities") {
+              if (options.holdVideoCapabilities)
+                await new Promise((resolve) => { window.__releaseVideoCapabilities = resolve; });
               return options.hostRecording.videoCapabilities;
+            }
             if (method === "resources.recordVideo") {
               localStorage.setItem("editor-main-recording", JSON.stringify(asset));
               return {
@@ -609,18 +614,34 @@ async function openPage(t, options = {}) {
       options: { ...options, mediaResources: undefined },
     },
   );
+  if (options.parentEditor) {
+    const parent = url + "/editor-host.html";
+    await page.route(parent, (route) => route.fulfill({
+      contentType: "text/html",
+      body: `<style>body{display:flex;min-height:1300px;align-items:flex-start;margin:0}
+        textarea{width:180px;height:300px;margin-top:120px} iframe{width:1280px;height:900px;border:none}</style>
+        <textarea id="host-editor" aria-label="宿主编辑"></textarea><iframe name="studio" src="/"></iframe>`,
+    }));
+    await page.goto(parent);
+    const frame = page.frame({ name: "studio" });
+    await frame.locator("#editor-workspace").waitFor();
+    await waitSaved(frame);
+    await settle(frame);
+    return frame;
+  }
   await page.goto(url);
+  if (options.holdVideoCapabilities) return page;
   if (!options.failRead) {
     await page
       .locator("#editor-workspace")
-      .waitFor({ state: "visible" })
+      .waitFor({ state: options.projectContext?.visible === false ? "attached" : "visible" })
       .catch(async (error) => {
         throw new Error(
           `${error.message}\n${(await page.locator("body").innerText()).slice(0, 8000)}`,
         );
       });
     await page.waitForFunction(() => window.__mainHost.tools.read_video_project);
-    await waitSaved(page);
+    if (!options.browserStorage) await waitSaved(page);
     await settle(page);
   }
   return page;
@@ -1507,6 +1528,867 @@ test("main restores a same-ID historical v2 document with monotonic revision and
   await page.reload();
   await page.locator("#editor-workspace").waitFor({ state: "visible" });
   assert.deepEqual(await saved(page), restored);
+});
+
+/** Exercise the bundled CLI against a private directory, with no desktop storage or credentials. */
+async function cliExchangeProject({ name = "CLI 工作副本", output = "exports/to-panel.json" } = {}) {
+  const folder = await mkdtemp(resolve(directory, "exchange-"));
+  const cli = resolve(directory, "package/app/tools/video-studio.mjs");
+  async function run(command, input) {
+    const args = [cli, command, "--project", folder];
+    if (input) {
+      const file = resolve(folder, "request.json");
+      await writeFile(file, JSON.stringify(input));
+      args.push("--input-file", file);
+    }
+    const { stdout } = await promisify(execFile)(process.execPath, args, {
+      cwd: folder,
+      env: { HOME: folder, PATH: "" },
+      timeout: 15000,
+    });
+    const receipt = JSON.parse(stdout);
+    assert.equal(receipt.ok, true);
+    return receipt.result;
+  }
+  const initial = await run("init", {
+    name,
+    frameRate: { numerator: 30000, denominator: 1001 },
+  });
+  await run("export", { output, expectedRevision: initial.revision });
+  return { run, initial, file: resolve(folder, output), slot: resolve(folder, "video-studio-cli.json") };
+}
+
+async function chooseProjectJSON(page) {
+  const choosing = page.waitForEvent("filechooser");
+  await oldAction(page, "open-project").click();
+  return choosing;
+}
+
+/** Two real pages share the same IndexedDB storage. Each session keeps its own history. */
+async function sharedStudioWindows(t) {
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const errors = [];
+  t.after(async () => {
+    await context.close();
+    assert.deepEqual(errors, []);
+  });
+  const open = async () => {
+    const page = await context.newPage();
+    page.setDefaultTimeout(10000);
+    page.on("pageerror", (error) => errors.push(error.message));
+    await page.goto(url);
+    await page.locator("#editor-workspace").waitFor({ state: "attached" });
+    return page;
+  };
+  return { context, open };
+}
+const windowState = (page) => page.evaluate(() => __mainReadAudit.session().getState());
+const windowDocument = (page) => page.evaluate(() => __mainReadAudit.session().read());
+const waitForSaveState = (page, expected) =>
+  page.waitForFunction((value) => __mainReadAudit.session().getState().saveState === value, expected);
+
+test("shared studio windows opening empty storage can create only one current document", async (t) => {
+  const { context, open } = await sharedStudioWindows(t);
+  // Let both pages read revision zero before either autosave timer fires.
+  const now = Date.now();
+  await context.clock.install({ time: new Date(now) });
+  await context.clock.pauseAt(new Date(now + 8000));
+  const windows = [await open(), await open()];
+  for (const page of windows) {
+    assert.equal((await windowState(page)).storageRevision, 0);
+    assert.equal(await page.locator("#save-state").textContent(), "等待保存");
+  }
+  await context.clock.runFor(500);
+  await context.clock.resume();
+  const results = [];
+  for (const page of windows) {
+    await page.waitForFunction(() =>
+      ["saved", "conflict"].includes(__mainReadAudit.session().getState().saveState));
+    results.push(await windowState(page));
+  }
+  assert.deepEqual(results.map((state) => state.saveState).sort(), ["conflict", "saved"]);
+  const winner = windows[results.findIndex((state) => state.saveState === "saved")];
+  const loser = windows[results.findIndex((state) => state.saveState === "conflict")];
+  assert.equal((await windowState(winner)).storageRevision, 1);
+  assert.equal(await winner.locator("[data-save-conflict]").isVisible(), false);
+  assert.equal(await loser.locator("[data-save-conflict]").isVisible(), true);
+  assert.deepEqual(await windowDocument(await open()), await windowDocument(winner));
+});
+
+test("shared studio windows protect pending edits and offer a local backup after a CLI handoff conflict", async (t) => {
+  const { file, run, initial } = await cliExchangeProject();
+  const { open } = await sharedStudioWindows(t);
+  const a = await open();
+  await waitForSaveState(a, "saved");
+  await oldAction(a, "projects").click();
+  await (await chooseProjectJSON(a)).setFiles(file);
+  await a.waitForFunction((id) =>
+    __mainReadAudit.session().getState().identity.documentId === id &&
+    document.querySelector("#project-input").value === "", initial.id);
+  const b = await open();
+  assert.deepEqual(await windowDocument(a), await windowDocument(b));
+  const base = (await windowState(a)).storageRevision;
+  assert.equal((await windowState(b)).storageRevision, base);
+  const name = b.locator("#project-name");
+  const leavingBlocked = (page) => page.evaluate(() =>
+    !window.dispatchEvent(new Event("beforeunload", { cancelable: true })));
+  await name.focus();
+  assert.equal(await leavingBlocked(b), false);
+  await name.fill("本窗口的修改");
+  assert.equal((await windowState(b)).dirty, false, "A rename is committed only on change");
+  assert.equal(await leavingBlocked(b), true, "Keep a focused rename before it reaches the session");
+  const pending = await a.evaluate(() => {
+    const session = __mainReadAudit.session();
+    for (const name of ["快速改名", "已保存的修改"])
+      session.dispatch([{ type: "project.rename", name }], session.getState().identity, "改名");
+    const leaving = new Event("beforeunload", { cancelable: true });
+    window.dispatchEvent(leaving);
+    return { prevented: leaving.defaultPrevented, state: session.getState().saveState };
+  });
+  await waitForSaveState(a, "saved");
+  assert.equal((await windowState(a)).storageRevision, base + 1, "The rapid edits share one save");
+  assert.equal(await leavingBlocked(a), false);
+  await name.press("Tab");
+  await waitForSaveState(b, "conflict");
+  assert.equal((await windowState(b)).dirty, true);
+  assert.deepEqual(pending, { prevented: true, state: "pending" });
+  await name.fill("本窗口继续修改");
+  await name.press("Tab");
+  const local = await windowDocument(b);
+  const durable = await windowDocument(a);
+  assert.equal(local.revision, durable.revision);
+  assert.equal(local.name, "本窗口继续修改");
+  assert.equal(durable.name, "已保存的修改");
+  await oldAction(b, "projects").click();
+  await (await chooseProjectJSON(b)).setFiles(file);
+  await b.waitForFunction(() => document.querySelector("#project-input").value === "");
+  assert.match(await b.locator('#plan-dialog [role="alert"]').innerText(), /冲突/);
+  await b.keyboard.press("Escape");
+  const alert = b.locator("[data-save-conflict]");
+  assert.equal(await alert.isVisible(), true);
+  assert.match(await alert.innerText(), /版本冲突.*自动保存.*JSON（不含素材）/);
+  assert.equal(await alert.evaluate((el) => el.scrollWidth <= el.clientWidth), true);
+  const downloading = b.waitForEvent("download");
+  await alert.getByRole("button", { name: "备份本窗口" }).click();
+  assert.deepEqual(JSON.parse(await readFile(await (await downloading).path(), "utf8")), local);
+  assert.deepEqual(await windowDocument(await open()), durable);
+  assert.equal((await run("inspect")).revision, initial.revision);
+  const warned = b.waitForEvent("dialog");
+  await b.close({ runBeforeUnload: true });
+  const prompt = await warned;
+  assert.equal(prompt.type(), "beforeunload");
+  await prompt.dismiss();
+  assert.deepEqual(await windowDocument(b), local);
+});
+
+test("CLI exchange distinguishes panel autosave from the CLI file before and after switching", async (t) => {
+  const { file, run, initial, slot } = await cliExchangeProject();
+  const original = await readFile(slot);
+  const page = await openPage(t, {
+    viewport: { width: 320, height: 640 },
+    records: { "video-studio-current": null },
+  });
+  const open = oldAction(page, "projects");
+  assert.match(await open.getAttribute("title"), /JSON.*CLI/);
+  await open.press("Enter");
+  const dialog = page.locator("#plan-dialog[open]");
+  const section = dialog.getByRole("region", { name: "工程 JSON" });
+  const checkCollapsed = async () => {
+    assert.equal(await section.locator("details").evaluate((el) => el.open), false);
+    assert.match(await section.innerText(), /面板和 CLI 分开保存.*JSON 不含原素材/);
+  };
+  await checkCollapsed();
+  const chooser = await chooseProjectJSON(page);
+  await chooser.setFiles(file);
+  await page.waitForFunction((id) => __mainHost.current().id === id, initial.id);
+  await waitSaved(page);
+  await page.locator("#project-name").fill("仅在面板里编辑");
+  await page.locator("#project-name").press("Tab");
+  const current = await waitSaved(page);
+  await cyclePanelVisibility(page);
+  await open.press("Enter");
+  await checkCollapsed();
+  assert.match(await section.getByRole("status").innerText(), /面板工程.*仅在面板里编辑.*已自动保存/);
+  await section.locator("summary").press("Enter");
+  const help = await section.innerText();
+  assert.match(help, /只读 CLI 工程.*video-studio-cli\.json.*不会读取面板自动保存/);
+  assert.equal(await section.getByRole("textbox", { name: "常驻 CLI 只读命令" }).inputValue(), "overview");
+  assert.match(help, /核对目录和版本.*init/);
+  assert.match(help, /export.*打开工程 JSON/);
+  assert.match(help, /下载当前工程 JSON.*import.*替换 CLI 工程.*documentFile.*expectedRevision.*result\.revision/);
+  assert.equal(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth), true);
+  const cli = await run("overview");
+  assert.equal(current.name, "仅在面板里编辑");
+  assert.equal(cli.name, initial.name);
+  assert.equal(cli.revision, initial.revision);
+  assert.deepEqual(await readFile(slot), original);
+});
+
+test("Desktop without a console keeps independent JSON exchange and omits resident CLI prompts", async (t) => {
+  const page = await openPage(t, {
+    viewport: { width: 320, height: 480 },
+    projectContext: { host: "desktop", trusted: true, capabilities: { packageAssets: { hasConsole: false } } },
+  });
+  const original = await waitSaved(page);
+  const opener = oldAction(page, "projects");
+  const dialog = page.locator("#plan-dialog[open]");
+  await cyclePanelVisibility(page);
+  assert.doesNotMatch(await opener.getAttribute("title"), /常驻|CLI/);
+  await page.addStyleTag({ content: "#plan-dialog, #plan-dialog * { font-size: 24px !important }" });
+  await opener.press("Enter");
+  const help = dialog.locator(".project-json details");
+  const summary = help.locator("summary");
+  await summary.press("Enter");
+  await settle(page);
+  assert.match(await summary.innerText(), /独立/);
+  assert.doesNotMatch(await dialog.innerText(), /常驻|复制到 CLI|panel console/);
+  assert.equal(await help.locator("input").count(), 0);
+  const text = await help.innerText();
+  assert.match(text, /video-studio\.mjs.*video-studio-cli\.json.*面板自动保存/);
+  assert.match(text, /overview.*核对目录和版本/);
+  assert.ok(text.includes(original.id));
+  assert.match(text, /result\.id[\s\S]*export[\s\S]*import.*expectedRevision.*result\.revision/);
+  assert.equal(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth), true);
+  await page.keyboard.press("Shift+Tab");
+  assert.equal(await oldAction(page, "open-project").evaluate((el) => el === document.activeElement), true);
+
+  const writes = await page.evaluate(() => __mainHost.attempted.length);
+  const other = { ...original, id: "other-standalone-project" };
+  await (await chooseProjectJSON(page)).setFiles({
+    name: "其他工程.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify(other)),
+  });
+  const confirm = page.locator("#project-switch-dialog[open]");
+  await confirm.waitFor();
+  const message = await confirm.innerText();
+  assert.ok(message.includes(original.id) && message.includes(other.id));
+  assert.doesNotMatch(message, /CLI|常驻|panel console/);
+  assert.equal(await page.locator(":focus").innerText(), "取消");
+  await page.keyboard.press("Enter");
+  await confirm.waitFor({ state: "detached" });
+  assert.equal(await oldAction(page, "open-project").evaluate((el) => el === document.activeElement), true);
+  const downloading = page.waitForEvent("download");
+  await oldAction(page, "download-current-project").click();
+  assert.deepEqual(JSON.parse(await readFile(await (await downloading).path(), "utf8")), original);
+  assert.equal(await page.evaluate(() => __mainHost.attempted.length), writes);
+  await page.keyboard.press("Escape");
+  assert.equal(await opener.evaluate((el) => el === document.activeElement), true);
+});
+
+test("resident CLI overview is selectable at 320px without executing or copying anything", async (t) => {
+  const page = await openPage(t, {
+    viewport: { width: 320, height: 480 },
+    hasTouch: true,
+    projectContext: { cwd: "/isolated/PRIVATE_PATH", capabilities: { packageAssets: { hasConsole: true } } },
+  });
+  const original = await saved(page);
+  const open = oldAction(page, "projects");
+  const dialog = page.locator("#plan-dialog[open]");
+  const help = dialog.locator(".project-json details");
+  assert.match(await open.getAttribute("title"), /常驻 CLI/);
+  const command = help.getByRole("textbox", { name: "常驻 CLI 只读命令" });
+  const selected = () => command.evaluate((el) => [
+    el === document.activeElement, el.readOnly, el.value, el.selectionStart, el.selectionEnd,
+  ]);
+  const full = [true, true, "overview", 0, 8];
+  const pickers = [];
+  page.on("filechooser", () => pickers.push("picker"));
+  page.on("download", () => pickers.push("download"));
+  await open.press("Enter");
+  await dialog.waitFor();
+  const actions = () => page.evaluate(() => ({
+    calls: __mainHost.calls.length, writes: __mainHost.attempted.length,
+    contexts: window.__cliProbe.contexts, clipboard: window.__cliProbe.clipboard,
+  }));
+  await page.evaluate(() => {
+    const probe = window.__cliProbe = { contexts: 0, clipboard: 0 };
+    const get = codeshellPanel.getContext;
+    codeshellPanel.getContext = () => { probe.contexts++; return get(); };
+    const unexpected = async () => { probe.clipboard++; };
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText: unexpected, readText: unexpected, write: unexpected, read: unexpected },
+    });
+    document.execCommand = () => { probe.clipboard++; return false; };
+  });
+  const initial = await actions();
+  await help.locator("summary").press("Enter");
+  await settle(page);
+  assert.equal(await command.count(), 1, "A selectable command must be reachable without a file picker");
+  assert.match(await help.locator("summary").innerText(), /常驻 CLI.*只读/);
+  assert.doesNotMatch(await help.innerText(), /PRIVATE_PATH/);
+  await page.keyboard.press("Tab");
+  assert.deepEqual(await selected(), full);
+  // Synthetic copy shortcuts have no browser clipboard action.
+  assert.equal(await command.evaluate((el) => ["ctrlKey", "metaKey"].every((modifier) =>
+    el.dispatchEvent(new KeyboardEvent("keydown", {
+      key: "c", code: "KeyC", [modifier]: true, bubbles: true, cancelable: true,
+    })))), true);
+  for (const gesture of ["click", "tap"]) {
+    for (const x of [34, 66]) {
+      await command[gesture]({ position: { x, y: 16 } });
+      await settle(page);
+      assert.deepEqual(await selected(), full, gesture + " selects exactly the one-line command");
+    }
+  }
+  const box = await command.boundingBox();
+  await page.mouse.move(box.x + box.width * 0.3, box.y + box.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(box.x + box.width * 0.7, box.y + box.height / 2, { steps: 8 });
+  await page.mouse.up();
+  const [, , , start, end] = await selected();
+  assert.ok(start > 0 && start < end && end < 8, "Dragging selects just the requested text");
+  await command.click();
+  await settle(page);
+  assert.deepEqual(await selected(), full);
+  // Space can start a native dialog scroll. Finish the coordinate-based drag first.
+  for (const key of ["Enter", "Space", "Delete", "Backspace", "/", "?"]) await page.keyboard.press(key);
+  assert.deepEqual(await selected(), full);
+  assert.deepEqual(await actions(), initial);
+  assert.deepEqual(pickers, []);
+  assert.deepEqual(await saved(page), original);
+  assert.equal(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth), true);
+  await cyclePanelVisibility(page, 2);
+  assert.deepEqual(await selected(), full);
+  await page.keyboard.press("Escape");
+  assert.equal(await open.evaluate((el) => el === document.activeElement), true);
+  await oldAction(page, "new").click();
+  await page.waitForFunction((id) => __mainHost.current().id !== id, original.id);
+  await waitSaved(page);
+  await open.click();
+  await help.locator("summary").tap();
+  await command.tap();
+  assert.deepEqual(await selected(), full);
+  assert.deepEqual(pickers, []);
+});
+
+for (const [width, height, font] of [[320, 480, 12], [320, 480, 24], [390, 640, 24]]) {
+  test(`CLI help and retry stay in view at ${width}x${height} with ${font}px text`, async (t) => {
+    const page = await openPage(t, {
+      viewport: { width, height },
+      seed: { ...seed, name: "旧版本工程".repeat(23) },
+    });
+    const original = await saved(page);
+    await oldAction(page, "new").click();
+    await page.waitForFunction((id) => __mainHost.current().id !== id, original.id);
+    const current = await waitSaved(page);
+    if (font > 12)
+      await page.addStyleTag({ content: `#plan-dialog, #plan-dialog * { font-size: ${font}px !important }` });
+    const opener = oldAction(page, "projects");
+    const dialog = page.locator("#plan-dialog[open]");
+    const download = oldAction(page, "download-current-project");
+    const file = oldAction(page, "open-project");
+    const summary = dialog.locator("summary");
+    const focused = (control) => control.evaluate((el) => el === document.activeElement);
+    // Avoid Playwright's automatic scroll into view before a locator click or press.
+    const visible = (control) => control.evaluate((el) => {
+      const box = el.getBoundingClientRect();
+      const clip = el.closest("dialog").getBoundingClientRect();
+      return box.top >= clip.top && box.bottom <= clip.bottom && box.left >= clip.left &&
+        box.right <= clip.right && el.contains(document.elementFromPoint(
+          box.left + box.width / 2, box.top + box.height / 2,
+        ));
+    });
+    await opener.press("Enter");
+    await dialog.waitFor();
+    for (const control of [dialog.locator(".recent-project"), download, file, summary]) {
+      await page.keyboard.press("Tab");
+      assert.ok(await focused(control));
+      if (control === download) {
+        assert.ok(await visible(dialog.getByRole("status")), "Check the panel revision before saving a copy");
+        assert.ok(await visible(download));
+      }
+    }
+    await page.keyboard.press("Enter");
+    await settle(page);
+    assert.ok(await visible(dialog.locator("details p").first()), "Opening help reveals the first paragraph");
+    assert.equal(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth), true);
+    const example = dialog.getByRole("textbox", { name: "常驻 CLI 只读命令" });
+    await page.keyboard.press("Tab");
+    assert.ok(await focused(example));
+    assert.ok(await visible(example));
+    assert.ok(await visible(dialog.locator("#project-cli-hint")), "The selection hint stays with the command");
+    assert.equal(await example.evaluate((el) =>
+      el.scrollWidth <= el.clientWidth && el.value.slice(el.selectionStart, el.selectionEnd) === "overview"), true);
+    await page.keyboard.press("Shift+Tab");
+    assert.ok(await focused(summary));
+    await page.keyboard.press("End");
+    await page.waitForFunction(() => {
+      const el = document.querySelector("#plan-dialog");
+      return el.scrollHeight - el.scrollTop - el.clientHeight <= 1;
+    });
+    await cyclePanelVisibility(page, 2);
+    assert.ok(await focused(summary));
+    assert.ok(await visible(dialog.locator("details p").last()));
+    // Let Chromium install file chooser interception before the trusted keypress.
+    const choosing = page.waitForEvent("filechooser");
+    await page.keyboard.press("Shift+Tab");
+    assert.ok(await focused(file));
+    await page.keyboard.press("Enter");
+    await (await choosing).setFiles({
+      name: "bad.json", mimeType: "application/json", buffer: Buffer.from("{"),
+    });
+    const error = dialog.getByRole("alert");
+    await error.waitFor();
+    assert.match(await error.innerText(), /JSON/);
+    assert.ok(await visible(error), "File errors are visible beside the retry action");
+    assert.ok(await focused(file));
+    assert.ok(await visible(file));
+    await page.keyboard.press("Escape");
+    await dialog.waitFor({ state: "hidden" });
+    assert.ok(await focused(opener));
+    await page.keyboard.press("Enter");
+    await dialog.waitFor();
+    assert.ok(await focused(dialog.locator('[data-action="close-dialog"]')));
+    assert.equal(await dialog.locator("details").evaluate((el) => el.open), false);
+    assert.equal(await dialog.getByRole("alert").count(), 0);
+    assert.deepEqual(await saved(page), current);
+  });
+}
+
+test("CLI exchange preserves a desktop edit made while the JSON file chooser was open", async (t) => {
+  const { file, run, initial } = await cliExchangeProject();
+  const page = await openPage(t);
+  await oldAction(page, "projects").click();
+  const chooser = await chooseProjectJSON(page);
+  const writes = await page.evaluate(async () => {
+    const session = __mainReadAudit.session();
+    session.dispatch([{ type: "project.rename", name: "选择文件期间的改动" }],
+      session.getState().identity, "后台改名");
+    await session.flush();
+    return __mainHost.attempted.length;
+  });
+  const changed = await saved(page);
+  assert.equal(changed.name, "选择文件期间的改动");
+  await chooser.setFiles(file);
+  await page.waitForFunction(() => document.querySelector("#project-input").value === "");
+  assert.deepEqual(await saved(page), changed, "A stale file picker must not replace the edited document");
+  assert.equal(await page.evaluate(() => __mainHost.attempted.length), writes);
+  assert.equal((await run("inspect")).revision, initial.revision);
+  const dialog = page.locator("#plan-dialog[open]");
+  assert.match(await dialog.locator('[role="alert"]').innerText(), /工程已变化.*重新选择/);
+  assert.match(await dialog.locator('[role="status"]').innerText(), /选择文件期间的改动.*已自动保存/);
+  assert.equal(await oldAction(page, "open-project").evaluate((el) => el === document.activeElement), true);
+  const fresh = await chooseProjectJSON(page);
+  await fresh.setFiles(file);
+  await page.waitForFunction((id) => __mainHost.current().id === id, initial.id);
+  assert.equal((await waitSaved(page)).name, initial.name);
+});
+
+async function holdProjectFile(page, file) {
+  const picker = await chooseProjectJSON(page);
+  await page.evaluate(() => {
+    window.__finishProjectRead = undefined;
+    const text = File.prototype.text;
+    File.prototype.text = async function () {
+      File.prototype.text = text;
+      await new Promise((resolve) => { window.__finishProjectRead = resolve; });
+      return text.call(this);
+    };
+  });
+  await picker.setFiles(file);
+  await page.waitForFunction(() => !!window.__finishProjectRead);
+}
+
+async function holdProjectRead(page, original) {
+  await holdProjectFile(page, {
+    name: "late.json",
+    mimeType: "application/json",
+    buffer: Buffer.from(JSON.stringify({ ...original, name: "迟到的替换" })),
+  });
+}
+
+test("CLI exchange explains a lost file and accepts a retry in the same Host project", async (t) => {
+  const page = await openPage(t, {
+    projectContext: {
+      sessionId: "chat-a",
+      projectScope: { version: 1, environmentId: "env", projectId: "project", rootId: "a" },
+    },
+  });
+  const original = await saved(page);
+  const file = resolve(directory, "disappearing-project.json");
+  const replacement = { ...original, name: "重新选择成功" };
+  await writeFile(file, JSON.stringify(replacement));
+  await oldAction(page, "projects").click();
+  await holdProjectFile(page, file);
+  await rm(file);
+  await page.evaluate(() => __finishProjectRead());
+  await page.waitForFunction(() => !document.querySelector("#project-input").value);
+  assert.deepEqual(await saved(page), original);
+  assert.match(await page.locator('#plan-dialog [role="alert"]').innerText(), /读取.*权限.*重新选择/);
+  assert.equal(await oldAction(page, "open-project").evaluate((el) => el === document.activeElement), true);
+  await writeFile(file, JSON.stringify(replacement));
+  const picker = await chooseProjectJSON(page);
+  await page.evaluate(() => {
+    __projectContext.sessionId = "chat-b";
+    for (const listener of __mainHost.events["context.changed"]) listener({ sessionId: "chat-b" });
+  });
+  await picker.setFiles(file);
+  await page.waitForFunction((name) => __mainHost.current().name === name, replacement.name);
+});
+
+test("CLI exchange rejects a late file before asking to discard drafts after a Host project change", async (t) => {
+  const page = await openPage(t, {
+    projectContext: { projectScope: { version: 1, environmentId: "env", projectId: "project", rootId: "a" } },
+  });
+  const original = await saved(page);
+  await production(page);
+  await page.locator("#ai-prompt").fill("保留原稿");
+  await oldAction(page, "projects").click();
+  await holdProjectRead(page, original);
+  const writes = await page.evaluate(() => {
+    const before = __mainHost.attempted.length;
+    const scope = __projectContext.projectScope;
+    for (const rootId of ["b", "a"]) {
+      __projectContext.projectScope = { ...scope, rootId };
+      for (const listener of __mainHost.events["context.changed"])
+        listener({ projectScope: __projectContext.projectScope });
+    }
+    __finishProjectRead();
+    return before;
+  });
+  await page.waitForFunction(() =>
+    document.querySelector("#project-switch-dialog[open]") || !document.querySelector("#project-input").value);
+  assert.equal(await page.locator("#project-switch-dialog").count(), 0);
+  assert.match(await page.locator('#plan-dialog [role="alert"]').innerText(), /重新打开视频面板/);
+  assert.equal(await oldAction(page, "open-project").evaluate((el) => el === document.activeElement), true);
+  assert.equal(await page.locator("#ai-prompt").inputValue(), "保留原稿");
+  assert.equal(await page.evaluate(() => __mainHost.attempted.length), writes);
+  assert.deepEqual(await saved(page), original);
+});
+
+for (const when of ["while reading JSON", "during a local write"]) {
+  test("CLI exchange keeps existing IndexedDB archives after losing Host access " + when, async (t) => {
+    const page = await openPage(t, { browserStorage: true });
+    const active = () => page.evaluate(() => __mainReadAudit.session().read());
+    const first = await active();
+    // A populated archive no longer needs a legacy storage.get on each switch.
+    await oldAction(page, "new").click();
+    await page.waitForFunction((id) => __mainReadAudit.session().read().id !== id, first.id);
+    const current = await active();
+    await oldAction(page, "projects").click();
+    await holdProjectRead(page, first);
+    await page.evaluate((late) => {
+      const revoke = () => {
+        window.__lostAccess = true;
+        for (const listener of __mainHost.events["context.changed"])
+          listener(late ? { availableMethods: [] } : { cwd: "/isolated/replaced" });
+      };
+      if (late) {
+        const get = IDBObjectStore.prototype.get;
+        IDBObjectStore.prototype.get = function (key) {
+          const request = get.call(this, key);
+          if (this.name === "documents" && this.transaction.mode === "readwrite" &&
+              key === JSON.stringify(["/isolated/editor-main", "video-studio-current"])) {
+            IDBObjectStore.prototype.get = get;
+            request.addEventListener("success", revoke, { once: true });
+          }
+          return request;
+        };
+      } else revoke();
+      __finishProjectRead();
+    }, when === "during a local write");
+    await page.waitForFunction(() => !document.querySelector("#project-input").value);
+    assert.equal(await page.evaluate(() => window.__lostAccess), true);
+    assert.equal((await active()).id, current.id);
+    assert.match(await page.locator('#plan-dialog [role="alert"]').innerText(), /重新打开视频面板/);
+    await page.reload();
+    await page.locator("#editor-workspace").waitFor();
+    assert.deepEqual(await active(), current, "The original IndexedDB document must survive reopening");
+    await oldAction(page, "projects").click();
+    await page.locator(`#plan-dialog[open] [data-project="${first.id}"]`).waitFor();
+  });
+}
+
+// Desktop publishes the full context on rebind. Its manifest-derived methods
+// stay present even when the trusted workspace gate changes.
+async function desktopTrust(page, ...states) {
+  await page.evaluate(async (states) => {
+    for (const trusted of states) {
+      window.__projectContext.trusted = trusted;
+      const context = await window.codeshellPanel.getContext();
+      for (const listener of window.__mainHost.events["context.changed"]) listener(context);
+    }
+  }, states);
+}
+
+test("CLI exchange rejects a file picked before Desktop trust was withdrawn and restored", async (t) => {
+  const page = await openPage(t, { projectContext: { host: "desktop", trusted: true } });
+  const original = await saved(page);
+  await oldAction(page, "projects").click();
+  await holdProjectRead(page, original);
+  const writes = await page.evaluate(() => __mainHost.attempted.length);
+  await desktopTrust(page, false, true);
+  await page.evaluate(() => __finishProjectRead());
+  await page.waitForFunction(() => !document.querySelector("#project-input").value);
+  assert.equal(await page.evaluate(() => __mainHost.attempted.length), writes);
+  assert.deepEqual(await saved(page), original);
+  assert.match(await page.locator('#plan-dialog [role="alert"]').innerText(), /信任.*重新/);
+  const chooser = await chooseProjectJSON(page);
+  await desktopTrust(page, false);
+  await chooser.setFiles({ name: "blocked.json", mimeType: "application/json", buffer: Buffer.from("{}") });
+  await page.waitForFunction(() => !document.querySelector("#project-input").value);
+  assert.match(await page.locator('#plan-dialog [role="alert"]').innerText(), /未受信任/);
+  await desktopTrust(page, true);
+  await holdProjectRead(page, original);
+  await desktopTrust(page, true);
+  await page.evaluate(() => __finishProjectRead());
+  await page.waitForFunction(() => __mainHost.current().name === "迟到的替换");
+});
+
+test("CLI exchange rechecks Desktop trust after reading the latest document for a replacement", async (t) => {
+  const page = await openPage(t, { projectContext: { host: "desktop", trusted: true } });
+  const before = await saved(page);
+  await oldAction(page, "projects").click();
+  await holdProjectRead(page, before);
+  const writes = await page.evaluate(() => {
+    const call = window.codeshellPanel.call;
+    window.codeshellPanel.call = async (method, args) => {
+      const value = await call(method, args);
+      if (method === "media.document.get" && args.key === "video-studio-current") {
+        window.codeshellPanel.call = call;
+        await new Promise((resolve) => { window.__resumeRead = resolve; });
+      }
+      return value;
+    };
+    __finishProjectRead();
+    return __mainHost.latestStorageRevision();
+  });
+  await page.waitForFunction(() => !!window.__resumeRead);
+  await desktopTrust(page, false, true);
+  await page.evaluate(() => __resumeRead());
+  await page.waitForFunction(() => !document.querySelector("#project-input").value);
+  assert.equal(await page.evaluate(() => __mainHost.latestStorageRevision()), writes);
+  assert.deepEqual(await saved(page), before);
+  assert.match(await page.locator('#plan-dialog [role="alert"]').innerText(), /信任.*重新/);
+});
+
+for (const target of ["backup export", "history restore"]) {
+  test("Desktop trust changes fence a delayed " + target + " and allow a fresh choice", async (t) => {
+    const page = await openPage(t, { projectContext: { host: "desktop", trusted: true } });
+    const before = await saved(page);
+    const version = await page.evaluate(() => __mainHost.latestStorageRevision());
+    await clickEditorAction(page, "rectangle");
+    const edited = await waitSaved(page);
+    await production(page);
+    await oldAction(page, "versions").first().click();
+    const exporting = target === "backup export";
+    const button = page.locator(exporting ? "[data-upgrade-export]" : `[data-version="${version}"]`);
+    await button.waitFor();
+    await page.setViewportSize({ width: 390, height: 480 });
+    const writes = await page.evaluate((exporting) => {
+      const call = window.codeshellPanel.call;
+      window.codeshellPanel.call = async (method, args) => {
+        const value = await call(method, args);
+        if (method === "media.document.get" && (exporting
+          ? args.key.startsWith("video-studio-legacy-")
+          : args.key === "video-studio-current" && args.revision !== undefined)) {
+          window.codeshellPanel.call = call;
+          await new Promise((resolve) => { window.__resumeRead = resolve; });
+        }
+        return value;
+      };
+      window.__downloads = [];
+      document.addEventListener("click", (event) => {
+        if (event.target instanceof HTMLAnchorElement && event.target.download) {
+          window.__downloads.push(event.target.download);
+          event.preventDefault();
+        }
+      }, true);
+      return __mainHost.attempted.length;
+    }, exporting);
+    await button.click();
+    await page.waitForFunction(() => !!window.__resumeRead);
+    await desktopTrust(page, false, true);
+    await page.evaluate(() => __resumeRead());
+    await page.waitForFunction(() =>
+      !document.querySelector('#plan-dialog[open] [data-version]:disabled'));
+    assert.deepEqual(await page.evaluate(() => __downloads), []);
+    assert.equal(await page.evaluate(() => __mainHost.attempted.length), writes);
+    assert.deepEqual(await saved(page), edited);
+    assert.match(await page.locator("#toast").textContent(), /信任.*重新/);
+    const feedback = page.locator('#plan-dialog[open] [role="alert"]');
+    assert.equal(await feedback.count(), 1, "The modal covers the toast on a short screen");
+    assert.match(await feedback.innerText(), /信任.*重新/);
+    assert.equal(await button.evaluate((node) => document.activeElement === node), true);
+    assert.equal(await feedback.evaluate((node) => {
+      const box = node.getBoundingClientRect(), dialog = node.closest("dialog").getBoundingClientRect();
+      return box.top >= dialog.top && box.bottom <= dialog.bottom;
+    }), true);
+    await button.click();
+    if (exporting) {
+      await page.waitForFunction(() => __downloads.length === 1);
+      assert.match(await page.evaluate(() => __downloads[0]), /before-upgrade\.video-project\.json$/);
+    } else {
+      await page.waitForFunction((r) => __mainHost.current().revision > r, edited.revision);
+      assert.deepEqual((await saved(page)).sequences, before.sequences);
+    }
+  });
+}
+
+test("CLI exchange ignores a pending read after closing and reopening the project dialog", async (t) => {
+  const page = await openPage(t);
+  const original = await saved(page);
+  await oldAction(page, "projects").click();
+  await holdProjectRead(page, original);
+  await page.keyboard.press("Escape");
+  await oldAction(page, "projects").click();
+  await page.evaluate(() => window.__finishProjectRead());
+  await page.waitForFunction(() => document.querySelector("#project-input").value === "");
+  assert.deepEqual(await saved(page), original);
+  assert.equal(await page.locator("#plan-dialog[open]").count(), 1);
+  assert.equal(await page.locator('#plan-dialog [role="alert"]').isVisible(), false);
+});
+
+test("CLI exchange distinguishes same-named files and projects before saving a replacement", async (t) => {
+  const filename = "演示  一版 & 中文.json";
+  const options = { name: "春夏 计划", output: "作品 导出/" + filename };
+  const a = await cliExchangeProject(options);
+  const b = await cliExchangeProject(options);
+  assert.notEqual(a.initial.id, b.initial.id);
+  assert.equal(a.initial.documentRevision, b.initial.documentRevision);
+  const page = await openPage(t, { viewport: { width: 320, height: 480 } });
+  const projects = oldAction(page, "projects");
+  await projects.click();
+  await (await chooseProjectJSON(page)).setFiles(a.file);
+  await page.waitForFunction((id) => __mainHost.current().id === id, a.initial.id);
+  const original = await waitSaved(page);
+  await projects.click();
+  const writes = await page.evaluate(() => __mainHost.attempted.length);
+  await (await chooseProjectJSON(page)).setFiles([]);
+  await settle(page);
+  assert.equal(await page.evaluate(() => __mainHost.attempted.length), writes);
+  assert.deepEqual(await saved(page), original);
+  await (await chooseProjectJSON(page)).setFiles(b.file);
+  await page.waitForFunction(() => document.querySelector("#project-switch-dialog[open]") ||
+    !document.querySelector("#project-input").value);
+  const confirm = page.locator("#project-switch-dialog[open]");
+  assert.equal(await confirm.count(), 1, "The project names, filenames and document revisions all match");
+  assert.match(await confirm.innerText(), /同名/);
+  assert.equal(await confirm.locator("[data-project-file]").textContent(), filename);
+  const details = await confirm.innerText();
+  assert.ok(details.includes(a.initial.id) && details.includes(b.initial.id));
+  assert.ok(!details.includes(directory), "The file picker only exposes a basename");
+  assert.equal(await confirm.evaluate((el) => el.scrollWidth <= el.clientWidth), true);
+  assert.equal(await page.locator(":focus").innerText(), "取消");
+  const scale = await page.addStyleTag({
+    content: "#project-switch-dialog, #project-switch-dialog * { font-size: 24px !important }",
+  });
+  assert.ok(await confirm.evaluate((el) => el.scrollWidth <= el.clientWidth &&
+    [...el.querySelectorAll("button")].every((button) => {
+      const box = button.getBoundingClientRect();
+      return box.left >= 0 && box.right <= innerWidth && box.top >= 0 && box.bottom <= innerHeight;
+    })));
+  await page.keyboard.press("Shift+Tab");
+  assert.equal(await page.evaluate(() => document.activeElement.id), "project-switch-details");
+  await page.keyboard.press("Tab");
+  assert.equal(await page.locator(":focus").innerText(), "取消");
+  await scale.evaluate((node) => node.remove());
+  await cyclePanelVisibility(page, 2);
+  await page.keyboard.press("Enter");
+  await confirm.waitFor({ state: "detached" });
+  assert.equal(await oldAction(page, "open-project").evaluate((el) => el === document.activeElement), true);
+  assert.equal(await page.evaluate(() => __mainHost.attempted.length), writes);
+  assert.deepEqual(await saved(page), original);
+
+  await (await chooseProjectJSON(page)).setFiles(b.file);
+  await confirm.getByRole("button", { name: "仍然切换" }).click();
+  await page.waitForFunction((id) => __mainHost.current().id === id, b.initial.id);
+  await waitSaved(page);
+  await clickEditorAction(page, "rectangle");
+  const edited = await waitSaved(page);
+  assert.equal(edited.id, b.initial.id);
+  assert.equal(edited.revision, b.initial.documentRevision + 1);
+  await projects.click();
+  const dialog = page.locator("#plan-dialog[open]");
+  await dialog.locator("summary").press("Enter");
+  const help = await dialog.locator("details").innerText();
+  assert.ok(help.includes(b.initial.id) && !help.includes(a.initial.id));
+  assert.match(help, /expectedRevision.*目标 CLI.*result\.revision.*字符串/);
+  const pending = page.waitForEvent("download");
+  await oldAction(page, "download-current-project").click();
+  const exported = await pending;
+  assert.equal(exported.suggestedFilename(), options.name + ".video-project.json");
+  const documentFile = await exported.path();
+  assert.deepEqual(JSON.parse(await readFile(documentFile, "utf8")), edited);
+  await assert.rejects(
+    b.run("import", { documentFile, expectedRevision: edited.revision }),
+    (error) => JSON.parse(error.stdout).error.code === "INVALID_INPUT",
+  );
+  for (const cli of [a, b]) assert.equal((await cli.run("overview")).revision, cli.initial.revision);
+
+  // Returning to the old CLI export would otherwise remove the panel edit
+  // and assign the now-empty sequence a higher document revision.
+  await (await chooseProjectJSON(page)).setFiles(b.file);
+  await page.waitForFunction(() => document.querySelector("#project-switch-dialog[open]") ||
+    !document.querySelector("#project-input").value);
+  assert.equal(await confirm.count(), 1);
+  assert.match(await confirm.innerText(), /修订号较小/);
+  assert.match(await confirm.innerText(), /文件工程 ID · 文档修订 0/);
+  assert.match(await confirm.innerText(), /当前面板 ID · 文档修订 1/);
+  await page.keyboard.press("Escape");
+  await confirm.waitFor({ state: "detached" });
+  assert.deepEqual(await saved(page), edited);
+});
+
+test("a blank untitled studio opens a namesake backup without a redundant prompt", async (t) => {
+  const page = await openPage(t, { records: { "video-studio-current": null } });
+  const previous = await saved(page);
+  const target = { ...previous, id: "restored-project" };
+  await oldAction(page, "projects").click();
+  await (await chooseProjectJSON(page)).setFiles({
+    name: "未命名项目.video-project.json", mimeType: "application/json",
+    buffer: Buffer.from(JSON.stringify(target)),
+  });
+  await page.waitForFunction(() => document.querySelector("#project-switch-dialog[open]") ||
+    !document.querySelector("#project-input").value);
+  assert.deepEqual(await saved(page), target);
+});
+
+test("CLI exchange round-trips a 390px desktop backup without implicit writes to the CLI slot", async (t) => {
+  const { file, run, initial, slot } = await cliExchangeProject();
+  const page = await openPage(t, { viewport: { width: 390, height: 844 } });
+  const original = await saved(page);
+  await oldAction(page, "projects").click();
+  const dialog = page.locator("#plan-dialog[open]");
+  const invalid = await chooseProjectJSON(page);
+  await invalid.setFiles({ name: "bad.json", mimeType: "application/json", buffer: Buffer.from("{") });
+  await page.waitForFunction(() => document.querySelector("#project-input").value === "");
+  assert.deepEqual(await saved(page), original);
+  assert.match(await dialog.locator('[role="alert"]').innerText(), /JSON/);
+  const fresh = await chooseProjectJSON(page);
+  await fresh.setFiles(file);
+  await page.waitForFunction((id) => __mainHost.current().id === id, initial.id);
+  const opened = await waitSaved(page);
+  assert.deepEqual(opened, JSON.parse(await readFile(file, "utf8")));
+  await page.locator("#project-name").fill("面板编辑的版本");
+  await page.locator("#project-name").press("Tab");
+  const edited = await waitSaved(page);
+  assert.equal(edited.name, "面板编辑的版本");
+  assert.equal(edited.revision, opened.revision + 1);
+  await oldAction(page, "projects").click();
+  assert.match(await dialog.innerText(), /面板编辑的版本.*修订 1.*已自动保存/);
+  await dialog.locator("summary").press("Enter");
+  assert.match(await dialog.innerText(), /expectedRevision/);
+  assert.equal(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth), true);
+  assert.equal(await dialog.locator(".project-json .dialog-actions button").evaluateAll(
+    (buttons) => buttons.length === 2 && buttons.every((el) => {
+      const box = el.getBoundingClientRect();
+      return box.left >= 0 && box.right <= innerWidth && box.top >= 0 && box.bottom <= innerHeight;
+    }),
+  ), true);
+  const pending = page.waitForEvent("download");
+  await dialog.getByRole("button", { name: "下载当前工程 JSON" }).click();
+  const backup = await (await pending).path();
+  assert.deepEqual(JSON.parse(await readFile(backup, "utf8")), edited);
+  const inspected = await run("inspect");
+  assert.equal(inspected.revision, initial.revision);
+  assert.equal(inspected.name, initial.name);
+  await run("import", { documentFile: backup, expectedRevision: inspected.revision });
+  await assert.rejects(
+    run("import", { documentFile: file, expectedRevision: inspected.revision }),
+    (error) => error.code === 3 && JSON.parse(error.stdout).error.code === "REVISION_CONFLICT",
+  );
+  assert.deepEqual(JSON.parse(await readFile(slot, "utf8")), edited);
+  assert.deepEqual(await saved(page), edited);
 });
 
 test("main rejects a failed restore without replacing its current document", async (t) => {
@@ -3660,6 +4542,1084 @@ test("one undo and redo set stays visible, and version history does not look lik
     "撤销（没有可撤销的操作）",
     "A disabled undo says why",
   );
+});
+
+async function cyclePanelVisibility(page, count = 1) {
+  await page.evaluate((count) => {
+    for (let i = 0; i < count; i++)
+      for (const visible of [false, false, true, true])
+        for (const listener of window.__mainHost.events["context.changed"] ?? [])
+          listener({ visible });
+  }, count);
+  await settle(page);
+}
+
+async function setResidentVisibility(page, visible) {
+  await page.evaluate((visible) => {
+    window.__projectContext.visible = visible;
+    for (const listener of window.__mainHost.events["context.changed"] ?? [])
+      listener({ visible });
+  }, visible);
+}
+
+async function verifyFirstSpace(page) {
+  assert.equal(await page.locator("#editor-workspace").isVisible(), true);
+  await page.keyboard.press("Space");
+  await page.waitForFunction(() =>
+    document.querySelector('[data-ew-action="play"]')?.getAttribute("aria-label") === "暂停");
+  await page.keyboard.press("Space");
+  await page.waitForFunction(() =>
+    document.querySelector('[data-ew-action="play"]')?.getAttribute("aria-label") === "播放");
+}
+
+test("hidden resident studio honors a show event while video capabilities are pending", async (t) => {
+  const page = await openPage(t, {
+    projectContext: { visible: false },
+    holdVideoCapabilities: true,
+    hostRecording: {
+      asset: { id: "unused" },
+      videoCapabilities: {
+        camera: true, screen: false, microphone: true, systemAudio: false,
+        maxDurationSeconds: 1200, maxBytes: 200 * 1024 * 1024,
+      },
+    },
+  });
+  await page.waitForFunction(() => !!window.__releaseVideoCapabilities);
+  await setResidentVisibility(page, true);
+  await page.evaluate(() => window.__releaseVideoCapabilities());
+  await waitSaved(page);
+  await page.waitForFunction(() => window.__mainHost.calls.some(({ method, args }) =>
+    method === "media.document.get" && args.key === "video-studio-production"));
+  await verifyFirstSpace(page);
+  assert.equal((await saved(page)).revision, seed.revision);
+});
+
+test("hidden resident studio accepts the first Space while production tasks are restoring", async (t) => {
+  const page = await openPage(t, {
+    projectContext: { visible: false }, fullNativeAccess: true, holdProductionInitialize: true,
+  });
+  await page.waitForFunction(() => !!window.__releaseProductionInitialize);
+  const before = await saved(page);
+  assert.equal(await page.locator("#editor-workspace").isVisible(), false);
+  assert.deepEqual(await page.evaluate(() => window.__mainHost.calls.filter(({ method }) =>
+    ["tasks.start", "process.spawn", "resources.recordVideo", "resources.recordAudio"].includes(method))), []);
+  await setResidentVisibility(page, true);
+  await verifyFirstSpace(page);
+  await page.evaluate(() => window.__releaseProductionInitialize());
+  await page.waitForFunction(() => window.__productionTaskLists >= 1);
+  assert.deepEqual(await saved(page), before);
+});
+
+test("hidden resident studio ignores source shortcuts without playing or undoing a saved edit", async (t) => {
+  const page = await openPage(t);
+  const original = await saved(page);
+  const name = page.locator("#project-name");
+  await name.fill("已保存的新名字");
+  await name.press("Tab");
+  const renamed = await waitSaved(page);
+  assert.equal(renamed.name, "已保存的新名字");
+  await page.locator('[data-asset="demo"] .asset-thumbnail').click();
+  const position = page.locator("[data-source-scrub]");
+  await position.waitFor();
+  await page.evaluate(() => {
+    document.activeElement.blur();
+    window.__handledKeys = [];
+    window.addEventListener("keydown", (event) => {
+      if (event.defaultPrevented) window.__handledKeys.push(event.code);
+    });
+  });
+  await setResidentVisibility(page, false);
+  // A Host tab switch can precede browser visibility and focus changes.
+  assert.equal(await page.evaluate(() => document.hidden), false);
+  await page.keyboard.press("ArrowRight");
+  await page.keyboard.press("Space");
+  await page.keyboard.press("Control+z");
+  await page.evaluate(() => window.__mainReadAudit.session().flush());
+  assert.deepEqual(await saved(page), renamed);
+  assert.equal(await position.inputValue(), "0");
+  assert.deepEqual(await page.evaluate(() => window.__handledKeys), []);
+  await setResidentVisibility(page, true);
+  await cyclePanelVisibility(page, 3);
+  await page.keyboard.press("ArrowRight");
+  assert.equal(await position.inputValue(), "1");
+  await page.keyboard.press("Control+z");
+  const undone = await waitSaved(page);
+  assert.equal(undone.name, original.name);
+  assert.equal(undone.revision, renamed.revision + 1);
+});
+
+test("hidden resident studio leaves focus alone until the first visible library shortcut", async (t) => {
+  const page = await openPage(t, { records: { "video-studio-current": null } });
+  await setResidentVisibility(page, false);
+  await page.keyboard.press("?");
+  assert.equal(await page.locator("dialog[open]").count(), 0);
+  await page.keyboard.press("/");
+  assert.equal(await page.locator("#asset-search:focus").count(), 0);
+  await setResidentVisibility(page, true);
+  await page.keyboard.press("/");
+  assert.equal(await page.locator("#asset-search:focus").count(), 1);
+});
+
+// A real hidden interval lets Chromium blur controls when their ancestor becomes
+// display:none. Synchronous hide/show in a single JS task can skip that step.
+async function notifyResidentDesktop(page, visible) {
+  await page.evaluate(async (visible) => {
+    __projectContext.visible = visible;
+    const context = await codeshellPanel.getContext();
+    for (const listener of __mainHost.events["context.changed"]) listener(structuredClone(context));
+  }, visible);
+  await settle(page);
+}
+
+// The desktop can change tabs while the webview remains visible to Chromium.
+// Real presses are necessary here because the browser generates the final click.
+for (const input of ["mouse", "Space"]) {
+  test(`resident studio discards a suspended ${input} press without consuming the next button activation`, async (t) => {
+    const page = await openPage(t, { projectContext: { host: "desktop", trusted: true } });
+    const original = await saved(page);
+    await page.evaluate(() => {
+      window.__actions = [];
+      HTMLAnchorElement.prototype.click = function () { __actions.push("download"); };
+      const click = HTMLInputElement.prototype.click;
+      HTMLInputElement.prototype.click = function () {
+        if (this.type === "file") __actions.push("choose");
+        else click.call(this);
+      };
+    });
+    const actions = () => page.evaluate(() => __actions);
+    const press = async (button) => {
+      if (input === "mouse") {
+        await button.hover();
+        await page.mouse.down();
+      } else {
+        await button.focus();
+        await page.keyboard.down(input);
+      }
+    };
+    const release = () => input === "mouse" ? page.mouse.up() : page.keyboard.up(input);
+    const download = oldAction(page, "save-project");
+    await press(download);
+    for (const visible of [false, false, true, true]) await notifyResidentDesktop(page, visible);
+    assert.equal(await page.evaluate(() => document.hidden), false);
+    await release();
+    assert.deepEqual(await actions(), [], "A retained toolbar button must not activate on return");
+    await press(download);
+    await notifyResidentDesktop(page, true);
+    await release();
+    assert.deepEqual(await actions(), ["download"], "An unchanged context keeps the deliberate press");
+
+    const choose = oldAction(page, "import");
+    await press(choose);
+    await notifyResidentDesktop(page, false);
+    await release();
+    assert.deepEqual(await actions(), ["download"], "A hidden button must not open a picker");
+    await notifyResidentDesktop(page, true);
+    await choose.click();
+    await download.press("Space");
+    await download.press("Enter");
+    assert.deepEqual(await actions(), ["download", "choose", "download", "download"]);
+
+    const select = oldAction(page, "select-media");
+    const selected = page.locator('[data-select-media="demo"]');
+    await press(select);
+    await cyclePanelVisibility(page);
+    await release();
+    assert.equal(await selected.isChecked(), false);
+    await select.click();
+    assert.equal(await selected.isChecked(), true);
+    assert.deepEqual(await saved(page), original);
+  });
+}
+
+async function framedStudio(t) {
+  const frame = await openPage(t, {
+    parentEditor: true, viewport: { width: 1520, height: 946 },
+    projectContext: { visible: true, host: "desktop", trusted: true },
+  });
+  const page = frame.page();
+  return { frame, page, host: page.locator("#host-editor") };
+}
+
+test("resident studio resumed alongside a focused host preserves the inspector without redirecting typing", async (t) => {
+  const { frame, page, host } = await framedStudio(t);
+  const original = await saved(frame);
+  await frame.locator('[data-et-clip="picture"]').click();
+  const field = frame.getByLabel("片段名称", { exact: true });
+  await field.fill("待确认的名称");
+  await field.evaluate((el) => el.setSelectionRange(1, 3, "backward"));
+  await notifyResidentDesktop(frame, false);
+  await host.click();
+  await page.keyboard.insertText("宿主");
+  await page.evaluate(() => scrollTo(0, 72));
+  const scroll = await page.evaluate(() => scrollY);
+  for (const visible of [true, true, false, true]) await notifyResidentDesktop(frame, visible);
+  assert.equal(await page.evaluate(() => scrollY), scroll);
+  await page.keyboard.insertText("继续输入");
+  assert.equal(await host.inputValue(), "宿主继续输入");
+  assert.equal(await page.evaluate(() => scrollY), scroll);
+  assert.equal(await field.inputValue(), "待确认的名称");
+  assert.deepEqual(await windowDocument(frame), original);
+  await field.click();
+  await page.keyboard.press("Tab");
+  await frame.waitForFunction(() => __mainHost.current().sequences[0].clips
+    .find((clip) => clip.id === "picture").label === "待确认的名称");
+  assert.equal((await waitSaved(frame)).revision, original.revision + 1);
+});
+
+test("resident studio leaves host focus and a track draft intact during a background redraw", async (t) => {
+  const { frame, page, host } = await framedStudio(t);
+  const original = await saved(frame);
+  const field = frame.locator("[data-et-track-name]").first();
+  await field.fill("新的轨道名称");
+  await notifyResidentDesktop(frame, false);
+  await host.click();
+  for (const visible of [true, true, false, true]) await notifyResidentDesktop(frame, visible);
+  await page.keyboard.type("Host");
+  assert.equal(await host.inputValue(), "Host");
+  assert.equal(await field.inputValue(), "新的轨道名称");
+  assert.deepEqual(await windowDocument(frame), original);
+  await field.click();
+  await page.keyboard.press("Tab");
+  await frame.waitForFunction(() => __mainHost.current().sequences[0].tracks
+    .some((track) => track.name === "新的轨道名称"));
+  assert.equal((await waitSaved(frame)).revision, original.revision + 1);
+});
+
+test("resident studio never publishes unfinished IME text on a real hide or a switch to the host", async (t) => {
+  const { frame, page, host } = await framedStudio(t);
+  const cdp = await page.context().newCDPSession(page);
+  const original = await saved(frame);
+  await frame.locator('[data-et-clip="picture"]').click();
+  const field = frame.getByLabel("片段名称", { exact: true });
+  for (const leave of ["host", "hide"]) {
+    await beginChineseInput(cdp, field, "pianduan");
+    assert.equal(await field.inputValue(), "pianduan");
+    if (leave === "hide") await notifyResidentDesktop(frame, false);
+    await host.click();
+    await page.keyboard.insertText("文字");
+    await notifyResidentDesktop(frame, true);
+    assert.equal(await frame.evaluate(() => document.hidden), false);
+    assert.equal(await field.inputValue(), "示例画面");
+    assert.deepEqual(await windowDocument(frame), original);
+    assert.equal(await host.evaluate((el) => el === document.activeElement), true);
+  }
+  await beginChineseInput(cdp, field, "pianduan");
+  await cdp.send("Input.insertText", { text: "已确认" });
+  await host.click();
+  await frame.waitForFunction(() => __mainHost.current().sequences[0].clips
+    .find((clip) => clip.id === "picture").label === "已确认");
+  assert.equal((await waitSaved(frame)).revision, original.revision + 1);
+});
+
+test("resident studio can still confirm text typed before a suspended IME candidate", async (t) => {
+  const { frame, page, host } = await framedStudio(t);
+  const cdp = await page.context().newCDPSession(page);
+  const original = await saved(frame);
+  await frame.locator('[data-et-clip="picture"]').click();
+  const field = frame.getByLabel("片段名称", { exact: true });
+  for (const [index, leave] of ["host", "hide"].entries()) {
+    const label = "等待确认" + index;
+    await field.fill(label);
+    await beginChineseInput(cdp, field, "pianduan");
+    if (leave === "hide") await notifyResidentDesktop(frame, false);
+    await host.click();
+    await notifyResidentDesktop(frame, true);
+    assert.equal(await field.inputValue(), label);
+    assert.equal((await windowDocument(frame)).revision, original.revision + index);
+    await field.click();
+    await page.keyboard.press("Tab");
+    await settle(frame);
+    const after = await waitSaved(frame);
+    assert.equal(after.sequences[0].clips.find((clip) => clip.id === "picture").label, label);
+    assert.equal(after.revision, original.revision + index + 1);
+  }
+});
+
+test("resident desktop suspends an inspector edit without committing it and resumes exactly once", async (t) => {
+  const page = await openPage(t, { projectContext: { host: "desktop", trusted: true, visible: false } });
+  const original = await saved(page);
+  const writes = () => page.evaluate(() => __mainHost.attempted.length);
+  const initial = await writes();
+  await notifyResidentDesktop(page, false);
+  await notifyResidentDesktop(page, true);
+  await page.locator('[data-et-clip="picture"]').click();
+  const name = page.getByLabel("片段名称", { exact: true });
+  await name.fill("等待手动确认");
+  await name.evaluate((el) => el.setSelectionRange(2, 4, "backward"));
+  const live = await name.elementHandle();
+  for (let i = 0; i < 2; i++) {
+    await notifyResidentDesktop(page, false);
+    await notifyResidentDesktop(page, false);
+    assert.equal(await page.locator("#editor-workspace").isVisible(), false);
+    assert.equal(await page.getByRole("textbox", { name: "片段名称" }).count(), 0);
+    assert.equal(await page.evaluate(() => document.activeElement === document.body), true);
+    await page.keyboard.type("XYZ");
+    assert.equal((await windowState(page)).dirty, false);
+    assert.deepEqual(await windowDocument(page), original);
+    await notifyResidentDesktop(page, true);
+    await notifyResidentDesktop(page, true);
+    assert.deepEqual(await live.evaluate((el) =>
+      [el === document.activeElement, el.value, el.selectionStart, el.selectionEnd, el.selectionDirection]),
+    [true, "等待手动确认", 2, 4, "backward"]);
+  }
+  await page.keyboard.press("Escape");
+  await settle(page);
+  assert.equal(await writes(), initial);
+  assert.deepEqual(await windowDocument(page), original);
+
+  // Tab must still commit an untouched resumed number field.
+  const position = page.getByLabel("水平位置（%）", { exact: true });
+  await position.fill("24");
+  await notifyResidentDesktop(page, false);
+  await notifyResidentDesktop(page, true);
+  assert.equal(await position.evaluate((el) => el === document.activeElement), true);
+  assert.deepEqual(await windowDocument(page), original);
+  await page.keyboard.press("Tab");
+  await page.waitForFunction(() => __mainHost.current().sequences[0].clips.find((c) => c.id === "picture").transform.x === 0.24);
+  assert.equal((await waitSaved(page)).revision, original.revision + 1);
+  assert.equal(await writes(), initial + 1);
+});
+
+test("resident desktop resumes a sequence dialog selection but never restores focus across access changes", async (t) => {
+  const page = await openPage(t, { projectContext: { host: "desktop", trusted: true, visible: false } });
+  await notifyResidentDesktop(page, true);
+  const original = await saved(page);
+  await clickEditorAction(page, "sequence-settings");
+  const field = page.locator(".ew-dialog[open] [name=name]");
+  await field.fill("序列初稿名称");
+  await field.evaluate((el) => el.setSelectionRange(2, 4));
+  await notifyResidentDesktop(page, false);
+  assert.equal(await field.isVisible(), false);
+  assert.equal(await field.evaluate((el) => el === document.activeElement), false);
+  await page.keyboard.insertText("不应写入");
+  assert.equal(await field.inputValue(), "序列初稿名称");
+  await notifyResidentDesktop(page, true);
+  assert.equal(await field.evaluate((el) => el === document.activeElement), true);
+  await page.keyboard.insertText("更新");
+  assert.equal(await field.inputValue(), "序列更新名称");
+  await notifyResidentDesktop(page, false);
+  await desktopTrust(page, false, true);
+  await notifyResidentDesktop(page, true);
+  assert.equal(await field.evaluate((el) => el === document.activeElement), false);
+  await page.keyboard.press("Escape");
+  assert.deepEqual(await windowDocument(page), original);
+});
+
+test("resident desktop keeps a track name through redraws and commits continued typing once", async (t) => {
+  const page = await openPage(t, { projectContext: { host: "desktop", trusted: true, visible: false } });
+  const original = await saved(page);
+  await notifyResidentDesktop(page, true);
+  const input = page.locator("[data-et-track-name]").first();
+  const trackId = await input.getAttribute("data-et-track-name");
+  await input.fill("绘制中的名称");
+  await input.evaluate((el) => el.setSelectionRange(0, 3));
+  for (let i = 0; i < 2; i++) {
+    await notifyResidentDesktop(page, false);
+    await notifyResidentDesktop(page, true);
+  }
+  assert.deepEqual(await windowDocument(page), original);
+  assert.deepEqual(await input.evaluate((el) => [el === document.activeElement, el.value, el.selectionStart, el.selectionEnd]),
+    [true, "绘制中的名称", 0, 3]);
+  await page.keyboard.insertText("完成");
+  await page.keyboard.press("Tab");
+  await page.waitForFunction((id) =>
+    __mainHost.current().sequences[0].tracks.find((track) => track.id === id).name === "完成的名称", trackId);
+  assert.equal((await waitSaved(page)).revision, original.revision + 1);
+});
+
+test("resident desktop never steals focus from another control or a replacement editor generation", async (t) => {
+  const page = await openPage(t, { projectContext: { host: "desktop", trusted: true } });
+  await clickEditorAction(page, "sequences");
+  const field = page.getByRole("textbox", { name: "序列名称", exact: true });
+  await field.fill("留在原页");
+  await notifyResidentDesktop(page, false);
+  const opener = oldAction(page, "projects");
+  await opener.focus();
+  await notifyResidentDesktop(page, true);
+  assert.equal(await opener.evaluate((el) => el === document.activeElement), true);
+  await field.fill("仅旧版草稿");
+  await notifyResidentDesktop(page, false);
+  await page.evaluate(async () => {
+    const session = __mainReadAudit.session();
+    await session.replace({ ...session.read(), name: "同 ID 新一版" });
+  });
+  const replaced = await windowDocument(page);
+  await notifyResidentDesktop(page, true);
+  assert.equal(await page.evaluate(() => document.activeElement === document.body), true);
+  await page.keyboard.insertText("迟到输入");
+  await settle(page);
+  assert.deepEqual(await windowDocument(page), replaced);
+});
+
+async function beginChineseInput(cdp, field, text) {
+  await field.evaluate((el) => {
+    el.focus();
+    el.select();
+  });
+  await cdp.send("Input.imeSetComposition", { text, selectionStart: text.length, selectionEnd: text.length });
+}
+
+test("resident studio retires a pending deletion when new source bytes reuse an asset ID", async (t) => {
+  const page = await openPage(t);
+  const card = page.locator('[data-asset="demo"]');
+  const dialog = page.locator("#media-delete-dialog[open]");
+  const confirm = dialog.locator('[data-action="confirm-delete-media"]');
+  const review = async () => {
+    await card.focus();
+    await page.keyboard.press("Delete");
+    await dialog.waitFor({ state: "visible" });
+  };
+  await review();
+  await page.evaluate(async () => {
+    const session = __mainReadAudit.session();
+    session.dispatch([{ type: "asset.update", assetId: "demo", patch: { fingerprint: "b".repeat(64) } }],
+      session.getState().identity, "更换源素材内容");
+    await session.flush();
+  });
+  await cyclePanelVisibility(page);
+  const replaced = await waitSaved(page);
+  await confirm.click();
+  assert.equal(await dialog.count(), 0, "Reviewing the old asset must not arm deletion of the new one");
+  assert.equal(await card.locator("[data-select-media]").isChecked(), false);
+  assert.deepEqual(await saved(page), replaced);
+
+  // Restoring the same IDs, source and revision is still a different open document.
+  await review();
+  await page.evaluate(async () => {
+    const session = __mainReadAudit.session();
+    await session.replace({ ...session.read(), name: "另一个版本" });
+  });
+  await cyclePanelVisibility(page);
+  const restored = await waitSaved(page);
+  await confirm.click();
+  assert.equal(await dialog.count(), 0);
+  assert.deepEqual(await saved(page), restored);
+
+  // An unrelated edit still lets the user review the updated scope and confirm it.
+  await review();
+  await page.evaluate(async () => {
+    const session = __mainReadAudit.session();
+    session.dispatch([{ type: "project.rename", name: "改名" }], session.getState().identity, "改工程名");
+    await session.flush();
+  });
+  await confirm.click();
+  assert.equal(await dialog.count(), 1);
+  assert.equal((await saved(page)).assets.length, 1);
+  await confirm.click();
+  await dialog.waitFor({ state: "hidden" });
+  assert.equal((await waitSaved(page)).assets.length, 0);
+});
+
+test("resident studio keeps the caption page's asset switch focused and usable after resume", async (t) => {
+  const page = await openPage(t);
+  await production(page, "transcript");
+  const draft = page.getByLabel("新字幕文字", { exact: true });
+  await draft.fill("切到素材前的草稿");
+  const assets = page.locator('[data-library-view="assets"]');
+  await assets.focus();
+  await cyclePanelVisibility(page, 2);
+  assert.equal(await assets.evaluate((node) => document.activeElement === node), true);
+  await page.keyboard.press("Enter");
+  await page.locator('[data-asset="demo"]').waitFor({ state: "visible" });
+  await page.locator('[data-library-view="feature"]').click();
+  assert.equal(await draft.inputValue(), "切到素材前的草稿");
+});
+
+test("resident studio preserves native Chinese composition across caption and voice draft refreshes", async (t) => {
+  const page = await openPage(t);
+  const cdp = await page.context().newCDPSession(page);
+  const before = await saved(page);
+  for (const [tab, selector] of [
+    ["transcript", '[aria-label="新字幕文字"]'],
+    ["transcript", '[aria-label="查找字幕文字"]'],
+    ["transcript", '[aria-label="字幕文字"]'],
+    ["voiceover", "#voiceover-text"],
+    ["ai", "#ai-prompt"],
+  ]) {
+    await production(page, tab);
+    const field = page.locator(selector);
+    await beginChineseInput(cdp, field, "zimu");
+    await cyclePanelVisibility(page, 2);
+    await cdp.send("Input.insertText", { text: "字幕" });
+    assert.equal(await field.inputValue(), "字幕", selector);
+    assert.equal(await field.evaluate((el) => el === document.activeElement), true);
+  }
+  assert.deepEqual(await saved(page), before);
+  await production(page, "transcript");
+  await page.getByRole("button", { name: "保存文字", exact: true }).click();
+  await page.waitForFunction(() => __mainHost.current().sequences[0].clips.some((clip) => clip.text === "字幕"));
+  assert.equal((await waitSaved(page)).revision, before.revision + 1);
+});
+
+test("resident studio saves only committed Chinese text to the voice preparation draft", async (t) => {
+  const page = await openPage(t, { voiceover: {} });
+  const cdp = await page.context().newCDPSession(page);
+  await production(page);
+  await page.locator("#voice-prep-model").selectOption("audio8-tts");
+  const key = "video-studio-voice-preparation-" + seed.id;
+  const writes = () => page.evaluate((key) => __mainHost.calls
+    .filter(({ method, args }) => method === "storage.set" && args.key === key)
+    .map(({ args }) => args.value.selection.sampleText), key);
+  await page.waitForFunction((key) => __mainHost.preference(key)?.selection, key);
+  const before = await writes();
+  const sample = page.locator("#voice-prep-sample");
+  await beginChineseInput(cdp, sample, "zhongwen");
+  await cyclePanelVisibility(page, 2);
+  assert.deepEqual(await writes(), before, "Do not store preedit text on input or resume");
+  await cdp.send("Input.insertText", { text: "中文" });
+  await sample.press("Tab");
+  await settle(page);
+  assert.deepEqual(await writes(), [...before, "中文"]);
+  assert.equal(await sample.inputValue(), "中文");
+
+  await sample.focus();
+  await sample.evaluate((el) => el.setSelectionRange(el.value.length, el.value.length));
+  await cdp.send("Input.imeSetComposition", { text: "quxiao", selectionStart: 6, selectionEnd: 6 });
+  await cyclePanelVisibility(page);
+  await cdp.send("Input.imeSetComposition", { text: "", selectionStart: 0, selectionEnd: 0 });
+  await settle(page);
+  assert.equal(await sample.inputValue(), "中文");
+  assert.deepEqual(await writes(), [...before, "中文"]);
+  await page.keyboard.insertText("完成");
+  await sample.press("Tab");
+  await settle(page);
+  assert.deepEqual(await writes(), [...before, "中文", "中文完成"]);
+  assert.deepEqual(await page.evaluate(() => __voiceHost.requests), []);
+});
+
+test("resident studio never transfers a pending transcript to the next voice recording", async (t) => {
+  const references = ["a", "b"].map((id) => ({
+    id, name: "录音" + id, kind: "audio", durationFrames: 300,
+    mediaId: "asset-" + id.repeat(64), mimeType: "audio/mpeg",
+  }));
+  const page = await openPage(t, {
+    seed: { ...seed, assets: [...seed.assets, ...references] },
+    voiceover: {},
+  });
+  const cdp = await page.context().newCDPSession(page);
+  await production(page);
+  await page.locator("#voice-prep-model").selectOption("audio8-tts");
+  const reference = page.locator("#voice-prep-reference");
+  const transcript = page.locator("#voice-prep-transcript");
+  await reference.selectOption("a");
+  await transcript.fill("第一段录音");
+  await cyclePanelVisibility(page);
+  await beginChineseInput(cdp, transcript, "diyi");
+  await reference.selectOption("b");
+  await cdp.send("Input.imeSetComposition", { text: "", selectionStart: 0, selectionEnd: 0 });
+  await cyclePanelVisibility(page);
+  assert.equal(await transcript.inputValue(), "");
+  const writes = () => page.evaluate((key) => __mainHost.calls
+    .filter(({ method, args }) => method === "storage.set" && args.key === key &&
+      args.value.selection?.referenceAssetId === "b")
+    .map(({ args }) => args.value.selection.referenceText), "video-studio-voice-preparation-" + seed.id);
+  assert.deepEqual(await writes(), [""]);
+  await beginChineseInput(cdp, transcript, "dier");
+  await cyclePanelVisibility(page);
+  await cdp.send("Input.insertText", { text: "第二段录音" });
+  await transcript.press("Tab");
+  await settle(page);
+  assert.deepEqual(await writes(), ["", "第二段录音"]);
+  assert.deepEqual(await page.evaluate(() => __voiceHost.requests), []);
+});
+
+test("resident studio restores selected text when an IME replacement is cancelled", async (t) => {
+  const page = await openPage(t, { voiceover: {} });
+  const cdp = await page.context().newCDPSession(page);
+  for (const [tab, selector] of [
+    ["media", "#project-name"],
+    ["media", "#asset-search"],
+    ["transcript", '[aria-label="字幕文字"]'],
+    ["transcript", '[aria-label="查找字幕文字"]'],
+    ["voiceover", "#voiceover-text"],
+    ["voiceover", "#voice-prep-sample"],
+    ["ai", "#ai-prompt"],
+  ]) {
+    await production(page, tab);
+    if (selector === "#voice-prep-sample")
+      await page.locator("#voice-prep-model").selectOption("audio8-tts");
+    const field = page.locator(selector);
+    await field.fill("保留原稿。");
+    await field.evaluate((el) => el.setSelectionRange(2, 4, "backward"));
+    await cdp.send("Input.imeSetComposition", { text: "xin", selectionStart: 3, selectionEnd: 3 });
+    await cyclePanelVisibility(page);
+    await cdp.send("Input.imeSetComposition", { text: "", selectionStart: 0, selectionEnd: 0 });
+    await cyclePanelVisibility(page);
+    assert.deepEqual(await field.evaluate((el) => [
+      el.value, el.selectionStart, el.selectionEnd, el.selectionDirection,
+    ]), ["保留原稿。", 2, 4, "backward"], selector);
+    if (selector === "#voice-prep-sample") {
+      const samples = await page.evaluate((key) => __mainHost.calls
+        .filter(({ method, args }) => method === "storage.set" && args.key === key)
+        .map(({ args }) => args.value.selection.sampleText), "video-studio-voice-preparation-" + seed.id);
+      assert.equal(samples.at(-1), "保留原稿。");
+      assert.equal(samples.includes("保留。"), false);
+    }
+    await cdp.send("Input.imeSetComposition", { text: "xin", selectionStart: 3, selectionEnd: 3 });
+    await cdp.send("Input.insertText", { text: "新稿" });
+    assert.equal(await field.inputValue(), "保留新稿。", selector);
+  }
+  assert.deepEqual(await page.evaluate(() => __voiceHost.requests), []);
+});
+
+test("resident studio keeps IME candidate keys from saving a clip name before confirmation", async (t) => {
+  const page = await openPage(t);
+  const cdp = await page.context().newCDPSession(page);
+  await page.locator('[data-et-clip="picture"]').click();
+  const field = page.getByLabel("片段名称", { exact: true });
+  const before = await waitSaved(page);
+  await beginChineseInput(cdp, field, "pianduan");
+  await cyclePanelVisibility(page);
+  for (const key of ["Enter", "Escape"]) {
+    await field.dispatchEvent("keydown", { key, code: key, keyCode: 229, isComposing: false, bubbles: true });
+    assert.equal(await field.evaluate((el) => el === document.activeElement), true);
+    assert.deepEqual(await waitSaved(page), before);
+  }
+  await cdp.send("Input.imeSetComposition", { text: "", selectionStart: 0, selectionEnd: 0 });
+  assert.equal(await field.inputValue(), "示例画面");
+  await cdp.send("Input.imeSetComposition", { text: "pianduan", selectionStart: 8, selectionEnd: 8 });
+  await cdp.send("Input.insertText", { text: "片段" });
+  await field.press("Enter");
+  const after = await waitSaved(page);
+  assert.equal(after.revision, before.revision + 1);
+  assert.equal(after.sequences[0].clips.find((clip) => clip.id === "picture").label, "片段");
+});
+
+test("resident studio leaves IME keyCode 229 to the candidate window in media and caption searches", async (t) => {
+  const page = await openPage(t);
+  const cdp = await page.context().newCDPSession(page);
+  for (const [tab, selector, value, keys] of [
+    ["media", "#asset-search", "示例", ["Escape", "ArrowDown"]],
+    ["transcript", '[aria-label="查找字幕文字"]', "原始", ["Enter"]],
+  ]) {
+    await production(page, tab);
+    const field = page.locator(selector);
+    await beginChineseInput(cdp, field, value);
+    for (const key of keys) {
+      await field.dispatchEvent("keydown", { key, code: key, keyCode: 229, isComposing: false, bubbles: true });
+      await settle(page);
+      assert.equal(await field.inputValue(), value);
+      assert.equal(await field.evaluate((el) => el === document.activeElement), true);
+    }
+    await cdp.send("Input.insertText", { text: value });
+    await field.press(tab === "media" ? "ArrowDown" : "Enter");
+    await page.locator(tab === "media" ? '[data-asset="demo"]:focus' : '[aria-label="字幕文字"]:focus').waitFor();
+  }
+});
+
+test("resident studio preserves an unfinished rename and commits it once after repeated visibility changes", async (t) => {
+  const page = await openPage(t);
+  const name = page.locator("#project-name");
+  const before = await saved(page);
+  const metrics = () => page.evaluate(() => ({
+    listeners: Object.fromEntries(Object.entries(__mainHost.events).map(([key, entries]) => [key, entries.length])),
+    writes: __mainHost.attempted.filter((item) => item.key === "video-studio-current").length,
+  }));
+  const initial = await metrics();
+  await name.fill("剪辑中的草稿");
+  await name.evaluate((el) => el.setSelectionRange(1, 4, "backward"));
+  const live = await name.elementHandle();
+  await cyclePanelVisibility(page, 6);
+  assert.deepEqual(await metrics(), initial);
+  assert.deepEqual(await saved(page), before);
+  assert.equal(await name.inputValue(), "剪辑中的草稿");
+  assert.deepEqual(await live.evaluate((el) => [
+    el.isConnected, document.activeElement === el, el.selectionStart, el.selectionEnd, el.selectionDirection,
+  ]), [true, true, 1, 4, "backward"]);
+  await page.keyboard.press("Tab");
+  await page.waitForFunction(() => __mainHost.current().name === "剪辑中的草稿");
+  await waitSaved(page);
+  assert.deepEqual(await metrics(), { ...initial, writes: initial.writes + 1 });
+});
+
+// Read the live scroller directly. A locator click would scroll an off-screen tab back into view.
+const activeStudioPage = (page) =>
+  page.locator('.rail-top [aria-pressed="true"]').evaluate((button) => {
+    const box = button.getBoundingClientRect();
+    return {
+      tab: button.dataset.tab,
+      focused: document.activeElement === button,
+      visible: box.left >= 0 && box.right <= innerWidth &&
+        button.contains(document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2)),
+    };
+  });
+
+test("switching a recent project keeps the current page visible on a narrow studio", async (t) => {
+  const page = await openPage(t, { viewport: { width: 320, height: 680 } });
+  const first = await saved(page);
+  await oldAction(page, "new").click();
+  await page.waitForFunction((id) => __mainHost.current().id !== id, first.id);
+  const second = await waitSaved(page);
+  await production(page, "jobs");
+  await oldAction(page, "projects").press("Enter");
+  await page.locator("#plan-dialog[open] .recent-project").press("Enter");
+  await page.waitForFunction((id) => __mainHost.current().id === id, first.id);
+  await waitSaved(page);
+  await cyclePanelVisibility(page);
+  assert.deepEqual(await activeStudioPage(page), { tab: "jobs", focused: false, visible: true });
+  assert.equal(await oldAction(page, "projects").evaluate((el) => el === document.activeElement), true);
+  await page.keyboard.press("Enter");
+  await page.locator(`#plan-dialog[open] [data-project="${second.id}"]`).waitFor();
+  await page.keyboard.press("Escape");
+  assert.equal(await oldAction(page, "projects").evaluate((el) => el === document.activeElement), true);
+  assert.equal((await saved(page)).id, first.id);
+});
+
+for (const width of [320, 390]) {
+  test(`narrow studio keeps keyboard navigation on the chosen page at ${width}px`, async (t) => {
+    const page = await openPage(t, { viewport: { width, height: 680 } });
+    const original = await saved(page);
+    await page.locator('.rail-top [data-tab="ai"]').focus();
+    await page.keyboard.press("Tab");
+    assert.equal(await page.evaluate(() => document.activeElement.dataset.tab), "jobs");
+    await page.keyboard.press("Enter");
+    await cyclePanelVisibility(page, 2);
+    assert.deepEqual(await activeStudioPage(page), { tab: "jobs", focused: true, visible: true });
+    await page.keyboard.press("Shift+Tab");
+    assert.equal(await page.evaluate(() => document.activeElement.dataset.tab), "ai");
+    await page.keyboard.press("Enter");
+    await settle(page);
+    assert.deepEqual(await activeStudioPage(page), { tab: "ai", focused: true, visible: true });
+    assert.deepEqual(await saved(page), original);
+  });
+}
+
+test("resident studio honors the first project picker click that commits a rename", async (t) => {
+  const page = await openPage(t);
+  await page.locator("#project-name").fill("现在打开最近工程");
+  await oldAction(page, "projects").click();
+  await page.waitForFunction(() => __mainHost.current().name === "现在打开最近工程");
+  assert.equal(await page.locator("#plan-dialog[open]").count(), 1);
+});
+
+test("resident studio never commits an old rename to a replacement with the same id", async (t) => {
+  const page = await openPage(t);
+  const original = await saved(page);
+  const name = page.locator("#project-name");
+  await name.fill("previous native editor");
+  const previous = await name.elementHandle();
+  await page.locator("#project-input").setInputFiles({
+    name: "replacement.json",
+    mimeType: "application/json",
+    buffer: Buffer.from(JSON.stringify({ ...seed, name: "Replacement" })),
+  });
+  await page.waitForFunction(() => document.querySelector("#project-name")?.value === "Replacement");
+  assert.equal(await previous.evaluate((el) => el.isConnected), false);
+  await cyclePanelVisibility(page);
+  const restored = await waitSaved(page);
+  assert.equal(restored.id, original.id);
+  assert.equal(restored.name, "Replacement");
+  assert.equal(await name.inputValue(), "Replacement");
+  assert.equal(await name.evaluate((el) => el === document.activeElement), false);
+});
+
+async function holdProjectDialogRead(page, action) {
+  await page.evaluate((key) => {
+    const call = window.codeshellPanel.call;
+    window.codeshellPanel.call = async (method, args) => {
+      if (method !== "media.document.get" || args.key !== key) return call(method, args);
+      window.codeshellPanel.call = call;
+      const response = await call(method, args);
+      await new Promise((resolve) => { window.__releaseDialogRead = resolve; });
+      return response;
+    };
+  }, action === "projects" ? "video-studio-recent-v2" : "video-studio-upgrade-backups");
+  await oldAction(page, action).first().click();
+  await page.waitForFunction(() => !!window.__releaseDialogRead);
+}
+
+for (const action of ["projects", "versions"]) {
+  test(`a delayed ${action} read cannot replace an active plan draft after resume`, async (t) => {
+    const page = await openPage(t);
+    await production(page);
+    await holdProjectDialogRead(page, action);
+    await oldAction(page, "paste-plan").click();
+    const input = page.locator("#plan-json");
+    const text = '{"title": "还在编辑"';
+    await input.fill(text);
+    await input.evaluate((el) => el.setSelectionRange(2, 7, "backward"));
+    const editor = await input.elementHandle();
+    await cyclePanelVisibility(page);
+    await page.evaluate(() => window.__releaseDialogRead());
+    await settle(page);
+    assert.equal(await page.locator("#plan-dialog[open] h2").textContent(), "导入剪辑方案");
+    assert.deepEqual(await editor.evaluate((el) => [
+      el === document.activeElement, el.value, el.selectionStart, el.selectionEnd, el.selectionDirection,
+    ]), [true, text, 2, 7, "backward"]);
+  });
+}
+
+test("closing newer history cancels a delayed recent projects dialog but permits retry", async (t) => {
+  const page = await openPage(t);
+  await holdProjectDialogRead(page, "projects");
+  await oldAction(page, "versions").first().click();
+  const dialog = page.locator("#plan-dialog[open]");
+  await dialog.getByRole("heading", { name: "工程历史版本" }).waitFor();
+  await page.keyboard.press("Escape");
+  await dialog.waitFor({ state: "hidden" });
+  await page.evaluate(() => window.__releaseDialogRead());
+  await settle(page);
+  assert.equal(await dialog.count(), 0);
+  await oldAction(page, "projects").click();
+  await dialog.getByRole("heading", { name: "最近工程" }).waitFor();
+});
+
+test("a delayed recent projects read cannot reopen over a same-id replacement", async (t) => {
+  const page = await openPage(t);
+  await holdProjectDialogRead(page, "projects");
+  await page.locator("#project-input").setInputFiles({
+    name: "replacement.json",
+    mimeType: "application/json",
+    buffer: Buffer.from(JSON.stringify({ ...seed, name: "新工程" })),
+  });
+  await page.waitForFunction(() => document.querySelector("#project-name")?.value === "新工程");
+  const current = await waitSaved(page);
+  assert.equal(current.id, seed.id);
+  await page.evaluate(() => window.__releaseDialogRead());
+  await settle(page);
+  assert.equal(await page.locator("#plan-dialog[open]").count(), 0);
+  assert.deepEqual(await saved(page), current);
+});
+
+test("resident studio keeps a live plan import dialog across tab and host visibility changes", async (t) => {
+  const page = await openPage(t);
+  const original = await saved(page);
+  await production(page);
+  await oldAction(page, "paste-plan").click();
+  const input = page.locator("#plan-json");
+  const text = '{"title": "正在编辑"';
+  await input.fill(text);
+  const editor = await input.elementHandle();
+  await cyclePanelVisibility(page, 3);
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  assert.equal(await page.locator("#plan-dialog[open]").count(), 1);
+  assert.equal(await editor.evaluate((el) => el.isConnected && el === document.activeElement), true);
+  assert.equal(await input.inputValue(), text);
+  await page.keyboard.press("Escape");
+  assert.equal(await page.locator("#plan-dialog[open]").count(), 0);
+  assert.deepEqual(await saved(page), original);
+});
+
+test("resident studio keeps prompt focus and selection across resume", async (t) => {
+  const page = await openPage(t);
+  await production(page);
+  const input = page.locator("#ai-prompt");
+  await input.fill("第一个片段\n下一段");
+  await input.evaluate((el) => el.setSelectionRange(1, 3, "backward"));
+  const editor = await input.elementHandle();
+  await cyclePanelVisibility(page, 3);
+  assert.deepEqual(await editor.evaluate((el) => [
+    el.isConnected, document.activeElement === el, el.selectionStart, el.selectionEnd, el.selectionDirection,
+  ]), [true, true, 1, 3, "backward"]);
+  await page.keyboard.insertText("二个");
+  assert.equal(await input.inputValue(), "第二个片段\n下一段");
+});
+
+test("resident studio confirms discarding unsaved AI instructions when creating an empty project", async (t) => {
+  const page = await openPage(t);
+  const original = await saved(page);
+  await production(page);
+  const input = page.locator("#ai-prompt");
+  await input.fill("还未提交的剪辑要求");
+  await oldAction(page, "new").click();
+  const dialog = page.locator("#plan-dialog[open]");
+  assert.equal(await dialog.count(), 1);
+  assert.match(await dialog.textContent(), /AI.*不会.*归档/);
+  await cyclePanelVisibility(page);
+  await dialog.getByRole("button", { name: "取消", exact: true }).click();
+  assert.deepEqual(await saved(page), original);
+  assert.equal(await input.inputValue(), "还未提交的剪辑要求");
+  await oldAction(page, "new").click();
+  await dialog.getByRole("button", { name: "仍然新建", exact: true }).click();
+  await page.waitForFunction((id) => __mainHost.current().id !== id, original.id);
+  await waitSaved(page);
+  await production(page);
+  assert.equal(await input.inputValue(), "");
+});
+
+test("resident studio preserves the narration editor on return and offers to keep an unsaved script", async (t) => {
+  const page = await openPage(t, { seed: narrationSeed("resident-narration") });
+  await production(page);
+  const original = await saved(page);
+  const input = page.locator("#narration-script");
+  await input.fill("保留这段尚未保存的文稿");
+  await input.evaluate((el) => el.setSelectionRange(0, 4));
+  const live = await input.elementHandle();
+  await cyclePanelVisibility(page);
+  assert.equal(await live.evaluate((el) => el.isConnected && el === document.activeElement), true);
+  await page.keyboard.insertText("继续编辑");
+  await oldAction(page, "new").click();
+  const dialog = page.locator("#plan-dialog[open]");
+  assert.match(await dialog.textContent(), /尚未保存的口播文稿/);
+  await dialog.getByRole("button", { name: "取消", exact: true }).click();
+  assert.equal(await input.inputValue(), "继续编辑尚未保存的文稿");
+  assert.deepEqual(await saved(page), original);
+});
+
+test("resident studio lets a keyboard user cancel opening a recent project without losing AI instructions", async (t) => {
+  const page = await openPage(t, {
+    seed: { ...seed, name: "很长的旧工程名".repeat(18) },
+    viewport: { width: 390, height: 760 },
+  });
+  const first = await saved(page);
+  await oldAction(page, "new").click();
+  await page.waitForFunction((id) => __mainHost.current().id !== id, first.id);
+  const current = await waitSaved(page);
+  await production(page);
+  const prompt = page.locator("#ai-prompt");
+  await prompt.fill("先保留原声，再调整开场");
+  await oldAction(page, "projects").click();
+  const recent = page.locator("#plan-dialog[open] .recent-project");
+  await holdProjectRead(page, current);
+  await recent.press("Enter");
+  const dialog = page.locator("#project-switch-dialog[open]");
+  assert.match(await dialog.innerText(), /AI.*不会.*归档/);
+  assert.equal(await dialog.locator("bdi").textContent(), first.name);
+  await page.evaluate(() => window.__finishProjectRead());
+  await cyclePanelVisibility(page, 3);
+  assert.equal(await dialog.count(), 1, "A late JSON read must not stack another confirmation");
+  assert.equal(await page.locator("#project-input").inputValue(), "");
+  assert.deepEqual(await saved(page), current);
+  assert.equal(await page.locator(":focus").innerText(), "取消");
+  await page.keyboard.press("Escape");
+  await dialog.waitFor({ state: "detached" });
+  assert.equal(await recent.evaluate((el) => el === document.activeElement), true);
+  await page.keyboard.press("Escape");
+  assert.equal(await prompt.inputValue(), "先保留原声，再调整开场");
+  assert.deepEqual(await saved(page), current);
+  await oldAction(page, "projects").click();
+  await recent.press("Enter");
+  await page.evaluate(() => __mainHost.fail(true));
+  await dialog.getByRole("button", { name: "仍然切换" }).click();
+  const error = page.locator('#plan-dialog [role="alert"]');
+  await error.waitFor();
+  assert.match(await error.innerText(), /保存失败/);
+  assert.equal(await recent.evaluate((el) => el === document.activeElement), true);
+  assert.equal(await prompt.inputValue(), "先保留原声，再调整开场");
+  assert.deepEqual(await saved(page), current);
+  await page.evaluate(() => __mainHost.fail(false));
+  await page.keyboard.press("Enter");
+  await dialog.getByRole("button", { name: "仍然切换" }).click();
+  await page.waitForFunction((id) => __mainHost.current().id === id, first.id);
+  assert.deepEqual(await waitSaved(page), first);
+});
+
+test("resident studio retains a narration draft until the user confirms a valid CLI handoff", async (t) => {
+  const { initial, file } = await cliExchangeProject();
+  const page = await openPage(t, {
+    seed: { ...narrationSeed("handoff-draft"), name: "本地口播工程".repeat(20) },
+    viewport: { width: 390, height: 760 },
+  });
+  const original = await saved(page);
+  await production(page);
+  const script = page.locator("#narration-script");
+  await script.fill("这版还在修改，请保留");
+  await oldAction(page, "projects").click();
+  await (await chooseProjectJSON(page)).setFiles({
+    name: "bad.json", mimeType: "application/json", buffer: Buffer.from("{"),
+  });
+  await page.locator('#plan-dialog [role="alert"]').waitFor();
+  await cyclePanelVisibility(page);
+  const open = oldAction(page, "open-project");
+  assert.equal(await open.evaluate((el) => el === document.activeElement), true);
+  await (await chooseProjectJSON(page)).setFiles(file);
+  const dialog = page.locator("#project-switch-dialog[open]");
+  assert.match(await dialog.innerText(), /尚未保存的口播文稿/);
+  assert.equal(await dialog.locator("[data-project-file]").textContent(), "to-panel.json");
+  assert.ok((await dialog.innerText()).includes(initial.id));
+  assert.deepEqual(await saved(page), original);
+  await cyclePanelVisibility(page);
+  await page.keyboard.press("Enter");
+  await dialog.waitFor({ state: "detached" });
+  assert.equal(await open.evaluate((el) => el === document.activeElement), true);
+  assert.equal(await script.inputValue(), "这版还在修改，请保留");
+  assert.deepEqual(await saved(page), original);
+  await (await chooseProjectJSON(page)).setFiles(file);
+  await dialog.getByRole("button", { name: "仍然切换" }).click();
+  await page.waitForFunction((id) => __mainHost.current().id === id, initial.id);
+  assert.deepEqual(await waitSaved(page), JSON.parse(await readFile(file, "utf8")));
+});
+
+test("narrow studio keeps project controls visible before scrolling and opens CLI JSON above a long archive", async (t) => {
+  const { file, initial } = await cliExchangeProject();
+  const page = await openPage(t, {
+    viewport: { width: 320, height: 640 },
+    records: { "video-studio-current": null },
+    fullNativeAccess: true,
+  });
+  const name = page.locator("#project-name");
+  const open = oldAction(page, "projects");
+  const create = oldAction(page, "new");
+  // Playwright normally scrolls before a click, masking an off-screen shortcut.
+  const inView = (control) => control.evaluate((el) => {
+    const box = el.getBoundingClientRect();
+    return box.width > 0 && box.height > 0 && box.left >= 0 && box.right <= innerWidth &&
+      box.top >= 0 && box.bottom <= innerHeight &&
+      el.contains(document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2));
+  });
+  for (const width of [320, 360, 390, 420]) {
+    await page.setViewportSize({ width, height: 640 });
+    await settle(page);
+    for (const control of [name, open, create, page.locator("#save-state"), oldAction(page, "export")])
+      assert.ok(await inView(control), `${width}px: ${control} should be reachable immediately`);
+    assert.equal(await open.innerText(), "打开工程");
+    assert.equal((await create.innerText()).trim(), "新建工程");
+  }
+  await page.setViewportSize({ width: 320, height: 640 });
+  const first = await saved(page);
+  for (let i = 1; i <= 5; i++) {
+    const current = await saved(page);
+    await name.fill(`本地工程 ${i} · 编辑中的长标题和片尾管理`);
+    await name.press("Tab");
+    assert.equal(await open.evaluate((el) => document.activeElement === el), true);
+    await page.keyboard.press("Tab");
+    assert.equal(await create.evaluate((el) => document.activeElement === el), true);
+    await page.keyboard.press("Enter");
+    await page.waitForFunction((id) => __mainHost.current().id !== id, current.id);
+    await waitSaved(page);
+  }
+  await open.click();
+  const recent = page.locator("#plan-dialog[open] .recent-projects");
+  assert.equal(await page.locator("#plan-dialog[open] h2 .count-badge").innerText(), "5");
+  assert.equal(await recent.locator("[data-project]").count(), 5);
+  assert.ok(await recent.evaluate((el) => el.scrollHeight > el.clientHeight));
+  await recent.getByRole("button", { name: /本地工程 1/ }).click();
+  await page.waitForFunction((id) => __mainHost.current().id === id, first.id);
+  assert.match((await waitSaved(page)).name, /本地工程 1/);
+  await open.click();
+  const dialog = page.locator("#plan-dialog[open]");
+  assert.ok(await inView(dialog.locator("summary")));
+  await dialog.locator("summary").press("Enter");
+  for (const command of ["download-current-project", "open-project"])
+    assert.ok(await inView(oldAction(page, command)));
+  await (await chooseProjectJSON(page)).setFiles(file);
+  await page.waitForFunction((id) => __mainHost.current().id === id, initial.id);
+  assert.deepEqual(await waitSaved(page), JSON.parse(await readFile(file, "utf8")));
+  assert.ok(await inView(open));
+});
+
+test("resident studio exposes import directly for an empty 390px project on open and on return", async (t) => {
+  const page = await openPage(t, {
+    viewport: { width: 390, height: 844 },
+    records: { "video-studio-current": null },
+  });
+  const button = page.locator('.library-panel [data-action="import"]');
+  const original = await saved(page);
+  assert.equal(original.name, "未命名项目");
+  assert.deepEqual(original.assets, []);
+  assert.equal(await button.isVisible(), true);
+  await page.reload();
+  await page.locator("#editor-workspace").waitFor({ state: "visible" });
+  assert.deepEqual(await waitSaved(page), original);
+  assert.equal(await button.isVisible(), true);
+  await page.locator('button[data-narrow-panel="viewer"]').click();
+  await cyclePanelVisibility(page);
+  assert.equal(await button.isVisible(), false, "An explicit panel choice survives resume");
+  await oldAction(page, "new").click();
+  await page.waitForFunction((id) => __mainHost.current().id !== id, original.id);
+  await settle(page);
+  assert.equal(await button.isVisible(), true);
+  assert.equal(await page.locator('.library-panel [data-action="demo"]').isVisible(), true);
 });
 
 test("新建工程 is labeled, opens at once when safe and asks in the page before leaving unsaved work", async (t) => {

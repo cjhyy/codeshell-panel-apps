@@ -7,7 +7,22 @@ import { join } from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
 import { preparePanelDesktopNativeFixture } from "../scripts/panel-desktop-native-fixture.mjs";
-import { installNativeEntryParentObservation, prepareNativeEntryParentObservation, verifyNativeEntryExit } from "../scripts/panel-desktop-native-parent.mjs";
+import { installNativeEntryParentObservation, installPanelDesktopBoundaries, prepareNativeEntryParentObservation, verifyNativeEntryExit } from "../scripts/panel-desktop-native-parent.mjs";
+
+test("Desktop Main installs observation and network denial before its one owned spawn guard", () => {
+  const home = join(tmpdir(), "panel owned $&");
+  const imported = `await import(${JSON.stringify(pathToFileURL(join(home, "guard-worker-spawn.mjs")).href)});`;
+  const inline = "const spawn = children.spawn;";
+  const hooks = "observe('$&'); denyNetwork();\n";
+  for (const anchor of [inline, imported]) {
+    assert.equal(installPanelDesktopBoundaries("pre;\n" + anchor + "\npost;", home, hooks),
+      "pre;\n" + hooks + anchor + "\npost;");
+    assert.throws(() => installPanelDesktopBoundaries(anchor.repeat(2), home, hooks), /ambiguous/);
+  }
+  assert.throws(() => installPanelDesktopBoundaries(imported + inline, home, hooks), /changed/);
+  assert.throws(() => installPanelDesktopBoundaries(imported, home + "-other", hooks), /changed/);
+  assert.throws(() => installPanelDesktopBoundaries("", home, hooks), /changed/);
+});
 
 test("actual parent close proves natural, SIGTERM and SIGKILL NativeEntry exits without relying on a child exit callback", { skip: process.platform !== "darwin" }, async t => {
   const directory = await mkdtemp(join(tmpdir(), "panel-native-parent-"));

@@ -1,4 +1,5 @@
-import { projectStorageMode } from "./project-storage.js";
+import { projectIdentity, projectStorageMode } from "./project-storage.js";
+export { projectIdentity };
 
 // A reviewed Host projectScope identifies project data independently of the
 // selected chat. Older Hosts keep their conservative session binding.
@@ -13,21 +14,22 @@ export const REVOKED_MESSAGE =
 const sessionMethod = (method) =>
   method === "agent.submitPrompt" || method.startsWith("automations.");
 
-function projectIdentity(scope) {
-  if (!scope || typeof scope !== "object" || Array.isArray(scope) || scope.version !== 1)
-    return undefined;
-  const fields = [scope.environmentId, scope.projectId, scope.rootId];
-  if (
-    fields.some(
-      (value) =>
-        typeof value !== "string" ||
-        !value.trim() ||
-        value.length > 256 ||
-        /[\u0000-\u001f\u007f]/u.test(value),
-    )
-  )
-    return undefined;
-  return JSON.stringify([1, ...fields]);
+const processLifecycle = new Set(["process.spawn", "process.write", "process.end", "process.cancel"]);
+async function callProcess(host, method, params) {
+  // Error cloning across the preload boundary can drop code and retryAfterMs.
+  // Preserve the structured refusal so the runner can retry an undispatched
+  // EOF or cancellation. Never fall back to another call after dispatch.
+  const result = await host.callResult(method, params);
+  if (result?.ok === true) return result.value;
+  const error = result?.error;
+  if (result?.ok !== false || typeof error?.code !== "string" || typeof error.message !== "string")
+    throw Object.assign(new Error("本地进程未返回有效回执，请刷新后核对。"), {
+      code: "INVALID_PROCESS_RECEIPT",
+    });
+  throw Object.assign(new Error(error.message), {
+    code: error.code,
+    ...(Number.isFinite(error.retryAfterMs) ? { retryAfterMs: error.retryAfterMs } : {}),
+  });
 }
 
 export function createProjectBinding(host, { onInvalidated = () => {} } = {}) {
@@ -35,10 +37,12 @@ export function createProjectBinding(host, { onInvalidated = () => {} } = {}) {
   let contextVersion = 0;
   const fieldVersions = new Map();
   let invalidated = false;
+  let closed = false;
   let identityMode, identity, storageMode;
   let sessionInvalidated = false;
 
   function assertCurrent(method = "") {
+    if (closed) throw Object.assign(new Error("项目页面已关闭，请重新打开。"), { code: "PROJECT_CLOSED" });
     if (invalidated) throw Object.assign(new Error(changedMessage), { code: "PROJECT_CHANGED" });
     if (sessionInvalidated && sessionMethod(method))
       throw Object.assign(new Error(sessionMessage), { code: "SESSION_CHANGED" });
@@ -106,7 +110,10 @@ export function createProjectBinding(host, { onInvalidated = () => {} } = {}) {
 
   return {
     get invalidated() {
-      return invalidated;
+      return closed || invalidated;
+    },
+    close() {
+      closed = true;
     },
     assertCurrent,
     panel: {
@@ -116,7 +123,10 @@ export function createProjectBinding(host, { onInvalidated = () => {} } = {}) {
         if (sessionMethod(method)) await readContext();
         assertCurrent(method);
         try {
-          const result = await host.call(method, params);
+          const result =
+            processLifecycle.has(method) && typeof host.callResult === "function"
+              ? await callProcess(host, method, params)
+              : await host.call(method, params);
           assertCurrent(method);
           return result;
         } catch (error) {
@@ -131,6 +141,7 @@ export function createProjectBinding(host, { onInvalidated = () => {} } = {}) {
       },
       on(name, handler) {
         return host.on(name, (payload) => {
+          if (closed) return;
           if (name === "context.changed") handler(observe(payload));
           else if (!invalidated) handler(payload);
         });

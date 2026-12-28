@@ -6,7 +6,7 @@ import { commitNativeProjectSnapshot, supportsNativeProjectCommit } from "./nati
 import { migrateCareerLibrary, syncLegacyCareerQa, upsertCareerSource, upsertCareerEpisode, upsertCareerQa, applyCareerPendingRevision, careerRecordId } from "./career-library-model.mjs";
 import { mountCareerLibrary } from "./career-library-ui.mjs";
 import { normalizeCareerDraft } from "./career-draft-model.mjs";
-import { projectContextChanged } from "./project-context.mjs";
+import { projectContextChanged, projectContextKey } from "./project-context.mjs";
 import { normalizeCareerLibraryVersions } from "./career-library-version-model.mjs";
 let careerLibraryUI = null;
 let careerMutationPending = false;
@@ -19,7 +19,9 @@ import { parseDraftBackup, MAX_DRAFT_BACKUP_BYTES } from "./draft-backup.mjs";
 import { createDraftStorage, LEGACY_DRAFT_KEY } from "./draft-storage.mjs";
 import { prepareResumePdfTask, supportsResumePdfTasks } from "./resume-pdf-tasks.mjs";
 import { createResumePdfUI } from "./resume-pdf-ui.mjs";
+import { createProjectTaskPolling } from "./project-task-polling.mjs";
 let resumePdfUI = null;
+let projectTaskPolling = null;
 let resumePdfExportSequence = 0;
 import {
   assessJobOpportunity,
@@ -27,7 +29,7 @@ import {
   normalizeJdCompleteness,
   upsertJobDiscovery,
 } from "./job-opportunities.mjs";
-import { jobRemovalPreview, removeJobAndLinkedArtifacts } from "./job-removal-model.mjs";
+import { jobRemovalPreview, removeJobAndLinkedArtifacts, sameJobRemovalScope } from "./job-removal-model.mjs";
 import {
   JD_INBOX_PATH,
   JD_INTAKE_SOURCE_KIND_IDS,
@@ -932,6 +934,8 @@ const elements = {
   dataEvidenceWorkspace: document.querySelector("#data-evidence-workspace"),
   dataSyncWorkspace: document.querySelector("#data-sync-workspace"),
   workspaceLabel: document.querySelector("#workspace-label"),
+  workspaceName: document.querySelector("#workspace-name"),
+  workspaceStatus: document.querySelector("#workspace-status"),
   lastSaved: document.querySelector("#last-saved"),
   topTraceCount: document.querySelector("#top-trace-count"),
   projectSyncConflict: document.querySelector("#project-sync-conflict"),
@@ -952,7 +956,6 @@ const elements = {
   resumeFilesWorkspace: document.querySelector("#resume-files-workspace"),
   resumeFileList: document.querySelector("#resume-file-list"),
   resumeOpenContent: document.querySelector("#resume-open-content"),
-  resumeOpenFiles: document.querySelector("#resume-open-files"),
   allCount: document.querySelector("#all-count"),
   inboxCount: document.querySelector("#inbox-count"),
   savedCount: document.querySelector("#saved-count"),
@@ -1017,6 +1020,7 @@ const elements = {
   jobLeadCount: document.querySelector("#job-lead-count"),
   jobLeadList: document.querySelector("#job-lead-list"),
   jobSearchQuery: document.querySelector("#job-search-query"),
+  jobResetFilters: document.querySelector("#job-reset-filters"),
   jobStatusFilter: document.querySelector("#job-status-filter"),
   jobSort: document.querySelector("#job-sort"),
   jobSourceFilter: document.querySelector("#job-source-filter"),
@@ -1027,7 +1031,9 @@ const elements = {
   jobDetailCompany: document.querySelector("#job-detail-company"),
   jobDetailStatus: document.querySelector("#job-detail-status"),
   jobDetailTitle: document.querySelector("#job-detail-title"),
+  jobBackToList: document.querySelector("#job-back-to-list"),
   jobDetailMeta: document.querySelector("#job-detail-meta"),
+  jobDetailId: document.querySelector("#job-detail-id"),
   jobDetailBadges: document.querySelector("#job-detail-badges"),
   jobDetailLength: document.querySelector("#job-detail-length"),
   jobDetailDescription: document.querySelector("#job-detail-description"),
@@ -1107,6 +1113,8 @@ const elements = {
   applicationNextAction: document.querySelector("#application-next-action"),
   applicationNextActionAt: document.querySelector("#application-next-action-at"),
   applicationNote: document.querySelector("#application-note"),
+  applicationDraft: document.querySelector("#application-draft"),
+  discardApplicationDraft: document.querySelector("#discard-application-draft"),
   updateApplication: document.querySelector("#update-application"),
   applicationHistory: document.querySelector("#application-history"),
   askAgent: document.querySelector("#ask-agent"),
@@ -1157,6 +1165,7 @@ const elements = {
   jdIntakeSource: document.querySelector("#jd-intake-source"),
   jdIntakeUrl: document.querySelector("#jd-intake-url"),
   jdIntakeText: document.querySelector("#jd-intake-text"),
+  jdIntakeError: document.querySelector("#jd-intake-error"),
   jdFileDropzone: document.querySelector("#jd-file-dropzone"),
   jdFileInput: document.querySelector("#jd-file-input"),
   chooseJdFiles: document.querySelector("#choose-jd-files"),
@@ -1210,6 +1219,7 @@ const elements = {
   runCompanyResearch: document.querySelector("#run-company-research"),
   continueResearchSession: document.querySelector("#continue-research-session"),
   resumeVersionList: document.querySelector("#resume-version-list"),
+  resumeVersionSearch: document.querySelector("#resume-version-search"),
   deleteResumeVersionTarget: document.querySelector("#delete-resume-version-target"),
   deleteResumeVersionImpact: document.querySelector("#delete-resume-version-impact"),
   confirmDeleteResumeVersion: document.querySelector("#confirm-delete-resume-version"),
@@ -1437,6 +1447,14 @@ const sourceReadinessPanel = document.querySelector(".source-readiness");
 const candidateSourceOverview = document.querySelector(".candidate-source-overview");
 const sourceProvenanceFlow = document.querySelector(".source-provenance-flow");
 const projectDetailsPanel = document.querySelector("#project-details");
+const projectConsoleHints = projectDetailsPanel.querySelectorAll("[data-requires-console]");
+const projectCliCounts = document.querySelector("#project-cli-counts");
+let projectCliFocusFallback = null;
+const projectDirectory = document.querySelector("#project-directory");
+const projectDirectoryPath = document.querySelector("#project-directory-path");
+const projectDirectoryToggle = projectDirectory.querySelector("summary");
+let projectDirectoryPress = null;
+const heldButtonInputs = new Set();
 const repoSourceCard = document.querySelector("#repo-source-card");
 const experienceSourceCard = document.querySelector("#experience-source-card");
 if (elements.dataProfileWorkspace) {
@@ -1472,18 +1490,26 @@ const projectContext = {
   snapshotError: "",
   snapshotUnreadable: false,
   snapshotRestoreNotice: false,
+  detachedAnswer: false,
   snapshotConflict: false,
+  snapshotReloading: false,
   externalSnapshotRevision: "",
   snapshotSemanticKey: "",
   snapshotStorageMigrationPending: false,
 };
 const initialProjectContext = structuredClone(projectContext);
 let projectEpoch = 0;
+let initialContextInFlight = false;
 let projectReady = false;
 let draftImportPending = null;
 let draftImportBusy = false;
 let draftStorage = null;
+let lastDraftRecovery = null;
 const detachedDrafts = [];
+// Remember only the last draft target per Host owner during this panel's lifetime.
+// Keep project records and the on-disk draft format unchanged.
+const switchedInterviewTargets = new Map();
+const detachedAnswerNotice = "原题、场次或已保存的回答已变化。旧回答未自动填入，可下载草稿备份找回。";
 function currentProject() {
   const epoch = projectEpoch;
   const check = () => {
@@ -1511,11 +1537,11 @@ let resumeMode = "preview";
 let resumeManualEditRevisionStarted = false;
 let resumeVersionRestorePending = false;
 let resumeVersionDeletePending = false;
-let pendingDeleteResumeVersionId = "";
+let pendingResumeRemoval = null;
 let resumeMarkdownArtifacts = [];
 let resumeMarkdownDiscoveryCwd = "";
 let resumeMarkdownDiscoveryRequest = null;
-let jobSearchQuery = "";
+let jobSearchId = "";
 let jobSort = "added";
 let toastTimer = null;
 let lastRuntimeFailure = { key: "", at: 0 };
@@ -1525,8 +1551,12 @@ let projectSnapshotTimer = null;
 let projectSnapshotSaveInFlight = null;
 let projectSnapshotRequestedVersion = 0;
 let projectSnapshotCommittedVersion = 0;
-let projectSnapshotRevisionCheckInFlight = false;
+let activeSnapshotCheck = null;
 let projectSnapshotWatchTimer = null;
+let projectWatchResumeVersion = 0;
+let pageSuspended = false;
+let textComposition = null;
+let projectReadInterrupted = false;
 let sessionSubmissionPending = false;
 let activeChannelVerificationProviderId = "";
 let activeChannelLoginProviderId = "";
@@ -1549,6 +1579,7 @@ let sessionBridgeParentTraceId = "";
 let questionBankVisibleLimit = 60;
 let questionBankSavePendingId = "";
 let focusedQuestionBankId = "";
+let editingBankQuestion = null;
 let mockSessionVisibleLimit = 12;
 let panelInterviewStage = null;
 let panelInterviewReturnFocus = null;
@@ -1557,9 +1588,21 @@ let panelAudioProbeInFlight = null;
 let panelMicrophoneStatus = { checked: false, checking: false, granted: false, message: "" };
 let interviewFollowUpSavePending = false;
 let activeResumeVariantEditId = "";
-let applicationProgressSavePending = false;
+let pendingApplicationSave = null;
+// Application forms stay in memory, scoped to job objects rather than reusable IDs.
+const applicationEdits = new WeakMap();
+const applicationInputs = {
+  status: elements.applicationStage,
+  nextAction: elements.applicationNextAction,
+  nextActionAt: elements.applicationNextActionAt,
+  note: elements.applicationNote,
+};
 let resumeStyleSavePending = false;
 let resumePhotoSavePending = false;
+const candidateProfileInputs = {
+  name: elements.profileName, role: elements.profileRole, contact: elements.profileContact,
+  target: elements.profileTarget, summary: elements.profileSummary,
+};
 let candidateProfileEditMode = false;
 let candidateProfileSavePending = false;
 let resumeQaSkipSavePendingId = "";
@@ -1570,6 +1613,11 @@ let panelAudioTimer = null;
 let panelAudioStartedAt = 0;
 let panelAudioState = "idle";
 let resumePrintCleanupTimer = null;
+// Unsent instructions belong to this live panel, never to the snapshot or trace history.
+const parkedSessionDrafts = new Map();
+const sessionTraceJobKeys = new Map();
+let sessionJobReviewPending = false;
+let sessionJobDraftChanged = false;
 let sessionBridgeContext = {
   kind: "panel",
   title: "当前求职面板",
@@ -1902,6 +1950,7 @@ function mergeState(input) {
     : "";
   next.profile.photoName = cleanText(next.profile.photoName, 160);
   const resumeOptions = {
+    strictIds: true,
     profileTarget: next.profile.target,
     profileRole: next.profile.role,
   };
@@ -2166,10 +2215,41 @@ function getContext() {
   });
 }
 
+function projectFolderName() {
+  if (!context.cwd) return "";
+  // A POSIX folder name can contain literal backslashes.
+  const separator = context.cwd.startsWith("/") ? "/" : /[\\/]/;
+  return context.cwd.split(separator).filter(Boolean).at(-1);
+}
+
+// Match the console's :status JSON for names with control characters. A
+// directional override can make two different directories look identical.
+function projectDisplayText(text) {
+  if (typeof text !== "string") return "";
+  const quoted = JSON.stringify(text).replace(
+    /[\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/gu,
+    character => "\\u" + character.charCodeAt(0).toString(16).padStart(4, "0"),
+  );
+  return quoted.slice(1, -1) === text ? text : quoted;
+}
+
+function renderWorkspaceLabel() {
+  const name = context.cwd ? projectFolderName() : "浏览器预览";
+  const status = projectReadInterrupted ? "读取中断，等待重试" : context.busy ? "Agent 忙碌中" : "已连接";
+  elements.workspaceName.textContent = projectDisplayText(name || "未绑定项目");
+  elements.workspaceLabel.title = elements.workspaceName.textContent;
+  elements.workspaceStatus.textContent = status;
+  elements.workspaceLabel.closest(".workspace-state").classList.toggle("interrupted", projectReadInterrupted);
+}
+
 function updateContext(next) {
   const wasBusy = Boolean(context.busy);
   const nextContext = next && typeof next === "object" && !Array.isArray(next) ? next : {};
   const bindingChanged = projectContextChanged(context, nextContext);
+  if (context.trusted === true && nextContext.trusted !== true) {
+    heldButtonInputs.clear();
+    parkSessionDraft();
+  }
   let lifecycleProjectStateChanged = false;
   const bootstrapTrace = wasBusy
     ? state.sessionActivity.find((item) => item.id === activeSessionTraceId) || activeTrace()
@@ -2177,7 +2257,18 @@ function updateContext(next) {
   // Host events are complete permission-projected snapshots. A lost identity
   // or permission must clear the previous value instead of inheriting it.
   context = { ...nextContext };
+  const noConsole = context.capabilities?.packageAssets?.hasConsole === false;
+  if (noConsole && document.activeElement === projectCliCounts && !bindingChanged && !panelHidden() && document.hasFocus()) {
+    // Keep the example's shortcut protection until the user moves focus.
+    const summary = projectDetailsPanel.querySelector(":scope > summary");
+    summary.focus({ preventScroll: true });
+    if (document.activeElement === summary) projectCliFocusFallback = summary;
+  }
+  for (const hint of projectConsoleHints) hint.hidden = noConsole;
   if (bindingChanged) {
+    jobSearchId = elements.jobSearchQuery.value = "";
+    elements.resumeVersionSearch.value = "";
+    jobSort = elements.jobSort.value = "added";
     channelCookieAccounts.clear();
     channelCookieAccountLoads.clear();
   }
@@ -2243,8 +2334,8 @@ function updateContext(next) {
   }
   syncActiveTraceLifecycle(wasBusy, Boolean(context.busy));
   if (wasBusy && !context.busy) activeSessionTraceId = "";
-  const name = context.cwd ? context.cwd.split(/[\\/]/).filter(Boolean).at(-1) : "浏览器预览";
-  elements.workspaceLabel.textContent = `${name || "未绑定项目"}${context.busy ? " · Agent 忙碌中" : " · 已连接"}`;
+  renderWorkspaceLabel();
+  renderProjectDirectory();
   elements.generateResume.disabled = Boolean(context.busy);
   elements.tailorResume.disabled =
     Boolean(context.busy) ||
@@ -2270,7 +2361,7 @@ function updateContext(next) {
     Boolean(context.busy) || !isWorkflowEligibleStage(selectedJob()?.status);
   elements.refreshPreparationPlan.disabled = Boolean(context.busy);
   elements.startInterviewDebrief.disabled = Boolean(context.busy);
-  elements.sendSessionInstruction.disabled = Boolean(context.busy) || sessionSubmissionPending;
+  updateSessionSendButton();
   elements.submitJdIntake.disabled = Boolean(context.busy) || jdIntakeSubmissionPending;
   elements.sessionBridgeState.classList.toggle(
     "busy",
@@ -2298,8 +2389,13 @@ function uid(prefix) {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
 }
 
+function displayedJobs() {
+  // Keep a stage search on the original row while the optimistic update is being written.
+  return pendingApplicationSave?.next === state.jobs ? pendingApplicationSave.previous : state.jobs;
+}
+
 function selectedJob() {
-  return state.jobs.find((job) => job.id === state.selectedJobId) ?? null;
+  return displayedJobs().find((job) => job.id === state.selectedJobId) ?? null;
 }
 
 function resumeRecords() {
@@ -2429,17 +2525,20 @@ function renderCareerFlow(bootstrap) {
   );
 }
 
-function nextApplicationItem() {
-  return workflowEligibleJobs()
+function applicationItemsByDate(jobs) {
+  return jobs
     .map((job) => ({ job, application: normalizeJobApplication(job).application }))
-    .filter((item) => item.application.nextAction)
     .sort((left, right) => {
       const leftParsed = new Date(left.application.nextActionAt || "").getTime();
       const rightParsed = new Date(right.application.nextActionAt || "").getTime();
       const leftTime = Number.isFinite(leftParsed) ? leftParsed : Number.MAX_SAFE_INTEGER;
       const rightTime = Number.isFinite(rightParsed) ? rightParsed : Number.MAX_SAFE_INTEGER;
-      return leftTime - rightTime;
-    })[0];
+      return leftTime - rightTime || Number(Boolean(right.application.nextAction)) - Number(Boolean(left.application.nextAction));
+    });
+}
+
+function nextApplicationItem() {
+  return applicationItemsByDate(workflowEligibleJobs()).find((item) => item.application.nextAction);
 }
 
 function renderDashboardFocus(bootstrap) {
@@ -2574,6 +2673,7 @@ function dashboardActionUsesAgent(action) {
 }
 
 async function triageJob(jobId, status) {
+  const scope = currentProject();
   const job = state.jobs.find((item) => item.id === jobId);
   if (!job || job.status !== "inbox" || !["saved", "archived"].includes(status)) return;
   const previousTriageState = {
@@ -2607,6 +2707,7 @@ async function triageJob(jobId, status) {
   persist();
   renderAll();
   const projectSaved = await writeProjectSnapshot();
+  if (!scope.active()) return;
   if (!projectSaved) {
     state.jobs = previousTriageState.jobs;
     state.workflowJobIds = previousTriageState.workflowJobIds;
@@ -2828,6 +2929,15 @@ function sessionActionsFor(target) {
   return [...(byKind[target.kind] || []), ...common].slice(0, 4);
 }
 
+function sessionJobTarget(job) {
+  return {
+    kind: "job",
+    title: `${job.company} · ${job.title}`,
+    detail: `${job.source || "来源待确认"} · ${JD_COMPLETENESS_LABELS[normalizeJdCompleteness(job.jdCompleteness, job.description, true)]}`,
+    payload: { jobId: job.id },
+  };
+}
+
 function currentSessionTarget() {
   const job = selectedJob();
   const report = selectedResearch();
@@ -2876,14 +2986,7 @@ function currentSessionTarget() {
       payload: { jobIds: jobs.map((item) => item.id) },
     };
   }
-  if (job) {
-    return {
-      kind: "job",
-      title: `${job.company} · ${job.title}`,
-      detail: `${job.source || "来源待确认"} · ${JD_COMPLETENESS_LABELS[normalizeJdCompleteness(job.jdCompleteness, job.description, true)]}`,
-      payload: { jobId: job.id },
-    };
-  }
+  if (job) return sessionJobTarget(job);
   return {
     kind: "panel",
     title: "当前求职面板",
@@ -2903,7 +3006,79 @@ function latestTraceForArtifact(kind, id) {
   );
 }
 
+function sessionDraftKey() {
+  return JSON.stringify([projectContextKey(context), draftStorage?.owner ?? null]);
+}
+
+function sessionJobKey(target, source = state) {
+  const ids = target?.kind === "job" ? [target.payload?.jobId]
+    : target?.kind === "jobs" && Array.isArray(target.payload?.jobIds) ? target.payload.jobIds : [];
+  if (!ids.length) return "";
+  return JSON.stringify([snapshotRestoreId(source), ids.map(id => {
+    const job = source.jobs.find(entry => entry.id === id);
+    return job && [id, jobDedupeKey(job), jobMetadataKey(job)];
+  })]);
+}
+
+function parkSessionDraft() {
+  const input = elements.sessionInstruction;
+  if (projectReady && context.trusted === true && input.value) {
+    parkedSessionDrafts.set(sessionDraftKey(), {
+      target: clone(sessionBridgeContext), parent: sessionBridgeParentTraceId,
+      value: input.value, selection: [input.selectionStart, input.selectionEnd, input.selectionDirection],
+      changed: sessionJobDraftChanged, jobs: sessionJobKey(sessionBridgeContext),
+    });
+  }
+  closeSessionBridge();
+  input.blur();
+  sessionBridgeParentTraceId = "";
+  sessionJobDraftChanged = false;
+  sessionBridgeContext = { kind: "panel", title: "", detail: "", payload: {} };
+  input.value = "";
+  elements.sessionContextTitle.textContent = elements.sessionContextDetail.textContent = "";
+  elements.sessionPromptPreview.textContent = "";
+  elements.sessionInstructionCount.textContent = "0 / 2000";
+  elements.sessionQuickActions.replaceChildren();
+  elements.sessionActivityList.replaceChildren();
+  elements.sendSessionInstruction.disabled = true;
+}
+
+function restoreSessionDraft() {
+  const key = sessionDraftKey();
+  const draft = parkedSessionDrafts.get(key);
+  if (!draft) return false;
+  parkedSessionDrafts.delete(key);
+  sessionBridgeContext = draft.target;
+  sessionBridgeParentTraceId = draft.parent;
+  sessionJobDraftChanged = draft.changed || draft.jobs !== sessionJobKey(draft.target);
+  elements.sessionInstruction.value = draft.value;
+  elements.sessionInstruction.setSelectionRange(...draft.selection);
+  return true;
+}
+
+function sessionBridgeAvailable() {
+  return context.trusted === true && projectReady && !document.querySelector(".app-shell").inert;
+}
+
+function sessionTraceJobChanged(activity) {
+  const target = activity?.target;
+  if (!["job", "jobs"].includes(target?.kind)) return false;
+  if (projectContext.snapshotConflict || sessionJobReviewPending) return true;
+  const ids = target.kind === "job" ? [target.payload?.jobId] : target.payload?.jobIds;
+  if (!Array.isArray(ids) || !ids.length) return true;
+  const jobs = ids.map(id => state.jobs.find(job => job.id === id));
+  if (jobs.some(job => !job)) return true;
+  // Older traces carry the displayed title, not the job location or source.
+  // Remember the observed binding even if another draft is later reattached.
+  const original = sessionTraceJobKeys.get(sessionDraftKey())?.get(activity.id);
+  if (original && original !== sessionJobKey(target)) return true;
+  const titles = jobs.map(job => `${job.company} · ${job.title}`);
+  return target.kind === "job" ? target.title !== cleanText(titles[0], 500)
+    : target.detail !== cleanText(titles.join("；"), 1000);
+}
+
 function inspectSessionTrace(traceId) {
+  if (!sessionBridgeAvailable()) return;
   const workspace = context.cwd || "preview";
   const activity = state.sessionActivity.find(
     (item) => item.id === traceId && (item.workspace || "preview") === workspace,
@@ -2911,8 +3086,11 @@ function inspectSessionTrace(traceId) {
   if (!activity) return notify("这条生成记录已经不在当前项目的最近 Trace 中", "error");
   focusedSessionTraceId = activity.id;
   state.sessionTraceFilter = "all";
-  sessionBridgeContext = clone(activity.target || currentSessionTarget());
-  sessionBridgeParentTraceId = activity.id;
+  restoreSessionDraft();
+  if (!elements.sessionInstruction.value && !sessionJobDraftChanged && !sessionTraceJobChanged(activity)) {
+    sessionBridgeContext = clone(activity.target || currentSessionTarget());
+    sessionBridgeParentTraceId = activity.id;
+  }
   renderSessionBridge();
   elements.sessionBridge.hidden = false;
   requestAnimationFrame(() => {
@@ -2922,7 +3100,36 @@ function inspectSessionTrace(traceId) {
   });
 }
 
-function renderSessionBridge() {
+function sessionDraftWarning() {
+  if (!sessionJobDraftChanged && !["job", "jobs"].includes(sessionBridgeContext.kind)) return "";
+  if (projectContext.snapshotConflict) return "请先处理项目同步冲突，再核对岗位。";
+  if (sessionJobReviewPending) return "正在重新核对项目中的岗位，暂不能发送。";
+  if (sessionJobDraftChanged) return "原岗位已删除或变更。草稿仍保留，请核对并选择新目标。";
+  return "";
+}
+
+function updateSessionSendButton() {
+  elements.sendSessionInstruction.disabled = !sessionBridgeAvailable() ||
+    Boolean(context.busy || sessionSubmissionPending || sessionDraftWarning());
+}
+
+function rememberSessionActionFocus() {
+  const active = document.activeElement;
+  if (!document.hasFocus() || !elements.sessionBridge.contains(active) || !(active instanceof HTMLButtonElement)) return;
+  const target = sessionBridgeContext;
+  const key = ["data-session-quick-index", "data-session-activity-id", "data-rerun-session-activity-id"]
+    .find(name => active.hasAttribute(name));
+  return () => {
+    if (target !== sessionBridgeContext || elements.sessionBridge.hidden || panelHidden() ||
+        !document.hasFocus() || document.activeElement !== document.body) return;
+    const action = active.isConnected ? active : key &&
+      elements.sessionBridge.querySelector(`[${key}="${CSS.escape(active.getAttribute(key))}"]`);
+    if (action && !action.disabled && action.textContent === active.textContent) action.focus({ preventScroll: true });
+  };
+}
+
+function renderSessionBridge(replacement = null) {
+  if (!sessionBridgeAvailable()) return;
   const target = sessionBridgeContext;
   const kindLabels = {
     panel: "当前面板",
@@ -2942,19 +3149,38 @@ function renderSessionBridge() {
     gap: "能力缺口",
     debrief: "真实复盘",
   };
-  elements.sessionContextKind.textContent = kindLabels[target.kind] || "面板对象";
+  const warning = sessionDraftWarning();
+  elements.sessionBridge.toggleAttribute("data-target-warning", Boolean(warning));
+  elements.sessionContextKind.textContent = warning ? "请核对发送目标" : kindLabels[target.kind] || "面板对象";
   elements.sessionContextTitle.textContent = target.title;
-  elements.sessionContextDetail.textContent = target.detail;
-  const actions = sessionActionsFor(target);
-  elements.sessionQuickActions.replaceChildren(
-    ...actions.map((action, index) => {
-      const button = makeTextElement("button", "", action.label);
-      button.type = "button";
-      button.dataset.sessionQuickIndex = String(index);
-      return button;
-    }),
-  );
-  elements.sendSessionInstruction.disabled = Boolean(context.busy) || sessionSubmissionPending;
+  elements.sessionContextDetail.textContent = warning || target.detail;
+  if (sessionJobDraftChanged) {
+    // A past trace can point at a retired job. Only offer a live target.
+    const requested = replacement?.kind === "job" && state.jobs.find(job => job.id === replacement.payload?.jobId);
+    const next = requested ? sessionJobTarget(requested) : currentSessionTarget();
+    const id = next.kind === "job" ? next.payload.jobId : "";
+    const location = id && state.jobs.find(job => job.id === id)?.location;
+    const rebind = makeTextElement("button", "", `将草稿用于「${next.title}」${location || ""}${id ? `（${id}）` : ""}`);
+    rebind.type = "button";
+    rebind.disabled = projectContext.snapshotConflict || sessionJobReviewPending;
+    rebind.addEventListener("click", () => {
+      if (!rebind.isConnected || !sessionBridgeAvailable() || !sessionJobDraftChanged || rebind.disabled) return;
+      sessionJobDraftChanged = false;
+      openSessionBridge(next, elements.sessionInstruction.value);
+    });
+    elements.sessionQuickActions.replaceChildren(rebind);
+  } else {
+    elements.sessionQuickActions.replaceChildren(
+      ...sessionActionsFor(target).map((action, index) => {
+        const button = makeTextElement("button", "", action.label);
+        button.type = "button";
+        button.disabled = Boolean(warning);
+        button.dataset.sessionQuickIndex = String(index);
+        return button;
+      }),
+    );
+  }
+  updateSessionSendButton();
   renderSessionInstructionPreview();
   renderSessionActivity();
 }
@@ -2964,6 +3190,13 @@ function openSessionBridge(
   suggestedPrompt = "",
   parentTraceId = "",
 ) {
+  if (!sessionBridgeAvailable()) return;
+  if (restoreSessionDraft() || sessionJobDraftChanged) {
+    renderSessionBridge(target);
+    elements.sessionBridge.hidden = false;
+    elements.sessionInstruction.focus();
+    return;
+  }
   focusedSessionTraceId = "";
   const previousTarget = JSON.stringify([sessionBridgeContext.kind, sessionBridgeContext.payload]);
   const nextTarget = JSON.stringify([target.kind, target.payload]);
@@ -3051,16 +3284,27 @@ function buildSessionBridgePrompt(instruction, target = sessionBridgeContext) {
 function renderSessionInstructionPreview() {
   const instruction = elements.sessionInstruction.value;
   elements.sessionInstructionCount.textContent = `${instruction.length} / 2000`;
-  elements.sessionPromptPreview.textContent = instruction.trim()
+  elements.sessionPromptPreview.textContent = sessionDraftWarning() || (instruction.trim()
     ? buildSessionBridgePrompt(instruction.trim())
-    : "填写上面的指令后，这里会显示完整上下文。";
+    : "填写上面的指令后，这里会显示完整上下文。");
 }
 
 function renderSessionActivity() {
+  if (!sessionBridgeAvailable()) return;
   const workspace = context.cwd || "preview";
   const workspaceActivities = (state.sessionActivity || []).filter(
     (item) => (item.workspace || "preview") === workspace,
   );
+  // Bound the remembered job links to the current trace history (24 entries).
+  const owner = sessionDraftKey();
+  const previous = sessionTraceJobKeys.get(owner);
+  const links = new Map();
+  for (const activity of workspaceActivities) {
+    const link = previous?.get(activity.id) || sessionJobKey(activity.target);
+    if (link) links.set(activity.id, link);
+  }
+  if (links.size) sessionTraceJobKeys.set(owner, links);
+  else sessionTraceJobKeys.delete(owner);
   const finalizedActivities = workspaceActivities.filter((item) =>
     ["completed", "partial", "failed"].includes(item.status),
   );
@@ -3228,6 +3472,10 @@ function renderSessionActivity() {
     const rerunButton = makeTextElement("button", "session-trace-rerun", "重新执行");
     rerunButton.type = "button";
     rerunButton.dataset.rerunSessionActivityId = activity.id;
+    if (sessionTraceJobChanged(activity)) {
+      continueButton.disabled = rerunButton.disabled = true;
+      continueButton.title = rerunButton.title = "请先核对最新岗位，旧记录仅供查看";
+    }
     const traceActions = document.createElement("div");
     traceActions.className = "session-trace-actions";
     traceActions.append(rerunButton, continueButton);
@@ -3423,9 +3671,10 @@ function openTraceArtifact(kind, id) {
     state.activeView = "interviews";
     state.interviewWorkspaceMode = "practice";
   } else if (kind === "job") {
-    if (!state.jobs.some((item) => item.id === id)) return;
-    state.selectedJobId = id;
-    state.activeView = "dashboard";
+    const job = state.jobs.find((item) => item.id === id);
+    if (!job) return;
+    closeSessionBridge();
+    return openJobInPool(job);
   } else if (kind === "research") {
     const report = state.jobResearch.find((item) => item.id === id);
     if (!report) return;
@@ -3556,8 +3805,12 @@ function criticalDraftRecoverySnapshot(source = state) {
 }
 
 function saveCriticalDraftRecovery(source = state) {
+  const drafts = criticalDraftRecoverySnapshot(source);
+  const key = JSON.stringify(drafts);
+  if (!draftStorage || key === lastDraftRecovery) return;
   try {
-    draftStorage?.retain(criticalDraftRecoverySnapshot(source));
+    draftStorage.retain(drafts);
+    lastDraftRecovery = key;
   } catch (error) {
     draftStatus(`浏览器备份未保存：${error.message}。请下载草稿备份。`);
   }
@@ -3671,6 +3924,8 @@ function markProjectSnapshotConflict(
   projectContext.snapshotDirty = true;
   projectContext.snapshotError = message;
   renderMaterials();
+  renderSessionBridge();
+  if (panelInterviewStage) renderPanelInterviewStage();
 }
 
 function clearProjectSnapshotConflict() {
@@ -3701,8 +3956,12 @@ async function writeProjectSnapshotNow(scope = currentProject()) {
     let expectedModifiedAt = null;
     let expectedRevision;
     let previousSnapshot = null;
+    let readCompleted = false;
     try {
       const existing = await scope.call("workspace.readText", { path: PROJECT_STATE_PATH });
+      readCompleted = true;
+      projectReadInterrupted = false;
+      renderWorkspaceLabel();
       if (projectSnapshotChangedExternally(existing)) {
         markProjectSnapshotConflict(existing);
         setProjectSnapshotSaveProgress(false);
@@ -3731,6 +3990,8 @@ async function writeProjectSnapshotNow(scope = currentProject()) {
       } else {
         projectContext.snapshotDirty = true;
         projectContext.snapshotUnreadable = true;
+        projectReadInterrupted = !readCompleted && projectContext.hasSnapshot;
+        renderWorkspaceLabel();
         projectContext.snapshotError = `无法安全读取现有项目快照：${message.slice(0, 240)}`;
         setProjectSnapshotSaveProgress(false);
         return false;
@@ -3800,7 +4061,7 @@ async function writeProjectSnapshotNow(scope = currentProject()) {
 }
 
 function writeProjectSnapshot() {
-  if (!projectReady) return Promise.resolve(false);
+  if (!projectReady || projectContext.snapshotConflict) return Promise.resolve(false);
   const scope = currentProject();
   clearTimeout(projectSnapshotTimer);
   projectSnapshotTimer = null;
@@ -3818,7 +4079,9 @@ function writeProjectSnapshot() {
       }
       return saved;
     })().finally(() => {
-      if (scope.active()) projectSnapshotSaveInFlight = null;
+      if (!scope.active()) return;
+      projectSnapshotSaveInFlight = null;
+      if (projectContext.snapshotConflict) elements.reloadProjectConflict.disabled = false;
     });
   }
   return projectSnapshotSaveInFlight.then(
@@ -3827,7 +4090,7 @@ function writeProjectSnapshot() {
 }
 
 function scheduleProjectSnapshotSave(delay = 500) {
-  if (!projectReady) return;
+  if (!projectReady || projectContext.snapshotConflict) return;
   const scope = currentProject();
   clearTimeout(projectSnapshotTimer);
   projectContext.snapshotDirty = true;
@@ -3968,14 +4231,41 @@ async function importScheduledDiscoveryRuns() {
   }
 }
 
+function projectRefreshKey() {
+  const snapshot = projectSnapshotPayload();
+  // Filtering the pool can move its selection without changing a job.
+  delete snapshot.selectedJobId;
+  return projectSnapshotSemanticKey(snapshot);
+}
+
+function pendingEditorKey() {
+  return JSON.stringify([
+    projectSnapshotRequestedVersion, projectRefreshKey(), criticalDraftRecoverySnapshot(),
+    candidateProfileFormFields(), state.jobs.map(job => applicationEdits.get(job)),
+  ]);
+}
+
 async function syncProjectContext({
   quiet = true,
   localStateSource = state,
   allowLegacyMigration = false,
   browserRecoveries = [],
   beforeAdopt = null,
+  readActive = () => true,
 } = {}) {
-  const scope = currentProject();
+  const project = currentProject();
+  // A hidden or superseded refresh must not issue more shard reads or retries.
+  // Initial loads, explicit reads and project writes have their own lifetimes.
+  const scope = {
+    ...project,
+    call(method, params) {
+      if (!readActive()) throw new Error("当前快照刷新已暂停");
+      return project.call(method, params);
+    },
+  };
+  const retry = !quiet && projectContext.snapshotReloading;
+  const previousState = state;
+  const confirmedEdits = retry ? pendingEditorKey() : null;
   let localState = compactPanelLocalState(localStateSource);
   try {
     const [info, listing] = await Promise.all([
@@ -3983,25 +4273,38 @@ async function syncProjectContext({
       hostCallWithRateLimitRetry("workspace.list", { path: "." }, 6, scope),
     ]);
     scope.check();
+    if (!readActive()) return false;
     const entries = listing?.entries ?? [];
-    projectContext.name =
-      info?.name || context.cwd?.split(/[\\/]/).filter(Boolean).at(-1) || "当前项目";
+    projectContext.name = info?.name || projectFolderName() || "当前项目";
     projectContext.hasCodeshellFile = entries.some(
       (entry) => String(entry.name || "").toLowerCase() === "codeshell.md",
     );
+    let receivedRoot = false;
     try {
       const snapshot = await hostCallWithRateLimitRetry("workspace.readText", {
         path: PROJECT_STATE_PATH,
       }, 6, scope);
+      receivedRoot = true;
       const root = JSON.parse(snapshot.content);
       const parsed = await readProjectSnapshotShards(root, scope);
       scope.check();
+      if (!readActive()) return false;
       if (parsed?.schemaVersion !== 1 && parsed?.schemaVersion !== 2) {
         throw new Error("项目快照 schemaVersion 不受支持");
+      }
+      if (Object.hasOwn(parsed, "jobs") && (!Array.isArray(parsed.jobs) ||
+          parsed.jobs.some(job => !job || typeof job !== "object" || Array.isArray(job)))) {
+        throw new Error("项目快照的岗位列表格式无效");
       }
       // Background reads must recheck the live editor after all IO. The user
       // may have typed or saved since this reload captured its local baseline.
       if (beforeAdopt && !beforeAdopt(snapshot)) return false;
+      if (retry && (confirmedEdits !== pendingEditorKey() || projectSnapshotSaveInFlight)) {
+        markProjectSnapshotConflict(snapshot, "重新读取期间有新的编辑，当前输入已保留。请再次确认后读取");
+        return false;
+      }
+      if (beforeAdopt) localState = compactPanelLocalState(state);
+      if (retry) localState = { ...compactPanelLocalState(state), resumeDraft: localState.resumeDraft };
       let projectSnapshotNeedsMigration = parsed.schemaVersion === 1;
       const projectStorageNeedsMigration = projectSnapshotStorageNeedsMigration(root, parsed);
       const selectedDrafts = selectSnapshotLocalState(parsed, localState, browserRecoveries);
@@ -4014,6 +4317,22 @@ async function syncProjectContext({
       }
       projectContext.snapshotRestoreNotice = selectedDrafts.retired.length > 0;
       const migrated = mergeState({ ...parsed, ...localState });
+      const stage = panelInterviewStage;
+      if (beforeAdopt && stage) {
+        const target = source => interviewAnswerTarget(source, stage.currentQuestionId, stage.mockSessionId, stage.lastAttemptId);
+        if (target(state) !== target(migrated)) {
+          markProjectSnapshotConflict(snapshot, "练习的题目、场次或已保存的回答在外部发生变化。原输入仍保留，重新读取后可从草稿备份找回");
+          return false;
+        }
+      }
+      if (beforeAdopt && !canCarryCareerDraft(migrated)) {
+        markProjectSnapshotConflict(snapshot, "正在编辑的经历库记录已在外部更新。重新读取后可核对改动，当前输入仍保留");
+        return false;
+      }
+      if (!retry && !carryApplicationEdits(migrated)) {
+        markProjectSnapshotConflict(snapshot, "待保存的投递进度与外部岗位变更冲突。已保留本页输入，未覆盖项目内容");
+        return false;
+      }
       // Empty legacy projects need no eager write. Migrate actual facts with
       // a backup; otherwise persist the marker with the next explicit edit.
       projectSnapshotNeedsMigration ||= Number(parsed.careerLibraryMigrationVersion || 0) < 1 &&
@@ -4022,7 +4341,25 @@ async function syncProjectContext({
       if (!Array.isArray(parsed.workflowRuns)) migrated.workflowRuns = [];
       if (!Array.isArray(parsed.preparationPlans)) migrated.preparationPlans = [];
       if (!Array.isArray(parsed.interviewDebriefs)) migrated.interviewDebriefs = [];
+      projectContext.detachedAnswer = detachChangedInterviewDraft(migrated);
+      checkPendingJobRemoval(migrated);
+      if ((beforeAdopt || retry) && (!elements.sessionBridge.hidden || elements.sessionInstruction.value.trim())) {
+        sessionJobDraftChanged ||= sessionJobKey(sessionBridgeContext) !== sessionJobKey(sessionBridgeContext, migrated);
+      }
       state = migrated;
+      // beforeAdopt already checked the live form. An untouched editor must
+      // follow its new baseline or a later save would write the old profile.
+      if (beforeAdopt && candidateProfileEditMode) populateCandidateProfile();
+      if (state.activeView === "dashboard") {
+        renderSourceFilter();
+        alignSelectedJobToCurrentFilter();
+      }
+      if (retry) {
+        candidateProfileEditMode = false;
+        resumeManualEditRevisionStarted = false;
+        projectSnapshotRequestedVersion = projectSnapshotCommittedVersion;
+        persist();
+      }
       projectContext.hasSnapshot = true;
       projectContext.lastSyncedAt = parsed.updatedAt || "";
       projectContext.snapshotRevision = snapshot.revision || "";
@@ -4031,6 +4368,9 @@ async function syncProjectContext({
       projectContext.snapshotDirty = false;
       projectContext.snapshotError = "";
       projectContext.snapshotUnreadable = false;
+      projectReadInterrupted = false;
+      if (retry && context.trusted) sessionJobReviewPending = false;
+      renderWorkspaceLabel();
       projectContext.snapshotStorageMigrationPending = projectSnapshotNeedsMigration || projectStorageNeedsMigration;
       clearProjectSnapshotConflict();
       const resumeDraftRecovery = recoverResumeEditorDraft();
@@ -4048,24 +4388,26 @@ async function syncProjectContext({
           recoverySaved ? "success" : "error",
         );
       }
-      if (allowLegacyMigration || projectSnapshotNeedsMigration) persist();
+      if (allowLegacyMigration || projectSnapshotNeedsMigration || projectContext.detachedAnswer) persist();
+      if (projectContext.detachedAnswer) draftStatus(detachedAnswerNotice);
       if (projectSnapshotNeedsMigration || projectStorageNeedsMigration) {
         const migratedProject = await writeProjectSnapshot();
         scope.check();
         if (!migratedProject) projectContext.snapshotDirty = true;
       }
     } catch (error) {
-      if (!scope.active()) return;
+      if (!scope.active() || !readActive()) return false;
       const message = error instanceof Error ? error.message : String(error || "");
       const snapshotMissing = /ENOENT|no such file|file not found/i.test(message);
-      if (beforeAdopt) {
-        projectContext.snapshotError = `无法安全读取外部项目更新：${message.slice(0, 240)}`;
+      if (retry || (beforeAdopt && (!snapshotMissing || projectContext.hasSnapshot))) {
         projectContext.snapshotUnreadable = true;
-        renderMaterials();
+        markProjectSnapshotConflict({}, "无法安全读取外部项目更新。当前输入已保留，请检查项目文件后重试");
         return false;
       }
       projectContext.hasSnapshot = false;
       projectContext.snapshotUnreadable = !snapshotMissing;
+      projectReadInterrupted = !receivedRoot && !snapshotMissing;
+      renderWorkspaceLabel();
       projectContext.snapshotStorageMigrationPending = false;
       if (snapshotMissing) {
         projectContext.snapshotRevision = "";
@@ -4092,7 +4434,14 @@ async function syncProjectContext({
         state = mergeState({ ...emptyProjectState(), ...localState });
       }
     }
+    const restoreFocus = beforeAdopt ? rememberRecordFocus(previousState) : null;
+    // During a confirmed reload the user may have returned to a different
+    // field or moved into the host. Check before rendering removes controls.
+    const focusCareer = retry && state.activeView === "career" && state.careerDraft?.dirty &&
+      (document.activeElement === document.body || document.activeElement === elements.reloadProjectConflict);
     renderAll();
+    restoreFocus?.();
+    if (focusCareer && scope.active() && !panelHidden() && document.hasFocus()) careerLibraryUI.focusEditor();
     void importScheduledDiscoveryRuns();
     if (!quiet) {
       notify(
@@ -4112,25 +4461,98 @@ async function syncProjectContext({
 }
 
 function hasUnsavedProjectEditors() {
-  return Boolean(state.careerDraft?.dirty || (resumeMode === "edit" && resumeManualEditRevisionStarted) || candidateProfileHasUnsavedChanges());
+  const draft = state.careerDraft;
+  const field = textComposition?.target;
+  if (candidateProfileEditMode && Object.entries(candidateProfileInputs).some(([key, input]) =>
+    field === input || input.value !== state.profile[key])) return true;
+  if (field && (field === elements.resumeEditor || field.matches?.("[data-career-field]") ||
+      Object.values(applicationInputs).includes(field)) &&
+      field.value !== textComposition.before) return true;
+  return Boolean((draft?.dirty && (!draft.id || !draft.base)) ||
+    (resumeMode === "edit" && resumeManualEditRevisionStarted) || candidateProfileHasUnsavedChanges());
 }
 
-async function checkProjectSnapshotRevision({ notifyOnReload = true } = {}) {
+function canCarryCareerDraft(next) {
+  const draft = state.careerDraft;
+  if (!draft?.dirty) return true;
+  if (!draft.id || !draft.base || snapshotRestoreId(state) !== snapshotRestoreId(next)) return false;
+  const field = CAREER_COLLECTIONS[draft.kind];
+  const previous = state[field].find(record => record.id === draft.id);
+  const incoming = next[field].find(record => record.id === draft.id);
+  return Boolean(previous && incoming && JSON.stringify(previous) === JSON.stringify(incoming));
+}
+
+function refreshOpenProject({ quiet, readActive }) {
+  const baseline = projectRefreshKey();
+  const savedThrough = projectSnapshotRequestedVersion;
+  return syncProjectContext({
+    quiet,
+    readActive,
+    beforeAdopt: latest => {
+      if (projectContext.snapshotDirty || hasUnsavedProjectEditors() || careerMutationPending ||
+          projectSnapshotSaveInFlight || savedThrough !== projectSnapshotRequestedVersion ||
+          baseline !== projectRefreshKey()) {
+        markProjectSnapshotConflict(latest);
+        notify("读取更新期间有新的编辑，当前输入已保留，请处理同步冲突", "error");
+        return false;
+      }
+      return true;
+    },
+  });
+}
+
+function panelHidden() {
+  // A host can keep the document focused and visible when it hides this panel.
+  return context.visible === false || document.hidden || pageSuspended;
+}
+
+async function checkProjectSnapshotRevision({ notifyOnReload = true, reviewSessionJobs = false } = {}) {
   const scope = currentProject();
   if (
+    !projectReady ||
+    projectSnapshotWatchTimer === null ||
     draftImportBusy ||
-    projectSnapshotRevisionCheckInFlight ||
+    activeSnapshotCheck ||
     projectSnapshotSaveInFlight ||
     !window.codeshellPanel?.call ||
     !context.cwd ||
-    document.hidden ||
-    projectContext.snapshotUnreadable
+    panelHidden() ||
+    projectContext.snapshotConflict ||
+    (projectContext.snapshotUnreadable && !projectReadInterrupted)
   ) {
     return;
   }
-  projectSnapshotRevisionCheckInFlight = true;
+  // A suspended page can return before a previous Host read has settled.
+  const readActive = () => scope.active() && activeSnapshotCheck === readActive && !panelHidden();
+  activeSnapshotCheck = readActive;
+  let restoreSessionFocus;
   try {
+    // While the panel was hidden a CLI edit could have reassigned the same job ID.
+    // Keep the draft editable, but hold sends and trace reuse until this read wins.
+    if (reviewSessionJobs && state.jobs.length && !sessionJobReviewPending) {
+      sessionJobReviewPending = true;
+      restoreSessionFocus = rememberSessionActionFocus();
+      if (!elements.sessionBridge.hidden) renderSessionBridge();
+    }
     const snapshot = await scope.call("workspace.readText", { path: PROJECT_STATE_PATH });
+    if (!readActive()) return;
+    if (projectReadInterrupted) {
+      projectReadInterrupted = false;
+      renderWorkspaceLabel();
+      if (projectContext.snapshotUnreadable && projectContext.hasSnapshot) {
+        // A failed pre-write read is recoverable only against the exact original
+        // revision. Never replay the write just because connectivity returned.
+        if (!projectContext.snapshotRevision || projectContext.snapshotRevision !== snapshot.revision) {
+          markProjectSnapshotConflict(snapshot, "读取中断期间项目版本发生变化或无法核实。当前输入已保留");
+          return;
+        }
+        projectContext.snapshotUnreadable = false;
+        projectContext.snapshotError = "";
+        renderMaterials();
+        renderJobPoolDetail(selectedJob());
+        notify("项目已重新连接，请核对当前输入后重试保存");
+      }
+    }
     if (!projectSnapshotChangedExternally(snapshot)) return;
     if (projectContext.snapshotDirty || hasUnsavedProjectEditors()) {
       const wasAlreadyVisible = projectContext.snapshotConflict;
@@ -4140,21 +4562,12 @@ async function checkProjectSnapshotRevision({ notifyOnReload = true } = {}) {
       }
       return;
     }
-    const baseline = projectSnapshotSemanticKey(projectSnapshotPayload());
-    const savedThrough = projectSnapshotRequestedVersion;
-    const reloaded = await syncProjectContext({
-      quiet: true,
-      localStateSource: compactPanelLocalState(state),
-      beforeAdopt: latest => {
-        if (projectContext.snapshotDirty || hasUnsavedProjectEditors() || careerMutationPending || projectSnapshotSaveInFlight || savedThrough !== projectSnapshotRequestedVersion || baseline !== projectSnapshotSemanticKey(projectSnapshotPayload())) {
-          markProjectSnapshotConflict(latest);
-          notify("读取更新期间有新的编辑；当前输入已保留，请处理同步冲突", "error");
-          return false;
-        }
-        return true;
-      },
-    });
-    if (reloaded && scope.active() && notifyOnReload) {
+    const reloaded = await refreshOpenProject({ quiet: true, readActive });
+    if (!reloaded && readActive() && sessionJobReviewPending && !projectContext.snapshotConflict) {
+      projectReadInterrupted = true;
+      renderWorkspaceLabel();
+    }
+    if (reloaded && readActive() && notifyOnReload) {
       notify(
         state.resume.source === "cli"
           ? "检测到项目数据更新，面板已自动重新读取；当前简历由 Chat / CLI 保存"
@@ -4163,28 +4576,57 @@ async function checkProjectSnapshotRevision({ notifyOnReload = true } = {}) {
       );
     }
   } catch (error) {
-    if (!scope.active()) return;
+    if (!readActive()) return;
     const message = error instanceof Error ? error.message : String(error || "");
-    if (projectContext.hasSnapshot && /ENOENT|no such file|file not found/i.test(message)) {
+    if (/ENOENT|no such file|file not found/i.test(message)) {
+      if (!projectContext.hasSnapshot) return;
       const wasAlreadyVisible = projectContext.snapshotConflict;
       markProjectSnapshotConflict(
         {},
         "项目快照已被其他窗口或任务移除。当前面板不会重新创建或覆盖它",
       );
       if (!wasAlreadyVisible) notify("项目快照已在外部移除；当前修改仍保留", "error");
+    } else {
+      projectReadInterrupted = true;
+      renderWorkspaceLabel();
     }
   } finally {
-    if (scope.active()) projectSnapshotRevisionCheckInFlight = false;
+    if (activeSnapshotCheck === readActive) {
+      activeSnapshotCheck = null;
+      if (sessionJobReviewPending && !projectReadInterrupted && context.trusted) {
+        sessionJobReviewPending = false;
+        if (!elements.sessionBridge.hidden) renderSessionBridge();
+        restoreSessionFocus?.();
+      }
+    }
   }
 }
 
-function startProjectSnapshotWatch() {
+function pauseProjectSnapshotWatch() {
+  heldButtonInputs.clear();
+  closeProjectDirectory();
   clearInterval(projectSnapshotWatchTimer);
   projectSnapshotWatchTimer = null;
-  if (!window.codeshellPanel?.call || !context.cwd) return;
+  activeSnapshotCheck = null;
+  projectTaskPolling?.pause();
+}
+
+function startProjectSnapshotWatch() {
+  if (projectSnapshotWatchTimer !== null || panelHidden() || !projectReady ||
+      document.querySelector(".app-shell").inert || !window.codeshellPanel?.call || !context.cwd) return;
   projectSnapshotWatchTimer = setInterval(() => {
     void checkProjectSnapshotRevision();
   }, 15_000);
+}
+
+function resumeProjectSnapshotWatch() {
+  if (panelHidden()) return;
+  if (projectEpoch === 0) return void connectInitialProject();
+  projectWatchResumeVersion++;
+  const wasPaused = projectSnapshotWatchTimer === null;
+  startProjectSnapshotWatch();
+  projectTaskPolling?.resume();
+  void checkProjectSnapshotRevision({ reviewSessionJobs: wasPaused });
 }
 
 function extractKeywords(job) {
@@ -4229,77 +4671,92 @@ function calculateMatch(job) {
   return Math.round((evidenceScore * 0.75 + Number(job.match || 70) * 0.25) / 1);
 }
 
-function todayNextAction() {
-  const pendingIntake = (state.jdIntakeItems || []).filter((item) =>
-    ["staged", "processing", "needs_review", "failed"].includes(item.status),
-  ).length;
-  const inboxJobs = state.jobs.filter((job) => job.status === "inbox").length;
-  const activeApplications = state.jobs.filter((job) =>
-    ["applied", "screening", "interviewing", "offer"].includes(job.status),
-  ).length;
-  const readyQuestions = questionBankStats(state.questionBank).ready;
+function isOngoingApplication(job) {
+  return ["applied", "screening", "interviewing", "offer"].includes(job.status);
+}
+
+function todayActions() {
   if (!context.cwd || !projectContext.hasSnapshot) {
-    return {
+    return [{
       action: "data",
       title: "先确认求职数据项目",
       detail: "绑定个人资料、经历和长期文件后，面板里的修改才能稳定写回项目。",
       label: "检查数据",
-    };
+    }];
   }
+  const actions = [];
+  const pendingIntake = (state.jdIntakeItems || []).filter((item) =>
+    ["staged", "processing", "needs_review", "failed"].includes(item.status),
+  ).length;
   if (pendingIntake) {
-    return {
+    actions.push({
       action: "inbox",
       title: `处理 ${pendingIntake} 个 JD 来源`,
       detail: "确认截图、文件或聊天文字的识别结果，再把完整 JD 放进岗位池。",
       label: "打开收件箱",
-    };
+    });
   }
-  if (inboxJobs) {
-    return {
+  const applications = applicationItemsByDate(state.jobs.filter(isOngoingApplication));
+  for (const { job, application } of applications) {
+    actions.push({
+      action: "applications",
+      jobId: job.id,
+      title: `${job.company} · ${job.title}`,
+      detail: [APPLICATION_STAGE_LABELS[job.status], application.nextActionAt?.slice(0, 10),
+        application.nextAction || "记录下一步安排"].filter(Boolean).join(" · "),
+      label: "更新投递进展",
+    });
+  }
+  const inbox = state.jobs.filter((job) => job.status === "inbox");
+  if (inbox.length) {
+    actions.push({
       action: "triage",
-      title: `筛选 ${inboxJobs} 个新岗位`,
-      detail: "先决定是否感兴趣；未确认的岗位不会触发简历或面试任务。",
+      jobId: inbox[0].id,
+      title: `筛选 ${inbox.length} 个新岗位`,
+      detail: "先决定是否感兴趣。未确认的岗位不会触发简历或面试任务。",
       label: "开始筛选",
-    };
+    });
   }
   if (!state.jobs.length) {
-    return {
+    actions.push({
       action: "channels",
       title: "获取第一份完整 JD",
       detail: "可以从招聘渠道、聊天转发或项目文件开始。",
       label: "获取岗位",
-    };
+    });
   }
   if (!baseResumes().length) {
-    return {
+    actions.push({
       action: "resume",
-      title: "建立第一份方向级 Base Resume",
-      detail: "先沉淀稳定母版，之后的岗位定制版才不会覆盖真实事实。",
+      title: "建立第一份基础简历",
+      detail: "先保存基础简历，之后再针对具体岗位调整。",
       label: "打开简历",
-    };
+    });
   }
+  const readyQuestions = questionBankStats(state.questionBank).ready;
   if (readyQuestions) {
-    return {
+    actions.push({
       action: "interview",
       title: `练习一道题（${readyQuestions} 道可用）`,
       detail: "单题作答、保存和评分都可以直接在面板完成。",
       label: "开始练习",
-    };
+    });
   }
-  if (activeApplications) {
-    return {
-      action: "applications",
-      title: `跟进 ${activeApplications} 个进行中的投递`,
-      detail: "更新沟通、面试或 Offer 阶段，让后续建议保持准确。",
-      label: "查看投递",
-    };
+  if (!actions.length) {
+    actions.push({
+      action: "jobs",
+      title: "从关注岗位中选择今天的目标",
+      detail: "打开岗位池，查看详情并决定下一步准备动作。",
+      label: "查看岗位",
+    });
   }
-  return {
-    action: "jobs",
-    title: "从关注岗位中选择今天的目标",
-    detail: "打开岗位池，查看详情并决定下一步准备动作。",
-    label: "查看岗位",
-  };
+  return actions;
+}
+
+function setTodayAction(button, item) {
+  button.dataset.todayAction = item.action;
+  if (item.jobId) button.dataset.todayJobId = item.jobId;
+  else delete button.dataset.todayJobId;
 }
 
 function renderToday() {
@@ -4307,7 +4764,7 @@ function renderToday() {
   const digest = buildJobResearchDigest(state);
   document.querySelector("#today-research-overview").textContent = `正式岗位 ${digest.counts.formal} · 线索 ${digest.counts.leads} · 公司调研 ${digest.counts.companyResearch} · 未核验 ${digest.counts.unverified}`;
   document.querySelector("#today-job-digest").textContent = digest.markdown;
-  const next = todayNextAction();
+  const [next, ...tasks] = todayActions();
   const date = new Date();
   elements.todayDate.textContent = new Intl.DateTimeFormat("zh-CN", {
     month: "long",
@@ -4318,34 +4775,20 @@ function renderToday() {
   elements.todayFocusTitle.textContent = next.title;
   elements.todayFocusDetail.textContent = next.detail;
   elements.todayFocusAction.textContent = next.label;
-  elements.todayFocusAction.dataset.todayAction = next.action;
+  setTodayAction(elements.todayFocusAction, next);
 
-  const tasks = [];
-  const pendingIntake = state.jdIntakeItems.filter((item) =>
-    ["staged", "processing", "needs_review", "failed"].includes(item.status),
-  ).length;
-  const inboxJobs = state.jobs.filter((job) => job.status === "inbox").length;
-  const activeApplications = state.jobs.filter((job) =>
-    ["applied", "screening", "interviewing", "offer"].includes(job.status),
-  ).length;
-  if (pendingIntake) tasks.push(["inbox", "确认 JD 收件箱", `${pendingIntake} 个来源等待处理`]);
-  if (inboxJobs) tasks.push(["triage", "筛选新岗位", `${inboxJobs} 个岗位等待决定`]);
-  if (!baseResumes().length) tasks.push(["resume", "建立 Base Resume", "沉淀可复用的简历母版"]);
-  if (questionBankStats(state.questionBank).ready) {
-    tasks.push(["interview", "完成一次单题练习", `${questionBankStats(state.questionBank).ready} 道题可直接开始`]);
-  }
-  if (activeApplications) tasks.push(["applications", "更新投递进展", `${activeApplications} 个进行中`]);
-  if (!tasks.length) tasks.push(["jobs", "查看关注岗位", "选择下一项准备工作"]);
-  elements.todayTaskCount.textContent = `${tasks.length} 项`;
+  elements.todayTaskCount.textContent = tasks.length > 3 ? `前 3 项 · 共 ${tasks.length} 项` : `${tasks.length} 项`;
   elements.todayTaskList.replaceChildren();
-  for (const [action, title, detail] of tasks.slice(0, 4)) {
+  for (const item of tasks.slice(0, 3)) {
     const button = document.createElement("button");
     button.type = "button";
-    button.dataset.todayAction = action;
-    button.append(makeTextElement("strong", "", title), makeTextElement("small", "", detail));
+    setTodayAction(button, item);
+    button.append(makeTextElement("strong", "", item.title), makeTextElement("small", "", item.detail));
     button.append(makeTextElement("span", "", "→"));
     elements.todayTaskList.append(button);
   }
+
+  if (!tasks.length) elements.todayTaskList.append(makeTextElement("p", "today-empty", "暂无其他待办。"));
 
   elements.todayActivityList.replaceChildren();
   const recent = [...(state.sessionActivity || [])]
@@ -4370,6 +4813,7 @@ function renderToday() {
 }
 
 function renderView() {
+  const changed = !document.querySelector(`#view-${state.activeView}.active`);
   document.querySelectorAll(".view").forEach((view) => {
     const active = view.id === `view-${state.activeView}`;
     view.classList.toggle("active", active);
@@ -4382,7 +4826,47 @@ function renderView() {
       button.dataset.viewTarget === state.activeView ||
         (button.dataset.navGroup === "jobs" && jobsActive),
     );
+    if (button.classList.contains("nav-item")) {
+      if (button.classList.contains("active")) button.setAttribute("aria-current", "page");
+      else button.removeAttribute("aria-current");
+    }
   });
+  if (changed) resetViewPosition();
+}
+
+function resetViewPosition() {
+  // Narrow layouts scroll the body while desktop workspaces scroll their content pane.
+  document.body.scrollTop = 0;
+  document.querySelector(".content").scrollTop = 0;
+  revealActiveNavigation();
+}
+
+function revealActiveNavigation() {
+  const nav = document.querySelector(".side-nav");
+  const active = nav.querySelector(".active");
+  if (active && nav.scrollWidth > nav.clientWidth) {
+    const left = active.getBoundingClientRect().left - nav.getBoundingClientRect().left;
+    nav.scrollLeft += left - (nav.clientWidth - active.offsetWidth) / 2;
+  }
+}
+
+// The directory may contain private names. Keep it out of the DOM until the
+// user asks, and never carry a disclosure into a different project or view.
+function closeProjectDirectory() {
+  projectDirectoryPress = null;
+  projectDirectory.open = false;
+  projectDirectoryPath.textContent = "";
+}
+
+function renderProjectDirectory() {
+  projectDirectory.hidden = !(window.codeshellPanel?.call && context.trusted === true && context.cwd);
+  if (projectDirectory.hidden || !projectDetailsPanel.open ||
+      state.activeView !== "materials" || elements.dataSyncWorkspace.hidden || panelHidden()) {
+    closeProjectDirectory();
+    return;
+  }
+  const path = projectDirectory.open ? projectDisplayText(context.cwd) : "";
+  if (projectDirectoryPath.textContent !== path) projectDirectoryPath.textContent = path;
 }
 
 function renderDataWorkspace() {
@@ -4392,6 +4876,7 @@ function renderDataWorkspace() {
   elements.dataProfileWorkspace.hidden = mode !== "profile";
   elements.dataEvidenceWorkspace.hidden = mode !== "evidence";
   elements.dataSyncWorkspace.hidden = mode !== "sync";
+  renderProjectDirectory();
   document.querySelectorAll("[data-data-workspace]").forEach((button) => {
     button.classList.toggle("active", button.dataset.dataWorkspace === mode);
   });
@@ -4493,9 +4978,11 @@ function renderCounts() {
   });
   document.querySelectorAll("[data-job-status-shortcut]").forEach((button) => {
     button.classList.toggle("active", button.dataset.jobStatusShortcut === state.statusFilter);
+    button.setAttribute("aria-pressed", String(button.dataset.jobStatusShortcut === state.statusFilter));
   });
   document.querySelectorAll("[data-job-filter]").forEach((button) => {
     button.classList.toggle("active", button.dataset.jobFilter === state.jobFilter);
+    button.setAttribute("aria-pressed", String(button.dataset.jobFilter === state.jobFilter));
   });
 }
 
@@ -4550,23 +5037,41 @@ function renderSourceFilter() {
   elements.jobSourceFilter.value = state.jobSourceFilter;
 }
 
+function jobSearchTerms() {
+  // Limit the keyword work here. HTML maxlength silently clips a pasted ID
+  // before the input handler can distinguish it from a shorter record's key.
+  const query = elements.jobSearchQuery.value.trim();
+  if (jobSearchId) return [];
+  if (query.length > 120) return null;
+  return query.toLocaleLowerCase().split(/\s+/u).filter(Boolean);
+}
+
+function jobMatchesQuery(job, terms) {
+  if (jobSearchId) return job.id === jobSearchId;
+  if (!terms) return false;
+  if (!terms.length) return true;
+  const text = [job.company, job.title, job.status, APPLICATION_STAGE_LABELS[job.status],
+    job.location, job.salary, job.source, job.description]
+    .join(" ")
+    .toLocaleLowerCase();
+  return terms.every((term) => text.includes(term));
+}
+
+function jobMatchesSource(job) {
+  return state.jobSourceFilter === "all" ||
+    normalizeSourceId(job.sourceId, job.source) === state.jobSourceFilter;
+}
+
+function jobMatchesScore(job) {
+  return state.jobFilter !== "90" || calculateMatch(job) >= 90;
+}
+
 function jobsForCurrentFilter() {
-  const query = jobSearchQuery.trim().toLocaleLowerCase();
-  const jobs = state.jobs.filter((job) => {
-    if (!applicationStatusMatchesFilter(job.status, state.statusFilter)) return false;
-    if (state.jobFilter === "90" && calculateMatch(job) < 90) return false;
-    if (
-      state.jobSourceFilter !== "all" &&
-      normalizeSourceId(job.sourceId, job.source) !== state.jobSourceFilter
-    ) {
-      return false;
-    }
-    if (!query) return true;
-    return [job.company, job.title, job.location, job.salary, job.source, job.description]
-      .join(" ")
-      .toLocaleLowerCase()
-      .includes(query);
-  });
+  const terms = jobSearchTerms();
+  const jobs = displayedJobs().filter((job) =>
+    applicationStatusMatchesFilter(job.status, state.statusFilter) &&
+    jobMatchesScore(job) && jobMatchesSource(job) && jobMatchesQuery(job, terms),
+  );
   const time = (job, fields) => {
     for (const field of fields) {
       const value = Date.parse(String(job[field] || ""));
@@ -4592,11 +5097,40 @@ function jobsForCurrentFilter() {
   });
 }
 
-function alignSelectedJobToCurrentFilter() {
-  const visibleJobs = jobsForCurrentFilter();
+function alignSelectedJobToCurrentFilter(visibleJobs = jobsForCurrentFilter()) {
   if (!visibleJobs.some((job) => job.id === state.selectedJobId)) {
     state.selectedJobId = visibleJobs[0]?.id || "";
   }
+}
+
+function revealJobSelection({ fromList = false, focus = true } = {}) {
+  const card = elements.jobList.querySelector(".job-card.active");
+  if (!card) return;
+  const narrow = window.matchMedia("(max-width: 820px)").matches;
+  card.scrollIntoView({ block: "nearest" });
+  if (fromList && !narrow) {
+    if (focus) card.focus({ preventScroll: true });
+    return;
+  }
+  elements.jobDetailContent.scrollTop = 0;
+  if (focus) elements.jobDetailTitle.focus({ preventScroll: true });
+  elements.jobDetailTitle.closest(".job-reader-panel").scrollIntoView({ block: "start" });
+}
+
+// An explicit job link must not silently select the first job in the old search.
+function openJobInPool(job, fallbackStage = "all") {
+  if (!applicationStatusMatchesFilter(job.status, state.statusFilter)) {
+    state.statusFilter = applicationStatusMatchesFilter(job.status, fallbackStage)
+      ? fallbackStage : "all";
+  }
+  if (!jobMatchesSource(job)) state.jobSourceFilter = "all";
+  if (!jobMatchesScore(job)) state.jobFilter = "all";
+  if (!jobMatchesQuery(job, jobSearchTerms())) jobSearchId = elements.jobSearchQuery.value = "";
+  state.selectedJobId = job.id;
+  state.activeView = "dashboard";
+  persist();
+  renderAll();
+  revealJobSelection();
 }
 
 function makeTextElement(tag, className, text) {
@@ -4682,6 +5216,9 @@ function renderJobs() {
   const previousScrollTop = elements.jobList.scrollTop;
   renderSourceFilter();
   const jobs = jobsForCurrentFilter();
+  // A CLI refresh on another page can leave a nonmatching selection in the project.
+  // Derive the reader and its actions from the same rows as the visible list.
+  if (state.activeView === "dashboard") alignSelectedJobToCurrentFilter(jobs);
   const panelCopy = {
     inbox: ["待筛选收件箱", `${jobs.length} 个岗位等待判断，不会自动准备`],
     active: ["关注岗位", `${jobs.length} 个岗位可以加入本次准备任务`],
@@ -4692,7 +5229,7 @@ function renderJobs() {
     offer: ["Offer", `${jobs.length} 个待决策机会`],
     closed: ["已结束", `${jobs.length} 个岗位已归档`],
     all: ["全部岗位", `${jobs.length} 个符合当前筛选条件`],
-  }[state.statusFilter] || ["岗位收件箱", `${jobs.length} 个岗位`];
+  }[state.statusFilter] || [APPLICATION_STAGE_LABELS[state.statusFilter] || "岗位收件箱", `${jobs.length} 个岗位`];
   elements.opportunitiesTitle.textContent = panelCopy[0];
   elements.opportunitiesSummary.textContent = state.jobLeads.length
     ? `${panelCopy[1]} · ${state.jobLeads.length} 条线索待补全`
@@ -4763,8 +5300,20 @@ function renderJobs() {
     shell.append(card);
     elements.jobList.append(shell);
   }
+  elements.jobResetFilters.hidden = !elements.jobSearchQuery.value.trim() && state.jobSourceFilter === "all" &&
+    state.jobFilter === "all" && state.statusFilter === "all";
+  if (!jobs.length && (state.jobs.length || jobSearchId)) {
+    const message = !jobSearchId && !jobSearchTerms() ? "关键词过长，请缩短后重试。"
+      : !jobSearchId ? `没有符合条件的岗位。清除筛选可查看全部 ${state.jobs.length} 个岗位。`
+      : state.jobs.some(job => job.id === jobSearchId)
+        ? "该岗位被筛选条件隐藏。回到搜索框按 Enter 即可定位。"
+        : "未找到这个岗位 ID，请核对编号和当前项目。";
+    const empty = makeTextElement("p", "job-filter-empty", message);
+    empty.setAttribute("role", "status");
+    elements.jobList.append(empty);
+  }
   elements.jobList.scrollTop = previousScrollTop;
-  elements.emptyAddJob.hidden = jobs.length > 0;
+  elements.emptyAddJob.hidden = state.jobs.length > 0 || Boolean(jobSearchId);
   elements.emptyAddJob.textContent =
     state.statusFilter === "inbox"
       ? "待筛选已清空，去找更多岗位"
@@ -5633,7 +6182,8 @@ function renderResume() {
     ? `PDF · ${formatDate(latestPdfExport.exportedAt)}${currentExportStatus.fresh ? "" : " · 已过期"}`
     : "尚未导出 PDF";
   elements.resumeExportStatus.title = latestPdfExport?.path || "";
-  elements.resumeEditor.value = hasResume ? state.resume.markdown : "";
+  if (textComposition?.target !== elements.resumeEditor)
+    elements.resumeEditor.value = hasResume ? state.resume.markdown : "";
   renderMarkdown(hasResume ? state.resume.markdown : "");
   renderResumeVariantReview();
   renderResumeQa();
@@ -5646,6 +6196,7 @@ function renderResume() {
   elements.jdPreview.hidden = !showingJd;
   document.querySelectorAll("[data-resume-mode]").forEach((button) => {
     button.classList.toggle("active", button.dataset.resumeMode === resumeMode);
+    button.setAttribute("aria-pressed", String(button.dataset.resumeMode === resumeMode));
   });
   const originTrace = hasResume
     ? latestTraceForArtifact("resume", resumeRecordId(state.resume))
@@ -5866,6 +6417,55 @@ function dateInputValue(value) {
   return /^\d{4}-\d{2}-\d{2}/.test(normalized) ? normalized.slice(0, 10) : "";
 }
 
+function savedApplicationFields(job) {
+  return {
+    status: job.status,
+    nextAction: job.application.nextAction,
+    nextActionAt: dateInputValue(job.application.nextActionAt),
+    note: "",
+  };
+}
+
+function carryApplicationEdits(next) {
+  for (const job of state.jobs) {
+    const draft = applicationEdits.get(job);
+    if (!draft) continue;
+    if (next.snapshotRestoreId !== state.snapshotRestoreId) return false;
+    const incoming = next.jobs.find(item => item.id === job.id);
+    if (!incoming || jobDedupeKey(incoming) !== jobDedupeKey(job)) return false;
+    const previous = savedApplicationFields(normalizeJobApplication(job));
+    const current = savedApplicationFields(incoming);
+    const changes = {};
+    for (const [key, value] of Object.entries(draft)) {
+      if (value === current[key]) continue;
+      if (previous[key] !== current[key]) return false;
+      changes[key] = value;
+    }
+    if (Object.keys(changes).length) applicationEdits.set(incoming, changes);
+  }
+  return true;
+}
+
+function renderApplicationDraftStatus(job) {
+  const editing = applicationEdits.has(job) && !pendingApplicationSave;
+  elements.applicationDraft.hidden = !editing;
+  elements.applicationStageUpdated.textContent = editing ? "有未保存修改"
+    : job?.statusUpdatedAt ? formatDate(job.statusUpdatedAt) : "尚未更新";
+}
+
+function rememberApplicationEdit() {
+  const job = selectedJob();
+  if (!job || pendingApplicationSave) return;
+  const saved = savedApplicationFields(normalizeJobApplication(job));
+  const changes = {};
+  for (const [key, input] of Object.entries(applicationInputs)) {
+    if (input.value !== saved[key]) changes[key] = input.value;
+  }
+  if (Object.keys(changes).length) applicationEdits.set(job, changes);
+  else applicationEdits.delete(job);
+  renderApplicationDraftStatus(job);
+}
+
 function renderApplicationTracker(job) {
   elements.applicationStage.replaceChildren(
     ...APPLICATION_STAGE_IDS.map((stage) => {
@@ -5876,6 +6476,7 @@ function renderApplicationTracker(job) {
     }),
   );
   elements.applicationHistory.replaceChildren();
+  renderApplicationDraftStatus(job);
   if (!job) {
     elements.applicationStage.value = "inbox";
     elements.applicationStage.disabled = true;
@@ -5894,21 +6495,15 @@ function renderApplicationTracker(job) {
   }
 
   const normalized = normalizeJobApplication(job);
-  elements.applicationStage.value = normalized.status;
-  elements.applicationStage.disabled = applicationProgressSavePending;
-  elements.applicationNextAction.value = normalized.application.nextAction;
-  elements.applicationNextAction.disabled = applicationProgressSavePending;
-  elements.applicationNextActionAt.value = dateInputValue(normalized.application.nextActionAt);
-  elements.applicationNextActionAt.disabled = applicationProgressSavePending;
-  elements.applicationNote.value = "";
-  elements.applicationNote.disabled = applicationProgressSavePending;
-  elements.updateApplication.disabled = applicationProgressSavePending;
-  elements.updateApplication.textContent = applicationProgressSavePending
+  const fields = { ...savedApplicationFields(normalized), ...applicationEdits.get(job) };
+  for (const [key, input] of Object.entries(applicationInputs)) {
+    input.value = fields[key];
+    input.disabled = Boolean(pendingApplicationSave);
+  }
+  elements.updateApplication.disabled = Boolean(pendingApplicationSave);
+  elements.updateApplication.textContent = pendingApplicationSave
     ? "正在保存投递进度…"
     : "保存投递进度";
-  elements.applicationStageUpdated.textContent = normalized.statusUpdatedAt
-    ? formatDate(normalized.statusUpdatedAt)
-    : "尚未更新";
   if (!normalized.application.history.length) {
     elements.applicationHistory.append(
       makeTextElement("div", "application-history-empty", "首次更新后会保留阶段时间线。"),
@@ -5939,6 +6534,12 @@ function renderApplicationTracker(job) {
 }
 
 function renderJobPoolDetail(job) {
+  elements.jobDetailId.textContent = job?.id || "";
+  if (elements.jobDetailContent.dataset.readerJobId !== (job?.id || "")) {
+    elements.jobDetailContent.dataset.readerJobId = job?.id || "";
+    elements.jobDetailContent.scrollTop = 0;
+  }
+  elements.jobBackToList.hidden = !job;
   elements.jobDetailEmpty.hidden = Boolean(job);
   elements.jobDetailContent.hidden = !job;
   elements.jobDetailTriage.hidden = !job || job.status !== "inbox";
@@ -6899,12 +7500,10 @@ function renderJdInbox() {
 function renderMaterials() {
   elements.projectSyncConflict.hidden = !projectContext.snapshotConflict;
   elements.projectSyncConflictDetail.textContent = projectContext.snapshotConflict
-    ? projectContext.snapshotDirty
-      ? "为避免覆盖新内容，本次保存已经停止；当前面板中的修改仍然保留。"
-      : "项目数据已经变化，请重新读取后继续。"
+    ? projectContext.snapshotError || "当前输入已保留，请重新读取项目后继续。"
     : "";
-  elements.reloadProjectConflict.disabled = Boolean(projectSnapshotSaveInFlight);
-  elements.projectContextName.textContent = projectContext.name;
+  elements.reloadProjectConflict.disabled = Boolean(projectSnapshotSaveInFlight || projectContext.snapshotReloading);
+  elements.projectContextName.textContent = projectDisplayText(projectContext.name);
   elements.projectContextState.textContent = context.cwd ? "已绑定" : "未绑定";
   elements.codeshellFileState.textContent = projectContext.hasCodeshellFile ? "已发现" : "未发现";
   let snapshotLabel = "Agent 首次写回后创建";
@@ -6932,8 +7531,10 @@ function renderMaterials() {
   elements.projectSnapshotError.textContent = projectContext.snapshotError
     ? `${projectContext.snapshotError}。${
         projectContext.snapshotUnreadable
-          ? "请先修复或备份这个文件，再重新读取；面板不会自动覆盖。"
-          : "当前修改仍保留在本次打开的面板中，可以重试保存。"
+          ? "请先修复或备份这个文件，再重新读取。"
+          : projectContext.snapshotConflict
+            ? "请先核对当前输入，再重新读取项目。"
+            : "当前修改仍保留在本次打开的面板中，可以重试保存。"
       }`
     : "";
   elements.saveProjectSnapshot.hidden =
@@ -6961,7 +7562,7 @@ function renderMaterials() {
     repositories: state.repos,
     baseResumeCount: baseCount,
   });
-  elements.sourceWorkspaceName.textContent = projectContext.name || "未绑定";
+  elements.sourceWorkspaceName.textContent = projectDisplayText(projectContext.name || "未绑定");
   elements.sourceWorkspaceState.textContent = context.cwd ? bootstrap.label : "未绑定工作区";
   elements.sourceProfileState.textContent = profileReady ? "个人资料已识别" : "个人资料待补充";
   elements.sourceExperienceState.textContent = `${state.experiences.length} 段工作经历`;
@@ -7053,21 +7654,8 @@ function renderMaterials() {
   } else {
     elements.sideProfileAvatar.textContent = candidateInitials();
   }
-  const profileControls = [
-    elements.profileName,
-    elements.profileRole,
-    elements.profileContact,
-    elements.profileTarget,
-    elements.profileSummary,
-  ];
-  if (!candidateProfileEditMode) {
-    elements.profileName.value = state.profile.name;
-    elements.profileRole.value = state.profile.role;
-    elements.profileContact.value = state.profile.contact;
-    elements.profileTarget.value = state.profile.target;
-    elements.profileSummary.value = state.profile.summary;
-  }
-  for (const control of profileControls) {
+  if (!candidateProfileEditMode) populateCandidateProfile();
+  for (const control of Object.values(candidateProfileInputs)) {
     control.readOnly = !candidateProfileEditMode || candidateProfileSavePending;
   }
   elements.candidateProfileCard.dataset.editing = String(candidateProfileEditMode);
@@ -7141,6 +7729,16 @@ function renderMaterials() {
   }
 }
 
+function populateCandidateProfile() {
+  for (const [key, input] of Object.entries(candidateProfileInputs)) {
+    if (input.value === state.profile[key]) continue;
+    const selected = input === document.activeElement && input.selectionStart === 0 &&
+      input.selectionEnd === input.value.length && input.value.length > 0;
+    input.value = state.profile[key];
+    if (selected) input.select();
+  }
+}
+
 function beginCandidateProfileEdit() {
   if (context.busy) return notify("当前 AI 任务正在执行，结束后再修正资料", "error");
   if (!context.cwd || projectContext.snapshotUnreadable) {
@@ -7148,10 +7746,9 @@ function beginCandidateProfileEdit() {
   }
   candidateProfileEditMode = true;
   renderMaterials();
-  requestAnimationFrame(() => {
-    elements.profileName.focus();
-    elements.profileName.select();
-  });
+  // The input is already editable. A deferred focus can steal the next keystroke.
+  elements.profileName.focus();
+  elements.profileName.select();
 }
 
 function candidateProfileFormFields() {
@@ -7246,9 +7843,64 @@ async function saveCandidateProfileEdit() {
   notify("个人资料已保存到当前项目；相关简历的旧导出已标记为待更新", "success");
 }
 
+function sameJobRecord(previous, next, id) {
+  const original = previous.jobs.find(job => job.id === id);
+  const current = next.jobs.find(job => job.id === id);
+  return original && current && snapshotRestoreId(previous) === snapshotRestoreId(next) &&
+    jobDedupeKey(original) === jobDedupeKey(current) && jobMetadataKey(original) === jobMetadataKey(current);
+}
+
+function rememberRecordFocus(previous) {
+  const active = document.activeElement;
+  if (panelHidden() || !active) return;
+  const reader = active.closest(".job-reader-panel");
+  if (reader || elements.jobList.contains(active)) {
+    const id = reader ? elements.jobDetailContent.dataset.readerJobId : active.dataset.jobId;
+    const sameJob = (!reader || selectedJob()?.id === id) && sameJobRecord(previous, state, id);
+    // Reader controls are reused. Never leave Enter or the next keystroke
+    // attached to the job that silently took the old one's place.
+    if (reader && sameJob) return;
+    return () => {
+      // Blur can fire change. First render the new job's own fields so that
+      // change cannot attach the previous job's unsaved note to its neighbour.
+      if (reader && document.activeElement === active) active.blur();
+      if (panelHidden() || !document.hasFocus() || document.activeElement !== document.body) return;
+      const card = sameJob && elements.jobList.querySelector(`.job-card[data-job-id="${CSS.escape(id)}"]`);
+      const target = card || elements.jobSearchQuery;
+      target.focus({ preventScroll: true });
+      target.scrollIntoView({ block: "center" });
+    };
+  }
+  if (!document.hasFocus()) return;
+  const resume = elements.resumeVersionList.contains(active);
+  const list = resume ? elements.resumeVersionList : elements.questionBankList;
+  if (!list.contains(active)) return;
+  const action = active.getAttributeNames().find(name => name.startsWith("data-") && name.endsWith("-id"));
+  if (!action) return;
+  const selector = `[${action}="${CSS.escape(active.getAttribute(action))}"]`;
+  return () => {
+    if (panelHidden() || !document.hasFocus() || document.activeElement !== document.body) return;
+    const sameAction = list.querySelector(selector);
+    const fallback = resume ? elements.resumeVersionSearch : elements.questionBankSearch;
+    if (sameAction && !sameAction.disabled) sameAction.focus();
+    else if (!fallback.hidden) fallback.focus();
+    else document.querySelector('[data-resume-workspace="versions"]').focus();
+  };
+}
+
 function renderVersions() {
+  if (pendingResumeRemoval) checkResumeRemoval();
   elements.resumeVersionList.replaceChildren();
-  const versions = resumeRecords();
+  const query = elements.resumeVersionSearch.value.trim();
+  const records = resumeRecords();
+  elements.resumeVersionSearch.hidden = !records.length && !query;
+  const versions = query ? records.filter(record => resumeRecordId(record) === query) : records;
+  if (query && !versions.length) {
+    const empty = makeTextElement("p", "job-filter-empty", "未找到这个简历 ID，请核对编号和当前项目。");
+    empty.setAttribute("role", "status");
+    elements.resumeVersionList.append(empty);
+    return;
+  }
   if (!versions.length) {
     const empty = document.createElement("article");
     empty.className = "resume-version-card";
@@ -7272,6 +7924,8 @@ function renderVersions() {
     const isRevision = Boolean(version.parentVersionId);
     const card = document.createElement("article");
     card.className = `resume-version-card${current ? " current" : ""}`;
+    card.dataset.resumeVersionId = id;
+    card.tabIndex = -1;
     const header = document.createElement("header");
     header.append(
       makeTextElement(
@@ -7293,6 +7947,7 @@ function renderVersions() {
     );
     card.append(
       header,
+      makeTextElement("small", "record-id", id),
       makeTextElement("h2", "", version.title || "未命名简历"),
       makeTextElement(
         "p",
@@ -7343,8 +7998,13 @@ function renderResumeWorkspace() {
   elements.resumeContentWorkspace.hidden = mode !== "content";
   elements.resumeVersionsWorkspace.hidden = mode !== "versions";
   elements.resumeFilesWorkspace.hidden = mode !== "files";
+  // Keep the current document before the setup steps once a resume exists.
+  const content = elements.resumeContentWorkspace;
+  if (state.resume.markdown && content.firstElementChild !== resumeWorkspaceSlot) content.prepend(resumeWorkspaceSlot);
+  if (!state.resume.markdown && content.lastElementChild !== resumeWorkspaceSlot) content.append(resumeWorkspaceSlot);
   document.querySelectorAll("[data-resume-workspace]").forEach((button) => {
     button.classList.toggle("active", button.dataset.resumeWorkspace === mode);
+    button.setAttribute("aria-pressed", String(button.dataset.resumeWorkspace === mode));
   });
   if (mode === "files") void refreshResumeMarkdownFiles();
   elements.resumeFileList.replaceChildren();
@@ -7622,6 +8282,46 @@ function runResumePipelineNextAction() {
   }
 }
 
+// List order, scoring updates and edits to other answers don't change the
+// record this form would overwrite. A reused ID alone is not a match.
+function interviewAnswerTarget(source, questionId, sessionId, attemptId) {
+  const question = source.questionBank.find(item => item.id === questionId);
+  if (!question) return null;
+  const session = sessionId && source.mockInterviewSessions.find(item => item.id === sessionId);
+  const attempt = attemptId === undefined && !sessionId
+    ? latestQuestionPracticeAttempt(question)
+    : question.practiceAttempts.find(item => item.id === attemptId);
+  return JSON.stringify([
+    snapshotRestoreId(source), question.question, ["ready", "mastered"].includes(question.status),
+    session && [session.startedAt, session.status, session.interviewSetId,
+      session.questionIds.includes(questionId), session.answeredQuestionIds.includes(questionId),
+      session.reviewedQuestionIds.includes(questionId)],
+    attempt && [attempt.id, attempt.answer, attempt.practiceSessionId, attempt.interviewSetId],
+  ]);
+}
+
+function detachChangedInterviewDraft(next) {
+  const owner = draftStorage?.owner;
+  const remembered = switchedInterviewTargets.get(owner);
+  switchedInterviewTargets.delete(owner);
+  const draft = next.interviewDraft;
+  if (!draft.questionId || !draft.answer.trim()) return false;
+  // An open editor already checked its exact attempt above. An unrelated,
+  // newer practice attempt must not detach that editor's in-progress draft.
+  if (panelInterviewStage?.currentQuestionId === draft.questionId &&
+      panelInterviewStage.mockSessionId === draft.practiceSessionId) return false;
+  const previous = projectContext.hasSnapshot
+    ? interviewAnswerTarget(state, draft.questionId, draft.practiceSessionId)
+    : remembered?.updatedAt === draft.updatedAt && remembered.questionId === draft.questionId &&
+        remembered.sessionId === draft.practiceSessionId ? remembered.target : undefined;
+  if (previous === undefined || previous === interviewAnswerTarget(next, draft.questionId, draft.practiceSessionId)) return false;
+  detachedDrafts.push({ cwd: context.cwd, owner, drafts: criticalDraftRecoverySnapshot({ interviewDraft: draft }) });
+  next.interviewDraft = normalizeInterviewAnswerDraft({
+    ...draft, questionId: "", practiceSessionId: "", updatedAt: new Date().toISOString(),
+  });
+  return true;
+}
+
 function panelInterviewSession() {
   return panelInterviewStage?.mockSessionId
     ? state.mockInterviewSessions.find((item) => item.id === panelInterviewStage.mockSessionId) ||
@@ -7822,8 +8522,9 @@ function closePanelInterviewStage() {
   }
   stopPanelAudioRecording({ discard: true });
   const session = panelInterviewSession();
+  const hasDraft = mockSessionHasDraft(session);
   const removeEmptySession =
-    session?.status === "in_progress" && !mockSessionHasSavedPractice(session);
+    session?.status === "in_progress" && !hasDraft && !mockSessionHasSavedPractice(session);
   const returnFocus = panelInterviewReturnFocus;
   panelInterviewReturnFocus = null;
   if (removeEmptySession) {
@@ -7836,7 +8537,8 @@ function closePanelInterviewStage() {
     return;
   }
   panelInterviewStage = null;
-  renderPanelInterviewStage();
+  if (hasDraft) renderInterviews();
+  else renderPanelInterviewStage();
   requestAnimationFrame(() => {
     if (returnFocus?.isConnected) returnFocus.focus();
   });
@@ -7875,6 +8577,7 @@ async function finishPanelInterviewStage() {
     ]);
     const remaining = session.questionIds.filter((id) => !answered.has(id));
     if (!remaining.length) {
+      const scope = currentProject();
       const previousSessions = clone(state.mockInterviewSessions);
       session.status = "completed";
       session.summary = session.summary || "已在面板中完成全部逐题回答，原始回答已保存到项目。";
@@ -7888,6 +8591,7 @@ async function finishPanelInterviewStage() {
       persist();
       renderPanelInterviewStage();
       const projectSaved = window.codeshellPanel?.call ? await writeProjectSnapshot() : true;
+      if (!scope.active()) return;
       if (!projectSaved) {
         state.mockInterviewSessions = previousSessions;
         if (panelInterviewStage === stage && stage) {
@@ -8072,7 +8776,10 @@ function renderPanelInterviewStage() {
   elements.panelInterviewAnswerCount.textContent = `${answerLength} / 6000`;
   elements.panelInterviewAnswer.disabled = stage.saving;
   elements.closePanelInterview.disabled = stage.saving;
-  elements.submitPanelInterviewAnswer.disabled = stage.saving || answerLength < 5;
+  if (projectContext.snapshotConflict) {
+    elements.panelInterviewHint.textContent = "项目已在外部更新，已暂停保存。请退出练习并重新读取项目，旧稿可从草稿备份找回。";
+  }
+  elements.submitPanelInterviewAnswer.disabled = stage.saving || projectContext.snapshotConflict || answerLength < 5;
   elements.submitPanelInterviewAnswer.textContent = stage.saving
     ? "正在保存…"
     : attempt
@@ -8165,11 +8872,11 @@ function renderPanelInterviewStage() {
     elements.panelInterviewFlowImprove.dataset.state = review ? "current" : "pending";
     elements.panelInterviewFlowImprove.textContent = review ? "3 · 优化并重练" : "3 · 等待评分结果";
     elements.panelInterviewScoreAnswer.disabled =
-      stage.saving || hasUnsavedAnswer || scorePending || (Boolean(context.busy) && !scoreTrace);
+      stage.saving || projectContext.snapshotConflict || hasUnsavedAnswer || scorePending || (Boolean(context.busy) && !scoreTrace);
     elements.panelInterviewScoreAnswer.title = hasUnsavedAnswer
       ? "先保存当前修改，再评分这一次回答"
       : "";
-    elements.panelInterviewNextQuestion.disabled = stage.saving || hasUnsavedAnswer;
+    elements.panelInterviewNextQuestion.disabled = stage.saving || hasUnsavedAnswer || projectContext.snapshotConflict;
     elements.panelInterviewNextQuestion.title = hasUnsavedAnswer
       ? "先保存当前修改，再进入下一题"
       : "";
@@ -8800,7 +9507,7 @@ async function togglePanelAudioRecording() {
 async function submitPanelInterviewAnswer() {
   const stage = panelInterviewStage;
   const question = panelInterviewQuestion();
-  if (!stage || !question || stage.saving) return;
+  if (!stage || !question || stage.saving || projectContext.snapshotConflict) return;
   const answer = elements.panelInterviewAnswer.value.trim();
   if (answer.length < 5) return notify("先回答至少 5 个字，再保存", "error");
   const { set } = panelInterviewSetEntry(question.id);
@@ -8891,6 +9598,7 @@ async function submitPanelInterviewAnswer() {
 }
 
 function renderQuestionBank() {
+  if (document.querySelector("#question-bank-dialog").open) renderQuestionBankEditorReadiness();
   const mode = ["practice", "bank", "history"].includes(state.interviewWorkspaceMode)
     ? state.interviewWorkspaceMode
     : "practice";
@@ -9317,7 +10025,11 @@ function renderMockInterviewSessions() {
           empty ? "移除空场" : "标记停止",
         );
         stop.type = "button";
-        if (empty) stop.dataset.removeEmptyMockSessionId = session.id;
+        if (empty && mockSessionHasDraft(session)) {
+          stop.disabled = true;
+          stop.textContent = "有未提交草稿";
+          stop.title = "继续这场并清空回答后退出，即可移除空场";
+        } else if (empty) stop.dataset.removeEmptyMockSessionId = session.id;
         else stop.dataset.abandonMockSessionId = session.id;
         actions.append(resume, stop);
       }
@@ -9325,6 +10037,12 @@ function renderMockInterviewSessions() {
     }
     elements.mockSessionList.append(card);
   }
+}
+
+function mockSessionHasDraft(session) {
+  const draft = state.interviewDraft;
+  return Boolean(session && draft.answer.trim() && draft.practiceSessionId === session.id &&
+    draft.questionId === mockSessionRemainingPracticeQuestionIds(session)[0]);
 }
 
 function mockSessionHasSavedPractice(session) {
@@ -9395,6 +10113,7 @@ async function removeEmptyMockInterviewSession(session, { automatic = false } = 
   if (mockSessionHasSavedPractice(session)) {
     return notify("这场已有保存的回答或评分，请改用“标记停止”保留历史", "error");
   }
+  const scope = currentProject();
   const previousSessions = clone(state.mockInterviewSessions);
   state.mockInterviewSessions = state.mockInterviewSessions.filter(
     (item) => item.id !== session.id,
@@ -9402,6 +10121,7 @@ async function removeEmptyMockInterviewSession(session, { automatic = false } = 
   persist();
   renderAll();
   const projectSaved = window.codeshellPanel?.call ? await writeProjectSnapshot() : true;
+  if (!scope.active()) return;
   if (!projectSaved) {
     state.mockInterviewSessions = previousSessions;
     persist();
@@ -9414,6 +10134,7 @@ async function removeEmptyMockInterviewSession(session, { automatic = false } = 
 
 async function abandonMockInterviewSession(session) {
   if (!session || session.status !== "in_progress") return;
+  const scope = currentProject();
   const previousSessions = clone(state.mockInterviewSessions);
   session.status = "abandoned";
   session.summary = session.summary || "用户在面板中结束了这场模拟；此前的逐题回答已保存。";
@@ -9426,6 +10147,7 @@ async function abandonMockInterviewSession(session) {
   persist();
   renderAll();
   const projectSaved = window.codeshellPanel?.call ? await writeProjectSnapshot() : true;
+  if (!scope.active()) return;
   if (!projectSaved) {
     state.mockInterviewSessions = previousSessions;
     persist();
@@ -9436,9 +10158,43 @@ async function abandonMockInterviewSession(session) {
   notify("已停止这场模拟；此前保存的回答和评分都已保留", "success");
 }
 
+// Ignore list order, generated timestamps and practice history. Only the fields
+// this form can overwrite need to match the original record.
+function questionEditKey(item) {
+  return JSON.stringify([item.id, item.question, item.category, item.competency, item.type,
+    item.difficulty, item.priority, item.status, item.tags, item.sourceRefs, item.answerPoints,
+    item.recommendedAnswer, item.followUps, item.notes, item.origin]);
+}
+
+function questionEditorConflict() {
+  if (!editingBankQuestion) return "";
+  const current = state.questionBank.find(item => item.id === editingBankQuestion.id);
+  if (!current) return "原题已被删除";
+  return questionEditKey(current) !== editingBankQuestion.key ? "原题已在其他窗口修改" : "";
+}
+
+function setQuestionBankSaveStatus(form, status = "") {
+  const busy = Boolean(status);
+  if (busy) form.setAttribute("aria-busy", "true");
+  else form.removeAttribute("aria-busy");
+  for (const button of form.querySelectorAll("button")) button.disabled = busy;
+  form.querySelector('button[value="practice"]').textContent = status || "保存并立即练习";
+}
+
 function renderQuestionBankEditorReadiness() {
   const form = document.querySelector("#question-bank-form");
-  if (!form) return;
+  if (!form || form.hasAttribute("aria-busy")) return;
+  const conflict = questionEditorConflict();
+  const title = conflict || (editingBankQuestion ? "优化面试题" : "手动添加面试题");
+  if (elements.questionBankDialogTitle.textContent !== title) elements.questionBankDialogTitle.textContent = title;
+  form.querySelector('button[value="save"]').disabled = Boolean(conflict);
+  if (conflict) {
+    form.querySelector('button[value="practice"]').disabled = true;
+    elements.questionBankEditorReadiness.dataset.state = "pending";
+    elements.questionBankEditorReadinessTitle.textContent = "当前输入仍保留，已停止保存";
+    elements.questionBankEditorReadinessDetail.textContent = "请先保留需要的内容，再关闭编辑框并核对最新题库。";
+    return;
+  }
   const draft = {
     question: elements.questionBankQuestion.value,
     category: elements.questionBankCategory.value,
@@ -9478,7 +10234,7 @@ function renderQuestionBankEditorReadiness() {
 
 function openQuestionBankEditor(item = null) {
   const question = item || normalizeInterviewBankQuestion({ origin: "manual", status: "inbox" });
-  elements.questionBankDialogTitle.textContent = item ? "优化面试题" : "手动添加面试题";
+  editingBankQuestion = item ? { id: item.id, key: questionEditKey(item) } : null;
   elements.questionBankId.value = item?.id || "";
   elements.questionBankQuestion.value = item?.question || "";
   elements.questionBankCategory.value = item?.category === "待分类" ? "" : item?.category || "";
@@ -9486,7 +10242,7 @@ function openQuestionBankEditor(item = null) {
   elements.questionBankType.value = item?.type || "other";
   elements.questionBankDifficulty.value = item?.difficulty || "进阶";
   elements.questionBankPriority.value = item?.priority || "medium";
-  elements.questionBankStatus.value = item?.status || "inbox";
+  elements.questionBankStatus.value = question.status;
   elements.questionBankTags.value = (item?.tags || []).join(", ");
   elements.questionBankSourceRefs.value = (item?.sourceRefs || []).join("\n");
   elements.questionBankAnswerPoints.value = (item?.answerPoints || []).join("\n");
@@ -9499,8 +10255,11 @@ function openQuestionBankEditor(item = null) {
 }
 
 async function saveQuestionBankEditor(form, { practiceAfterSave = false } = {}) {
+  if (!form.closest("dialog").open || form.hasAttribute("aria-busy")) return;
+  const scope = currentProject();
   const data = new FormData(form);
   const id = cleanText(data.get("id"), 100);
+  if (id !== (editingBankQuestion?.id || "") || questionEditorConflict()) return renderQuestionBankEditorReadiness();
   const question = cleanText(data.get("question"), 1200);
   if (question.length < 8) return notify("面试题至少需要 8 个字", "error");
   const existing = id ? state.questionBank.find((item) => item.id === id) : null;
@@ -9573,24 +10332,12 @@ async function saveQuestionBankEditor(form, { practiceAfterSave = false } = {}) 
     : state.questionBank.find((item) =>
         [item.fingerprint, ...(item.fingerprintAliases || [])].includes(incomingFingerprint),
       );
-  const submitButtons = [...form.querySelectorAll('button[type="submit"]')];
-  const dialogButtons = [...form.querySelectorAll("button")];
-  const buttonLabels = submitButtons.map((button) => button.textContent);
-  dialogButtons.forEach((button) => {
-    button.disabled = true;
-  });
-  form.setAttribute("aria-busy", "true");
-  if (submitButtons.at(-1)) submitButtons.at(-1).textContent = "正在保存…";
+  setQuestionBankSaveStatus(form, "正在保存…");
   persist();
   renderAll();
   const projectSaved = await writeProjectSnapshot();
-  dialogButtons.forEach((button) => {
-    button.disabled = false;
-  });
-  form.removeAttribute("aria-busy");
-  submitButtons.forEach((button, index) => {
-    button.textContent = buttonLabels[index];
-  });
+  if (!scope.active()) return;
+  setQuestionBankSaveStatus(form);
   renderMaterials();
   if (!projectSaved) {
     state.questionBank = previousQuestionBank;
@@ -9614,6 +10361,7 @@ async function practiceBankQuestion(item, { confirmed = false, returnFocus = nul
   if (!item) return notify("这道题已经不存在", "error");
   if (item.status === "inbox") {
     if (questionBankSavePendingId) return;
+    const scope = currentProject();
     const curationGaps = questionBankCurationGaps(item);
     if (curationGaps.length) {
       openQuestionBankEditor(item);
@@ -9636,6 +10384,7 @@ async function practiceBankQuestion(item, { confirmed = false, returnFocus = nul
     persist();
     renderQuestionBank();
     const projectSaved = window.codeshellPanel?.call ? await writeProjectSnapshot() : true;
+    if (!scope.active()) return;
     questionBankSavePendingId = "";
     if (!projectSaved) {
       state.questionBank = previousQuestionBank;
@@ -9661,6 +10410,7 @@ async function practiceBankQuestion(item, { confirmed = false, returnFocus = nul
 
 async function toggleQuestionBankMastery(item) {
   if (!item || questionBankSavePendingId) return;
+  const scope = currentProject();
   if (item.status === "archived") return notify("已归档题目不能修改练习状态", "error");
   if (item.status === "inbox") {
     const curationGaps = questionBankCurationGaps(item);
@@ -9687,6 +10437,7 @@ async function toggleQuestionBankMastery(item) {
   persist();
   renderAll();
   const projectSaved = window.codeshellPanel?.call ? await writeProjectSnapshot() : true;
+  if (!scope.active()) return;
   questionBankSavePendingId = "";
   if (!projectSaved) {
     state.questionBank = previousQuestionBank;
@@ -9789,6 +10540,10 @@ function interviewLearningScheduleLabel(schedule = {}) {
 }
 
 function latestResumableMockSession() {
+  const draftSession = state.mockInterviewSessions.find(
+    session => session.status === "in_progress" && mockSessionHasDraft(session),
+  );
+  if (draftSession) return draftSession;
   return (
     resumableMockSessions(state.mockInterviewSessions).find(
       (session) =>
@@ -9902,6 +10657,7 @@ async function openDurableMockInterview({
   interviewSetId = "",
   successMessage,
 }) {
+  const scope = currentProject();
   const previousSessions = clone(state.mockInterviewSessions);
   state.mockInterviewSessions = retainedMockSessions;
   persist();
@@ -9914,6 +10670,7 @@ async function openDurableMockInterview({
     error: "正在创建本场记录；写入项目后即可开始回答。",
   });
   const saved = window.codeshellPanel?.call ? await writeProjectSnapshot() : true;
+  if (!scope.active()) return false;
   if (!saved) {
     state.mockInterviewSessions = previousSessions;
     if (panelInterviewStage?.mockSessionId === pendingSession.id) panelInterviewStage = null;
@@ -11275,14 +12032,15 @@ function renderResearch() {
 function renderAll() {
   careerLibraryUI?.render();
   document.querySelector("#career-nav-count").textContent = state.careerEpisodes?.length || 0;
-  if (elements.sessionBridge.hidden) sessionBridgeContext = currentSessionTarget();
   renderView();
+  renderJobs();
+  if (elements.sessionBridge.hidden && !sessionJobDraftChanged && !elements.sessionInstruction.value.trim())
+    sessionBridgeContext = currentSessionTarget();
   renderToday();
   renderDataWorkspace();
   renderWorkflowBuilder();
   renderCounts();
   renderStats();
-  renderJobs();
   renderResume();
   renderInsights();
   renderMaterials();
@@ -11603,6 +12361,7 @@ async function saveResumeEditorNow({ announce = true } = {}) {
 }
 
 async function activateResumeVersion(id) {
+  const scope = currentProject();
   const record = resumeRecords().find((item) => resumeRecordId(item) === id);
   if (!record || id === resumeRecordId(state.resume) || resumeVersionRestorePending) return;
   const previousResume = clone(state.resume);
@@ -11637,6 +12396,7 @@ async function activateResumeVersion(id) {
   activeResumeVariantEditId = "";
   persist();
   const saved = await writeProjectSnapshot();
+  if (!scope.active()) return;
   resumeVersionRestorePending = false;
   if (!saved) {
     state.resume = previousResume;
@@ -11660,6 +12420,25 @@ function resumeRemovalOptions() {
   };
 }
 
+function resumeRemovalKey(preview) {
+  return JSON.stringify([preview.target, preview.current,
+    preview.dependentVariants.map(item => item.id).sort(),
+    preview.childRevisions.map(item => item.id).sort()]);
+}
+
+function checkResumeRemoval() {
+  if (!pendingResumeRemoval || !document.querySelector("#delete-resume-version-dialog").open) return false;
+  const preview = resumeVersionRemovalPreview(state.resume, state.versions, pendingResumeRemoval.id, resumeRemovalOptions());
+  if (preview && resumeRemovalKey(preview) === pendingResumeRemoval.key) return preview.removable;
+  pendingResumeRemoval = null;
+  elements.confirmDeleteResumeVersion.disabled = true;
+  elements.confirmDeleteResumeVersion.textContent = "无法删除";
+  elements.deleteResumeVersionImpact.textContent = preview
+    ? "版本内容或引用关系已变化。请关闭此窗口，重新核对版本后再删除。"
+    : "该版本已在其他窗口删除。请关闭此窗口并查看最新版本列表。";
+  return false;
+}
+
 function openDeleteResumeVersionDialog(id) {
   const preview = resumeVersionRemovalPreview(
     state.resume,
@@ -11669,7 +12448,7 @@ function openDeleteResumeVersionDialog(id) {
   );
   if (!preview) return notify("这份简历版本已经不存在");
   if (preview.current) return notify("当前正在编辑的版本不能删除；请先切换或恢复其他版本", "error");
-  pendingDeleteResumeVersionId = id;
+  pendingResumeRemoval = { id, key: resumeRemovalKey(preview) };
   const kindLabel = preview.target.kind === "base" ? "Base Resume" : "岗位定制版";
   elements.deleteResumeVersionTarget.textContent = `${kindLabel} · ${preview.target.title || preview.target.category || "未命名简历"}`;
   if (preview.reason === "base_in_use") {
@@ -11694,12 +12473,13 @@ function openDeleteResumeVersionDialog(id) {
 }
 
 async function confirmDeleteResumeVersion() {
-  if (resumeVersionDeletePending) return;
+  if (resumeVersionDeletePending || !checkResumeRemoval()) return;
+  const scope = currentProject();
   if (context.busy) return notify("当前 Session 正在执行，请稍后再删除", "error");
   if (projectContext.snapshotUnreadable) {
     return notify("项目快照当前无法读取，请先修复或备份后再删除", "error");
   }
-  const versionId = pendingDeleteResumeVersionId;
+  const versionId = pendingResumeRemoval.id;
   const previous = {
     resume: clone(state.resume),
     versions: clone(state.versions),
@@ -11716,7 +12496,7 @@ async function confirmDeleteResumeVersion() {
   );
   if (!result.removed) {
     closeDialog("delete-resume-version-dialog");
-    pendingDeleteResumeVersionId = "";
+    pendingResumeRemoval = null;
     return notify(
       result.preview?.reason === "base_in_use"
         ? "这份 Base 仍被岗位定制版引用，尚未删除"
@@ -11745,11 +12525,12 @@ async function confirmDeleteResumeVersion() {
       payload: {},
     };
   }
-  pendingDeleteResumeVersionId = "";
+  pendingResumeRemoval = null;
   closeDialog("delete-resume-version-dialog");
   persist();
   renderAll();
   const saved = await writeProjectSnapshot();
+  if (!scope.active()) return;
   resumeVersionDeletePending = false;
   if (!saved) {
     state.resume = previous.resume;
@@ -12326,10 +13107,21 @@ function closeDialog(id) {
   if (dialog instanceof HTMLDialogElement) dialog.close();
 }
 
+function checkPendingJobRemoval(next) {
+  if (!pendingDeleteJobId || !document.querySelector("#delete-job-dialog").open) return;
+  if (snapshotRestoreId(state) === snapshotRestoreId(next) && sameJobRemovalScope(state, next, pendingDeleteJobId)) return;
+  const confirming = document.activeElement === elements.confirmDeleteJob;
+  pendingDeleteJobId = "";
+  elements.confirmDeleteJob.disabled = true;
+  elements.deleteJobImpactSummary.textContent = "岗位或关联内容已在其他窗口变化。请取消后重新核对，再决定是否删除。";
+  if (confirming && !panelHidden() && document.hasFocus()) elements.deleteJobImpactSummary.focus();
+}
+
 function openDeleteJobDialog(job) {
   const preview = jobRemovalPreview(state, job?.id);
   if (!preview) return notify("先选择要删除的 JD", "error");
   pendingDeleteJobId = preview.job.id;
+  elements.confirmDeleteJob.disabled = false;
   elements.deleteJobTarget.textContent = `${preview.job.company || "公司待核验"} · ${preview.job.title || "职位待核验"}`;
   const impact = [
     [preview.counts.research, "份公司情报"],
@@ -12356,6 +13148,8 @@ function openDeleteJobDialog(job) {
 }
 
 async function confirmDeleteJob() {
+  if (!pendingDeleteJobId) return;
+  const scope = currentProject();
   if (context.busy) return notify("当前 Session 正在执行，请稍后再删除", "error");
   if (projectContext.snapshotUnreadable) {
     return notify("项目快照当前无法读取，请先修复或备份后再删除", "error");
@@ -12396,6 +13190,7 @@ async function confirmDeleteJob() {
   persist();
   renderAll();
   const projectSaved = await writeProjectSnapshot();
+  if (!scope.active()) return;
   const label = `${result.removed.job.company || "公司待核验"} · ${result.removed.job.title || "职位待核验"}`;
   if (!projectSaved) {
     state = previousDeleteState.state;
@@ -12419,6 +13214,7 @@ async function confirmDeleteJob() {
 }
 
 async function removeJobLead(leadId) {
+  const scope = currentProject();
   if (context.busy) return notify("当前 Session 正在执行，请稍后再删除", "error");
   const lead = state.jobLeads.find((item) => item.id === leadId);
   if (!lead) return notify("这条线索已经不存在");
@@ -12428,7 +13224,9 @@ async function removeJobLead(leadId) {
   state.jobLeads = state.jobLeads.filter((item) => item.id !== leadId);
   persist();
   renderAll();
-  if (!(await writeProjectSnapshot())) {
+  const saved = await writeProjectSnapshot();
+  if (!scope.active()) return;
+  if (!saved) {
     state.jobLeads = previous;
     persist();
     renderAll();
@@ -12477,6 +13275,7 @@ async function completeJobLead(leadId) {
 }
 
 async function resetJobHuntWorkspace() {
+  const scope = currentProject();
   if (context.busy) return notify("当前 Session 正在执行，请结束后再清空", "error");
   if (projectContext.snapshotUnreadable || projectContext.snapshotConflict) {
     return notify("项目数据当前无法安全写入；请先重新读取或修复冲突，再清空面板", "error");
@@ -12516,15 +13315,17 @@ async function resetJobHuntWorkspace() {
   renderAll();
 
   try {
-    await hostCall("storage.set", {
+    await scope.call("storage.set", {
       key: STORAGE_KEY,
       value: compactPanelLocalState(state),
     });
     const saved = await writeProjectSnapshot();
+    if (!scope.active()) return;
     renderMaterials();
     if (!saved) throw new Error("无法重写当前项目的面板快照");
     notify("面板已清空；原始简历、经历、Repo 和项目文件均已保留");
   } catch (error) {
+    if (!scope.active()) return;
     state = previousResetState.state;
     activeSessionTraceId = previousResetState.activeSessionTraceId;
     activeChannelVerificationProviderId = previousResetState.activeChannelVerificationProviderId;
@@ -12541,39 +13342,49 @@ async function resetJobHuntWorkspace() {
         previousResetState.projectFlags.snapshotStorageMigrationPending;
     }
     try {
-      await hostCall("storage.set", {
+      await scope.call("storage.set", {
         key: STORAGE_KEY,
         value: compactPanelLocalState(state),
       });
     } catch {
       // The previous project snapshot remains authoritative even if local cache recovery fails.
     }
+    if (!scope.active()) return;
     renderAll();
     renderMaterials();
     notify(error instanceof Error ? error.message : "清空失败", "error");
   }
 }
 
-function showDashboardSection(target, statusFilter = "") {
+function showDashboardSection(target) {
   state.activeView = "dashboard";
-  if (statusFilter) state.statusFilter = statusFilter;
-  if (statusFilter) alignSelectedJobToCurrentFilter();
   persist();
   renderAll();
   requestAnimationFrame(() => target?.scrollIntoView({ behavior: "smooth", block: "start" }));
 }
 
 function focusActiveViewHeading() {
-  requestAnimationFrame(() => {
-    const heading = document.querySelector(`#view-${state.activeView} h1`);
-    if (!(heading instanceof HTMLElement)) return;
-    heading.tabIndex = -1;
-    heading.focus({ preventScroll: true });
-  });
+  const heading = document.querySelector(`#view-${state.activeView} h1`);
+  if (!(heading instanceof HTMLElement)) return;
+  resetViewPosition();
+  heading.tabIndex = -1;
+  heading.focus({ preventScroll: true });
 }
 
-function runTodayAction(action) {
+function runTodayAction(action, jobId) {
   if (action === "activity") return openSessionBridge(currentSessionTarget());
+  if (jobId) {
+    const job = state.jobs.find((item) => item.id === jobId);
+    if (!job) return renderToday();
+    openJobInPool(job, action === "triage" ? "inbox" : "active");
+    if (action === "applications") {
+      const input = elements.applicationNextAction;
+      input.closest("details").open = true;
+      input.focus({ preventScroll: true });
+      input.scrollIntoView({ block: "center" });
+    }
+    return;
+  }
   if (action === "data") state.activeView = "materials";
   else if (action === "inbox") state.activeView = "job-inbox";
   else if (action === "channels") state.activeView = "channels";
@@ -12583,9 +13394,7 @@ function runTodayAction(action) {
     state.interviewWorkspaceMode = "practice";
   } else {
     state.activeView = "dashboard";
-    if (action === "triage") state.statusFilter = "inbox";
-    else if (action === "applications") state.statusFilter = "active";
-    else state.statusFilter = "all";
+    state.statusFilter = "all";
     alignSelectedJobToCurrentFilter();
   }
   persist();
@@ -12636,8 +13445,7 @@ function runDashboardAction(action, jobId = "") {
         ["applied", "screening", "interviewing", "offer"].includes(job.status),
       );
     if (!followupJob) return notify("还没有需要跟进的岗位");
-    state.selectedJobId = followupJob.id;
-    return showDashboardSection(document.querySelector(".job-reader-panel"), "active");
+    return openJobInPool(followupJob, "active");
   }
   return undefined;
 }
@@ -12670,7 +13478,18 @@ function jdFileSourceKind(file) {
   return "file";
 }
 
+function setJdIntakeError(message = "", control) {
+  const alert = elements.jdIntakeError;
+  alert.textContent = message;
+  alert.hidden = !message;
+  if (!message) return;
+  control?.focus();
+  elements.submitJdIntake.scrollIntoView({ block: "nearest" });
+  alert.scrollIntoView({ block: "nearest" });
+}
+
 function renderPendingJdFiles() {
+  setJdIntakeError();
   elements.jdFileSelection.replaceChildren();
   for (const [index, file] of pendingJdFiles.entries()) {
     const item = document.createElement("span");
@@ -12704,26 +13523,30 @@ function addPendingJdFiles(files) {
     if (!duplicate) combined.push(file);
   }
   if (combined.length > JD_UPLOAD_MAX_FILES) {
-    return notify(`一次最多添加 ${JD_UPLOAD_MAX_FILES} 个文件`, "error");
+    return setJdIntakeError(`一次最多添加 ${JD_UPLOAD_MAX_FILES} 个文件`, elements.chooseJdFiles);
   }
   const totalBytes = combined.reduce((sum, file) => sum + file.size, 0);
   if (totalBytes > JD_UPLOAD_MAX_TOTAL_BYTES) {
-    return notify("本次文件合计不能超过 5 MB", "error");
+    return setJdIntakeError("本次文件合计不能超过 5 MB", elements.chooseJdFiles);
   }
   pendingJdFiles = combined;
   renderPendingJdFiles();
 }
 
+function resetJdIntakeForm() {
+  pendingJdFiles = [];
+  elements.submitJdIntake.form.reset();
+  renderPendingJdFiles();
+}
+
 function openJdIntakeDialog() {
   if (!context.cwd) return notify("请先绑定并初始化求职数据项目", "error");
-  pendingJdFiles = [];
-  document.querySelector("#job-form")?.reset();
-  renderPendingJdFiles();
+  resetJdIntakeForm();
   openDialog("job-dialog");
 }
 
-async function writeNewWorkspaceText(path, content) {
-  return hostCall("workspace.writeText", {
+async function writeNewWorkspaceText(path, content, scope = currentProject()) {
+  return scope.call("workspace.writeText", {
     path,
     content,
     expectedModifiedAt: null,
@@ -12814,7 +13637,7 @@ async function fileSha256(file) {
   return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
-async function stageJdFile(file, sourceLabel) {
+async function stageJdFile(file, sourceLabel, scope) {
   const intakeId = uid("jd-intake");
   const safeName = safeJdFileName(file.name, `${intakeId}.bin`);
   const attachmentRoot = `${JD_INBOX_PATH}/_attachments/${intakeId}`;
@@ -12822,7 +13645,7 @@ async function stageJdFile(file, sourceLabel) {
   for (let offset = 0, index = 0; offset < file.size; offset += JD_UPLOAD_CHUNK_BYTES, index += 1) {
     const partPath = `${attachmentRoot}/part-${String(index + 1).padStart(3, "0")}.txt`;
     const content = await blobBase64(file.slice(offset, offset + JD_UPLOAD_CHUNK_BYTES));
-    await writeNewWorkspaceText(partPath, content);
+    await writeNewWorkspaceText(partPath, content, scope);
     parts.push(partPath);
   }
   const manifestPath = `${attachmentRoot}/manifest.json`;
@@ -12846,6 +13669,7 @@ async function stageJdFile(file, sourceLabel) {
       null,
       2,
     )}\n`,
+    scope,
   );
   return {
     id: intakeId,
@@ -12894,6 +13718,7 @@ async function stagePastedJd(rawText, sourceLabel, url) {
 }
 
 async function processJdIntakeItems(intakeIds) {
+  const scope = currentProject();
   const ids = [...new Set(intakeIds)].filter(Boolean);
   const items = state.jdIntakeItems.filter((item) => ids.includes(item.id));
   if (!items.length) return notify("没有可识别的 JD 来源", "error");
@@ -12906,6 +13731,7 @@ async function processJdIntakeItems(intakeIds) {
   persist();
   renderJdInbox();
   const intakeStateSaved = await writeProjectSnapshot();
+  if (!scope.active()) return;
   if (!intakeStateSaved) {
     activeJdIntakeIds = [];
     state.jdIntakeItems = state.jdIntakeItems.map((item) =>
@@ -12943,6 +13769,7 @@ async function processJdIntakeItems(intakeIds) {
       payload: { intakeIds: ids },
     },
   });
+  if (!scope.active()) return;
   if (!sent || !window.codeshellPanel?.call) {
     activeJdIntakeIds = [];
     state.jdIntakeItems = state.jdIntakeItems.map((item) =>
@@ -12960,6 +13787,7 @@ async function processJdIntakeItems(intakeIds) {
     persist();
     renderJdInbox();
     const cleanupSaved = await writeProjectSnapshot();
+    if (!scope.active()) return;
     renderMaterials();
     if (!cleanupSaved) {
       notify("识别任务未发送，且收件箱回退状态尚未写入项目；当前内容仍保留，请重试保存", "error");
@@ -12969,25 +13797,28 @@ async function processJdIntakeItems(intakeIds) {
 
 async function submitJdIntakeForm(form) {
   if (jdIntakeSubmissionPending) return;
-  if (!context.cwd) return notify("请先绑定并初始化求职数据项目", "error");
-  if (context.busy) return notify("当前 Session 正在执行，请稍后再添加 JD", "error");
+  if (!context.cwd) return setJdIntakeError("请先绑定并初始化求职数据项目");
+  if (context.busy) return setJdIntakeError("当前 Session 正在执行，请稍后再添加 JD");
   const data = new FormData(form);
   const rawText = cleanText(data.get("rawText"), 50000);
   const sourceLabel = cleanText(data.get("source"), 120) || "手动导入";
   const url = cleanText(data.get("url"), 1000);
   if (!rawText && !pendingJdFiles.length) {
-    return notify("请粘贴 JD 文字，或选择文件 / 截图", "error");
+    return setJdIntakeError("请粘贴 JD 文字，或选择文件 / 截图", elements.jdIntakeText);
   }
+  const scope = currentProject();
+  const files = pendingJdFiles.slice();
+  setJdIntakeError();
   jdIntakeSubmissionPending = true;
   elements.submitJdIntake.disabled = true;
   elements.submitJdIntake.textContent = "正在保存来源";
   const staged = [];
   try {
     if (rawText) staged.push(await stagePastedJd(rawText, sourceLabel, url));
-    for (const file of pendingJdFiles) staged.push(await stageJdFile(file, sourceLabel));
+    for (const file of files) staged.push(await stageJdFile(file, sourceLabel, scope));
+    scope.check();
     state.jdIntakeItems = upsertJdIntakeItems(state.jdIntakeItems, staged);
-    pendingJdFiles = [];
-    form.reset();
+    resetJdIntakeForm();
     closeDialog("job-dialog");
     state.activeView = "job-inbox";
     persist();
@@ -12997,12 +13828,17 @@ async function submitJdIntakeForm(form) {
     );
     await processJdIntakeItems(staged.map((item) => item.id));
   } catch (error) {
-    notify(error instanceof Error ? error.message : "JD 来源保存失败", "error");
+    if (!scope.active()) return;
+    const message = error instanceof Error ? error.message : "JD 来源保存失败";
+    if (form.closest("dialog").open) setJdIntakeError(`保存未完成，输入已保留，可重试。 ${message}`);
+    else notify(message, "error");
   } finally {
-    jdIntakeSubmissionPending = false;
-    elements.submitJdIntake.disabled = Boolean(context.busy);
-    elements.submitJdIntake.textContent = "保存来源并识别";
-    renderJdInbox();
+    if (scope.active()) {
+      jdIntakeSubmissionPending = false;
+      elements.submitJdIntake.disabled = Boolean(context.busy);
+      elements.submitJdIntake.textContent = "保存来源并识别";
+      renderJdInbox();
+    }
   }
 }
 
@@ -13836,7 +14672,7 @@ async function submitSessionTask(prompt, successMessage, options = {}) {
 }
 
 function rerunSessionTrace(activity) {
-  if (!activity) return false;
+  if (!activity || !sessionBridgeAvailable() || sessionTraceJobChanged(activity)) return false;
   const prompt =
     activity.requestPrompt ||
     buildSessionBridgePrompt(activity.instruction, activity.target || currentSessionTarget());
@@ -14255,7 +15091,7 @@ function registerAgentTools(ready) {
   });
 
   register("update_application_progress", async (args = {}) => {
-    await ready;
+    const scope = currentProject();
     assertPlainObject(args, "update_application_progress");
     const jobId = cleanText(args.job_id, 100);
     const status = cleanText(args.status, 30);
@@ -14293,6 +15129,7 @@ function registerAgentTools(ready) {
     persist();
     renderAll();
     const projectSaved = await writeProjectSnapshot();
+    scope.check();
     if (!projectSaved) {
       state.jobs = previousApplicationState.jobs;
       state.statusFilter = previousApplicationState.statusFilter;
@@ -15167,14 +16004,110 @@ function registerAgentTools(ready) {
   });
 }
 
+function composingText(event) {
+  return event.isComposing || event.keyCode === 229 || textComposition?.target === event.target;
+}
+
+function committedInput(handler) {
+  return event => {
+    // Chromium delivers the final text as a composing input before compositionend.
+    if (textComposition?.target === event.target) textComposition.commit ??= handler;
+    else if (!event.isComposing) handler(event);
+  };
+}
+
+function bindPanelKeydown(target, handler) {
+  target.addEventListener("keydown", event => {
+    // A forwarded shortcut can arrive after focus moved to the host or the page was suspended.
+    if (panelHidden() || !document.hasFocus()) return;
+    if (composingText(event)) {
+      // An IME may report 229 after compositionend. Avoid a stray newline, implicit
+      // form submit, or the browser's clear-search and close-dialog actions.
+      if ((event.key === "Enter" && event.keyCode === 229 && event.target.matches?.("input, textarea")) ||
+          (event.key === "Escape" && event.target.closest?.('input[type="search"], dialog[open]')))
+        event.preventDefault();
+      return;
+    }
+    handler(event);
+  });
+}
+
+// Chromium can finish a native button activation after the host has switched
+// tabs. A new press is required after blur, suspension or a project change.
+function bindPanelButtonPresses() {
+  const cancel = event => {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  };
+  window.addEventListener("blur", () => heldButtonInputs.clear());
+  document.addEventListener("pointerdown", event => {
+    if (!event.isTrusted || !event.isPrimary || event.button !== 0) return;
+    heldButtonInputs.delete("pointer");
+    if (!panelHidden() && event.target.closest?.("button")) heldButtonInputs.add("pointer");
+  }, true);
+  document.addEventListener("pointercancel", event => {
+    if (event.isPrimary) heldButtonInputs.delete("pointer");
+  }, true);
+  document.addEventListener("click", event => {
+    if (!event.isTrusted || !event.target.closest?.("button")) return;
+    // Keyboard, assistive technology and explicit shortcut clicks need no pointer.
+    const pointer = event.detail > 0 && event.pointerType;
+    if (panelHidden() || (pointer && !heldButtonInputs.delete("pointer"))) cancel(event);
+  }, true);
+  document.addEventListener("keydown", event => {
+    if (!event.isTrusted || (event.key !== " " && event.key !== "Enter") || !event.target.closest?.("button")) return;
+    if (!event.repeat && !panelHidden()) heldButtonInputs.add(event.key);
+    if (panelHidden() || !heldButtonInputs.has(event.key)) cancel(event);
+  }, true);
+  document.addEventListener("keyup", event => {
+    if (!event.isTrusted || (event.key !== " " && event.key !== "Enter")) return;
+    const pressed = heldButtonInputs.delete(event.key);
+    if (event.key === " " && !pressed && event.target.closest?.("button")) cancel(event);
+  }, true);
+}
+
 function bindEvents() {
+  bindPanelButtonPresses();
+  document.addEventListener("compositionstart", ({ target }) => {
+    const { value: before, selectionStart: start, selectionEnd: end, selectionDirection: direction } = target;
+    textComposition = { target, before, start, end, direction };
+  }, true);
+  document.addEventListener("compositionend", event => {
+    if (textComposition?.target !== event.target) return;
+    const { target, before, start, end, direction, cancelling, commit } = textComposition;
+    textComposition = null;
+    // Chromium drops the original selection when the candidate is cancelled.
+    // Restore only that exact gap, never a replacement or a newly loaded value.
+    if (cancelling && event.data === "" && start < end) {
+      if (target.selectionStart === start && target.selectionEnd === start &&
+          target.value === before.slice(0, start) + before.slice(end)) {
+        target.setRangeText(before.slice(start, end), start, start);
+        target.setSelectionRange(start, end, direction);
+      }
+      return;
+    }
+    if (target.value !== before) commit?.(event);
+  }, true);
+  document.addEventListener("focusout", event => {
+    if (textComposition?.target === event.target) textComposition = null;
+    if (event.target === projectCliFocusFallback) projectCliFocusFallback = null;
+  }, true);
+  document.addEventListener("beforeinput", event => {
+    if (textComposition?.target === event.target) {
+      textComposition.cancelling = event.isComposing && event.inputType === "insertCompositionText" && event.data === "";
+    }
+    // Enter can implicitly submit a form even when its keydown was ignored.
+    if (event.inputType === "insertLineBreak" && composingText(event)) event.preventDefault();
+  }, true);
+  document.querySelector("#skip-to-active-view").addEventListener("click", focusActiveViewHeading);
+  window.addEventListener("resize", revealActiveNavigation);
   document.querySelector("#open-session-bridge").addEventListener("click", () => {
     openSessionBridge(currentSessionTarget());
   });
   document.querySelector("#close-session-bridge").addEventListener("click", closeSessionBridge);
   elements.sessionQuickActions.addEventListener("click", (event) => {
     const button = event.target.closest("[data-session-quick-index]");
-    if (!button) return;
+    if (!button || button.disabled || !sessionBridgeAvailable() || sessionDraftWarning()) return;
     const action =
       sessionActionsFor(sessionBridgeContext)[Number(button.dataset.sessionQuickIndex)];
     if (!action) return;
@@ -15182,7 +16115,7 @@ function bindEvents() {
     renderSessionInstructionPreview();
     elements.sessionInstruction.focus();
   });
-  elements.sessionInstruction.addEventListener("input", renderSessionInstructionPreview);
+  elements.sessionInstruction.addEventListener("input", committedInput(renderSessionInstructionPreview));
   elements.sessionTraceFilters.addEventListener("click", (event) => {
     const button = event.target.closest("[data-session-trace-filter]");
     if (!button) return;
@@ -15232,10 +16165,11 @@ function bindEvents() {
     const activity = state.sessionActivity.find(
       (item) => item.id === button.dataset.sessionActivityId,
     );
-    if (!activity) return;
+    if (!activity || sessionTraceJobChanged(activity)) return;
     openSessionBridge(activity.target, activity.instruction, activity.id);
   });
   elements.sendSessionInstruction.addEventListener("click", async () => {
+    if (!sessionBridgeAvailable() || elements.sessionBridge.hidden || sessionDraftWarning()) return;
     const instruction = elements.sessionInstruction.value.trim();
     if (!instruction) return notify("先写一句希望 Agent 做什么", "error");
     const submissionId = recordSessionSubmission(instruction);
@@ -15255,7 +16189,7 @@ function bindEvents() {
     } finally {
       sessionSubmissionPending = false;
       elements.sessionBridgeState.classList.toggle("busy", Boolean(context.busy));
-      elements.sendSessionInstruction.disabled = Boolean(context.busy);
+      updateSessionSendButton();
     }
   });
 
@@ -15275,16 +16209,20 @@ function bindEvents() {
       if (button.dataset.viewTarget !== "interviews") {
         stopPanelAudioRecording({ discard: true });
       }
+      if (button.dataset.viewTarget === "dashboard" && state.activeView === "research") {
+        const job = selectedJob();
+        if (job) return openJobInPool(job, "active");
+      }
       state.activeView = button.dataset.viewTarget;
-      persist();
       renderAll();
+      persist();
       focusActiveViewHeading();
     });
   });
 
   document.addEventListener("click", (event) => {
     const button = event.target.closest("[data-today-action]");
-    if (button) runTodayAction(button.dataset.todayAction);
+    if (button) runTodayAction(button.dataset.todayAction, button.dataset.todayJobId);
   });
 
   elements.jobStatusFilter?.addEventListener("change", () => {
@@ -15340,13 +16278,37 @@ function bindEvents() {
     renderAll();
   });
 
-  elements.jobSearchQuery.addEventListener("input", () => {
-    jobSearchQuery = elements.jobSearchQuery.value;
+  elements.jobResetFilters.addEventListener("click", () => {
+    const filtersChanged = state.statusFilter !== "all" || state.jobFilter !== "all" || state.jobSourceFilter !== "all";
+    state.statusFilter = state.jobFilter = state.jobSourceFilter = "all";
+    jobSearchId = elements.jobSearchQuery.value = "";
+    elements.jobList.scrollTop = 0;
+    alignSelectedJobToCurrentFilter();
+    if (filtersChanged) persist();
+    renderCounts();
+    renderJobs();
+    renderResume();
+    renderInsights();
+    elements.jobSearchQuery.focus();
+  });
+
+  elements.jobSearchQuery.addEventListener("input", committedInput(() => {
+    // Keep an ID lookup exact even if a later external edit removes its target.
+    const query = elements.jobSearchQuery.value.trim();
+    jobSearchId = state.jobs.some(job => job.id === query) || /^job-[\w-]+$/u.test(query)
+      ? query : query.match(/^id[:：]\s*(.+)$/iu)?.[1] || "";
     elements.jobList.scrollTop = 0;
     alignSelectedJobToCurrentFilter();
     renderJobs();
     renderResume();
     renderInsights();
+  }));
+
+  bindPanelKeydown(elements.jobSearchQuery, event => {
+    if (event.key !== "Enter" || !jobSearchId) return;
+    const job = state.jobs.find(item => item.id === jobSearchId);
+    if (job) openJobInPool(job);
+    else elements.jobList.querySelector("[role=status]")?.scrollIntoView({ block: "center" });
   });
 
   elements.jobSort.addEventListener("change", () => {
@@ -15371,12 +16333,7 @@ function bindEvents() {
       const job = state.jobs.find((item) => item.id === sessionButton.dataset.sessionJobId);
       if (!job) return;
       openSessionBridge(
-        {
-          kind: "job",
-          title: `${job.company} · ${job.title}`,
-          detail: `${job.source || "来源待确认"} · ${JD_COMPLETENESS_LABELS[normalizeJdCompleteness(job.jdCompleteness, job.description, true)]}`,
-          payload: { jobId: job.id },
-        },
+        sessionJobTarget(job),
         "拆解这个岗位最重要的要求，告诉我已有证据、真实缺口和最优先的准备动作。",
       );
       return;
@@ -15396,6 +16353,13 @@ function bindEvents() {
     resumeManualEditRevisionStarted = false;
     persist();
     renderAll();
+    revealJobSelection({ fromList: true });
+  });
+
+  elements.jobBackToList.addEventListener("click", () => {
+    const target = elements.jobList.querySelector(".job-card.active") || elements.jobSearchQuery;
+    target.focus({ preventScroll: true });
+    target.scrollIntoView({ block: "center" });
   });
 
   elements.jobLeadList.addEventListener("click", (event) => {
@@ -15501,12 +16465,7 @@ function bindEvents() {
     if (openJob) {
       const job = state.jobs.find((item) => item.id === openJob.dataset.openIntakeJobId);
       if (!job) return notify("关联岗位已经不在岗位池中", "error");
-      state.selectedJobId = job.id;
-      state.activeView = "dashboard";
-      state.statusFilter = "all";
-      persist();
-      renderAll();
-      return;
+      return openJobInPool(job);
     }
     const process = event.target.closest("[data-process-intake-id]");
     if (process) void processJdIntakeItems([process.dataset.processIntakeId]);
@@ -15552,9 +16511,9 @@ function bindEvents() {
   });
   elements.researchGoJobPool.addEventListener("click", () => {
     const job = selectedJob();
+    if (job) return openJobInPool(job, job.status === "inbox" ? "inbox" : "active");
     state.activeView = "dashboard";
-    state.statusFilter =
-      job?.status === "inbox" || !workflowEligibleJobs().length ? "inbox" : "active";
+    state.statusFilter = workflowEligibleJobs().length ? "active" : "inbox";
     alignSelectedJobToCurrentFilter();
     persist();
     renderAll();
@@ -15586,27 +16545,25 @@ function bindEvents() {
     return runDashboardAction("import");
   });
   document.querySelector("#sync-project-context").addEventListener("click", () => {
+    if (projectContext.snapshotConflict) {
+      return notify("请先核对当前输入，再从上方的冲突提示重新读取项目", "error");
+    }
     if (projectContext.snapshotDirty) {
       return notify("当前有未同步修改，请先保存后再重新读取项目", "error");
     }
-    void syncProjectContext({ quiet: false });
+    void refreshOpenProject({ quiet: false });
   });
   elements.editCandidateProfile.addEventListener("click", beginCandidateProfileEdit);
   elements.cancelCandidateProfile.addEventListener("click", cancelCandidateProfileEdit);
   elements.saveCandidateProfile.addEventListener("click", () => {
     void saveCandidateProfileEdit();
   });
-  for (const control of [
-    elements.profileName,
-    elements.profileRole,
-    elements.profileContact,
-    elements.profileTarget,
-    elements.profileSummary,
-  ]) {
-    control.addEventListener("input", updateCandidateProfileEditState);
+  for (const control of Object.values(candidateProfileInputs)) {
+    control.addEventListener("input", committedInput(updateCandidateProfileEditState));
   }
   elements.reviewProjectConflict.addEventListener("click", () => {
     state.activeView = "materials";
+    state.dataWorkspaceMode = "sync";
     persist();
     renderAll();
     const details = document.querySelector("#project-details");
@@ -15616,20 +16573,29 @@ function bindEvents() {
   elements.reloadProjectConflict.addEventListener("click", async () => {
     if (
       !window.confirm(
-        "重新读取会放弃当前面板中尚未保存的修改，但不会删除项目里已经保存的内容。继续吗？",
+        "读取成功后会采用最新项目内容，放弃未同步的项目修改、投递表单和简历正文。经历与答题草稿仍会保留。继续吗？",
       )
     ) {
       return;
     }
     clearTimeout(projectSnapshotTimer);
     projectSnapshotTimer = null;
-    projectSnapshotRequestedVersion = projectSnapshotCommittedVersion;
-    projectContext.snapshotDirty = false;
-    projectContext.snapshotError = "";
-    clearProjectSnapshotConflict();
-    state.resumeDraft = normalizeResumeEditorDraft();
-    persist();
-    await syncProjectContext({ quiet: false, localStateSource: compactPanelLocalState(state) });
+    const scope = currentProject();
+    projectContext.snapshotReloading = true;
+    elements.reloadProjectConflict.disabled = true;
+    // Stage the discard in a copy. A failed read must not retire a live draft.
+    const reload = (state) => {
+      state.resumeDraft = normalizeResumeEditorDraft();
+      return syncProjectContext({ quiet: false, localStateSource: compactPanelLocalState(state) });
+    };
+    try {
+      await reload({ ...state });
+    } finally {
+      if (scope.active()) {
+        projectContext.snapshotReloading = false;
+        elements.reloadProjectConflict.disabled = Boolean(projectSnapshotSaveInFlight);
+      }
+    }
   });
   elements.initializeJobHuntProject.addEventListener("click", () => {
     void initializeJobHuntProject();
@@ -15644,6 +16610,44 @@ function bindEvents() {
       renderDataWorkspace();
     });
   });
+  projectDetailsPanel.addEventListener("toggle", renderProjectDirectory);
+  projectDirectory.addEventListener("toggle", renderProjectDirectory);
+  projectCliCounts.addEventListener("focus", () => projectCliCounts.select());
+  // Chromium can collapse a previously selected command after mouseup. Let
+  // the browser start a fresh selection, then expand only a plain caret.
+  projectCliCounts.addEventListener("mousedown", event => {
+    if (event.button !== 0 || event.shiftKey || event.ctrlKey || event.metaKey) return;
+    event.currentTarget.focus({ preventScroll: true });
+    event.currentTarget.setSelectionRange(0, 0);
+  });
+  projectCliCounts.addEventListener("click", ({ currentTarget: field, shiftKey }) => {
+    if (!shiftKey && field.selectionStart === field.selectionEnd) field.select();
+  });
+  // A summary can keep focus across a Host context switch. Its native Space
+  // and pointer activations complete on release, after the old grant expired.
+  projectDirectoryToggle.addEventListener("keydown", event => {
+    if (event.key !== " " && event.key !== "Enter") return;
+    if (event.repeat || composingText(event) || panelHidden() || projectDirectory.hidden) {
+      event.preventDefault();
+      return;
+    }
+    if (event.key === " ") projectDirectoryPress = "space";
+  });
+  projectDirectoryToggle.addEventListener("keyup", event => {
+    if (event.key !== " ") return;
+    if (projectDirectoryPress !== "space") event.preventDefault();
+    projectDirectoryPress = null;
+  });
+  projectDirectoryToggle.addEventListener("pointerdown", () => {
+    projectDirectoryPress = panelHidden() || projectDirectory.hidden ? null : "pointer";
+  });
+  projectDirectoryToggle.addEventListener("blur", () => { projectDirectoryPress = null; });
+  projectDirectoryToggle.addEventListener("pointercancel", () => { projectDirectoryPress = null; });
+  projectDirectoryToggle.addEventListener("click", event => {
+    if (panelHidden() || projectDirectory.hidden || (event.detail > 0 && projectDirectoryPress !== "pointer"))
+      event.preventDefault();
+    projectDirectoryPress = null;
+  });
   document.querySelectorAll("[data-source-section]").forEach((button) => {
     button.addEventListener("click", () => {
       const section = document.querySelector(`#${button.dataset.sourceSection}`);
@@ -15656,7 +16660,10 @@ function bindEvents() {
             : "evidence";
       persist();
       renderDataWorkspace();
-      if (section instanceof HTMLDetailsElement) section.open = true;
+      if (section instanceof HTMLDetailsElement) {
+        section.open = true;
+        section.querySelector(":scope > summary")?.focus({ preventScroll: true });
+      }
       section.scrollIntoView({ behavior: "smooth", block: "start" });
     });
   });
@@ -15674,6 +16681,9 @@ function bindEvents() {
     runDashboardAction(elements.dashboardFocusSecondary.dataset.dashboardAction),
   );
   elements.saveProjectSnapshot.addEventListener("click", async () => {
+    if (projectContext.snapshotConflict) {
+      return notify("仍未能写入项目，外部内容已更新。请先核对当前输入，再重新读取项目", "error");
+    }
     elements.saveProjectSnapshot.disabled = true;
     const saved = await writeProjectSnapshot();
     elements.saveProjectSnapshot.disabled = false;
@@ -15759,7 +16769,7 @@ function bindEvents() {
   elements.panelInterviewMic.addEventListener("click", () => {
     void togglePanelAudioRecording();
   });
-  elements.panelInterviewAnswer.addEventListener("input", () => {
+  elements.panelInterviewAnswer.addEventListener("input", committedInput(() => {
     if (panelInterviewStage && !panelInterviewStage.saving) {
       panelInterviewStage.inputMode =
         panelInterviewStage.inputMode === "voice" || panelInterviewStage.inputMode === "mixed"
@@ -15768,8 +16778,8 @@ function bindEvents() {
       updatePanelInterviewDraft();
     }
     renderPanelInterviewStage();
-  });
-  elements.panelInterviewAnswer.addEventListener("keydown", (event) => {
+  }));
+  bindPanelKeydown(elements.panelInterviewAnswer, (event) => {
     if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
       event.preventDefault();
       event.stopPropagation();
@@ -15914,11 +16924,6 @@ function bindEvents() {
     persist();
     renderResumeWorkspace();
   });
-  elements.resumeOpenFiles?.addEventListener("click", () => {
-    state.resumeWorkspaceMode = "files";
-    persist();
-    renderResumeWorkspace();
-  });
   elements.resumeFileList?.addEventListener("click", (event) => {
     const open = event.target.closest("[data-open-resume-file-path]");
     if (open) {
@@ -15944,13 +16949,13 @@ function bindEvents() {
       renderQuestionBank();
     });
   });
-  elements.questionBankSearch.addEventListener("input", () => {
+  elements.questionBankSearch.addEventListener("input", committedInput(() => {
     focusedQuestionBankId = "";
     state.interviewBankSearch = elements.questionBankSearch.value.slice(0, 160);
     questionBankVisibleLimit = 60;
     persist();
     renderQuestionBank();
-  });
+  }));
   elements.questionBankStatusFilter.addEventListener("change", () => {
     focusedQuestionBankId = "";
     state.interviewBankStatusFilter = elements.questionBankStatusFilter.value;
@@ -16078,9 +17083,7 @@ function bindEvents() {
     renderMockInterviewSessions();
   });
 
-  document.querySelector("#question-bank-form").addEventListener("input", () => {
-    renderQuestionBankEditorReadiness();
-  });
+  document.querySelector("#question-bank-form").addEventListener("input", committedInput(renderQuestionBankEditorReadiness));
   document.querySelector("#question-bank-form").addEventListener("change", () => {
     renderQuestionBankEditorReadiness();
   });
@@ -16122,6 +17125,9 @@ function bindEvents() {
     });
   });
 
+  elements.jdIntakeText.addEventListener("input", committedInput(() => {
+    if (elements.jdIntakeText.value.trim()) setJdIntakeError();
+  }));
   elements.chooseJdFiles.addEventListener("click", () => elements.jdFileInput.click());
   elements.jdFileInput.addEventListener("change", () => {
     addPendingJdFiles(elements.jdFileInput.files);
@@ -16147,7 +17153,6 @@ function bindEvents() {
     if (files?.length) {
       event.preventDefault();
       addPendingJdFiles(files);
-      notify("已接收剪贴板截图");
     }
   });
   elements.jdFileSelection.addEventListener("click", (event) => {
@@ -16190,11 +17195,16 @@ function bindEvents() {
       resumeMode = button.dataset.resumeMode;
       renderResume();
       renderVersions();
+      if (resumeMode === "edit") {
+        elements.resumeEditor.focus({ preventScroll: true });
+        elements.resumeEditor.scrollIntoView({ block: "start" });
+      }
     });
   });
 
-  elements.resumeEditor.addEventListener("input", () => {
+  elements.resumeEditor.addEventListener("input", committedInput(() => {
     const markdown = elements.resumeEditor.value;
+    if (markdown === state.resume.markdown) return;
     const now = new Date().toISOString();
     if (
       !resumeManualEditRevisionStarted &&
@@ -16217,7 +17227,7 @@ function bindEvents() {
     refreshResumePublicationControls();
     persist();
     scheduleProjectSnapshotSave();
-  });
+  }));
 
   elements.generateResume.addEventListener("click", () => void generateBaseDraft());
   elements.resumeNextAction.addEventListener("click", runResumePipelineNextAction);
@@ -16428,6 +17438,13 @@ function bindEvents() {
       },
     });
   });
+  elements.resumeVersionSearch.addEventListener("input", committedInput(renderVersions));
+  bindPanelKeydown(elements.resumeVersionSearch, event => {
+    if (event.key !== "Enter" || !elements.resumeVersionSearch.value.trim()) return;
+    const target = elements.resumeVersionList.querySelector(".resume-version-card, [role=status]");
+    if (target?.matches(".resume-version-card")) target.focus({ preventScroll: true });
+    target?.scrollIntoView({ block: "center" });
+  });
   elements.resumeVersionList.addEventListener("click", (event) => {
     const openButton = event.target.closest("[data-open-resume-version-id]");
     if (openButton) {
@@ -16504,13 +17521,22 @@ function bindEvents() {
       notify(error instanceof Error ? error.message : "无法打开职位原页", "error");
     }
   });
-  elements.updateApplication.addEventListener("click", async () => {
+  for (const input of Object.values(applicationInputs)) {
+    input.addEventListener("input", committedInput(rememberApplicationEdit));
+    input.addEventListener("change", rememberApplicationEdit);
+  }
+  elements.discardApplicationDraft.addEventListener("click", () => {
     const job = selectedJob();
-    if (!job || applicationProgressSavePending) return;
-    const previousApplicationState = {
-      jobs: clone(state.jobs),
-      statusFilter: state.statusFilter,
-    };
+    if (!job || pendingApplicationSave) return;
+    applicationEdits.delete(job);
+    renderApplicationTracker(job);
+    elements.applicationNote.focus();
+  });
+  elements.updateApplication.addEventListener("click", async () => {
+    if (projectContext.snapshotConflict) return notify("投递输入已保留，请先核对外部更新", "error");
+    const scope = currentProject();
+    const job = selectedJob();
+    if (!job || pendingApplicationSave) return;
     const result = updateApplicationProgress(
       job,
       {
@@ -16526,40 +17552,47 @@ function bindEvents() {
       },
     );
     if (!result.changed) return notify("投递阶段和下一步没有变化");
-    applicationProgressSavePending = true;
-    Object.assign(job, result.job);
-    state.statusFilter = "all";
-    persist();
-    renderAll();
+    const previousApplicationState = { jobs: state.jobs, statusFilter: state.statusFilter };
+    const pendingJobs = state.jobs.map(item => item === job ? result.job : item);
+    pendingApplicationSave = { previous: state.jobs, next: pendingJobs };
+    state.jobs = pendingJobs;
+    renderApplicationTracker(job);
     const projectSaved = await writeProjectSnapshot();
+    if (!scope.active()) return;
+    pendingApplicationSave = null;
     if (!projectSaved) {
-      state.jobs = previousApplicationState.jobs;
-      state.statusFilter = previousApplicationState.statusFilter;
+      if (state.jobs === pendingJobs) state.jobs = previousApplicationState.jobs;
       persist();
-      applicationProgressSavePending = false;
       renderAll();
       renderMaterials();
-      return notify("投递进度没有写入项目，已恢复修改前的状态；请重试", "error");
+      return notify("投递进度没有写入项目，请检查当前岗位后重试", "error");
     }
-    applicationProgressSavePending = false;
+    applicationEdits.delete(job);
+    if (selectedJob() === result.job && state.statusFilter === previousApplicationState.statusFilter &&
+        !applicationStatusMatchesFilter(result.job.status, state.statusFilter)) {
+      state.statusFilter = "all";
+    }
     renderAll();
+    persist();
     renderMaterials();
-    notify(`已更新为「${APPLICATION_STAGE_LABELS[job.status]}」并保存时间线`);
+    notify(`已更新为「${APPLICATION_STAGE_LABELS[result.job.status]}」并保存时间线`);
   });
 
-  document.addEventListener("keydown", (event) => {
+  bindPanelKeydown(document, (event) => {
     if (trapPanelInterviewFocus(event)) return;
+    const onCliExample = event.target === projectCliCounts || event.target === projectCliFocusFallback;
     if (
       !elements.sessionBridge.hidden &&
       (event.metaKey || event.ctrlKey) &&
       event.key === "Enter"
     ) {
       event.preventDefault();
-      elements.sendSessionInstruction.click();
+      if (!onCliExample) elements.sendSessionInstruction.click();
       return;
     }
     if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
       event.preventDefault();
+      if (onCliExample) return;
       if (candidateProfileEditMode && state.activeView === "materials") {
         void saveCandidateProfileEdit();
       } else if (resumeMode === "edit") {
@@ -16581,7 +17614,7 @@ function bindEvents() {
         closeSessionBridge();
       } else if (panelInterviewStage) {
         closePanelInterviewStage();
-      } else if (candidateProfileEditMode) {
+      } else if (candidateProfileEditMode && !onCliExample) {
         cancelCandidateProfileEdit();
       }
     }
@@ -16592,30 +17625,81 @@ function bindEvents() {
   window.addEventListener("unhandledrejection", (event) => {
     reportPanelRuntimeFailure(event.reason);
   });
-  window.addEventListener("focus", () => void checkProjectSnapshotRevision());
+  window.addEventListener("focus", resumeProjectSnapshotWatch);
+  window.addEventListener("online", resumeProjectSnapshotWatch);
+  window.addEventListener("pageshow", event => {
+    pageSuspended = false;
+    if (event.persisted) resumeProjectSnapshotWatch();
+  });
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden) void checkProjectSnapshotRevision();
+    if (panelHidden()) pauseProjectSnapshotWatch();
+    else resumeProjectSnapshotWatch();
   });
   window.addEventListener("beforeunload", (event) => {
-    if (candidateProfileSavePending || candidateProfileHasUnsavedChanges()) {
+    if (candidateProfileSavePending || candidateProfileHasUnsavedChanges() ||
+        pendingApplicationSave || state.jobs.some(job => applicationEdits.has(job))) {
       event.preventDefault();
       event.returnValue = "";
     }
   });
-  window.addEventListener("pagehide", () => {
-    clearInterval(projectSnapshotWatchTimer);
+  window.addEventListener("pagehide", (event) => {
+    pageSuspended = true;
+    pauseProjectSnapshotWatch();
     stopPanelAudioRecording({ discard: true });
-    interviewAudioUI?.close();
+    if (!event.persisted) {
+      interviewAudioUI?.close();
+      resumePdfUI?.close();
+      projectTaskPolling = null;
+    }
   });
 }
 
 async function activateProject(next, { restoreBrowserDrafts = true, keepSnapshotRecovery = false } = {}) {
-  if (draftStorage) {
+  textComposition = null;
+  parkSessionDraft();
+  sessionJobReviewPending = false;
+  if (draftStorage && projectReady && lastDraftRecovery !== null) {
     saveCriticalDraftRecovery();
-    detachedDrafts.push({ cwd: context.cwd, sessionId: context.sessionId, drafts: criticalDraftRecoverySnapshot() });
+    const { cwd, sessionId } = context;
+    const { owner } = draftStorage;
+    const drafts = criticalDraftRecoverySnapshot();
+    const draft = drafts.interviewDraft;
+    if (owner && projectContext.hasSnapshot && draft.questionId) {
+      switchedInterviewTargets.set(owner, {
+        questionId: draft.questionId, sessionId: draft.practiceSessionId, updatedAt: draft.updatedAt,
+        target: interviewAnswerTarget(state, draft.questionId, draft.practiceSessionId),
+      });
+    } else if (owner) switchedInterviewTargets.delete(owner);
+    const key = JSON.stringify(drafts);
+    if (!detachedDrafts.some(item => item.owner === owner && item.cwd === cwd &&
+        item.sessionId === sessionId && JSON.stringify(item.drafts) === key)) {
+      detachedDrafts.push({ cwd, sessionId, owner, drafts });
+    }
   }
   closeResumeDirectories();
   projectEpoch++;
+  pendingApplicationSave = null;
+  pendingDeleteJobId = "";
+  pendingResumeRemoval = null;
+  resumeVersionDeletePending = false;
+  resumeVersionRestorePending = false;
+  editingBankQuestion = null;
+  questionBankSavePendingId = "";
+  focusedQuestionBankId = "";
+  closeDialog("delete-resume-version-dialog");
+  elements.deleteResumeVersionTarget.textContent = "";
+  elements.deleteResumeVersionImpact.textContent = "";
+  closeDialog("question-bank-dialog");
+  const questionForm = document.querySelector("#question-bank-form");
+  questionForm.reset();
+  elements.questionBankId.value = "";
+  setQuestionBankSaveStatus(questionForm);
+  jdIntakeSubmissionPending = false;
+  elements.submitJdIntake.textContent = "保存来源并识别";
+  closeDialog("job-dialog");
+  resetJdIntakeForm();
+  closeDialog("delete-job-dialog");
+  closeDialog("reset-dialog");
   careerMutationPending = false;
   candidateProfileSavePending = false;
   candidateProfileEditMode = false;
@@ -16630,12 +17714,14 @@ async function activateProject(next, { restoreBrowserDrafts = true, keepSnapshot
   const scope = currentProject();
   projectReady = false;
   draftStorage = null;
+  lastDraftRecovery = null;
   clearTimeout(saveTimer);
   clearTimeout(projectSnapshotTimer);
-  clearInterval(projectSnapshotWatchTimer);
+  pauseProjectSnapshotWatch();
+  projectTaskPolling = null;
+  projectReadInterrupted = false;
   projectSnapshotSaveInFlight = null;
   projectSnapshotRequestedVersion = projectSnapshotCommittedVersion = 0;
-  projectSnapshotRevisionCheckInFlight = false;
   scheduledReceiptImportPending = false;
   Object.assign(projectContext, structuredClone(initialProjectContext));
   state = mergeState(window.codeshellPanel?.call ? emptyProjectState() : null);
@@ -16665,6 +17751,7 @@ async function activateProject(next, { restoreBrowserDrafts = true, keepSnapshot
     const recoveredLocalState = restoreBrowserDrafts ? loadCriticalDraftRecovery(saved, recovery) : saved;
     state = mergeState(recoveredLocalState);
     projectReady = true;
+    const resumeVersion = projectWatchResumeVersion;
     await syncProjectContext({
       quiet: true,
       localStateSource: saved || compactPanelLocalState(state),
@@ -16672,8 +17759,18 @@ async function activateProject(next, { restoreBrowserDrafts = true, keepSnapshot
       allowLegacyMigration: Boolean(saved && saved.localStateVersion !== 2),
     });
     scope.check();
-    if (!restoreBrowserDrafts) store.retain(criticalDraftRecoverySnapshot());
-    draftStatus(projectContext.snapshotRestoreNotice
+    const hasView = snapshotRestoreId(saved) === snapshotRestoreId(state) && PANEL_VIEWS.has(saved?.activeView);
+    if (!hasView && projectContext.hasSnapshot && !state.careerDraft && state.activeView === "career") {
+      if (state.jobs.some(isOngoingApplication)) state.activeView = "today";
+      else if (state.resume.source === "cli" && state.resume.markdown) state.activeView = "resumes";
+    }
+    const loadedDrafts = criticalDraftRecoverySnapshot();
+    if (!restoreBrowserDrafts) store.retain(loadedDrafts);
+    // A visit is not an edit. Switching away must not mint another browser
+    // writer record for a draft already read from the Host or local recovery.
+    lastDraftRecovery = JSON.stringify(loadedDrafts);
+    if (projectContext.detachedAnswer) draftStatus(detachedAnswerNotice);
+    else draftStatus(projectContext.snapshotRestoreNotice
       ? "项目已恢复；旧草稿未自动覆盖，仍可下载草稿备份。"
       : store.backup().legacyRaw
       ? "发现旧版未标明项目的草稿，未自动导入；可下载备份。"
@@ -16682,7 +17779,14 @@ async function activateProject(next, { restoreBrowserDrafts = true, keepSnapshot
         : "草稿按项目保存；当前页面仅有临时副本，请等待保存完成后关闭。" : "当前主程序不支持草稿并发保护；浏览器跨项目恢复已停用，可下载备份。");
     document.querySelector(".app-shell").inert = false;
     renderAll();
+    if (hasView && state.activeView === "dashboard" && saved.selectedJobId === state.selectedJobId) {
+      // Restore the reader position without taking keyboard focus from the terminal.
+      revealJobSelection({ fromList: true, focus: false });
+    }
     startProjectSnapshotWatch();
+    // Resume events during the initial read could not check an inert panel.
+    if (resumeVersion !== projectWatchResumeVersion) void checkProjectSnapshotRevision({ reviewSessionJobs: true });
+    projectTaskPolling = createProjectTaskPolling(scope, panelHidden());
     if (supportsInterviewAudioTasks(context)) {
       const audioSource = () => panelInterviewStage && !panelInterviewStage.saving ? {
         questionId: panelInterviewStage.currentQuestionId,
@@ -16691,7 +17795,7 @@ async function activateProject(next, { restoreBrowserDrafts = true, keepSnapshot
         language: String(context.locale || "zh-CN").toLowerCase().startsWith("zh") ? "zh" : "en",
       } : null;
       interviewAudioUI = createInterviewAudioUI({
-        root: document.querySelector("#interview-cloud-audio-root"), scope, source: audioSource, notify,
+        root: document.querySelector("#interview-cloud-audio-root"), scope, polling: projectTaskPolling, source: audioSource, notify,
         questionTitle: (id) => state.questionBank.find(question => question.id === id)?.question || "原练习题（已不可用）",
         apply: (answer, expected) => {
           scope.check();
@@ -16707,8 +17811,8 @@ async function activateProject(next, { restoreBrowserDrafts = true, keepSnapshot
     if (supportsResumePdfTasks(context)) {
       let pdfReceiptsDirty = false;
       resumePdfUI = createResumePdfUI({
-        root: elements.resumeFilesWorkspace, scope, notify,
-        saveReceipts: async (receipts) => {
+        root: elements.resumeFilesWorkspace, scope, polling: projectTaskPolling, notify,
+        saveReceipts: async (receipts, retry) => {
           scope.check();
           let changed = false;
           for (const { resumeId, ...receipt } of receipts) {
@@ -16719,7 +17823,10 @@ async function activateProject(next, { restoreBrowserDrafts = true, keepSnapshot
               changed = true;
             }
           }
-          if (!changed && !pdfReceiptsDirty) return;
+          // A second running task keeps the list live. Its polls must not
+          // silently replay a failed receipt write for an unchanged export.
+          if (!projectContext.snapshotDirty) pdfReceiptsDirty = false;
+          if (!changed && (!pdfReceiptsDirty || !retry)) return !pdfReceiptsDirty;
           pdfReceiptsDirty = true;
           if (changed) { persist(); renderResume(); renderResumeWorkspace(); }
           const saved = await writeProjectSnapshot();
@@ -16738,29 +17845,44 @@ async function activateProject(next, { restoreBrowserDrafts = true, keepSnapshot
   }
 }
 
-async function initialize() {
-  let receivedContextEvent = false;
-  let hasInitialContext = false;
-  if (window.codeshellPanel?.on) {
-    window.codeshellPanel.on("context.changed", next => {
-      receivedContextEvent = true;
-      const needsInitialization = !hasInitialContext;
-      hasInitialContext = true;
-      if (needsInitialization || projectContextChanged(context, next))
-        void activateProject(next);
-      else updateContext(next);
-    });
-  }
-  const epoch = projectEpoch;
+async function connectInitialProject() {
+  if (projectEpoch !== 0 || initialContextInFlight) return;
+  initialContextInFlight = true;
   try {
     const next = await getContext();
-    if (!receivedContextEvent && epoch === projectEpoch) {
-      hasInitialContext = true;
-      await activateProject(next);
-    }
+    // A context event can establish the binding before getContext returns.
+    if (projectEpoch === 0) await activateProject(next);
   } catch (error) {
-    if (epoch === projectEpoch) draftStatus(`连接失败：${error.message}`);
+    if (projectEpoch === 0) draftStatus(`连接失败，请重新读取或等待恢复连接。\n${error.message}`);
+  } finally {
+    initialContextInFlight = false;
   }
+}
+
+function initialize() {
+  document.querySelector(".app-shell").inert = true;
+  if (window.codeshellPanel?.on) {
+    window.codeshellPanel.on("context.changed", next => {
+      if (projectEpoch === 0 || projectContextChanged(context, next))
+        void activateProject(next);
+      else {
+        const wasHidden = panelHidden();
+        const regainedTrust = context.trusted !== true && next?.trusted === true;
+        if (regainedTrust) {
+          // A read started before trust returned cannot validate a parked instruction.
+          activeSnapshotCheck = null;
+          sessionJobReviewPending = true;
+        }
+        updateContext(next);
+        if (panelHidden()) {
+          if (!wasHidden) pauseProjectSnapshotWatch();
+        } else if (wasHidden || projectReadInterrupted || regainedTrust) {
+          resumeProjectSnapshotWatch();
+        }
+      }
+    });
+  }
+  return connectInitialProject();
 }
 
 function downloadDraftBackup() {
@@ -16782,6 +17904,7 @@ function downloadDraftBackup() {
 
 document.querySelector("#download-draft-backup").addEventListener("click", downloadDraftBackup);
 document.querySelector("#reload-draft-storage").addEventListener("click", () => {
+  if (projectEpoch === 0) return void connectInitialProject();
   if (window.confirm("重新读取会替换当前输入。请先下载草稿备份；确认继续？")) void activateProject(context, { restoreBrowserDrafts: false });
 });
 
@@ -17056,6 +18179,8 @@ function requestCareerAgent(action, kind, id) {
   }).then(accepted => { if (!accepted) throw new Error("当前聊天尚未接收，请稍后重试"); });
 }
 careerLibraryUI = mountCareerLibrary({
+  canFocus: () => !panelHidden() && document.hasFocus(),
+  committedInput,
   root: document.querySelector("#career-library-root"), getState: () => state, getScopeKey: () => projectEpoch,
   setDraft: draft => { state.careerDraft = normalizeCareerDraft(draft); persist(); },
   mutate: saveCareerRecord,
@@ -17098,8 +18223,10 @@ bindEvents();
 const ready = initialize();
 registerAgentTools(ready);
 
-document.querySelector("#open-job-digest").addEventListener("click", () => {
+document.querySelector("#open-job-digest").addEventListener("click", (event) => {
   const view = document.querySelector("#today-job-digest");
   view.textContent = buildJobResearchDigest(state).markdown;
   view.hidden = !view.hidden;
+  event.currentTarget.setAttribute("aria-expanded", String(!view.hidden));
+  event.currentTarget.textContent = view.hidden ? "查看研究日报" : "收起研究日报";
 });

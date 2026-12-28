@@ -70,6 +70,21 @@ test("environment requests resolve reviewed entries and reuse grants only within
   assert.equal(f.calls.at(-1).directoryHandle, "project-grant");
 });
 
+test("a disconnected environment helper is reacquired only on the next check", async () => {
+  const f = fixture();
+  const original = f.processes.run;
+  let runs = 0;
+  f.processes.run = async (input) => {
+    if (++runs === 2) throw new Error("connection lost");
+    return original(input);
+  };
+  await f.client.read();
+  await assert.rejects(f.client.read(), /connection lost/);
+  assert.equal(runs, 2);
+  await f.client.read();
+  assert.equal(f.calls.filter((call) => call.method === "process.resolveEntry").length, 2);
+});
+
 test("closed page cannot launch a new probe after a late project grant", async () => {
   const f = fixture();
   let resolveGrant;

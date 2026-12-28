@@ -19,7 +19,7 @@ const COLLECTIONS = { sources: "sourceMaterials", episodes: "careerEpisodes", qa
 const MODES = ["source", "episode", "qa", "library_version", "career_update"];
 const UPSERT = { source: upsertCareerSource, episode: upsertCareerEpisode, qa: upsertCareerQa };
 const equal = (left, right) => JSON.stringify(left) === JSON.stringify(right);
-const missing = (error) => /ENOENT|no such file|file not found/i.test(error?.message || "");
+const missing = (error) => error?.code === "ENOENT" || /ENOENT|no such file|file not found/i.test(error?.message || "");
 const text = (value, maximum) => typeof value === "string" ? value.trim().slice(0, maximum) : "";
 
 function object(value, name, allowed) {

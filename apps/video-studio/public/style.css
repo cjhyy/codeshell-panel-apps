@@ -287,6 +287,26 @@ h3 {
   color: #939c96;
   white-space: nowrap;
 }
+.project-save-conflict:not([hidden]) {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 14px;
+  background: #392b1d;
+  color: #f7daaf;
+  border-bottom: 1px solid #78542d;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.project-save-conflict button {
+  flex: none;
+  min-height: 36px;
+}
+#studio:has(> .project-save-conflict:not([hidden])) .save-indicator i {
+  background: #e4b46f;
+}
 .workspace {
   flex: 1;
   min-height: 0;
@@ -342,6 +362,36 @@ h3 {
 }
 .new-project-risks li + li {
   margin-top: 4px;
+}
+#project-switch-dialog[open] {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100dvh - 30px);
+  padding: 16px;
+}
+#project-switch-dialog .dialog-heading {
+  margin-bottom: 6px;
+}
+#project-switch-dialog .dialog-actions {
+  flex-wrap: wrap;
+  margin-top: 12px;
+}
+#project-switch-details {
+  overflow: auto;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  line-height: 1.55;
+}
+#project-switch-details p {
+  margin: 6px 0;
+}
+#project-switch-details bdi {
+  white-space: pre-wrap;
+}
+#project-switch-details code {
+  display: block;
+  color: var(--accent);
+  user-select: all;
 }
 .rail-bottom > span {
   font:
@@ -1872,10 +1922,106 @@ dialog .range-inputs {
 }
 .recent-project > span {
   flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
   text-align: left;
 }
 .recent-project small {
   color: #8fa595;
+}
+.project-json {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  margin-top: 18px;
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
+  font-size: 12px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.project-json p {
+  margin: 0;
+  color: #a2b6aa;
+}
+.project-json [data-project-json-status] {
+  color: #d9e7de;
+}
+.project-json details,
+.project-cli-example,
+[data-project-open-error] {
+  scroll-margin-block: 8px;
+}
+.project-json summary {
+  color: var(--accent);
+  cursor: pointer;
+}
+.project-json summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+.project-json details p {
+  margin-top: 6px;
+}
+.project-cli-example {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  margin-top: 8px;
+}
+.project-cli-example input {
+  width: calc(9ch + 24px);
+  max-width: 100%;
+  min-height: 38px;
+  padding: 6px 10px;
+  font: 600 14px/1.4 ui-monospace, monospace;
+  text-align: center;
+  color: var(--accent);
+}
+.project-cli-example span {
+  flex: 1 1 10em;
+  color: #c2d1c7;
+}
+.recent-projects + [data-project-open-error] {
+  margin: 10px 0 0;
+}
+#plan-dialog [data-project-open-error] {
+  overflow-wrap: anywhere;
+  line-height: 1.6;
+  color: #f1c28d;
+}
+[data-project-open-error]:empty {
+  display: none;
+}
+.project-json .dialog-actions {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(160px, 100%), 1fr));
+  margin-top: 2px;
+}
+.project-json .dialog-actions button {
+  min-width: 0;
+  min-height: 38px;
+  white-space: normal;
+}
+@media (max-width: 620px), (max-height: 700px) {
+  #plan-dialog:has(.project-json) {
+    padding: 16px;
+  }
+  #plan-dialog:has(.project-json) .dialog-heading {
+    margin-bottom: 8px;
+  }
+  #plan-dialog:has(.project-json) .recent-projects {
+    max-height: clamp(92px, 25dvh, 210px);
+  }
+  #plan-dialog:has(.project-json) .recent-project {
+    flex: none;
+  }
+  .project-json {
+    gap: 8px;
+    margin-top: 12px;
+    padding-top: 12px;
+  }
 }
 .upgrade-backup {
   display: grid;
@@ -3172,6 +3318,33 @@ dialog .range-inputs {
   flex: 1;
   min-width: 0;
   padding: 6px 9px;
+}
+.library-find .search-field:focus-within {
+  border-color: #acd4b7;
+}
+.media-filter-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 8px;
+  font-size: 11px;
+  color: #bacac1;
+}
+.media-filter-summary button,
+.media-selection-bar .media-hidden-selection button {
+  padding: 4px 7px;
+  font-size: 11px;
+}
+.media-hidden-selection {
+  flex-basis: 100%;
+  padding: 6px 8px;
+  border-left: 2px solid #dfb36c;
+  background: #332c22;
+  color: #f4d29b;
+  font-size: 11px;
+  line-height: 1.5;
 }
 .library-find .media-view-switch {
   flex: none;

@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { spawn, execFileSync } from "node:child_process";
-import { cp, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, cp, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { createHash } from "node:crypto";
 import {
   normalizeDesignDocument,
@@ -101,9 +101,353 @@ test("installed package discovers CLI schemas without a webview, dependencies or
   assert.equal(result.value.ok, true);
   assert.deepEqual(
     result.value.result.map((op) => op.name),
-    ["inspect", "read", "validate", "svg", "frontend", "brief", "compare", "create", "edit"],
+    ["inspect", "read", "validate", "svg", "frontend", "brief", "compare", "create", "edit", "list"],
   );
+  const list = result.value.result.find((op) => op.name === "list");
+  assert.equal(list.readOnly, true);
+  assert.match(list.description, /--filter/u);
+  assert.match(list.description, /项目路径.*:status.*:quit/u);
+  // The resident console matches :commands keywords against these descriptions.
+  for (const keyword of ["查找", "项目", "设计文件", "路径", "已保存", "Ctrl+O"]) assert.ok(list.description.includes(keyword));
+  const inspect = result.value.result.find((op) => op.name === "inspect");
+  assert.match(inspect.description, /查看.*设计.*run list/u);
+  for (const keyword of ["已保存", "revision", "activePageId"]) assert.ok(inspect.description.includes(keyword));
+  const example = JSON.parse(inspect.description.match(/\[[^\]]+\]/u)[0]);
+  assert.deepEqual(example.slice(0, 3), ["run", "inspect", "--path"]);
+  assert.equal(example.length, 4);
+  for (const name of ["inspect", "brief"])
+    assert.match(result.value.result.find((op) => op.name === name).description, /--path/u);
+  assert.deepEqual(list.inputSchema.required, []);
+  assert.equal(list.inputSchema.additionalProperties, false);
   assert.deepEqual(await readdir(f.project), []);
+});
+
+test("read-only help exposes actual flags and pasteable examples in the raw JSON text", async t => {
+  const f = await fixture(t);
+  const { main } = await import(pathToFileURL(join(f.installed, "app/tools/design-studio.mjs")));
+  const run = (...args) => main(["run", ...args], { cwd: f.project });
+  const { output, value: catalog } = await f.invoke(["ops"]);
+  const reads = catalog.result.filter(op => op.readOnly);
+  const find = term => reads.filter(op => op.description.includes(term)).map(op => op.name);
+  // Both :help and ops display JSON. Pasting a backslash-escaped quote
+  // into the console's ordinary argument mode changes the literal path.
+  const design = "designs/首页.codesign.json", brief = "docs/产品需求.md";
+  await f.put(design, JSON.stringify(document("Home")));
+  await f.put(brief, "# 需求\n## 目标\n- 提交订单\n");
+  const before = await readdir(f.project, { recursive: true });
+  for (const [name, flag, value] of [
+    ["list", "--filter", "首页"], ["inspect", "--path", design], ["brief", "--path", brief],
+  ]) {
+    const example = `run ${name} ${flag} '${value}'`;
+    assert.ok(output.includes(example), example);
+    await assert.rejects(run(name, flag), error =>
+      error.code === "INVALID_ARGUMENT" && JSON.stringify(error.message).includes(example));
+    const receipt = await run(name, flag, value);
+    assert.equal(receipt.ok, true);
+    if (name === "list") assert.equal(receipt.result.suggestedPath, design);
+  }
+  assert.deepEqual(find("--path"), ["inspect", "brief"]);
+  assert.deepEqual(find("--filter"), ["list"]);
+  for (const [name, keyword] of [["read", "读取"], ["validate", "校验"], ["compare", "对比"]]) {
+    assert.ok(find(keyword).includes(name));
+    assert.ok(find("--input-file").includes(name));
+  }
+  assert.deepEqual(await readdir(f.project, { recursive: true }), before);
+});
+
+test("project lookup help recovers from bad arguments and a stale path after reopening elsewhere", async t => {
+  const f = await fixture(t);
+  const { main } = await import(pathToFileURL(join(f.installed, "app/tools/design-studio.mjs")));
+  const other = join(f.root, "第二个项目", "project");
+  const shared = "designs/移动 首页.codesign.json";
+  await f.put(shared, JSON.stringify(document("First")));
+  await f.put(path, JSON.stringify(document("Only in first")));
+  await mkdir(join(other, "designs"), { recursive: true });
+  await writeFile(join(other, shared), JSON.stringify(document("Second")));
+  const inspect = (cwd, file) => main(["run", "inspect", "--path", file], { cwd });
+  assert.equal((await inspect(f.project, shared)).result.name, "First");
+  for (const args of [["list"], ["run"], ["run", "inspect"], ["run", "inspect", "--path"], ["run", "list", "--filter"]]) {
+    await assert.rejects(main(args, { cwd: other }), error => {
+      assert.equal(error.code, "INVALID_ARGUMENT");
+      assert.match(error.message, /run list/u);
+      if (args.length === 1) assert.match(error.message, /:status.*:quit/u);
+      return true;
+    });
+  }
+  await assert.rejects(inspect(other, path), error => {
+    assert.equal(error.code, "ENOENT");
+    assert.ok(error.message.includes(path));
+    assert.match(error.message, /run list/u);
+    assert.match(error.message, /:status/u);
+    return true;
+  });
+  const { files, nextStep } = (await main(["run", "list"], { cwd: other })).result;
+  assert.match(nextStep, /项目路径.*:status/u);
+  assert.ok(!nextStep.includes(f.root));
+  assert.deepEqual(files.map(file => file.path), [shared]);
+  assert.equal((await inspect(other, files[0].path)).result.name, "Second");
+  assert.equal((await inspect(f.project, shared)).result.name, "First");
+  assert.deepEqual(await readdir(join(other, "designs")), ["移动 首页.codesign.json"]);
+});
+
+test("run list needs no request, leaves an empty project untouched and refreshes saved paths", async (t) => {
+  const f = await fixture(t);
+  const empty = await f.invoke(["run", "list", "--project", f.project], { cwd: f.root });
+  assert.equal(empty.code, 0);
+  assert.deepEqual(empty.value.result.files, []);
+  assert.equal(empty.value.result.suggestedPath, null);
+  assert.equal(empty.value.result.truncated, false);
+  assert.match(empty.value.result.nextStep, /保存.*run list/u);
+  assert.deepEqual(await readdir(f.project), []);
+  assert.deepEqual((await f.run("list", {})).value, empty.value);
+  assert.equal((await f.run("list", { path })).value.error.code, "INVALID_ARGUMENT");
+  assert.equal((await f.invoke(["run", "inspect"])).value.error.code, "INVALID_ARGUMENT");
+
+  const nested = "designs/首页 方案/mobile.codesign.json";
+  await f.put(nested, JSON.stringify(document("Mobile")));
+  assert.equal((await f.invoke(["run", "list"])).value.result.suggestedPath, nested);
+  await f.put(path, JSON.stringify(document("Default")));
+  // A partially written file may be listed. Discovery must never parse its contents.
+  await f.put("designs/partial.codesign.json", "incomplete");
+  await f.put("designs/design.prototype.json", "{}");
+  await f.put("designs/codesign-data/internal.codesign.json", "internal");
+  await f.put("designs/.hidden/private.codesign.json", "hidden");
+  await f.put("designs/node_modules/foreign.codesign.json", "foreign");
+  const listing = (await f.invoke(["run", "list"])).value.result;
+  assert.equal(listing.suggestedPath, path);
+  assert.equal(listing.truncated, false);
+  assert.deepEqual(listing.files.map((file) => file.path).sort(), [path, nested, "designs/partial.codesign.json"].sort());
+  assert.ok(listing.files.every((file) => file.size > 0 && Number.isFinite(file.modifiedAt)));
+  assert.match(listing.nextStep, /Ctrl\+O/u);
+  assert.match(listing.nextStep, /path.*双引号/u);
+  assert.equal((await f.run("inspect", { path: nested })).value.result.name, "Mobile");
+});
+
+test("run list refuses a linked designs root and skips linked files and directories", async (t) => {
+  const f = await fixture(t);
+  const outside = join(f.root, "outside");
+  const directory = join(f.project, "designs");
+  await mkdir(outside);
+  await writeFile(join(outside, "private.codesign.json"), "{}");
+  await symlink(outside, directory, "dir");
+  const linked = await f.invoke(["run", "list"]);
+  assert.equal(linked.value.error.code, "UNSAFE_PATH");
+  await rm(directory);
+  await f.put(path, JSON.stringify(document()));
+  await symlink(outside, join(directory, "linked"), "dir");
+  await symlink(join(outside, "private.codesign.json"), join(directory, "alias.codesign.json"));
+  const listing = (await f.invoke(["run", "list"])).value.result;
+  assert.deepEqual(listing.files.map((file) => file.path), [path]);
+});
+
+test("run list --filter matches literal path fragments without reading designs or suggesting unrelated files", async t => {
+  const f = await fixture(t);
+  const target = "designs/方案 [B]/Checkout 桌面端.codesign.json";
+  await f.put(path, JSON.stringify(document()));
+  await f.put("designs/方案 A/Checkout 桌面端.codesign.json", "{}");
+  await f.put(target, "incomplete");
+  const filter = async query => (await f.invoke(["run", "list", "--filter", query])).value.result;
+  const hit = await filter("方案 [b]/checkout 桌面");
+  assert.deepEqual(hit.files.map(file => file.path), [target]);
+  assert.equal(hit.suggestedPath, target);
+  assert.equal(hit.truncated, false);
+  const miss = await filter(".*");
+  assert.deepEqual(miss.files, []);
+  assert.equal(miss.suggestedPath, null);
+  assert.match(miss.nextStep, /匹配/u);
+  assert.equal((await f.invoke(["run", "list"])).value.result.files.length, 3);
+  await f.put("designs/archive/" + target, "{}");
+  const exact = await filter(target);
+  assert.deepEqual(exact.files.map(file => file.path), [target]);
+  assert.equal(exact.suggestedPath, target);
+  await rm(join(f.project, target));
+  const removed = await filter(target);
+  assert.deepEqual(removed.files, []);
+  assert.equal(removed.suggestedPath, null);
+});
+
+test("run inspect and brief --path are read-only shorthands for the existing JSON requests", async t => {
+  const f = await fixture(t);
+  const design = "designs/迭代 05/Checkout 桌面端.codesign.json";
+  const prd = "需求 草稿/订单 录入 PRD.md";
+  await f.put(design, JSON.stringify(document("Checkout")));
+  await f.put(prd, "# 下单\n## 需求\n- [id:req-checkout] 预填配送地址\n");
+  const before = await readdir(f.project, { recursive: true });
+  for (const [operation, file] of [["inspect", design], ["brief", prd]]) {
+    const direct = await f.invoke(["run", operation, "--path", file, "--project", f.project], { cwd: f.root });
+    assert.equal(direct.code, 0);
+    assert.deepEqual(direct.value, (await f.run(operation, { path: file })).value);
+    const mistaken = await f.invoke(["run", operation, "--input-file", file]);
+    assert.equal(mistaken.value.error.code, "INVALID_ARGUMENT");
+    assert.match(mistaken.value.error.message, /--path/u);
+  }
+  assert.deepEqual(await readdir(f.project, { recursive: true }), before);
+  const wrongKind = await f.invoke(["run", "brief", "--path", design]);
+  assert.equal(wrongKind.value.error.code, "UNSAFE_PATH");
+  assert.match(wrongKind.value.error.message, /run inspect --path/u);
+  await symlink(join(f.project, prd), join(f.project, "alias.md"));
+  assert.equal((await f.invoke(["run", "brief", "--path", "alias.md"])).value.error.code, "UNSAFE_PATH");
+  assert.equal((await f.invoke(["run", "inspect", "--path", "../outside.codesign.json"])).value.error.code, "UNSAFE_PATH");
+});
+
+test("malformed local JSON never exposes excerpts and the same CLI instance can retry", async t => {
+  const f = await fixture(t);
+  const { main } = await import(pathToFileURL(join(f.installed, "app/tools/design-studio.mjs")));
+  const run = (...args) => main(["run", ...args], { cwd: f.project });
+  const broken = '{"n":PRIVATE_MARKER}';
+  await f.put(path, broken);
+  assert.equal((await run("list")).result.suggestedPath, path);
+  const cli = await f.invoke(["run", "inspect", "--path", path]);
+  assert.equal(cli.code, 2);
+  assert.equal(cli.value.error.code, "INVALID_DESIGN");
+  assert.doesNotMatch(cli.output, /PRIVATE_MARKER/u);
+  await assert.rejects(run("inspect", "--path", path), error => {
+    assert.ok(error instanceof SyntaxError);
+    assert.doesNotMatch(error.message, /PRIVATE_MARKER/u);
+    return true;
+  });
+  const request = "request.json";
+  for (const bad of [broken, '{"PRIVATE_MARKER":true}']) {
+    await f.put(request, bad);
+    for (const op of ["list", "inspect", "brief"]) {
+      await assert.rejects(run(op, "--input-file", request), error => {
+        assert.equal(error.code, "INVALID_ARGUMENT");
+        assert.doesNotMatch(error.message, /PRIVATE_MARKER/u);
+        return true;
+      });
+    }
+  }
+  const trailingComma = '{\n  "x": "PRIVATE_MARKER",\n}';
+  for (const file of [path, request]) await f.put(file, trailingComma);
+  for (const options of [["--path", path], ["--input-file", request]]) {
+    const result = await f.invoke(["run", "inspect", ...options]);
+    assert.doesNotMatch(result.output, /PRIVATE_MARKER/u);
+    assert.match(result.value.error.message, /position 27/u);
+  }
+  await f.put(path, JSON.stringify(document("Repaired")));
+  await f.put(request, JSON.stringify({path}));
+  assert.equal((await run("inspect", "--input-file", request)).result.name, "Repaired");
+  await f.put("PRD.md", "# Repaired brief\n");
+  await f.put(request, JSON.stringify({path: "PRD.md"}));
+  assert.equal((await run("brief", "--input-file", request)).result.title, "Repaired brief");
+});
+
+test("resident inspect never redirects unpaired JSON surrogates to a real U+FFFD filename", async t => {
+  const f = await fixture(t);
+  const { main } = await import(pathToFileURL(join(f.installed, "app/tools/design-studio.mjs")));
+  const inspect = (...args) => main(["run", "inspect", ...args], { cwd: f.project });
+  const literal = "designs/同名\ufffd.codesign.json";
+  await f.put(literal, JSON.stringify(document("Literal")));
+  await f.put("request\ufffd.json", JSON.stringify({ path: literal }));
+  for (const lone of ["\ud800", "\udfff"]) {
+    const malformed = literal.replace("\ufffd", lone);
+    await f.put("request.json", JSON.stringify({ path: malformed }));
+    await assert.rejects(inspect("--path", malformed), { code: "UNSAFE_PATH" });
+    await assert.rejects(inspect("--input-file", "request.json"), { code: "UNSAFE_PATH" });
+    await assert.rejects(inspect("--input-file", "request" + lone + ".json"), { code: "UNSAFE_PATH" });
+  }
+  assert.equal((await inspect("--input-file", "request\ufffd.json")).result.name, "Literal");
+  const paired = "designs/同名🏠.codesign.json";
+  await f.put(paired, JSON.stringify(document("Paired")));
+  assert.equal((await inspect("--path", paired)).result.name, "Paired");
+});
+
+test("read failures preserve the failing part or layer location without leaking local directories or field names", async t => {
+  const f = await fixture(t);
+  const { main } = await import(pathToFileURL(join(f.installed, "app/tools/design-studio.mjs")));
+  const run = (...args) => main(["run", ...args], { cwd: f.project });
+  const plan = await createDesignIndexPersistencePlan({
+    document: normalizeDesignDocument(document()), sha256: hash,
+  });
+  await f.put(path, plan.primarySource);
+  for (const [args, subject] of [
+    [["list", "--project", join(f.root, "absent")], "项目目录"],
+    [["inspect", "--input-file", "missing.json"], "--input-file"],
+    [["brief", "--path", "docs/missing.md"], "docs/missing.md"],
+    [["inspect", "--path", path], plan.parts[0].path],
+  ]) {
+    await assert.rejects(run(...args), error => {
+      assert.equal(error.code, "ENOENT");
+      assert.equal(error.message.includes(f.root), false);
+      assert.ok(error.message.includes(subject));
+      assert.doesNotMatch(error.message, /run list/u);
+      return true;
+    });
+  }
+  for (const part of plan.parts) await f.put(part.path, part.content);
+  assert.equal((await run("inspect", "--path", path)).result.pages.length, 2);
+  await f.put(path, JSON.stringify(document("Invalid", [rectangle("card", { PRIVATE_MARKER: 1 })])));
+  const bad = await f.invoke(["run", "inspect", "--path", path]);
+  assert.equal(bad.value.ok, false);
+  assert.match(bad.value.error.message, /page-one\.children\[0\].*未知字段/u);
+  assert.doesNotMatch(bad.output, /PRIVATE_MARKER/u);
+});
+
+test("temporary read denial is retryable and stays private in both errors and prototype diagnostics",
+  { skip: process.platform === "win32" || process.getuid?.() === 0 }, async t => {
+    const f = await fixture(t);
+    const { main } = await import(pathToFileURL(join(f.installed, "app/tools/design-studio.mjs")));
+    const run = (...args) => main(["run", ...args], { cwd: f.project });
+    const prototype = "designs/design.prototype.json";
+    await f.put(path, JSON.stringify(document()));
+    await f.put(prototype, "{}");
+    await f.put("check.json", JSON.stringify({ path }));
+    const inspect = () => run("inspect", "--input-file", "check.json");
+    for (const file of ["designs", path, "check.json", prototype]) {
+      await chmod(join(f.project, file), 0);
+      try {
+        if (file === prototype) {
+          const { result } = await run("validate", "--input-file", "check.json");
+          assert.equal(result.prototype.diagnostics[0].sourceCode, "EACCES");
+          assert.equal(JSON.stringify(result).includes(f.root), false);
+        } else await assert.rejects(file === "designs" ? run("list") : inspect(), error => {
+          assert.equal(error.code, "EACCES");
+          assert.equal(error.message.includes(f.root), false);
+          return true;
+        });
+      } finally {
+        await chmod(join(f.project, file), file === "designs" ? 0o700 : 0o600);
+      }
+      assert.equal((await inspect()).result.name, "Fixture");
+    }
+  });
+
+test("read-only CLI shortcuts reject ambiguous or unsupported arguments before opening files", async t => {
+  const f = await fixture(t);
+  for (const args of [
+    ["list", "--input-file", "missing.json", "--filter", "A"],
+    ["list", "--filter", "  "],
+    ["brief", "--path", "PRD.md", "--input-file", "missing.json"],
+    ["inspect", "--path", path, "--path", path],
+    ["edit", "--path", path],
+    ["svg", "--path", path],
+  ]) assert.equal((await f.invoke(["run", ...args])).value.error.code, "INVALID_ARGUMENT", args.join(" "));
+  assert.deepEqual(await readdir(f.project), []);
+});
+
+test("run list marks partial results when the desktop discovery budgets are exhausted", async (t) => {
+  const f = await fixture(t);
+  for (let i = 0; i < 16; i++) await f.put(`designs/group-${i}/a.codesign.json`, "{}");
+  const nested = (await f.invoke(["run", "list"])).value.result;
+  assert.equal(nested.files.length, 15);
+  assert.equal(nested.truncated, true);
+  const omitted = (await f.invoke(["run", "list", "--filter", "group-99"])).value.result;
+  assert.equal(omitted.truncated, true);
+  assert.deepEqual(omitted.files, []);
+  assert.match(omitted.nextStep, /部分/u);
+  assert.doesNotMatch(omitted.nextStep, /保存/u);
+  const flat = await fixture(t);
+  for (let i = 0; i < 201; i++) await flat.put(`designs/design-${i}.codesign.json`, "{}");
+  const many = (await flat.invoke(["run", "list"])).value.result;
+  assert.equal(many.files.length, 200);
+  assert.equal(many.truncated, true);
+  // Companion files also consume the Host's per-directory listing budget.
+  const companions = await fixture(t);
+  for (let i = 0; i < 201; i++) await companions.put(`designs/design-${i}.prototype.json`, "{}");
+  const partial = (await companions.invoke(["run", "list"])).value.result;
+  assert.deepEqual(partial.files, []);
+  assert.equal(partial.truncated, true);
+  assert.doesNotMatch(partial.nextStep, /保存/u);
 });
 
 test("create/read/CAS preserve companions and report malformed metadata before zero-warning validation", async (t) => {
@@ -349,6 +693,9 @@ test("resource verification works from the installed package and refuses altered
   await f.put(part.path, "AA==");
   assert.equal((await f.run("inspect", { path })).value.ok, false);
   await rm(absolute);
+  const missing = await f.run("inspect", { path });
+  assert.equal(missing.value.ok, false);
+  assert.doesNotMatch(missing.value.error.message, /run list|:status/u);
   const outside = join(f.root, "outside.txt");
   await writeFile(outside, part.content);
   await symlink(outside, absolute);

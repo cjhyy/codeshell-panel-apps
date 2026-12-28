@@ -17,18 +17,21 @@
 }
 
 body {
-  min-width: 280px;
   margin: 0;
 }
 
-.shell {
+.shell:not([hidden]) {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 14px;
+  max-width: 44rem;
+  margin: auto;
   padding: 18px;
 }
 
 .hero {
   padding: 6px 2px 10px;
+  overflow-wrap: anywhere;
 }
 
 .eyebrow,
@@ -56,11 +59,44 @@ p {
   line-height: 1.6;
 }
 
-.card {
+.action-card,
+.actions,
+.context-heading {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+}
+
+.actions {
+  gap: 6px;
+}
+
+.actions button {
+  scroll-margin-block: 6px;
+}
+
+#count-keys {
+  flex-basis: 100%;
+  margin: 0;
+  font-size: 12px;
+  line-height: 2;
+}
+
+kbd {
+  display: inline-block;
+  min-width: 1.6em;
+  border: 1px solid #c7d0e0;
+  border-radius: 4px;
+  padding: 0 4px;
+  font:
+    600 12px/1.5 ui-monospace,
+    monospace;
+  text-align: center;
+}
+
+.card {
   min-width: 0;
   padding: 14px;
   border: 1px solid #dce1eb;
@@ -77,8 +113,56 @@ p {
   white-space: nowrap;
 }
 
-.card > div {
+.context-card {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.context-heading .label {
+  margin: 0;
+  scroll-margin-block: 8px;
+}
+
+.context-heading,
+#workspace,
+#terminal {
+  flex-basis: 100%;
   min-width: 0;
+}
+
+#terminal {
+  margin: 0;
+}
+
+#terminal code {
+  display: block;
+  scroll-margin-block: 6px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  text-wrap: balance;
+  user-select: all;
+}
+
+#workspace {
+  max-height: 1lh;
+  line-height: 1.6;
+  white-space: pre;
+}
+
+/* Clip the parent directories first. The inner bdi keeps path punctuation in order. */
+#workspace:not(.expanded) {
+  direction: rtl;
+  text-align: left;
+}
+
+#workspace.expanded {
+  /* Leave room for the workspace status and retry button in a shallow dock. */
+  max-height: clamp(4rem, 100vh - 7rem, 10rem);
+  overflow: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  user-select: text;
 }
 
 .status {
@@ -110,19 +194,27 @@ button {
   min-height: 44px;
 }
 
-button:hover {
+button:enabled:hover {
   background: #4752c4;
 }
 
-button:focus-visible {
-  outline: 2px solid #5865f2;
-  outline-offset: 2px;
+button.secondary {
+  background: #edf0f5;
+  color: #374869;
 }
 
-@media (max-width: 360px) {
-  .card {
-    flex-wrap: wrap;
-  }
+button.secondary:enabled:hover {
+  background: #dce1eb;
+}
+
+button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+:focus-visible {
+  outline: 2px solid #5865f2;
+  outline-offset: 2px;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -143,9 +235,22 @@ button:focus-visible {
     box-shadow: none;
   }
 
-  .status {
+  kbd {
+    border-color: #465772;
+  }
+
+  :focus-visible {
+    outline-color: #9aa7ff;
+  }
+
+  .status,
+  button.secondary {
     background: #263043;
     color: #bac4d5;
+  }
+
+  button.secondary:enabled:hover {
+    background: #34445e;
   }
 
   .status[data-ready="true"] {

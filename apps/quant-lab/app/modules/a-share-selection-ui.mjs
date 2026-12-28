@@ -1643,6 +1643,9 @@ function eventRow(event) {
 
 export function createAShareSelectionController({
   hostCall,
+  autoRefresh = true,
+  automaticAllowed = () => true,
+  onActivity = () => undefined,
   onHostEvent,
   storageKey,
   dataSources = () => null,
@@ -1666,6 +1669,7 @@ export function createAShareSelectionController({
   let watchReadFlight = null;
   let portfolioSyncTail = Promise.resolve();
   let loading = false;
+  let manualRefresh = false;
   let active = false;
   let backgroundWatchActive = false;
   let restored = false;
@@ -1689,6 +1693,7 @@ export function createAShareSelectionController({
   let runtime = null;
   let timer = null;
   let activeProcessId = null;
+  let launches = new AbortController();
   let generation = 0;
   // Pausing market scans must not invalidate project storage operations.
   let watchGeneration = 0;
@@ -1757,7 +1762,7 @@ export function createAShareSelectionController({
   }
 
   function canMaintain() {
-    return active || (backgroundWatchActive && (watch.stocks.length > 0 || watch.sectors.length > 0));
+    return autoRefresh && automaticAllowed() && (active || (backgroundWatchActive && (watch.stocks.length > 0 || watch.sectors.length > 0)));
   }
 
   function freshnessNeedsRefresh() {
@@ -1872,7 +1877,7 @@ export function createAShareSelectionController({
       entryHandle,
       directoryHandle: handles.directoryHandle,
       args: selectionRuntimeArgs(handles.name, encodedWatch(), cacheScope(), runtimeMode, dataSources() ? encodeURIComponent(JSON.stringify(dataSources())) : ""),
-    });
+    }, { signal: launches.signal });
     if (typeof started?.processId !== "string") throw new Error("选股程序未能启动");
     const processId = started.processId;
     if (fetchGeneration !== generation) {
@@ -2816,7 +2821,11 @@ export function createAShareSelectionController({
     }
     detail.append(breadcrumb, heading, metrics, evidence, catalysts);
     if (sector.scan) {
-      detail.append(element("p", "selection-sector-scan-detail", `${scanStateLabel(sector.scan)} · ${sector.scan.reason || sector.selectionReason}；已核对 ${sector.scan.historyAvailable} / ${sector.scan.eligibleCount} 只，待扫描 ${sector.scan.historyPending} 只，失败 ${sector.scan.historyFailed} 只。${snapshot?.scanProgress?.hasMore ? scanPaused ? "扫描已暂停，可继续剩余批次。" : "剩余批次将在本页继续补齐。" : sector.scan.state !== "complete" ? "本轮已尝试完毕，可手动刷新重试失败项。" : ""}`));
+      const activity = !snapshot?.scanProgress?.hasMore
+        ? sector.scan.state !== "complete" ? "本轮已尝试完毕，可手动刷新重试失败项。" : ""
+        : !autoRefresh ? "自动续批已关闭，可手动刷新。"
+        : scanPaused ? "扫描已暂停，可继续剩余批次。" : "剩余批次将在本页继续补齐。";
+      detail.append(element("p", "selection-sector-scan-detail", `${scanStateLabel(sector.scan)} · ${sector.scan.reason || sector.selectionReason}；已核对 ${sector.scan.historyAvailable} / ${sector.scan.eligibleCount} 只，待扫描 ${sector.scan.historyPending} 只，失败 ${sector.scan.historyFailed} 只。${activity}`));
     }
     if (sector.gateCounts) {
       const gates = sector.gateCounts;
@@ -3224,9 +3233,12 @@ export function createAShareSelectionController({
 
   function renderWatch() {
     elements.watchList.replaceChildren();
+    const cadence = !autoRefresh ? "选股自动刷新已关闭，可在选股页手动联网刷新。"
+      : scanPaused ? "全量扫描已暂停，可继续扫描更新。"
+      : "可见时按交易时段检查更新，重点关注优先读取；休市保留最近收盘。";
     elements.watchSummary.textContent = snapshot
-      ? `行情截至 ${snapshot.marketDate} ${formatClock(snapshot.asOf)}；本地数据更新于 ${formatClock(snapshot.generatedAt, true)}。${scanPaused ? "全量扫描已暂停，可继续扫描更新。" : "可见时按交易时段检查更新，重点关注优先读取；休市保留最近收盘。"}`
-      : "正在读取本地关注数据；缺失值会保留为空，等待数据源核验。";
+      ? `行情截至 ${snapshot.marketDate} ${formatClock(snapshot.asOf)}；本地数据更新于 ${formatClock(snapshot.generatedAt, true)}。${cadence}`
+      : autoRefresh ? "正在读取本地关注数据；缺失值会保留为空，等待数据源核验。" : cadence;
     const focusCount = [...watch.sectors, ...watch.stocks].filter((item) => item.priority === "focus").length;
     elements.watchCount.textContent = `${watch.sectors.length + watch.stocks.length} 项 · ${focusCount} 重点`;
     const sectorSnapshots = new Map((snapshot?.sectors ?? []).map((item) => [item.id, item]));
@@ -3440,7 +3452,7 @@ export function createAShareSelectionController({
     const coverage = snapshot?.scanCoverage ?? null;
     const progress = snapshot?.scanProgress;
     if (elements.scanToggle) {
-      elements.scanToggle.hidden = !progress?.hasMore && !loading;
+      elements.scanToggle.hidden = (!autoRefresh || !progress?.hasMore) && !loading;
       elements.scanToggle.disabled = !loading && !runtime?.persistent;
       elements.scanToggle.textContent = scanPaused ? "继续扫描" : "暂停扫描";
       elements.scanToggle.setAttribute("aria-pressed", String(scanPaused));
@@ -3448,8 +3460,8 @@ export function createAShareSelectionController({
     if (elements.scanProgress) {
       elements.scanProgress.hidden = !progress;
       elements.scanProgress.textContent = progress ? scanProgressText() : "";
-      elements.scanProgress.dataset.state = scanPaused ? "paused" : loading && scanContinuing ? "scanning" : automaticRetryAt() > now().getTime() ? "waiting" : progress?.hasMore ? "scheduled" : "complete";
-      if (progress?.hasMore && (!loading || scanContinuing)) {
+      elements.scanProgress.dataset.state = scanPaused || (!autoRefresh && progress?.hasMore && !loading) ? "paused" : loading && scanContinuing ? "scanning" : automaticRetryAt() > now().getTime() ? "waiting" : progress?.hasMore ? "scheduled" : "complete";
+      if (autoRefresh && progress?.hasMore && (!loading || scanContinuing)) {
         elements.status.dataset.tone = scanPaused || automaticRetryAt() > now().getTime() ? "warning" : "active";
         elements.status.textContent = scanProgressText();
       }
@@ -3485,6 +3497,7 @@ export function createAShareSelectionController({
     const reasonText = reason ? `待核验原因：${reason}。` : "";
     let activity;
     if (!progress.hasMore) activity = progress.state === "partial" ? "本轮自动核验已结束，仍有缺失；手动刷新可重新核验失败项。" : "本轮扫描已完成。";
+    else if (!autoRefresh) activity = "自动续批已关闭，手动刷新可再运行一批。";
     else if (!runtime?.persistent) activity = "当前版本不支持跨批次本地续扫，请使用支持本地数据目录的 CodeShell。";
     else if (scanPaused) activity = automaticPauseReason || "已暂停，进度已保留；点击继续扫描接续剩余项。";
     else if (loading && scanContinuing) activity = "本批正在核验剩余项，完成后更新计数；已有结果继续可查看。";
@@ -3578,6 +3591,7 @@ export function createAShareSelectionController({
     const blocking = loading && !scanContinuing;
     elements.root.setAttribute("aria-busy", String(blocking));
     elements.refresh.disabled = loading;
+    onActivity();
     if (elements.export) elements.export.disabled = blocking || !snapshot;
     elements.technologyAction.disabled = blocking;
     elements.root.dataset.state = blocking ? "loading" : snapshot ? "ready" : elements.status.dataset.tone === "error" ? "error" : "empty";
@@ -3767,6 +3781,7 @@ export function createAShareSelectionController({
   });
 
   async function refresh({ manual = false, continuation = false, watchChanged = false } = {}) {
+    if (!manual && (!autoRefresh || !automaticAllowed())) return snapshot;
     if (!canSaveWatch()) {
       if (manual) notify(watchStorageError || "请先完成长期关注读取或保存。", "error");
       return snapshot;
@@ -3788,6 +3803,7 @@ export function createAShareSelectionController({
     const loadGeneration = generation;
     const loadEpoch = currentEpoch();
     loading = true;
+    manualRefresh = manual;
     scanContinuing = continuation;
     lastAttemptAt = now().getTime();
     continuationRetryAt = null;
@@ -3879,9 +3895,10 @@ export function createAShareSelectionController({
     }
   }
 
-  function pauseScan({ userInitiated = true } = {}) {
-    if (userInitiated) scanPaused = true;
+  function cancelScan() {
     generation += 1;
+    launches.abort();
+    launches = new AbortController();
     clearTimer();
     if (activeProcessId) {
       const processId = activeProcessId;
@@ -3895,6 +3912,11 @@ export function createAShareSelectionController({
     activeProcessId = null;
     loading = false;
     scanContinuing = false;
+  }
+
+  function pauseScan({ userInitiated = true } = {}) {
+    if (userInitiated) scanPaused = true;
+    cancelScan();
     elements.status.dataset.tone = "warning";
     elements.status.textContent = userInitiated
       ? "扫描已暂停，已通过校验的快照保留；继续扫描会从本地进度接续。"
@@ -3956,7 +3978,7 @@ export function createAShareSelectionController({
   elements.technologyAction.addEventListener("click", () => {
     technologyVisible = !technologyVisible;
     renderTechnologyHotspots();
-    if (technologyVisible && !snapshot && !loading) {
+    if (autoRefresh && automaticAllowed() && technologyVisible && !snapshot && !loading) {
       void refresh({ manual: true }).catch((error) => {
         notify(error instanceof Error ? error.message : "科技热点刷新失败", "error");
       });
@@ -4106,13 +4128,24 @@ export function createAShareSelectionController({
   elements.predictionList.addEventListener("click", handleContentClick);
   elements.watchList.addEventListener("click", handleContentClick);
   elements.sources.addEventListener("click", handleContentClick);
+  function showLocalStatus() {
+    elements.status.dataset.tone = "warning";
+    elements.status.textContent = snapshot
+      ? `已保留 ${snapshot.marketDate} 选股快照，可手动联网刷新。`
+      : "暂无可用的本地选股快照，可手动联网刷新。";
+  }
+  function syncRefresh() {
+    if (!canMaintain() || document.visibilityState === "hidden" || !restored) clearTimer();
+    else if (!loading && !scanPaused && freshnessNeedsRefresh()) void refresh();
+    else if (!loading) schedule();
+  }
   render();
 
   return {
-    async load({ backgroundOnly = false } = {}) {
+    async load({ backgroundOnly = false, watchOnly = false } = {}) {
       const loadGeneration = generation, loadEpoch = currentEpoch();
       const loaded = await readWatch();
-      if (!loaded || loadGeneration !== generation || loadEpoch !== currentEpoch()) return watch;
+      if (watchOnly || !loaded || loadGeneration !== generation || loadEpoch !== currentEpoch()) return watch;
       if (backgroundOnly && watch.stocks.length === 0 && watch.sectors.length === 0) return watch;
       const cached = await fetchSnapshot("read-local").catch(() => null);
       if (loadGeneration !== generation || loadEpoch !== currentEpoch()) return watch;
@@ -4129,8 +4162,9 @@ export function createAShareSelectionController({
             : cachedDisplayPhase === "intraday"
               ? `已恢复 ${cached.marketDate} 盘中快照；盘中数据会按刷新周期继续更新，旧内容保留到新数据通过校验。`
               : `已恢复 ${cached.marketDate} 收盘复盘；页面重开不会自动覆盖，可按需点击刷新。`;
-        render();
       }
+      if (!autoRefresh) showLocalStatus();
+      render();
       restored = true;
       schedule();
       return watch;
@@ -4163,6 +4197,11 @@ export function createAShareSelectionController({
       }
       if (operationGeneration !== generation || epoch !== currentEpoch()) return false;
       selectedSectorId = id;
+      if (!autoRefresh) {
+        renderWatch();
+        notify("已保存关注，手动联网刷新后可读取该行业的选股数据。");
+        return false;
+      }
       elements.status.dataset.tone = "active";
       elements.status.textContent = `正在读取 ${directoryName} 的成分历史、趋势位置和公告风险…`;
       renderWatch();
@@ -4222,23 +4261,33 @@ export function createAShareSelectionController({
       schedule();
       return Promise.resolve(snapshot);
     },
+    setAutoRefresh(enabled) {
+      if (autoRefresh === enabled) return;
+      autoRefresh = enabled;
+      if (!enabled) {
+        if (loading && !manualRefresh) pauseScan({ userInitiated: false });
+        if (restored && !loading) showLocalStatus();
+      }
+      syncRefresh();
+      render();
+    },
     setActive(next, { backgroundWatch = false } = {}) {
       active = Boolean(next);
       backgroundWatchActive = Boolean(backgroundWatch);
+      if (loading && !manualRefresh && !activeProcessId && !automaticAllowed()) {
+        // Do not count a launch still waiting in the Host queue as a scan.
+        lastAttemptAt = null;
+        pauseScan({ userInitiated: false });
+      }
       if (!active) {
         clearTimer();
       }
-      if (!canMaintain() || document.visibilityState === "hidden" || !restored) clearTimer();
-      else if (!loading && !scanPaused && freshnessNeedsRefresh()) void refresh();
-      else if (!loading) schedule();
+      syncRefresh();
     },
     reset() {
       runtime = null;
-      generation += 1;
+      cancelScan();
       watchGeneration += 1;
-      clearTimer();
-      if (activeProcessId) void hostCall("process.cancel", { processId: activeProcessId }).catch(() => undefined);
-      activeProcessId = null;
       snapshot = null;
       onStockDirectory([]);
       onUpdate(null);
@@ -4278,10 +4327,8 @@ export function createAShareSelectionController({
       render();
     },
     dispose() {
-      generation += 1;
+      cancelScan();
       watchGeneration += 1;
-      clearTimer();
-      if (activeProcessId) void hostCall("process.cancel", { processId: activeProcessId }).catch(() => undefined);
       document.removeEventListener("visibilitychange", onVisibilityChange);
       unsubscribeOutput?.();
       unsubscribeExit?.();

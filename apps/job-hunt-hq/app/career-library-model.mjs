@@ -35,6 +35,11 @@ function hash(value) {
   return `${(left >>> 0).toString(16).padStart(8, "0")}${(right >>> 0).toString(16).padStart(8, "0")}`;
 }
 
+// Compact equality hints for local editor drafts. Project writes still use root CAS.
+export function careerValueFingerprint(value) {
+  return hash(JSON.stringify(value));
+}
+
 function fingerprint(value) {
   return text(value).normalize("NFKC").toLocaleLowerCase().replace(/\s+/g, " ");
 }

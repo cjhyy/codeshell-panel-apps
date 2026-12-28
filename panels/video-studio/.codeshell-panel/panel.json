@@ -6740,7 +6740,7 @@
   "nativeEntries": {
     "video-studio": {
       "entry": "app/tools/video-studio.mjs",
-      "sha256": "bfb0ffd5cb0b7153c8901ed037a1770d64a42f23e9eab64e0bcf4566b28f4951"
+      "sha256": "77d02167e78bbbf446cb349ef68b76ca20ff3207b551651f2633384941be6bb8"
     },
     "folder-scan": {
       "entry": "app/tools/folder-scan.mjs",
@@ -6752,15 +6752,15 @@
     },
     "media-runtime": {
       "entry": "app/tools/media-runtime.mjs",
-      "sha256": "6e5a9dc0b910fdc0bb1e45684f4d3194c2502927bcc25e8c0e6e3b9fb46811cb"
+      "sha256": "9e064e3acc5c02fe5360682090649b5b1b2bd45a03ffb13ed3c659dec529ad8d"
     },
     "editor-runtime": {
       "entry": "app/tools/editor-runtime.mjs",
-      "sha256": "45e064e609458f04a992cf2b4d9d56c798d1e8e1b3d96296937c2540da568cf8"
+      "sha256": "f9a8de1138b4da62898d8bdcc0d5c4941ea26aecac08acbf9f229eb02d308500"
     },
     "editor-sync": {
       "entry": "app/tools/editor-sync.mjs",
-      "sha256": "a2a10cc438fb83244f14a8e7ee2979be640132358d5cff7b787cbfb3e4df70c5"
+      "sha256": "509afc7ae778f30b489ce69d4617fbdede28684be2a7a0b70b9aaabe5b1fb0b1"
     },
     "audio-separation": {
       "entry": "app/tools/audio-separation.mjs",

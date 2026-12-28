@@ -49,6 +49,7 @@ export const suites = [
         "tests/apps/job-hunt-hq/host-capabilities.test.mjs",
         "tests/apps/job-hunt-hq/headless-ops.test.mjs",
         "tests/apps/job-hunt-hq/job-research-ops.test.mjs",
+        "tests/apps/job-hunt-hq/job-removal-model.test.mjs",
         "tests/observation-runner.test.mjs",
         "tests/apps/job-hunt-hq/headless-parity.test.mjs",
         "tests/apps/job-hunt-hq/discovery-automation.test.mjs",
@@ -75,7 +76,16 @@ export const suites = [
   {
     id: "desktop-harness",
     label: "Desktop acceptance process custody and cleanup failures",
-    commands: [["--test", "tests/panel-desktop-cleanup.test.mjs", "tests/panel-desktop-native-fixture.test.mjs", "tests/design-studio-host-fidelity.test.mjs", "tests/design-studio-snap-probe.test.mjs"]],
+    commands: [
+      [
+        "--test",
+        "tests/panel-desktop-cleanup.test.mjs",
+        "tests/panel-desktop-native-fixture.test.mjs",
+        "tests/panel-desktop-terminal-evidence.test.mjs",
+        "tests/design-studio-host-fidelity.test.mjs",
+        "tests/design-studio-snap-probe.test.mjs",
+      ],
+    ],
   },
   {
     id: "packages",
@@ -303,6 +313,8 @@ export const suites = [
     commands: [
       [
         "--test",
+        // The timeout and cancellation fixtures must boot real child processes before signalling.
+        "--test-concurrency=2",
         ...[
           "cli",
           "environment",

@@ -11,17 +11,21 @@ import { createProjectSetting } from '../../../apps/quant-lab/app/modules/projec
 // setting storage are the actual browser modules.
 const source = await readFile(new URL('../../../apps/quant-lab/app/app.js', import.meta.url), 'utf8');
 const parsed = ts.createSourceFile('app.js', source, ts.ScriptTarget.Latest, true);
-const dispatcher = parsed.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'ensureActiveModule').getText(parsed);
+const dispatcher = ['panelVisible', 'syncHoldingsActivity', 'ensureActiveModule']
+  .map(name => parsed.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === name).getText(parsed))
+  .join('\n');
 const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
 
 function fixture({ configurationBarrier } = {}) {
   const calls = [];
+  const holdingsActivity = [];
   const saved = { workspaceRoot: '/fixture/project', strategy: { type: 'sma-cross', fast: 17, slow: 61 }, dataPath: 'data/market/TEST.csv' };
   const fields = { fast: 20, slow: 50, dataPath: '' };
   const controller = name => ({ load: async () => { calls.push(name); }, setActive() {} });
   const sandbox = {
     workspaceEpoch: 1, activeModule: 'stock', context: { cwd: '/fixture/project', visible: true },
-    holdingsController: { ...controller('holdings'), loadBase: async () => calls.push('base') },
+    document: { visibilityState: 'visible' },
+    holdingsController: { loadBase: async () => calls.push('base'), setActive: active => holdingsActivity.push(active) },
     liveMarketController: controller('live'), aShareSelectionController: controller('selection'),
     selectionSignalLabController: controller('signals'), dataSourcesController: controller('sources'),
     marketInsightsController: controller('insights'), alertsController: controller('alerts'),
@@ -43,8 +47,23 @@ function fixture({ configurationBarrier } = {}) {
   };
   const bootstrap = createPanelBootstrap({ currentEpoch: () => sandbox.workspaceEpoch });
   sandbox.bootstrap = bootstrap; bootstrap.open(1);
-  return { sandbox, bootstrap, calls, fields, ensure: runInNewContext(`${dispatcher}; ensureActiveModule`, sandbox) };
+  return { sandbox, bootstrap, calls, fields, holdingsActivity, ensure: runInNewContext(`${dispatcher}; ensureActiveModule`, sandbox) };
 }
+
+test('module activation enables holdings only for visible Holdings and Today views', async () => {
+  for (const [module, visible, visibilityState, expected] of [
+    ['holdings', true, 'visible', true], ['today', true, 'visible', true],
+    ['holdings', false, 'visible', false], ['today', true, 'hidden', false],
+    ['stock', true, 'visible', false],
+  ]) {
+    const f = fixture();
+    f.sandbox.activeModule = module;
+    f.sandbox.context.visible = visible;
+    f.sandbox.document.visibilityState = visibilityState;
+    await f.ensure();
+    assert.deepEqual(f.holdingsActivity, [expected], `${module}, host visible=${visible}, document=${visibilityState}`);
+  }
+});
 
 test('cold Stock leaves Research untouched; explicit Research activation restores the saved parameters', async () => {
   const f = fixture();
@@ -75,6 +94,7 @@ test('a queued module load does no work after its project epoch closes', async (
   const oldProject = f.ensure();
   f.sandbox.workspaceEpoch = 2; f.bootstrap.close(); f.bootstrap.open(2);
   await oldProject;
+  assert.deepEqual(f.holdingsActivity, [], 'a closed project cannot change the new view activity');
   assert.deepEqual(f.calls, [], 'the closed project cannot start a loader through the new project bridge');
   await f.ensure();
   assert.deepEqual(f.calls, ['insights']);

@@ -2,6 +2,7 @@ import { createPortfolioBaseReady } from "./modules/portfolio-tool-ready.mjs";
 import { createCollectorScopeBridge } from "./modules/reviewed-entry.mjs";
 import { selectionActivity, canApplySelectionSource } from "./modules/selection-activation.mjs";
 import { createPanelBootstrap } from "./modules/panel-bootstrap.mjs";
+import { createSelectionRefreshSetting } from "./modules/selection-refresh-setting.mjs";
 import { buildResearchReport, parseResearchMetadata, RESEARCH_PRESETS, researchPreset } from "./research-report.mjs";
 import { createProjectSetting } from "./modules/project-setting.mjs";
 import { projectContextChanged, projectContextKey, projectIdentity } from "./project-context.mjs";
@@ -279,6 +280,7 @@ const elements = {
   stockDetailDiagnosisSources: document.querySelector("#stock-detail-diagnosis-sources"),
   marketHomeOverview: document.querySelector("#market-home-overview"),
   marketHomeRefresh: document.querySelector("#market-home-refresh"),
+  selectionRefreshOnce: document.querySelector("#selection-refresh-once"),
   marketHomeSession: document.querySelector("#market-home-session"),
   marketHomeIndexes: document.querySelector("#market-home-indexes"),
   marketEnvironmentCard: document.querySelector("#market-environment-card"),
@@ -634,6 +636,7 @@ let chartMode = "equity";
 let context = { busy: false, trusted: false };
 let toastTimer;
 let workspaceEpoch = 0;
+let pendingCsvLoad = null;
 let contextInitialized = false;
 let initialContextPending = true;
 let resolveInitialIdentity;
@@ -644,6 +647,8 @@ let backgroundWatchRestoreFlight = null;
 let backgroundWatchRestored = false;
 let backgroundWatchRevision = 0;
 let activeModule = "today";
+let spaceTarget = null;
+let pressedPointer = null;
 let moduleNavigationRevision = 0;
 let lastMarketProbeAt = null;
 let visibilityMarketProbeInFlight = false;
@@ -665,6 +670,8 @@ let dataSourcesController = null;
 let historyDataController = null;
 let liveMarketController = null;
 let liveMarketSnapshot = null;
+let marketReadState = "idle";
+let liveMarketFromCache = false;
 let aShareSelectionController = null;
 let aShareSelectionSnapshot = null;
 let selectionSignalLabController = null;
@@ -708,15 +715,73 @@ let portfolioTodayState = {
 };
 
 const bootstrap = createPanelBootstrap({ currentEpoch: () => workspaceEpoch });
+let selectionVisible = false;
+const selectionRefresh = createSelectionRefreshSetting({
+  hostCall,
+  getContext: () => context,
+  currentEpoch: () => workspaceEpoch,
+  storageKey: () => scopedStorageKey("selectionAutoRefresh", projectIdentity(context.projectScope) ?? context.cwd ?? "preview"),
+  elements: {
+    toggle: document.querySelector("#selection-auto-refresh"),
+    status: document.querySelector("#selection-refresh-status"),
+    reload: document.querySelector("#selection-refresh-reload"),
+  },
+  onChange(enabled, resumed) {
+    liveMarketController?.setAutoRefresh(enabled);
+    aShareSelectionController?.setAutoRefresh(enabled);
+    if (resumed) syncSelectionActivity();
+    if (activeModule !== "today" && context.visible !== false && marketProbeDue()) void runBackgroundMarketProbe();
+    else scheduleBackgroundMarketProbe();
+    renderDataCapabilityMatrix();
+    renderSelectionCockpit();
+  },
+});
+
+function panelVisible() {
+  return context.visible !== false && document.visibilityState !== "hidden";
+}
+
+function syncHoldingsActivity() {
+  // The Host can select a tab before the desktop window becomes visible.
+  // This controls the view only. An attached service keeps its own policy.
+  holdingsController?.setActive(bootstrap.isOpen() && panelVisible() && ["holdings", "today"].includes(activeModule));
+}
+
+function acceptsPanelInput() {
+  return panelVisible() && document.hasFocus();
+}
+
+function cancelPanelPress() {
+  spaceTarget = null;
+  pressedPointer = null;
+}
 
 function selectionState() {
-  return { ready: bootstrap.isOpen(), visible: context.visible !== false && document.visibilityState !== "hidden", module: activeModule, backgroundRestored: backgroundWatchRestored };
+  return { ready: bootstrap.isOpen(), visible: panelVisible(), module: activeModule, backgroundRestored: backgroundWatchRestored };
+}
+function automaticSelectionAllowed() {
+  return selectionVisible && selectionRefresh.enabled && selectionState().visible;
 }
 function syncSelectionActivity() {
-  const state = selectionActivity(selectionState());
+  const current = selectionState();
+  const resumed = current.visible && !selectionVisible;
+  historyDataController?.syncActivity();
+  if (current.visible !== selectionVisible) cancelPanelPress();
+  selectionVisible = current.visible;
+  // Host and document visibility can arrive in either order. Read once at
+  // the combined visible edge, before either controller checks freshness.
+  if (resumed && context.trusted) void selectionRefresh.resume();
+  checkVisibleConfiguration(resumed);
+  notesController?.setActive(current.visible && current.module === "notes" && context.trusted === true);
+  if (resumed && current.ready && !bootstrap.has(current.module)) {
+    void ensureActiveModule().then(scheduleBackgroundWatchRestore).catch(error => notify(error.message, "error"));
+  }
+  const state = selectionActivity(current);
+  liveMarketController?.setActive(state.active && current.module === "today");
   aShareSelectionController?.setActive(state.active, { backgroundWatch: state.backgroundWatch });
 }
 function scheduleBackgroundWatchRestore() {
+  updateMarketRefreshButtons();
   if (!bootstrap.isOpen() || !bootstrap.isReady(activeModule) || context.visible === false || document.visibilityState === "hidden" || backgroundWatchRestored || backgroundWatchRestoreTimer != null || backgroundWatchRestoreFlight) return;
   const epoch = workspaceEpoch, revision = backgroundWatchRevision;
   backgroundWatchRestoreTimer = setTimeout(async () => {
@@ -737,8 +802,23 @@ function scheduleBackgroundWatchRestore() {
 }
 
 document.addEventListener("visibilitychange", () => {
+  dataSourcesController?.resetProjectCheck();
+  syncHoldingsActivity();
   syncSelectionActivity();
+  if (!selectionVisible) clearBackgroundMarketProbe();
   if (document.visibilityState !== "hidden") scheduleBackgroundWatchRestore();
+});
+
+window.addEventListener("pagehide", () => {
+  cancelPanelPress();
+  dataSourcesController?.resetProjectCheck();
+});
+window.addEventListener("pageshow", event => {
+  // A cached document may have an older preference than a newly opened panel.
+  if (event.persisted && context.trusted && bootstrap.isOpen()) {
+    void selectionRefresh.resume();
+    checkVisibleConfiguration(true);
+  }
 });
 
 function currentInstant() {
@@ -748,7 +828,7 @@ function currentInstant() {
 }
 
 function marketProbeDue(instant = currentInstant()) {
-  if (!bootstrap.isOpen() || !bootstrap.has("today")) return false;
+  if (!automaticSelectionAllowed() || !bootstrap.isOpen() || !bootstrap.has("today")) return false;
   if (!Number.isFinite(lastMarketProbeAt)) return true;
   const current = chinaMarketClock(instant);
   const previous = chinaMarketClock(new Date(lastMarketProbeAt));
@@ -764,7 +844,7 @@ function clearBackgroundMarketProbe() {
 
 function scheduleBackgroundMarketProbe(delayOverride = null) {
   clearBackgroundMarketProbe();
-  if (!bootstrap.isOpen() || !bootstrap.has("today") || context.visible === false || activeModule === "today" || !liveMarketController) return;
+  if (!automaticSelectionAllowed() || !bootstrap.isOpen() || !bootstrap.has("today") || activeModule === "today" || !liveMarketController) return;
   const instant = currentInstant();
   const delay = Number.isFinite(delayOverride)
     ? Math.max(250, delayOverride)
@@ -777,8 +857,7 @@ function scheduleBackgroundMarketProbe(delayOverride = null) {
 
 async function runBackgroundMarketProbe() {
   if (
-    !bootstrap.isOpen() || !bootstrap.has("today") ||
-    context.visible === false ||
+    !automaticSelectionAllowed() || !bootstrap.isOpen() || !bootstrap.has("today") ||
     activeModule === "today" ||
     !liveMarketController ||
     visibilityMarketProbeInFlight
@@ -820,6 +899,7 @@ function activeModuleStorageKey(workspaceRoot = context.cwd ?? "preview") {
 function activateHomeSection(section, { focus = false } = {}) {
   const next = Object.hasOwn(HOME_SECTIONS, section) ? section : "opportunity";
   elements.todayPanel.dataset.homeSection = next;
+  liveMarketController?.setRealtimeVisible(next === "market");
   elements.homeSectionSummary.textContent = HOME_SECTIONS[next];
   for (const button of homeSectionButtons) {
     const selected = button.dataset.homeSection === next;
@@ -1013,7 +1093,7 @@ function renderDataCapabilityMatrix() {
       name: "全市场实时行情",
       detail: "涨跌分布、成交额、排行、异动",
       state: live?.sourceStatus?.breadth ? "ready" : "waiting",
-      source: "新浪财经 · 自动刷新",
+      source: selectionRefresh.enabled ? "新浪财经 · 自动刷新" : "盘面快照 · 手动刷新",
       freshness: live ? `${live.marketDate} ${String(live.asOf).slice(11, 16)}` : "等待首份快照",
     },
     {
@@ -1132,6 +1212,23 @@ function selectionCockpitCounts(snapshot) {
   };
 }
 
+function renderCockpitMarket() {
+  const market = liveMarketSnapshot ?? aShareSelectionSnapshot;
+  const show = (value, note, state) => setSelectionCockpitStat(
+    elements.selectionCockpitMarket, elements.selectionCockpitMarketNote, value, note, state);
+  if (marketReadState === "failed")
+    return show(market?.marketDate ?? "刷新失败", market ? "刷新失败 · 保留已有快照" : "暂无快照 · 详见市场看板", "warning");
+  if (!market) {
+    if (marketReadState === "loading") return show("读取中", "等待市场快照", "pending");
+    return show("暂无快照", context.trusted ? "可手动联网刷新" : "请先信任项目", "pending");
+  }
+  const phase = market.session?.phase === "intraday" ? "盘中" : "收盘";
+  const source = !liveMarketSnapshot ? "选股快照" : liveMarketFromCache ? `本地${phase}快照`
+    : market.session?.previousClose ? "最近收盘" : phase;
+  const count = market.breadth?.total ?? market.market?.breadth?.total ?? 0;
+  show(market.marketDate, `${source} · ${count.toLocaleString("zh-CN")} 只`, liveMarketFromCache || !liveMarketSnapshot ? "warning" : "ready");
+}
+
 function renderSelectionCockpit() {
   if (!elements.selectionCockpit) return;
   const history = historyLibrarySummary;
@@ -1178,15 +1275,7 @@ function renderSelectionCockpit() {
       ? historyCoverage.current ? "ready" : "warning"
       : "pending",
   );
-  setSelectionCockpitStat(
-    elements.selectionCockpitMarket,
-    elements.selectionCockpitMarketNote,
-    marketReady ? market.marketDate : "读取中",
-    marketReady
-      ? `${market.session?.phase === "intraday" ? "盘中" : market.session?.previousClose ? "最近收盘" : "收盘"} · ${(market.breadth?.total ?? market.market?.breadth?.total ?? 0).toLocaleString("zh-CN")} 只`
-      : "等待市场快照",
-    marketReady ? "ready" : "pending",
-  );
+  renderCockpitMarket();
   setSelectionCockpitStat(
     elements.selectionCockpitCandidates,
     elements.selectionCockpitCandidatesNote,
@@ -1334,8 +1423,7 @@ function activateModule(moduleId, { focusTarget = "tab", persist = true } = {}) 
   for (const [candidate, panel] of modulePanels) {
     panel.hidden = candidate !== nextModule;
   }
-  holdingsController?.setActive(bootstrap.isOpen() && ["holdings", "today"].includes(nextModule) && context.visible !== false);
-  liveMarketController?.setActive(bootstrap.isOpen() && nextModule === "today" && context.visible !== false);
+  syncHoldingsActivity();
   syncSelectionActivity();
   if (nextModule !== "today" && context.visible !== false && marketProbeDue()) {
     void runBackgroundMarketProbe();
@@ -1764,7 +1852,7 @@ function mockHostCall(method, params = {}) {
   }
   if (method === "workspace.readText") {
     const content = localStorage.getItem(`${prefix}file:${params.path}`);
-    if (content == null) return Promise.reject(new Error("预览环境中没有这个 CSV 文件"));
+    if (content == null) return Promise.reject(Object.assign(new Error("预览环境中没有这个文件"), { code: "ENOENT" }));
     const modifiedAt = Number(localStorage.getItem(`${prefix}mtime:${params.path}`)) || Date.now();
     return Promise.resolve({
       path: params.path,
@@ -1996,10 +2084,10 @@ function renderMarketInsightOverview(insights) {
   const overview = liveMarketSnapshot?.report ?? savedOverview;
   const factorNodes = [...document.querySelectorAll("[data-market-factor]")];
   if (!overview) {
-    elements.marketStatusBadge.textContent = "行情读取中";
+    elements.marketStatusBadge.textContent = "暂无行情快照";
     elements.marketStatusBadge.dataset.status = "unavailable";
     elements.marketDiagnosisLead.textContent =
-      "行情会在上方自动显示；需要解释和留档时，再运行这一项。";
+      "盘面按选股页设置刷新，需要解释和留档时可运行这一项。";
     for (const node of factorNodes) {
       node.textContent = "待获取";
       delete node.dataset.tone;
@@ -2109,6 +2197,17 @@ function renderMarketInsightOverview(insights) {
 }
 
 liveMarketController = createLiveMarketController({
+  autoRefresh: false,
+  realtimeVisible: elements.todayPanel.dataset.homeSection === "market",
+  automaticAllowed: automaticSelectionAllowed,
+  onActivity(state) {
+    updateMarketRefreshButtons();
+    // Refresh preferences describe intent. A failed read may never publish a snapshot.
+    if (marketReadState !== state) {
+      marketReadState = state;
+      renderCockpitMarket();
+    }
+  },
   hostCall,
   onHostEvent: typeof window.codeshellPanel?.on === "function"
     ? (event, listener) => window.codeshellPanel.on(event, listener)
@@ -2129,6 +2228,7 @@ liveMarketController = createLiveMarketController({
   },
   onUpdate(next, meta = {}) {
     liveMarketSnapshot = next;
+    liveMarketFromCache = meta.source === "cache";
     if (next && meta.source === "network") {
       marketNetworkProbeGeneration += 1;
       const instant = currentInstant();
@@ -2143,11 +2243,13 @@ liveMarketController = createLiveMarketController({
     renderSelectionCockpit();
     renderDataCapabilityMatrix();
     if (
+      automaticSelectionAllowed() &&
       ["close", "previous-close"].includes(next?.session?.phase) &&
       next.session.provisional === false
     ) void (async () => {
+      const epoch = workspaceEpoch;
       await historyDataController?.autoFillThrough(next.marketDate, next.session.phase);
-      await historyDataController?.autoFillProjectDatasets(next.marketDate);
+      if (epoch === workspaceEpoch && automaticSelectionAllowed()) await historyDataController?.autoFillProjectDatasets(next.marketDate);
     })();
   },
   elements: {
@@ -2221,6 +2323,9 @@ liveMarketController = createLiveMarketController({
 });
 
 aShareSelectionController = createAShareSelectionController({
+  autoRefresh: false,
+  automaticAllowed: automaticSelectionAllowed,
+  onActivity: updateMarketRefreshButtons,
   hostCall,
   getContext: () => context,
   dataSources: () => dataSourcesController?.config ?? null,
@@ -2243,7 +2348,7 @@ aShareSelectionController = createAShareSelectionController({
     renderStrategyCatalog();
     renderMarketInsightOverview(marketInsightsController?.insights ?? []);
     renderDataCapabilityMatrix();
-    if (["close", "previous-close"].includes(next?.session?.phase) && next.session.provisional === false) {
+    if (automaticSelectionAllowed() && ["close", "previous-close"].includes(next?.session?.phase) && next.session.provisional === false) {
       void historyDataController?.autoFillThrough(next.marketDate, next.session.phase);
     }
   },
@@ -2508,15 +2613,23 @@ elements.stockDetailClose.addEventListener("click", () => {
   stockStrategyController.setSnapshot(null);
 });
 
-elements.marketHomeRefresh.addEventListener("click", () => {
-  elements.marketHomeRefresh.disabled = true;
-  Promise.allSettled([
+function updateMarketRefreshButtons() {
+  const prepared = backgroundWatchRestored || (!selectionVisible && bootstrap.isReady("selection-inputs"));
+  const disabled = context.trusted !== true || !bootstrap.isOpen() || !prepared ||
+    elements.selectionRefresh.disabled || elements.liveMarketRefresh.disabled;
+  elements.marketHomeRefresh.disabled = disabled;
+  elements.selectionRefreshOnce.disabled = disabled;
+}
+
+function refreshMarketAndSelection() {
+  if (elements.marketHomeRefresh.disabled || context.trusted !== true) return;
+  void Promise.allSettled([
     liveMarketController.load({ manual: true }),
     aShareSelectionController.refresh({ manual: true }),
-  ]).finally(() => {
-    elements.marketHomeRefresh.disabled = false;
-  });
-});
+  ]);
+}
+elements.marketHomeRefresh.addEventListener("click", refreshMarketAndSelection);
+elements.selectionRefreshOnce.addEventListener("click", refreshMarketAndSelection);
 
 marketInsightsController = createMarketInsightsController({
   hostCall,
@@ -2586,8 +2699,7 @@ historyDataController = createHistoryDataController({
   },
   async onLoadDataset(path) {
     elements.dataPath.value = path;
-    await loadCsv();
-    scrollToElement(document.querySelector(".desk-header"), "start");
+    if (await loadCsv()) scrollToElement(document.querySelector(".desk-header"), "start");
   },
   elements: {
     form: elements.historySyncForm,
@@ -2631,6 +2743,8 @@ holdingsController = createHoldingsController({
   hostCall,
   getContext: () => context,
   additionalQuoteSymbols: () => watchlist.map(item => ({ symbol: item.symbol, market: /^(?:SH|SZ)\d{6}$/u.test(item.symbol) ? "cn" : "us" })),
+  watchlistReady: () => watchStorageReady && !watchLoading && !watchSaving && !watchStorageError &&
+    !watchMigrationBlocked && !watchMigrationConflicts.length,
   onHostEvent: typeof window.codeshellPanel?.on === "function"
     ? (event, listener) => window.codeshellPanel.on(event, listener) : null,
   currentEpoch: () => workspaceEpoch,
@@ -3123,18 +3237,20 @@ function run({ persist = true } = {}) {
 }
 
 async function loadCsv() {
-  const operationWorkspaceEpoch = workspaceEpoch;
+  if (context.trusted !== true) return notify("请先信任当前工作区，再载入项目数据", "error");
   const path = elements.dataPath.value.trim();
   if (!isSafeCsvPath(path)) {
     return notify("请输入安全的 repo 相对 CSV 路径", "error");
   }
+  const request = { path, epoch: workspaceEpoch };
+  pendingCsvLoad = request;
+  const current = () => pendingCsvLoad === request && request.epoch === workspaceEpoch;
   elements.loadData.disabled = true;
   setRunState("载入中");
   try {
     const file = await hostCall("workspace.readText", { path });
-    if (operationWorkspaceEpoch !== workspaceEpoch) return;
+    if (!current()) return;
     const loadedBars = parseOhlcvCsv(file.content);
-    const loadedResult = runBacktest(loadedBars, currentConfiguration());
     const baseName = path
       .split("/")
       .pop()
@@ -3144,8 +3260,9 @@ async function loadCsv() {
     let sidecar;
     try { sidecar = await hostCall("workspace.readText", { path: path.replace(/\.csv$/i, ".meta.json") }); }
     catch (error) { if (error.code !== "ENOENT" && error.code !== "FILE_NOT_FOUND" && !/\bENOENT\b|no such file|file not found/i.test(String(error.message))) throw error; }
+    if (!current()) return;
     if (sidecar) meta = parseResearchMetadata(sidecar.content, loadedBars);
-    if (operationWorkspaceEpoch !== workspaceEpoch) return;
+    const loadedResult = runBacktest(loadedBars, currentConfiguration());
     bars = loadedBars;
     invalidateValidation();
     dataset = {
@@ -3160,12 +3277,14 @@ async function loadCsv() {
     setRunState("已完成");
     void saveUiState();
     notify(`已载入 ${bars.length} 根 K 线`);
+    return true;
   } catch (error) {
-    if (operationWorkspaceEpoch !== workspaceEpoch) return;
+    if (!current()) return;
     setRunState("失败", "error");
     notify(error instanceof Error ? error.message : "数据加载失败", "error");
   } finally {
-    if (operationWorkspaceEpoch === workspaceEpoch) {
+    if (current()) {
+      pendingCsvLoad = null;
       elements.loadData.disabled = context.trusted !== true;
     }
   }
@@ -3648,9 +3767,7 @@ async function loadSavedStrategy(pathInput) {
       run();
     } else {
       elements.dataPath.value = saved.dataset;
-      await loadCsv();
-      if (operationWorkspaceEpoch !== workspaceEpoch) return;
-      if (dataset.path !== saved.dataset) throw new Error("方案数据未能载入");
+      if (!await loadCsv() || operationWorkspaceEpoch !== workspaceEpoch) return;
     }
     const changed = fingerprintBars(bars) !== saved.sampleFingerprint;
     notify(changed
@@ -3832,9 +3949,10 @@ function renderConfigurationStorage() {
   const session = configurationSession;
   const status = document.getElementById("backtest-storage-status");
   status.textContent = session?.loading ? "正在读取项目回测参数…"
+    : session?.checking ? "正在核对项目回测参数，暂不保存修改。"
     : session?.error || (session?.dirty ? "参数尚未保存到项目。"
       : session?.exists ? "回测参数已与项目记录一致。" : "项目尚无已保存参数，修改后将保存。")
-      + (session?.store.versioned ? "" : " 当前执行环境不支持冲突检查，请避免同时编辑。");
+      + (session?.store.versioned ? "" : " 当前执行环境无法在写入时检查冲突，请避免同时编辑。");
   status.dataset.tone = session?.error ? "error" : "idle";
   const retainedCount = [...configurationDrafts.keys()].filter(key => key !== session?.bindingKey).length;
   if (retainedCount) status.textContent += ` 另有 ${retainedCount} 份其他会话暂存参数，可一起备份下载。`;
@@ -3848,7 +3966,7 @@ function renderConfigurationStorage() {
   if (configurationDrafts.has(selectedDraft) && selectedDraft !== session?.bindingKey)
     draftChoice.value = selectedDraft;
   document.getElementById("backtest-storage-draft-choice").hidden = retainedCount === 0;
-  document.getElementById("backtest-storage-reload").disabled = !session || session.loading;
+  document.getElementById("backtest-storage-reload").disabled = !session || session.loading || Boolean(session.checking);
   document.getElementById("backtest-storage-backup").disabled = !session || session.loading;
   for (const name of configurationFieldNames) elements[name].disabled = Boolean(session?.loading);
   document.getElementById("backtest-storage-import").disabled = !session || session.loading;
@@ -3891,13 +4009,38 @@ function backupConfigurationDraft() {
   setTimeout(() => URL.revokeObjectURL(url), 60_000);
 }
 
-async function saveUiState() {
+function checkVisibleConfiguration(resumed = false) {
+  const session = configurationSession;
+  if (!session) return;
+  if (resumed) session.needsCheck = true;
+  if (!session.needsCheck || session.checking || !session.ready || !context.trusted ||
+      !selectionVisible || activeModule !== "research") return;
+  // Do not reapply a configuration over unfinished fields or rerun research.
+  // The store serializes this check behind writes already sent before hiding.
+  session.checking = (async () => {
+    do {
+      session.needsCheck = false;
+      await session.store.assertCurrent();
+    } while (session === configurationSession && session.needsCheck);
+  })().catch(error => {
+    if (session !== configurationSession) return;
+    session.ready = false;
+    session.error = error?.code === "STORAGE_CONFLICT" ? error.message
+      : "无法核对项目回测参数，已暂停保存。请备份后重新读取。";
+  }).finally(() => {
+    session.checking = null;
+    if (session === configurationSession) renderConfigurationStorage();
+  });
+  renderConfigurationStorage();
+}
+
+async function saveUiState({ draftOnly = false } = {}) {
   const session = configurationSession;
   if (!session || session.loading) return;
   session.dirty = true;
   const sequence = ++session.sequence;
   rememberConfigurationDraft(session);
-  if (!session.ready) return renderConfigurationStorage();
+  if (draftOnly || !session.ready) return renderConfigurationStorage();
   let value;
   try {
     value = {
@@ -3917,6 +4060,8 @@ async function saveUiState() {
     return;
   }
   renderConfigurationStorage();
+  while (session.checking) await session.checking;
+  if (session !== configurationSession || !session.ready || sequence !== session.sequence) return;
   try {
     await session.store.save(value);
     if (session !== configurationSession) return;
@@ -3941,7 +4086,7 @@ async function loadConfiguration(workspaceRoot, storageRoot, epoch, { reload = f
     workspaceRoot, epoch, loading: true, ready: false, error: "", dirty: false, sequence: 0,
     sessionId: context.sessionId ?? null, bindingKey: configurationBindingKey(),
     projectIdentity: projectIdentity(context.projectScope),
-    store: createProjectSetting({ hostCall, key: scopedStorageKey("configuration", storageRoot),
+    store: createProjectSetting({ hostCall, key: scopedStorageKey("configuration", storageRoot), compareLegacyValue: true,
       currentEpoch: () => workspaceEpoch, getContext: () => context, label: "回测参数" }),
   };
   configurationSession = session;
@@ -3980,6 +4125,7 @@ async function loadConfiguration(workspaceRoot, storageRoot, epoch, { reload = f
     if (session === configurationSession && epoch === workspaceEpoch) {
       session.loading = false;
       renderConfigurationStorage();
+      checkVisibleConfiguration();
     }
   }
 }
@@ -4047,7 +4193,7 @@ function restoreUiState(value) {
   updateParameterVisibility();
 }
 
-async function ensureActiveModule() {
+async function ensureActiveModule({ deferNative = false } = {}) {
   const epoch = workspaceEpoch;
   const scope = context.cwd ?? null;
   // Bootstrap invokes the loader asynchronously. Capture the selected module
@@ -4055,6 +4201,21 @@ async function ensureActiveModule() {
   const moduleId = activeModule;
   const shared = (name, load) => bootstrap.ensure(name, load);
   const base = () => shared("holdings", () => holdingsController.loadBase(epoch));
+  const researchInputs = () => shared("research-inputs", async () => {
+    if (epoch !== workspaceEpoch) return;
+    await loadConfiguration(scope, scope ?? "preview", epoch);
+    if (epoch !== workspaceEpoch) return;
+    updateParameterVisibility(); renderDataset(); run({ persist: false });
+  });
+  // Even read-only --status and --read-local require native processes. Restore
+  // inputs for explicit actions, leaving the module itself pending until shown.
+  if (deferNative && moduleId === "research") return researchInputs();
+  if (deferNative && ["today", "watch"].includes(moduleId)) {
+    return shared("selection-inputs", async () => {
+      if (epoch !== workspaceEpoch) return;
+      await Promise.all([dataSourcesController.load(), aShareSelectionController.load({ watchOnly: true })]);
+    });
+  }
   return shared(moduleId, async () => {
     if (epoch !== workspaceEpoch) return;
     switch (moduleId) {
@@ -4062,9 +4223,7 @@ async function ensureActiveModule() {
         await holdingsController.loadBase(epoch);
         // Subscription metadata is one lightweight project record; read it only
         // after base holdings are usable, without starting Watch/Selection.
-        setTimeout(() => { if (epoch === workspaceEpoch) void shared("watchlist", loadWatchlist).then(() => {
-          if (epoch === workspaceEpoch && activeModule === "holdings") return holdingsController.refreshQuotes();
-        }); }, 0);
+        setTimeout(() => { if (epoch === workspaceEpoch) void shared("watchlist", loadWatchlist); }, 0);
         break;
       case "today":
         await Promise.all([base(), shared("watchlist", loadWatchlist), dataSourcesController.load(), marketInsightsController.load(), historyDataController.refreshHistorySummaryFromLocal()]);
@@ -4078,15 +4237,13 @@ async function ensureActiveModule() {
       case "notes": await notesController.load(epoch); break;
       case "stock": await marketInsightsController.load(); break;
       case "research":
-        await loadConfiguration(scope, scope ?? "preview", epoch);
+        await researchInputs();
         if (epoch !== workspaceEpoch) return;
-        updateParameterVisibility(); renderDataset(); run({ persist: false });
         await Promise.all([dataSourcesController.load(), historyDataController.load()]);
         break;
     }
     if (epoch !== workspaceEpoch) return;
-    holdingsController.setActive(["today", "holdings"].includes(activeModule) && context.visible !== false);
-    liveMarketController.setActive(activeModule === "today" && context.visible !== false);
+    syncHoldingsActivity();
     if (["today", "watch"].includes(moduleId)) backgroundWatchRestored = true;
     syncSelectionActivity();
     scheduleBackgroundWatchRestore();
@@ -4095,11 +4252,13 @@ async function ensureActiveModule() {
 }
 
 async function restoreWorkspaceState(workspaceIdentity, storageRoot, epoch) {
+  if (context.trusted) void selectionRefresh.restore();
+  else selectionRefresh.reset();
   const navigationRevision = moduleNavigationRevision;
   await restoreActiveModule(storageRoot, epoch, navigationRevision);
   if (epoch !== workspaceEpoch || (context.cwd ?? null) !== workspaceIdentity) return;
   bootstrap.open(epoch);
-  await ensureActiveModule();
+  await ensureActiveModule({ deferNative: navigationRevision === moduleNavigationRevision && !selectionState().visible });
   scheduleBackgroundWatchRestore();
 }
 
@@ -4511,6 +4670,7 @@ function updateContext(next) {
   const wasBusy = Boolean(context.busy);
   const wasVisible = context.visible !== false;
   const wasTrusted = context.trusted === true;
+  const previousConsole = context.capabilities?.packageAssets?.hasConsole;
   const hadInitializedContext = contextInitialized;
   // Host context events are complete permission-projected snapshots. Omitted
   // session/workspace fields must clear the old binding rather than inherit it.
@@ -4519,6 +4679,7 @@ function updateContext(next) {
     : { busy: false, trusted: false };
   const nextWorkspaceRoot = typeof nextContext.cwd === "string" ? nextContext.cwd : null;
   const workspaceChanged = contextInitialized && (projectContextChanged(context, nextContext) || context.executionId !== nextContext.executionId);
+  if (workspaceChanged || wasTrusted !== nextContext.trusted) cancelPanelPress();
   if (workspaceChanged) {
     workspaceRequests.abort();
     workspaceRequests = new AbortController();
@@ -4542,6 +4703,9 @@ function updateContext(next) {
     renderDataset();
     watchlist = [];
     watchlistStorageValue = { items: [] };
+    // History is also included in recovery backups if the next read fails.
+    watchEvents = [];
+    resetWatchEditor();
     watchMigrationBlocked = false;
     watchMigrationConflicts = [];
     watchStore = null;
@@ -4572,6 +4736,7 @@ function updateContext(next) {
     liveMarketSnapshot = null;
     liveMarketController.reset();
     aShareSelectionController.reset();
+    selectionRefresh.reset();
     selectionSignalLabController.reset();
     aShareStockDetailController.reset();
     stockStrategyController.reset();
@@ -4604,8 +4769,15 @@ function updateContext(next) {
   }
   context = nextContext;
   contextInitialized = true;
-  holdingsController?.setActive(bootstrap.isOpen() && ["holdings", "today"].includes(activeModule) && context.visible !== false);
-  liveMarketController?.setActive(bootstrap.isOpen() && activeModule === "today" && context.visible !== false);
+  if (workspaceChanged || wasVisible !== (context.visible !== false) || wasTrusted !== context.trusted)
+    dataSourcesController?.resetProjectCheck();
+  else if (previousConsole !== context.capabilities?.packageAssets?.hasConsole)
+    dataSourcesController?.syncConsoleHints();
+  if (!workspaceChanged && hadInitializedContext && context.trusted !== wasTrusted) {
+    if (context.trusted) void selectionRefresh.restore();
+    else selectionRefresh.reset();
+  }
+  syncHoldingsActivity();
   syncSelectionActivity();
   scheduleBackgroundWatchRestore();
   const isVisible = context.visible !== false;
@@ -4624,7 +4796,11 @@ function updateContext(next) {
     Boolean(socialRadarController?.state.pending);
   const taskActionsUnavailable =
     Boolean(context.busy) || workspaceUnavailable || isolatedResearchPending;
-  elements.loadData.disabled = workspaceUnavailable;
+  if (pendingCsvLoad && (workspaceChanged || workspaceUnavailable)) {
+    pendingCsvLoad = null;
+    setRunState("已取消载入");
+  }
+  elements.loadData.disabled = workspaceUnavailable || Boolean(pendingCsvLoad);
   elements.saveStrategy.disabled = workspaceUnavailable;
   elements.saveReport.disabled = workspaceUnavailable;
   elements.exportBacktest.disabled = workspaceUnavailable;
@@ -4668,7 +4844,7 @@ function updateContext(next) {
     // untrusted. Once trust is granted, re-read the project data directory so
     // an old A-share CSV joins the same automatic maintenance chain without
     // requiring a tab switch or app restart.
-    if (bootstrap.has("research")) void historyDataController.load();
+    if (bootstrap.has("research")) historyDataController.reloadWhenVisible();
   }
   if (
     wasBusy &&
@@ -4684,6 +4860,12 @@ function updateContext(next) {
 
 elements.runBacktest.addEventListener("click", run);
 elements.loadData.addEventListener("click", () => void loadCsv());
+elements.dataPath.addEventListener("input", () => {
+  if (!pendingCsvLoad || elements.dataPath.value.trim() === pendingCsvLoad.path) return;
+  pendingCsvLoad = null;
+  elements.loadData.disabled = context.trusted !== true;
+  setRunState("已取消载入");
+});
 elements.researchDemoChoose.addEventListener("click", () => {
   elements.historyProjectExport.open = true;
   window.setTimeout(() => {
@@ -4759,7 +4941,11 @@ async function loadWatchlist() {
     if (!current()) return;
     watchStorageError = `关注记录读取失败：${error.message}。原记录未覆盖，当前页面内容已保留。`;
   } finally {
-    if (current()) { watchLoading = false; renderWatchStorageState(); }
+    if (current()) {
+      watchLoading = false;
+      renderWatchStorageState();
+      holdingsController?.syncQuoteSubscriptions();
+    }
   }
 }
 async function verifySavedWatchlist() {
@@ -4924,6 +5110,18 @@ async function restoreWatchlistState(savedWatch, store, current) {
   renderWatchMigrationState();
 }
 
+function resetWatchEditor() {
+  for (const field of [elements.watchSymbol, elements.watchThreshold,
+    elements.watchConditionAValue, elements.watchConditionBValue]) {
+    field.value = field.defaultValue;
+  }
+  for (const menu of [elements.watchRule, elements.watchCompoundOperator,
+    elements.watchConditionA, elements.watchConditionB]) {
+    menu.selectedIndex = 0;
+  }
+  syncWatchThresholdField();
+}
+
 // Rules that need a number expose the threshold field; the others hide it.
 function syncWatchThresholdField() {
   const rule = elements.watchRule.value;
@@ -5004,6 +5202,7 @@ async function saveWatchlist() {
       watchSaving = false;
       renderWatchMigrationState();
       renderWatchStorageState();
+      holdingsController?.syncQuoteSubscriptions();
     }
   }
 }
@@ -5074,6 +5273,7 @@ function renderWatchlist() {
       const last = item.last;
       const state = last?.error ? "error" : last?.triggered ? "hit" : last ? "idle" : "pending";
       const detail = last?.error ?? last?.detail ?? "尚未检查";
+      const ruleLabel = escapeHtml(watchRuleLabel(item.rule));
       const price = last && !last.error ? `${last.close.toFixed(2)}` : "—";
       const change =
         last && !last.error && Number.isFinite(last.changePct)
@@ -5083,9 +5283,9 @@ function renderWatchlist() {
         <div class="watch-item-head">
           <b>${escapeHtml(item.name || item.symbol)}</b>
           ${item.name ? `<span class="watch-code">${escapeHtml(item.symbol)}</span>` : ""}
-          <span class="watch-rule">${escapeHtml(watchRuleLabel(item.rule))}</span>
+          <span class="watch-rule">${ruleLabel}</span>
           <span class="watch-price">${price}${change}</span>
-          <button class="watch-remove" type="button" data-index="${index}" aria-label="移除">×</button>
+          <button class="watch-remove" type="button" data-index="${index}" aria-label="移除提醒，${escapeHtml(item.symbol)}，${ruleLabel}">×</button>
         </div>
         <p class="watch-detail">${escapeHtml(detail)}</p>
       </div>`;
@@ -5378,6 +5578,7 @@ function linkedNoteCount(target) {
 notesController = createNotesController({
   hostCall,
   root: elements.notesRoot,
+  commandStatus: document.getElementById("sources-notes-status"),
   currentEpoch: () => workspaceEpoch,
   now: currentInstant,
   resolveAShare: (value) => resolveAShareStock(value, aShareStockDirectory),
@@ -5717,8 +5918,16 @@ function runValidation() {
   }, 0);
 }
 
+function editConfiguration(recalculate = false) {
+  // A final input/change can arrive after a tab or Host visibility change.
+  // Retain the fields without running a backtest or committing a hidden edit.
+  const draftOnly = activeModule !== "research" || !acceptsPanelInput();
+  if (recalculate && !draftOnly) return run();
+  if (recalculate) setRunState("参数已变更");
+  void saveUiState({ draftOnly });
+}
 for (const name of configurationFieldNames) {
-  elements[name].addEventListener("input", () => void saveUiState());
+  elements[name].addEventListener("input", () => editConfiguration());
 }
 document.getElementById("backtest-storage-import").addEventListener("click", () => {
   if (!configurationSession?.loading) document.getElementById("backtest-storage-file").click();
@@ -5765,7 +5974,7 @@ document.getElementById("backtest-storage-reload").addEventListener("click", asy
 elements.strategyType.addEventListener("change", () => {
   updateParameterVisibility();
   invalidateValidation();
-  run();
+  editConfiguration(true);
 });
 for (const input of [
   elements.fastPeriod,
@@ -5791,12 +6000,12 @@ for (const input of [
 }
 elements.signalMode.addEventListener("change", () => {
   invalidateValidation();
-  run();
+  editConfiguration(true);
 });
 elements.sizerType.addEventListener("change", () => {
   syncSizerFields();
   invalidateValidation();
-  run();
+  editConfiguration(true);
 });
 elements.runValidation.addEventListener("click", runValidation);
 elements.watchRule.addEventListener("change", syncWatchThresholdField);
@@ -6082,17 +6291,51 @@ for (const button of document.querySelectorAll("[data-prompt]")) {
 }
 elements.chart.addEventListener("pointermove", updateChartTooltip);
 elements.chart.addEventListener("pointerleave", hideChartTooltip);
+window.addEventListener("blur", cancelPanelPress);
+// Cancel native presses interrupted by a visibility change. A complete tap
+// in one Host state is still an explicit action, even in a preloaded view.
+window.addEventListener("pointerdown", event => {
+  if (event.isTrusted && event.button === 0 && event.isPrimary)
+    pressedPointer = event.pointerId;
+}, true);
+window.addEventListener("pointercancel", event => {
+  if (event.pointerId === pressedPointer) pressedPointer = null;
+}, true);
+window.addEventListener("click", event => {
+  if (!event.isTrusted || !event.pointerType || !event.detail) return;
+  const current = event.pointerId === pressedPointer;
+  pressedPointer = null;
+  if (current) return;
+  event.preventDefault();
+  event.stopImmediatePropagation();
+}, true);
+// Enter activates native buttons on keydown, Space on keyup. A hidden Host
+// can keep its document visible and focused through both events.
+window.addEventListener("keydown", event => {
+  const repeatedEnter = event.key === "Enter" && event.repeat && !event.isComposing &&
+    event.target?.tagName !== "TEXTAREA" && !event.target?.isContentEditable;
+  if (!acceptsPanelInput() || repeatedEnter) {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    return;
+  }
+  if (event.key === " " && !event.repeat) spaceTarget = event.target;
+}, true);
+window.addEventListener("keyup", event => {
+  if (event.key !== " ") return;
+  if (event.target !== spaceTarget || !acceptsPanelInput()) event.preventDefault();
+  spaceTarget = null;
+}, true);
 window.addEventListener("keydown", (event) => {
-  if (event.defaultPrevented) return;
-  const activeTag = document.activeElement?.tagName;
-  const interactive = ["INPUT", "TEXTAREA", "SELECT", "BUTTON", "A"].includes(activeTag);
-  if (event.key === "/" && !interactive && !elements.agentDialog.open) {
+  if (event.defaultPrevented || event.repeat || event.isComposing || elements.agentDialog.open) return;
+  if (document.activeElement?.closest("input, textarea, select, button, a, summary, [contenteditable]")) return;
+  if (event.key === "/") {
     event.preventDefault();
     activateModule("stock", { focusTarget: "none" });
     elements.stockDiagnosisSymbol.focus();
     return;
   }
-  if (event.key === "Enter" && !interactive && !elements.agentDialog.open) run();
+  if (event.key === "Enter" && activeModule === "research") run();
 });
 
 async function initialize() {
@@ -6127,6 +6370,8 @@ async function initialize() {
 dataSourcesController = createDataSourcesController({
   hostCall, currentEpoch: () => workspaceEpoch,
   getContext: () => context,
+  getProjectDirectory: () => panelVisible() && context.trusted && window.codeshellPanel?.call &&
+    typeof context.cwd === "string" && context.cwd.trim() ? context.cwd : null,
   storageKey: () => scopedStorageKey("dataSources", context.cwd ?? "preview"),
   async onApply() {
     const epoch = workspaceEpoch;
@@ -6139,6 +6384,7 @@ dataSourcesController = createDataSourcesController({
     if (epoch !== workspaceEpoch || !canApplySelectionSource(selectionState())) return { deferred: true };
     backgroundWatchRestored = true;
     syncSelectionActivity();
+    updateMarketRefreshButtons();
     return aShareSelectionController.refresh();
   },
   onHistory() { activateModule("research"); document.querySelector(".history-data-center")?.scrollIntoView({ block: "start" }); },

@@ -233,7 +233,7 @@ export class IndexedPageCache {
     this.markAllClean();
   }
 
-  async ensure(rootPageIds) {
+  async ensure(rootPageIds, beforePublish) {
     const requiredPageIds = indexedPageDependencyClosure(this.manifest, rootPageIds);
     const missingPageIds = [...requiredPageIds].filter((pageId) => !this.entries.has(pageId));
     if (missingPageIds.length > 0) {
@@ -243,6 +243,9 @@ export class IndexedPageCache {
         readText: this.readText,
         sha256: this.sha256,
       });
+      // A cancelled read must leave the cache matching the editable pages.
+      // Check before inserting records or evicting any existing entry.
+      if (beforePublish?.() === false) return null;
       for (const [pageId, record] of records) this.set(pageId, record);
     }
     this.protectedPageIds = requiredPageIds;

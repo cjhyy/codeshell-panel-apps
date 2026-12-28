@@ -114,6 +114,12 @@ const edited = await commitNoteChange(host.call.bind(host), { type: "update", id
 assert.equal(edited.note.revision, 2);
 const deleted = await commitNoteChange(host.call.bind(host), { type: "delete", id: edited.note.id, expectedRevision: 2 }, { baseFile: edited.file, expectedEpoch: 1, currentEpoch: () => 1, now: "2026-08-26T00:02:00Z" });
 assert.equal(deleted.document.entries.length, 0);
+const copy = await commitNoteChange(host.call.bind(host), {
+  type: "create", copiedFrom: created.note.id, draft: { title: "copy", body: "preserved", tags: [], links },
+}, { baseFile: deleted.file, expectedEpoch: 1, currentEpoch: () => 1, now: at });
+assert.notEqual(copy.note.id, created.note.id, "a copy must not reuse a deleted ID in the same clock second");
+assert.equal(copy.note.body, "preserved");
+assert.equal(Object.hasOwn(copy.note, "copiedFrom"), false, "copy intent is not journal metadata");
 
 const raceHost = hostFixture();
 const absent = await loadNotes(raceHost.call.bind(raceHost), { expectedEpoch: 1, currentEpoch: () => 1 });

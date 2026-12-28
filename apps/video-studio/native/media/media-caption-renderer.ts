@@ -189,6 +189,9 @@ export class CaptionBrowser {
         "--disable-component-update",
         "--disable-sync",
         "--disable-extensions",
+        // Disposable caption and frame profiles have no account data. Headless Chrome
+        // must not wait for a macOS login Keychain prompt during a local render.
+        ...(process.platform === "darwin" ? ["--use-mock-keychain"] : []),
         `--user-data-dir=${profile}`,
         "about:blank",
       ],

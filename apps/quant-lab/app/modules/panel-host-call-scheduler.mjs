@@ -114,7 +114,13 @@ export function createPanelHostCallScheduler(options) {
   }
 
   function complete(item, value) {
-    if (item.signal?.aborted) { fail(item, new Error("请求已取消")); return; }
+    if (item.signal?.aborted) {
+      fail(item, new Error("请求已取消"));
+      // The Host may already have allocated a handle before cancellation.
+      // Same-project cleanup must not turn the result into a successful read.
+      if (item.scope === currentScope()) item.onDiscard?.(value);
+      return;
+    }
     if (item.scope !== currentScope()) {
       fail(item, new Error("项目已切换，旧项目请求的结果未应用。"));
       return;
@@ -214,6 +220,7 @@ export function createPanelHostCallScheduler(options) {
       priority: intent.priority ?? panelHostCallPriority(method),
       owner: intent.owner ?? null,
       signal: intent.signal,
+      onDiscard: intent.onDiscard,
       notBefore: timestamp,
       attempts: 0,
       cacheKey,

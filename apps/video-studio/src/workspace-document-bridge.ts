@@ -37,9 +37,9 @@ const SCOPE_CHANGED = "项目或存储权限已改变，请重新打开视频面
  */
 export function createWorkspaceDocumentBridge(
   raw: PanelBridge,
-): PanelBridge & { assertActive(method?: string): void } {
+): PanelBridge & { assertActive(method?: string): void; captureDocumentAccess(): () => void } {
   let initial:
-    | { mode: "desktop" | "workspace" | "unsupported"; scope: string; stable: boolean }
+    | { mode: "desktop" | "workspace" | "legacy" | "unsupported"; scope: string; stable: boolean }
     | undefined;
   let observed: Record<string, unknown> = {},
     invalidated = false,
@@ -49,6 +49,9 @@ export function createWorkspaceDocumentBridge(
     if (DOCUMENTS.slice(0, 2).every((method) => methods.includes(method)))
       return "desktop" as const;
     if (WORKSPACE.every((method) => methods.includes(method))) return "workspace" as const;
+    // Legacy Hosts use IndexedDB plus storage.get/set. Losing their storage grant
+    // must invalidate pending work even after the local archive has been populated.
+    if (methods.includes("storage.get") && methods.includes("storage.set")) return "legacy" as const;
     return "unsupported" as const;
   };
   const assertActive = (method = "") => {
@@ -59,6 +62,26 @@ export function createWorkspaceDocumentBridge(
         { code: "SESSION_CHANGED" },
       );
   };
+  // Desktop advertises methods from the manifest even while trust is revoked.
+  // Expire outstanding choices without permanently revoking a valid project.
+  let trusted: boolean | undefined, trustRevision = 0;
+  function observeTrust(value: unknown): void {
+    if (typeof value !== "boolean" || trusted === value) return;
+    if (value === false || trusted === false) trustRevision++;
+    trusted = value;
+  }
+  function captureDocumentAccess(): () => void {
+    const revision = trustRevision;
+    return () => {
+      assertActive();
+      // Browser/legacy storage does not depend on a trusted workspace.
+      if (initial?.mode !== "desktop" && initial?.mode !== "workspace") return;
+      if (trusted === false)
+        throw new Error("当前工作区未受信任。请确认工作区信任后重新选择工程或版本。");
+      if (revision !== trustRevision)
+        throw new Error("操作期间工作区信任已变化，请重新选择工程或版本。");
+    };
+  }
   const observeSession = (next: Record<string, unknown>, complete = false) => {
     if (
       typeof observed.sessionId === "string" &&
@@ -70,6 +93,7 @@ export function createWorkspaceDocumentBridge(
   raw.on("context.changed", (payload) => {
     if (!payload || typeof payload !== "object" || Array.isArray(payload)) return;
     const next = payload as Record<string, unknown>;
+    observeTrust(next.trusted);
     // Observe the binding, not merely the path: distinct cloud projects can both
     // use /workspace. Once changed, returning to the old binding cannot revive work.
     observeSession(next);
@@ -99,8 +123,10 @@ export function createWorkspaceDocumentBridge(
   });
   async function checked(method = "") {
     assertActive(method);
+    const revision = trustRevision;
     const context = await raw.getContext();
     assertActive(method);
+    if (revision === trustRevision) observeTrust(context.trusted);
     observeSession(context, true);
     const stable = initial?.stable ?? Boolean(projectIdentity(context.projectScope));
     if (
@@ -139,6 +165,7 @@ export function createWorkspaceDocumentBridge(
   });
   return {
     assertActive,
+    captureDocumentAccess,
     async getContext() {
       const { mode, context } = await checked();
       return mode === "workspace"

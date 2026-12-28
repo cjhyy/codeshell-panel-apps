@@ -27,15 +27,19 @@ interface Index {
   entries: Entry[];
 }
 
+function directory(key: string) {
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}$/.test(key)) throw new Error("工程存储键无效");
+  return `${ROOT}/indexes/${key}`;
+}
+export function workspaceDocumentIndex(key: string): string {
+  return `${directory(key)}/index.json`;
+}
+
 /** Domain-owned document history over Host-authorized conditional workspace writes.
  * Immutable data parts are published before a single CAS index; interrupted writes
  * never replace the previous document. Retained parts are not silently deleted.
  */
 export function workspaceDocumentBackend(panel: Pick<PanelBridge, "call">) {
-  function directory(key: string) {
-    if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}$/.test(key)) throw new Error("工程存储键无效");
-    return `${ROOT}/indexes/${key}`;
-  }
   async function readFile(path: string) {
     const value = await panel.call("workspace.readText", { path });
     if (
@@ -51,7 +55,7 @@ export function workspaceDocumentBackend(panel: Pick<PanelBridge, "call">) {
   }
   async function index(key: string): Promise<{ data: Index; revision: string | null }> {
     const dir = directory(key),
-      path = `${dir}/index.json`;
+      path = workspaceDocumentIndex(key);
     const listing = await panel.call("workspace.list", { path: dir });
     if (!plain(listing) || !Array.isArray(listing.entries) || listing.truncated !== false)
       throw new Error("工程目录读取不完整，已阻止覆盖");
@@ -184,7 +188,7 @@ export function workspaceDocumentBackend(panel: Pick<PanelBridge, "call">) {
           entries: [entry, ...current.data.entries].slice(0, 20),
         },
         content = JSON.stringify(next),
-        path = `${directory(key)}/index.json`;
+        path = workspaceDocumentIndex(key);
       try {
         await panel.call("workspace.writeText", {
           path,

@@ -5,24 +5,29 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { chmod, cp, mkdir, mkdtemp, readFile, realpath, stat, writeFile } from "node:fs/promises";
+import { chmod, cp, mkdir, mkdtemp, readFile, realpath, stat, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { PNG } from "pngjs";
 import { cleanupPanelDesktopFixture, closeOwnedPanelElectron } from "./panel-desktop-cleanup.mjs";
+import { verifyLauncherStartup } from "./panel-desktop-startup.mjs";
+import { verifyGuestConsole } from "./panel-desktop-console-entry.mjs";
+import { verifyPanelTerminalExits } from "./panel-desktop-terminal-evidence.mjs";
 import { preparePanelDesktopNativeFixture, waitForPanelDesktopIdle } from "./panel-desktop-native-fixture.mjs";
 import { prepareManagedNodeNetworkFixture } from "./panel-desktop-managed-node-fixture.mjs";
-import { prepareNativeEntryParentObservation, verifyNativeEntryExit } from "./panel-desktop-native-parent.mjs";
+import { installPanelDesktopBoundaries, prepareNativeEntryParentObservation, verifyNativeEntryExit } from "./panel-desktop-native-parent.mjs";
 import { DESIGN_STUDIO_PROBES, createOwnedGuestCleanup, prepareFidelityGuest, runDesignStudioHostFidelity, withOwnedFidelityGuest } from "./design-studio-host-fidelity-runner.mjs";
 import { HASHED_HOST_BUILD_FILES, buildDesignStudioFidelityFixtures, buildFidelityFailurePartial, claimFidelityOutputs, copyDesignStudioSample,
   describeOwnedCleanup, desktopFixtureSettings, EXTERNAL_AGENT_RUNTIME_BOUNDARY, writeFidelityPartialOnce,
   designStudioProbeSwitches, insertProbeSwitches, parsePanelDesktopArguments, preflightPanelDesktopHost } from "./design-studio-host-fidelity.mjs";
 
 const repository = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const mockKeychain = process.env.CODESHELL_E2E_MOCK_KEYCHAIN === "1";
 // --design-studio-fidelity is a technical opt-in only. It is not user approval to
 // open a Host window, and no environment variable can enable it.
-const { hostArgument, reportArgument, selectedApp, designStudioFidelity } = parsePanelDesktopArguments(process.argv.slice(2));
+const { hostArgument, reportArgument, selectedApp, designStudioFidelity, checkLauncherStartup } =
+  parsePanelDesktopArguments(process.argv.slice(2));
 const packageCases = ["apps/design-studio", "apps/job-hunt-hq", "apps/quant-lab", "apps/video-download", "panels/video-studio", "templates/starter"];
 const cases = [];
 for (const packagePath of packageCases) {
@@ -96,7 +101,12 @@ try {
     }))).flat() });
   const { prepareConfinedElectronFixture } = await hostModule("packages/desktop/scripts/confined-electron-fixture.mjs");
   const { prepareOwnedElectronControl } = await hostModule("packages/desktop/scripts/owned-electron-control.mjs");
-  const { launchCodeShellElectron, findCodeShellWindow } = await hostModule("packages/desktop/scripts/electron-harness.mjs");
+  const { launchCodeShellElectron, findCodeShellWindow, ACCEPTANCE_APP_NAME, acceptanceMockKeychainRequested } =
+    await hostModule("packages/desktop/scripts/electron-harness.mjs");
+  if (mockKeychain) {
+    assert.equal(acceptanceMockKeychainRequested?.(), true, "Host must support and retain the requested mock keychain");
+    assert.ok(ACCEPTANCE_APP_NAME);
+  }
   const origin = "http://127.0.0.1:9";
   const guardUrl = pathToFileURL(join(hostRoot, "packages/desktop/scripts/runtime-cost-gui-guard.mjs")).href;
   const fixture = await prepareConfinedElectronFixture({ appDir, isolated, origin, guardModule: guardUrl });
@@ -118,9 +128,7 @@ try {
   assert.ok(bootstrap.includes(mainImport), "Host fixture bootstrap contract changed");
   // Install inside Main before the existing confined fixture captures spawn.
   // Its worker guard then calls this OS seam with the original Node argv.
-  const captureSpawn = "const spawn = children.spawn;";
-  assert.equal(bootstrap.split(captureSpawn).length, 2, "Host fixture spawn seam changed");
-  bootstrap = bootstrap.replace(captureSpawn, nativeParentFixture.bootstrap + managedFixture.bootstrap + captureSpawn);
+  bootstrap = installPanelDesktopBoundaries(bootstrap, isolated.home, nativeParentFixture.bootstrap + managedFixture.bootstrap);
   // Probe-only Chromium switches for the owned Electron (never the operator's app), before ready.
   bootstrap = insertProbeSwitches(bootstrap, designStudioProbeSwitches(designStudioFidelity ?? {}));
   bootstrap = bootstrap.replace(mainImport, `for (const [name, path] of Object.entries(${JSON.stringify(nativePaths)})) app.setPath(name, path);
@@ -165,9 +173,10 @@ app.on("session-created", session => {
   await mkdir(join(isolated.codeShellHome, "desktop"), { recursive: true });
   await writeFile(join(isolated.codeShellHome, "desktop/recents.json"), JSON.stringify(
     projects.map(path => ({ path, name: path.split("/").at(-1), lastOpenedAt: Date.now(), pinned: true }))));
-  // Legacy gate: exactly { autoUpdates: false }. Fidelity additionally turns off the Host's
-  // own external-agent-runtime discovery (see EXTERNAL_AGENT_RUNTIME_BOUNDARY).
-  await writeFile(join(isolated.codeShellHome, "settings.json"), JSON.stringify(desktopFixtureSettings({ fidelity: Boolean(designStudioFidelity) })));
+  // Keep the legacy gate unchanged. Isolated tests must not launch unrelated
+  // provider discovery executables installed on the operator's PATH.
+  const settings = desktopFixtureSettings({ fidelity: Boolean(designStudioFidelity), mockKeychain });
+  await writeFile(join(isolated.codeShellHome, "settings.json"), JSON.stringify(settings));
   stage = "launch production Electron";
   launchStarted = true;
   app = await launchCodeShellElectron({ appDir, ...isolated, env: fixture.env,
@@ -181,14 +190,20 @@ app.on("session-created", session => {
   await win.setViewportSize({ width: 1440, height: 980 });
   await fixture.assertWorker(app, { requireWorker: false });
   const viewOnly = win.getByRole("button", { name: /仅查看|View only/i });
-  if (await viewOnly.waitFor({ state: "visible", timeout: 2000 }).then(() => true, () => false))
-    await viewOnly.click();
-  for (const project of projects) await win.evaluate(cwd => window.codeshell.setTrust(cwd, "trusted"), project);
-  if (await viewOnly.isVisible()) await viewOnly.click();
-  await win.getByText("desktop-A", { exact: true }).first().click();
+  // The first no-repo trust gate can arrive while Playwright is already
+  // trying to select A. Only dismiss it as view-only, even on a slow cold boot.
+  await win.addLocatorHandler(viewOnly, () => viewOnly.click());
+  try {
+    for (const project of projects) await win.evaluate(cwd => window.codeshell.setTrust(cwd, "trusted"), project);
+    await win.getByText("desktop-A", { exact: true }).first().click();
+  } finally {
+    await win.removeLocatorHandler(viewOnly);
+  }
   await fixture.assertWorker(app, { requireWorker: false });
 
   const ipc = (method, ...args) => win.evaluate(({ method, args }) => window.codeshell[method](...args), { method, args });
+  const checkStartup = !designStudioFidelity &&
+    await win.evaluate(() => typeof window.codeshell.panelConsolePreference === "function");
   async function whenIdle(id, operation) {
     // Reuse the exact token and preserve refusal fields. An exception is not a
     // structured undispatched BUSY receipt and must never be replayed.
@@ -296,6 +311,17 @@ app.on("session-created", session => {
     assert.ok(originalA.bound && originalA.packageDigest);
     const unboundB = await binding(projectB, id);
     assert.equal(unboundB.bound, false);
+    let approved;
+    if (checkStartup) {
+      const [a, b] = await Promise.all(projects.slice(0, 2).map(cwd => ipc("panelConsolePreference", cwd)));
+      assert.equal(a.selection, null);
+      assert.equal(b.selection, null);
+      const selection = { appId: id, packageDigest: originalA.packageDigest };
+      await assert.rejects(ipc("panelConsolePreference", projectB, { expectedRevision: b.revision, selection }), /UNAUTHORIZED/);
+      approved = await ipc("panelConsolePreference", projectA, { expectedRevision: a.revision, selection });
+      assert.deepEqual(approved.selection, { appId: id, version: originalA.version, current: true });
+      assert.equal((await ipc("panelConsolePreference", projectB)).selection, null);
+    }
     await assert.rejects(ipc("preparePanelApp", (await descriptor(projectA, id)).id, projectB), /not bound|未绑定/);
     await ipc("setPanelAppProjectBinding", projectB, id, true, unboundB.revision);
     const originalB = await binding(projectB, id);
@@ -593,6 +619,8 @@ app.on("session-created", session => {
     assert.equal(permissionDenied.ok, false);
     const networkDenied = await first.execute("fetch('https://example.invalid/desktop-acceptance').then(()=>false,()=>true)");
     assert.equal(networkDenied, true);
+    const checkConsoleRemoval = first.context.capabilities?.packageAssets?.hasConsole !== undefined;
+    if (checkConsoleRemoval) await verifyGuestConsole(first, true, untilGuest);
     if (id === "starter-panel") {
       assert.equal(await first.execute("document.getElementById('workspace').textContent"), projectA);
     }
@@ -614,6 +642,9 @@ app.on("session-created", session => {
     // Same-version package changes exercise digest isolation without changing any
     // checked-in manifest, version or permission. The candidate is private only.
     stage = `${id}: project update and exact-package restore`;
+    // Modify only the disposable source copy. Keep the one-shot tool in
+    // place and withdraw the interactive entry without bumping the version.
+    if (checkConsoleRemoval) await unlink(join(source, "app/tools/console.mjs"));
     const candidateReview = await ipc("previewPanelAppUpdate", id, projectA, (await binding(projectA, id)).revision);
     assert.equal(candidateReview.ok, true, JSON.stringify(candidateReview));
     // A real filesystem publication failure after package staging must preserve
@@ -641,6 +672,12 @@ app.on("session-created", session => {
     assert.equal(currentA.packageDigest, updated.packageDigest);
     assert.notEqual(currentA.packageDigest, originalA.packageDigest);
     assert.equal(currentA.version, originalA.version);
+    if (approved) {
+      const checked = await ipc("panelConsolePreference", projectA);
+      assert.equal(checked.selection.current, false, "a same-version update inherited old console approval");
+      assert.equal(checked.selection.appId, id);
+      assert.equal((await ipc("panelConsolePreference", projectB)).selection, null);
+    }
     // Current Host contract: a catalog install/update supersedes every older
     // project pin. A later reviewed restore pins only that selected project.
     // Assert exact payloads on both sides of each transition, including B.
@@ -648,6 +685,10 @@ app.on("session-created", session => {
     assert.equal(currentB.version, originalB.version);
     const current = await attach(projectA, id, "candidate-A");
     const advancedB = await attach(projectB, id, "candidate-B");
+    if (checkConsoleRemoval) {
+      await verifyGuestConsole(current, false, untilGuest);
+      await verifyGuestConsole(advancedB, false, untilGuest);
+    }
     assert.notEqual(current.prepared.partition, first.prepared.partition);
     assert.notEqual(advancedB.prepared.partition, second.prepared.partition);
     if (manifest.permissions.includes("storage")) {
@@ -667,6 +708,10 @@ app.on("session-created", session => {
     assert.equal((await binding(projectB, id)).packageDigest, originalB.packageDigest);
     assert.equal((await binding(projectA, id)).packageDigest, updated.packageDigest, "restoring B changed A's exact candidate selection");
     const retainedB = await attach(projectB, id, "restored-B");
+    if (checkConsoleRemoval) {
+      await verifyGuestConsole(retainedB, true, untilGuest);
+      await verifyGuestConsole(current, false, untilGuest);
+    }
     if (manifest.permissions.includes("storage")) {
       const revokedB = await advancedB.call("storage.get", { key: markerKey }).catch(error => ({ ok: false, destroyed: String(error) }));
       assert.equal(revokedB.ok, false, "B's candidate guest survived its reviewed restore");
@@ -683,7 +728,16 @@ app.on("session-created", session => {
     assert.equal(restored.packageDigest, originalA.packageDigest);
     assert.equal((await binding(projectA, id)).packageDigest, originalA.packageDigest);
     assert.equal((await binding(projectB, id)).packageDigest, originalB.packageDigest);
+    if (approved) {
+      assert.deepEqual(await ipc("panelConsolePreference", projectA), approved);
+      const cleared = await ipc("panelConsolePreference", projectA, { expectedRevision: approved.revision, selection: null });
+      assert.equal(cleared.selection, null);
+    }
     const rolledBack = await attach(projectA, id, "restored-A");
+    if (checkConsoleRemoval) {
+      await verifyGuestConsole(rolledBack, true, untilGuest);
+      console.log(`PASS ${id} console removed and restored independently per project`);
+    }
     if (manifest.permissions.includes("storage")) {
       const revokedA = await current.call("storage.get", { key: markerKey }).catch(error => ({ ok: false, destroyed: String(error) }));
       assert.equal(revokedA.ok, false, "A's candidate guest survived its reviewed restore");
@@ -701,6 +755,8 @@ app.on("session-created", session => {
       hostVisibleContext: id !== "quant-lab",
       loadedTitle: first.globals.title, actualEntryHtmlBytes: first.globals.html,
       checks: ["review-install-ipc", "unbound-project-denied", "real-sandboxed-entry-and-package-module", "project-partition-isolation",
+        ...(approved ? ["console-startup-scope-same-version-and-exact-restore"] : []),
+        ...(checkConsoleRemoval ? ["console-entry-removed-and-restored"] : []),
         manifest.permissions.includes("storage") ? "real-storage-cas-and-project-authority" : "undeclared-storage-denied",
         "changed-review-update-rejected-old-guest-and-data-preserved", "same-version-global-update-exact-digest-in-both-projects",
         "reviewed-other-project-restore-preserves-current-project-digest-and-authority",
@@ -712,11 +768,42 @@ app.on("session-created", session => {
     console.log(`PASS ${id}: real Electron install/load/IPC, project isolation, rejected update, digest update and restore`);
     await fixture.assertWorker(app, { requireWorker: false });
   }
+  let launcherStartup, terminalOwners;
+  if (checkLauncherStartup) {
+    stage = "six installed panels: startup and command palette";
+    launcherStartup = await verifyLauncherStartup({
+      win, cwd: projects[0], cases, ipc, receipts: () => nativeFixture.receipts(),
+      readDesktopStartup(cwd) {
+        // This is the built Host CLI, not a Panel NativeEntry. Use the same
+        // isolated HOME and network policy, from outside the selected project.
+        const { policy, realNode } = nativeFixture.boundary;
+        const cli = join(hostRoot, "packages/tui/dist/cli/main.js");
+        const result = spawnSync("/usr/bin/sandbox-exec",
+          ["-p", policy, realNode, cli, "panel", "startup", "--desktop", "--project", cwd, "--json"],
+          { cwd: isolated.home, env: environment, encoding: "utf8", input: "", timeout: 30000 });
+        if (result.error) throw result.error;
+        assert.equal(result.status, 0, result.stderr);
+        return JSON.parse(result.stdout);
+      },
+      harness: await hostModule("packages/desktop/scripts/electron-harness.mjs"),
+    });
+    terminalOwners = await app.evaluate(({ app }) => app.getAppMetrics()
+      .filter(metric => metric.name === "CodeShell Desktop Host").map(metric => metric.pid));
+  }
   assert.deepEqual(rendererErrors, []);
   const guardReceipts = (await readFile(guardLog, "utf8")).trim().split("\n").map(JSON.parse);
   assert.ok(guardReceipts.some(value => value.pid === process.pid && value.negativeProbes === 7));
   assert.ok(guardReceipts.some(value => value.pid === app.process().pid && value.negativeProbes === 7));
-  const keychainReceipt = JSON.parse(await readFile(join(isolated.home, "electron-keychain-context.json"), "utf8"));
+  let keychainReceipt;
+  if (mockKeychain) {
+    const rows = (await readFile(join(isolated.home, "real-keyring-bootstrap.jsonl"), "utf8")).trim().split("\n").map(JSON.parse);
+    const receipt = rows.find(value => value.pid === app.process().pid);
+    assert.equal(receipt?.appName, ACCEPTANCE_APP_NAME);
+    assert.equal(receipt?.mockKeychain, true);
+    keychainReceipt = { mode: "mock", ...receipt };
+  } else {
+    keychainReceipt = JSON.parse(await readFile(join(isolated.home, "electron-keychain-context.json"), "utf8"));
+  }
   const runtime = await app.evaluate(() => ({ electron: process.versions.electron, chrome: process.versions.chrome, node: process.versions.node, platform: process.platform, arch: process.arch }));
   await closeOwnedPanelElectron({ app, ownedChildProcess }); app = undefined;
   const nativeReceipts = await nativeFixture.receipts();
@@ -745,6 +832,14 @@ app.on("session-created", session => {
       if (value.frame.t === "member") assert.notEqual(value.frame.pid, launch.pid);
     }
   }
+  stage = "panel terminal packages, process ownership and OS exits";
+  const terminalExits = await verifyPanelTerminalExits({
+    receipts: nativeReceipts, terminals: launcherStartup?.terminals, projectsRoot: nativeNamespace,
+    project: projects[0], ownerPids: terminalOwners,
+    sources: cases.map(({ packagePath, manifest }) => ({ id: manifest.id, path: join(repository, packagePath),
+      digest: results.find(value => value.id === manifest.id).originalDigest })),
+  });
+  if (launcherStartup) launcherStartup.terminals.exits = terminalExits;
   stage = "final NativeEntry parent-close and OS-exit verification";
   const nativeExitEvidence = [];
   for (const started of nativeReceipts.filter(value => value.event === "entry-start")) {
@@ -770,10 +865,12 @@ app.on("session-created", session => {
     hostBuildProvenance: "Record the independently established build commit alongside these file hashes; source HEAD/version do not identify existing outputs.",
     buildHashes, runtime, actualNativePaths, guardReceipts, inspectorReceipts, keychainReceipt, busyRejections, readRateRejections,
     selectedApp: selectedApp ?? null, selectedCaseCount: cases.length, hostPreflight,
+    ...(settings.featureFlags ? { boundaries: { externalAgentRuntime: EXTERNAL_AGENT_RUNTIME_BOUNDARY } } : {}),
     ...(designStudioFidelity ? { designStudioFidelity: fidelityReport ?? { status: "NOT_RUN" } } : {}),
     nativeBoundary: nativeFixture.boundary, nativeNetworkSelfTest: nativeFixture.selfTest, nativeReceipts,
     nativeParentBoundary: nativeParentFixture.spec, nativeExitEvidence,
     managedNodeBoundary: managedFixture.spec, managedReceipts, managedExecutionEvidence, results,
+    ...(launcherStartup ? { launcherStartup } : {}),
     limitations: ["controlled synthetic Desktop acceptance only", "no physical phone or deployed Cloud", "no real provider/account/native media work", "owned curl/wget/yt-dlp/ffmpeg fixtures; NativeEntry Node and descendants use verified macOS deny(network*) wrapper; Quant uses visible:false to suppress live collectors", "Main JS guard and Chromium request denial are separate; both process.find NativeEntry and actual managed Node spawns receive kernel network denial", "package update candidate differs only by a private HTML comment; full historical domain migrations are a separate gate"] };
 } catch (error) {
   failure = { error };

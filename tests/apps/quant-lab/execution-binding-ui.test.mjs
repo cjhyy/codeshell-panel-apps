@@ -1,15 +1,18 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createServer } from "node:http";
-import { readFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { resolve, extname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
+import { generateDemoBars } from "../../../apps/quant-lab/app/engine.mjs";
+import { runQuantLab } from "../../../apps/quant-lab/app/tools/quant-lab.mjs";
 
 const root = fileURLToPath(new URL("../../../apps/quant-lab/app/", import.meta.url));
 const manifest = JSON.parse(await readFile(new URL("../../../apps/quant-lab/.codeshell-panel/panel.json", import.meta.url)));
 
-async function fixture(t, { offline = false, deferInitial = false, width = 390, holdModuleRestore, scoped = false } = {}) {
+async function fixture(t, { offline = false, visible = false, deferInitial = false, width = 390, holdModuleRestore, scoped = false, markets = {} } = {}) {
   let browser;
   const server = createServer(async (request, response) => {
     const path = resolve(root, `.${new URL(request.url, "http://test").pathname}`);
@@ -36,6 +39,8 @@ async function fixture(t, { offline = false, deferInitial = false, width = 390, 
   const context = await browser.newContext({ viewport: { width, height: 844 }, hasTouch: true, isMobile: true });
   await context.route("**/*", route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
   const page = await context.newPage(), errors = [], calls = [], projects = new Map();
+  if (visible) t.after(() => assert.equal(calls.some(call => call.method === "process.spawn"), false,
+    "foreground editing must not start a collector"));
   page.setDefaultTimeout(10000);
   page.on("pageerror", error => errors.push(error.message));
   let revision = 0, holdWrite, holdRead;
@@ -50,6 +55,10 @@ async function fixture(t, { offline = false, deferInitial = false, width = 390, 
     await page.exposeFunction("testHost", async (binding, method, params = {}) => {
       calls.push({ ...binding, method, params });
       const records = project(binding.project);
+      // Foreground edits can persist, but each synthetic project stays offline.
+      if (visible && params.key?.startsWith("selectionAutoRefresh.") && !records.has(params.key)) records.set(params.key, {
+        value: { format: "quant.selection-refresh/1", enabled: false }, revision: `sha256:${(++revision).toString(16).padStart(64, "0")}`,
+      });
       if (params.key?.startsWith("configuration.") && !records.has(params.key)) records.set(params.key, {
         value: { workspaceRoot: "/workspace", strategy: { type: "sma-cross", fast: binding.project === "A" ? 17 : 9, slow: 50 }, future: binding.project }, revision: `sha256:${(++revision).toString(16).padStart(64, "0")}`,
       });
@@ -71,17 +80,26 @@ async function fixture(t, { offline = false, deferInitial = false, width = 390, 
         return { updated, snapshot: snapshot() };
       }
       if (method === "workspace.info") return { root: "/workspace", name: binding.project };
+      const market = markets[binding.project];
+      if (market && method === "workspace.list" && params.path === "data/market") {
+        return { entries: Object.keys(market.files).map(path => ({ path, kind: "file" })), truncated: market.truncated ?? false };
+      }
       if (method === "workspace.list") return { entries: [], truncated: false };
       if (method === "workspace.readText") {
+        if (market && params.path.startsWith("data/market/")) {
+          const file = market.files[params.path];
+          if (file === undefined) throw Error("ENOENT");
+          return { content: typeof file === "function" ? await file() : file, modifiedAt: 1 };
+        }
         if (holdRead && params.path === "data/old.csv") { const held = holdRead; holdRead = null; held.started(); return held.pending; }
         throw Error("file missing");
       }
       if (method === "automations.list" || method === "agent.task.list") return [];
       throw Error(`Fixture does not provide ${method}`);
     });
-    await page.addInitScript(({ permissions, deferInitial, scoped }) => {
+    await page.addInitScript(({ permissions, deferInitial, scoped, visible }) => {
       let binding = { project: "A", sessionId: "chat-A" }, listener;
-      const projectedContext = () => ({ busy: false, visible: false,
+      const projectedContext = () => ({ busy: false, visible,
         ...(permissions.includes("context.workspace") ? { cwd: "/workspace", trusted: true } : {}),
         ...(permissions.includes("context.session") && binding.sessionId ? { sessionId: binding.sessionId } : {}),
         ...(scoped ? { projectScope: { version: 1, environmentId: "fixture", projectId: binding.project, rootId: "root-" + binding.project } } : {}),
@@ -95,7 +113,7 @@ async function fixture(t, { offline = false, deferInitial = false, width = 390, 
         registerTool() {},
       };
       window.switchExecution = (sessionId, project = "A") => { binding = { sessionId, project }; listener?.(projectedContext()); };
-    }, { permissions: manifest.permissions, deferInitial, scoped });
+    }, { permissions: manifest.permissions, deferInitial, scoped, visible });
   }
   await page.goto(`${origin}/index.html`);
   // Research is intentionally lazy: enter it through the real tab before
@@ -142,7 +160,7 @@ test("missing fixture assets return 404 and leave subsequent browser requests us
 });
 
 test("Host project identity isolates same-path same-session parameters and their retained backups", { timeout: 20000 }, async t => {
-  const f = await fixture(t, { scoped: true });
+  const f = await fixture(t, { scoped: true, visible: true });
   await f.page.locator('[data-module-tab="research"]').tap();
   const pending = f.hold("write");
   await f.page.locator("#fast-period").fill("18");
@@ -174,7 +192,7 @@ test("Host project identity isolates same-path same-session parameters and their
 
 test("same-path execution switches detach queued writes and retain downloadable drafts without changing project storage keys", { timeout: 20000 }, async t => {
   assert.ok(manifest.permissions.includes("context.session"), "fixture must use the actual granted context projection");
-  const f = await fixture(t);
+  const f = await fixture(t, { visible: true });
   await f.page.locator('[data-module-tab="research"]').tap();
   const pending = f.hold("write");
   await f.page.locator("#fast-period").fill("18");
@@ -221,6 +239,114 @@ test("same-path execution switches detach queued writes and retain downloadable 
   assert.deepEqual(f.errors, []);
 });
 
+const sampleCsv = bars => ["date,open,high,low,close,volume", ...bars.map(bar =>
+  [bar.date, bar.open, bar.high, bar.low, bar.close, bar.volume].join(","))].join("\n");
+
+test("Research discovers CLI CSV files without reading or syncing them before selection", { timeout: 20000 }, async t => {
+  const project = await mkdtemp(resolve(tmpdir(), "quant-panel-cli-"));
+  t.after(() => rm(project, { recursive: true, force: true }));
+  const csv = "data/market/本地 Sample.CSV";
+  const source = sampleCsv(generateDemoBars(237));
+  await mkdir(resolve(project, "data/market"), { recursive: true });
+  await writeFile(resolve(project, csv), source);
+  const files = {
+    [csv]: () => readFile(resolve(project, csv), "utf8"),
+    "data/market/valuation.csv": "not OHLCV",
+    "data/market/valuation.meta.json": '{"format":"codeshell.portfolio-valuation"}',
+    "data/market/bad.csv": "bad pair",
+    "data/market/bad.meta.json": "{",
+    "data/market/AUX.csv": "reserved",
+    "data/market/../outside.csv": "outside",
+    "data/market/.hidden.csv": "hidden",
+  };
+  const f = await fixture(t, { markets: { A: { files } } });
+  const dataset = (await runQuantLab("dataset", { csv }, { project })).result;
+  await f.page.locator("#history-project-export summary").first().tap();
+  await f.page.waitForFunction(() => !document.querySelector("#history-refresh").disabled);
+  const list = f.page.locator("#history-dataset-list");
+  assert.deepEqual(await list.locator("[data-history-load]").evaluateAll(nodes => nodes.map(n => n.dataset.historyLoad)), [csv]);
+  assert.equal(await list.locator("[data-history-update]").count(), 0);
+  assert.equal(f.calls.some(c => c.method === "workspace.readText" && c.params.path.endsWith(".CSV")), false);
+  await list.locator("[data-history-load]").tap();
+  await f.page.waitForFunction(csv => document.querySelector("#dataset-meta").textContent.includes(csv), csv);
+  const detail = await f.page.locator("#dataset-meta").textContent();
+  for (const value of [dataset.bars, dataset.from, dataset.to]) assert.ok(detail.includes(value));
+  assert.equal(await readFile(resolve(project, csv), "utf8"), source);
+  assert.equal(f.calls.some(c => c.method === "workspace.writeText" || c.method === "process.spawn"), false);
+  assert.deepEqual(f.errors, []);
+});
+
+test("only the latest local CSV selection can update a resident Research panel", { timeout: 20000 }, async t => {
+  let release, start;
+  const pending = new Promise(resolve => { release = resolve; });
+  const started = new Promise(resolve => { start = resolve; });
+  const files = {
+    "data/market/SLOW.csv": async () => { start(); await pending; return sampleCsv(generateDemoBars(203)); },
+    "data/market/LATEST.csv": sampleCsv(generateDemoBars(265)),
+  };
+  const f = await fixture(t, { markets: { A: { files } } });
+  await f.page.locator("#history-project-export summary").first().tap();
+  await f.page.locator('[data-history-load="data/market/SLOW.csv"]').tap();
+  await started;
+  await f.page.locator('[data-history-load="data/market/LATEST.csv"]').tap();
+  await f.page.waitForFunction(() => document.querySelector("#instrument-name").textContent === "LATEST");
+  release();
+  await f.page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.equal(f.calls.some(c => c.params.path === "data/market/SLOW.meta.json"), false);
+  assert.equal(await f.page.locator("#instrument-name").textContent(), "LATEST");
+  assert.equal(await f.page.locator("#data-path").inputValue(), "data/market/LATEST.csv");
+  assert.deepEqual(f.errors, []);
+});
+
+test("a late sidecar error cannot continue an old project scan in the current project", { timeout: 20000 }, async t => {
+  let release, start;
+  const pending = new Promise(resolve => { release = resolve; });
+  const started = new Promise(resolve => { start = resolve; });
+  const files = {
+    "data/market/ONE.meta.json": async () => { start(); await pending; throw Error("ENOENT"); },
+    "data/market/TWO.meta.json": "old",
+  };
+  const f = await fixture(t, { scoped: true, markets: { A: { files }, B: { files: {} } } });
+  await started;
+  await f.page.evaluate(() => window.switchExecution("chat-B", "B"));
+  await f.page.locator('[data-module-tab="research"]').tap();
+  await parameter(f.page, 9);
+  release();
+  await f.page.waitForFunction(() => !document.querySelector("#history-refresh").disabled);
+  await f.page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.equal(f.calls.some(c => c.project === "B" && c.params.path === "data/market/TWO.meta.json"), false);
+  assert.doesNotMatch(await f.page.locator("#history-dataset-list").textContent(), /已忽略/);
+  assert.deepEqual(f.errors, []);
+});
+
+test("an edited local CSV or partial listing blocks a history refresh before a provider is started", { timeout: 20000 }, async t => {
+  const bars = generateDemoBars(250);
+  const market = { files: {
+    "data/market/LOCAL.csv": sampleCsv(bars),
+    "data/market/LOCAL.meta.json": JSON.stringify({
+      format: "codeshell.quant-dataset", version: 1, symbol: "LOCAL", market: "us", adjust: "adj",
+      source: "yahoo-finance", syncedAt: "2026-08-26T08:00:00.000Z", bars: bars.length,
+      from: bars[0].date, to: bars.at(-1).date, fingerprint: "fnv1a32:00000000",
+    }),
+  } };
+  const f = await fixture(t, { markets: { A: market } });
+  await f.page.locator("#history-project-export summary").first().tap();
+  const update = f.page.locator('[data-history-update="LOCAL"]');
+  await update.tap();
+  await f.page.waitForFunction(() => document.querySelector("#history-sync-state").dataset.tone === "error");
+  assert.match(await f.page.locator("#history-sync-state").textContent(), /与元数据.*不一致/);
+  market.truncated = true;
+  market.files = {};
+  await update.tap();
+  await f.page.waitForFunction(() => document.querySelector("#history-sync-state").textContent.includes("目录"));
+  market.truncated = false;
+  market.files = { "data/market/local.CSV": sampleCsv(bars) };
+  await update.tap();
+  await f.page.waitForFunction(() => document.querySelector("#history-sync-state").textContent.includes("同名"));
+  assert.equal(f.calls.some(c => c.method === "workspace.writeText" || c.method === "process.spawn"), false);
+  assert.deepEqual(f.errors, []);
+});
+
 test("late CSV responses cannot replace the next same-path project's dataset or issue its metadata read", { timeout: 20000 }, async t => {
   const f = await fixture(t);
   await f.page.locator('[data-module-tab="research"]').tap();
@@ -252,7 +378,7 @@ test("new context events win over a stale initial getContext even when cwd is id
 });
 
 test("a late same-path execution tab restore cannot hide the user's research draft backup", { timeout: 20000 }, async t => {
-  const f = await fixture(t, { holdModuleRestore: "B" });
+  const f = await fixture(t, { holdModuleRestore: "B", visible: true });
   await f.page.locator('[data-module-tab="research"]').tap();
   const write = f.hold("write");
   await f.page.locator("#fast-period").fill("18");

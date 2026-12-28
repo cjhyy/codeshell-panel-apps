@@ -1,5 +1,5 @@
 import { readCareerLibraryVersion } from "../career-library-version-store.mjs";
-import { buildJobSearchContext } from "../job-search-context-model.mjs";
+import { buildJobSearchContext, jobSearchContextQuery as parseContextQuery } from "../job-search-context-model.mjs";
 import { normalizeInterviewLibrary } from "../interview-bank-model.mjs";
 import { resolveChannelVerificationForSession } from "../discovery-model.mjs";
 import { JD_INBOX_PATH } from "../jd-intake-model.mjs";
@@ -24,28 +24,13 @@ export const JOB_PROVIDERS = Object.freeze([
 
 export function jobSearchContextQuery(args = {}) {
   assertPlainObject(args, "get_job_search_context");
-  return {
-    scope: cleanText(args.scope, 40) || "summary",
-    jobId: cleanText(args.job_id, 100),
-    sourceId: cleanText(args.source_id, 100),
-    episodeId: cleanText(args.episode_id, 100),
-    qaId: cleanText(args.qa_id, 100),
-    versionId: cleanText(args.version_id, 100),
-    resumeId: cleanText(args.resume_id, 100),
-    interviewSetId: cleanText(args.interview_set_id, 100),
-    bankQuestionId: cleanText(args.bank_question_id, 100),
-    mockSessionId: cleanText(args.mock_session_id, 100),
-    practiceAttemptId: cleanText(args.practice_attempt_id, 100),
-    status: cleanText(args.status, 40),
-    search: cleanText(args.search, 200),
-    cursor: Number.isInteger(args.cursor) ? args.cursor : 0,
-    limit: Number.isInteger(args.limit) ? args.limit : 25,
-  };
+  return parseContextQuery(args);
 }
 
 export function getJobSearchContext(snapshot, args = {}, ctx = {}) {
-  if (args.version_id && ["career_sources", "career_episodes", "career_qa"].includes(args.scope) && !ctx.libraryVersion) {
-    const version = (snapshot.careerLibraryVersions || []).find(item => item.id === args.version_id);
+  const query = jobSearchContextQuery(args);
+  if (query.versionId && ["career_sources", "career_episodes", "career_qa"].includes(query.scope) && !ctx.libraryVersion) {
+    const version = (snapshot.careerLibraryVersions || []).find(item => item.id === query.versionId);
     if (!version) throw new Error("未找到知识库版本");
     return readCareerLibraryVersion(version, { scope: ctx.scope, beforeOperation: ctx.beforeOperation })
       .then(({ version, snapshot: historical }) => getJobSearchContext(
@@ -53,7 +38,6 @@ export function getJobSearchContext(snapshot, args = {}, ctx = {}) {
         args, { ...ctx, libraryVersion: version },
       ));
   }
-  const query = jobSearchContextQuery(args);
   const source = clone(snapshot) || {};
   const profile = source.profile || {};
   const providers = ctx.providerCatalog || [

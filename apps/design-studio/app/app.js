@@ -107,7 +107,7 @@ import {
 import { mountPrototypeEditor } from "./prototype-ui.mjs";
 import { exportDesignPrototype, normalizePrototype } from "./prototype.mjs";
 import { createRecoverySession } from "./recovery-session.mjs";
-import { chooseRepoDesignFile, DEFAULT_DESIGN_PATH } from "./repository.mjs";
+import { chooseRepoDesignFile, DEFAULT_DESIGN_PATH, discoverRepoDesignFiles } from "./repository.mjs";
 import { designFileName, recentDesignPaths, rememberDesignPath, visibleDesignFiles } from "./file-navigation.mjs";
 import { auditDesignPages, auditMarkdown, summarizeAudit } from "./audit.mjs";
 import { designPaintSvg } from "./paint.mjs";
@@ -199,11 +199,15 @@ const elements = {
   filesDialog: document.querySelector("#files-dialog"),
   shortcutsDialog: document.querySelector("#shortcuts-dialog"),
   filesList: document.querySelector("#files-list"),
+  fileSearch: document.querySelector("#design-file-search"),
   workspaceSummary: document.querySelector("#workspace-summary"),
+  pickerProjectPath: document.querySelector("#files-dialog .file-project button"),
   newDocument: document.querySelector("#new-document"),
   repoFilesTab: document.querySelector("#repo-files-tab"),
   repoFilesList: document.querySelector("#repo-files-list"),
+  repoFileSearch: document.querySelector("#repo-file-search"),
   repoFilesSummary: document.querySelector("#repo-files-summary"),
+  repoProjectPath: document.querySelector("#repo-files-tab .file-project button"),
   refreshRepoFiles: document.querySelector("#refresh-repo-files"),
   repoNewDocument: document.querySelector("#repo-new-document"),
   htmlImportDialog: document.querySelector("#html-import-dialog"),
@@ -277,6 +281,9 @@ const elements = {
   colorTokens: document.querySelector("#color-tokens"),
   addColorToken: document.querySelector("#add-color-token"),
   layersList: document.querySelector("#layers-list"),
+  locateLayer: document.querySelector("#locate-layer"),
+  moveLayerUp: document.querySelector("#move-layer-up"),
+  moveLayerDown: document.querySelector("#move-layer-down"),
   layerFilter: document.querySelector("#layer-filter"),
   duplicateLayer: document.querySelector("#duplicate-layer"),
   makeComponent: document.querySelector("#make-component"),
@@ -374,6 +381,7 @@ let selectedId = null;
 let selectedIds = new Set();
 let activeTool = "select";
 let inlineTextEdit = null;
+let pendingFieldExit = null;
 let lastTextPointer = null;
 let agentTarget = null;
 let commentTarget = null;
@@ -392,6 +400,9 @@ let currentRevision = null;
 let currentSourcePath = null;
 let currentSourceModifiedAt = null;
 let currentSourceRevision = null;
+// Figma sidecars are indexed by the exact saved principal, including its original formatting.
+// Retain only that text (or the index), so a moved source can still be saved as a copy.
+let currentSourceContent = null;
 let currentDesignIndexManifest = null;
 let currentPageCache = null;
 let currentResourceCache = null;
@@ -399,6 +410,7 @@ let currentPersistenceMode = "single";
 let savedSnapshot = "";
 let history = [];
 let historyIndex = -1;
+let pendingHistoryLoad = null;
 let historyState = null;
 let savedOperationState = null;
 let recoveryBaseDocument = null;
@@ -419,12 +431,14 @@ let copiedParentFrames = new Map();
 let documentEpoch = 0;
 let designStateSequence = 0;
 let layerFilter = "";
-let checkingExternalChange = false;
+let composition = null;
+let checkingExternalChange = null;
 let lastExternalCheckAt = 0;
 let warnedExternalVersion = null;
 let fileDiscoveryCache = null;
 let fileDiscoveryCachedAt = 0;
 let fileDialogInventory = null;
+let repoFileInventory = null;
 let fileSwitchPending = null;
 const recentlyOpenedDesigns = new Map();
 let workspaceEpoch = 0;
@@ -446,10 +460,15 @@ let unconfirmedSavePath = false;
 let importPublicationDepth = 0;
 let recoveryFailureWarned = false;
 let recoverySession = null;
+let recoveryWriteSequence = 0;
 let recoveryIssue = "";
 let recoveryStoredValue = null;
 const detachedRecoveryDrafts = new Map();
 let externalSyncTimer = null;
+const FIRST_SYNC_DELAY = 2_000;
+const MAX_SYNC_DELAY = 8_000;
+let externalSyncDelay = FIRST_SYNC_DELAY;
+let deferredFieldSync = false;
 let workspaceInfo = null;
 const collapsedLayerIds = new Set();
 const resourceDataUrls = new Map();
@@ -471,6 +490,7 @@ const documentAutosave = createDocumentAutosave({
   readState: currentAutosaveState,
   save: () => saveDocument({ quiet: true, automatic: true }),
   onError(error) {
+    if (warnedExternalVersion) return;
     setSaveState(error?.designPublicationUnknown ? "保存状态待核对" : "自动保存失败 · 更多中重试保存", "error");
   },
   onBlocked() {
@@ -537,8 +557,8 @@ function rendererStateChanged(mode, state) {
         ? state.reason.split("BROWSER_INSTANCE_SIZING_UNSUPPORTED:").slice(1).join("BROWSER_INSTANCE_SIZING_UNSUPPORTED:").slice(0,400)
       : instanceEffectFailure
         ? state.reason.split("BROWSER_INSTANCE_EFFECT_UNSUPPORTED:").slice(1).join("BROWSER_INSTANCE_EFFECT_UNSUPPORTED:").slice(0,400)
-      : state.status === "unavailable"
-        ? "当前宿主不支持 GPU 画布，请更新 CodeShell 后重试。"
+      : state.reason === "wasm-unavailable"
+        ? "当前宿主不支持 GPU 画布。可在下方选择「浏览器 HTML/CSS」继续编辑，或更新 CodeShell 后重试。"
         : mode === "browser" ? "浏览器画布暂时不可用，设计数据已保留。请点击重试。" : "GPU 画布暂时不可用，设计数据已保留。请点击重试。";
     elements.retryRenderer.textContent = mode === "browser" ? "重试浏览器画布" : "重试 GPU 画布";
     if (state.active && mode === "browser") { renderSceneOverlays(); updateInlineTextEditorPosition(); }
@@ -552,22 +572,34 @@ function chooseRenderer(next, {persist = true} = {}) {
     void selectedRenderer().suspend("renderer-inactive");
     rendererMode = next;
     elements.gpuCanvas.hidden = true; elements.browserSurface.hidden = true;
-    void selectedRenderer().resume();
+    if (panelVisible()) void selectedRenderer().resume();
   }
   elements.rendererMode.value = next;
   syncGpuRenderer();
   if (persist) void hostCall("storage.set", {key:scopedStorageKey("rendererMode"),value:next}).catch(() => undefined);
 }
 
-async function loadRendererPreference(expectedEpoch = workspaceEpoch) {
+async function loadWorkspacePreferences(expectedEpoch) {
   const ticket = rendererPreferenceGeneration, key = scopedStorageKey("rendererMode");
-  const value = await hostCall("storage.get", {key}).catch(() => null);
-  if (expectedEpoch !== workspaceEpoch || ticket !== rendererPreferenceGeneration) return;
-  chooseRenderer(["gpu", "browser"].includes(value) ? value : "gpu", {persist:false});
+  const [mode, preferences] = await Promise.all([
+    hostCall("storage.get", { key }).catch(() => null),
+    hostCall("storage.get", { key: "uiPreferences" }).catch(() => null),
+  ]);
+  if (expectedEpoch !== workspaceEpoch) return;
+  showGrid = typeof preferences?.showGrid === "boolean" ? preferences.showGrid : true;
+  snapEnabled = typeof preferences?.snapEnabled === "boolean" ? preferences.snapEnabled : true;
+  if (ticket === rendererPreferenceGeneration) {
+    chooseRenderer(["gpu", "browser"].includes(mode) ? mode : "gpu", {persist:false});
+  }
 }
 
 function advanceDocumentEpoch() {
   documentAutosave.cancel();
+  resetPanelPresses();
+  pendingFieldExit = null;
+  collapsedLayerIds.clear();
+  layerFilter = elements.layerFilter.value = "";
+  elements.layersList.scrollTop = 0;
   unconfirmedSavePath = false;
   documentEpoch += 1;
   ownedFonts.invalidatePending();
@@ -597,9 +629,18 @@ function rendererResources() {
   return resources;
 }
 
+function panelVisible() {
+  // The Host can mount a hidden webview before getContext() resolves.
+  return contextInitialized && context.visible !== false && !document.hidden && !fontPageHidden;
+}
+
 function syncGpuRenderer() {
   const interactive = viewportGesture;
   viewportGesture = false;
+  if (!panelVisible()) {
+    if (selectedRenderer().state().reason !== "panel-hidden") void selectedRenderer().suspend("panel-hidden");
+    return;
+  }
   const bounds = elements.stage.getBoundingClientRect();
   elements.stageWrap.dataset.grid = String(showGrid);
   const renderDesign = inlineTextEdit && rendererMode === "gpu"
@@ -898,16 +939,32 @@ async function loadReferencedDesignResources() {
   fontResourcesReady = true;
 }
 
-async function ensureDesignPageLoaded(pageId) {
+function capturePageLoadScope() {
   const assertScope = captureDocumentScope();
-  let target = design.pages.find((page) => page.id === pageId);
+  const sequence = designStateSequence, revision = liveRenderRevision;
+  const textEdit = inlineTextEdit, candidate = composition;
+  return () => {
+    assertScope();
+    // The cache snapshot predates any edits made while fetching page parts.
+    // A focused field may not have committed its undo record yet.
+    if (sequence !== designStateSequence || revision !== liveRenderRevision ||
+        textEdit !== inlineTextEdit || candidate !== composition)
+      throw new Error("读取页面期间编辑内容已变化，已取消本次操作。请重试。");
+  };
+}
+
+async function ensureDesignPageLoaded(pageId) {
+  const target = design.pages.find((page) => page.id === pageId);
   if (!target) throw new Error(`页面不存在：${pageId}`);
   if (!currentPageCache || isDesignPageLoaded(target)) return target;
-  syncActivePageNodes();
+  await loadIndexedPages([pageId]);
+  return design.pages.find((page) => page.id === pageId);
+}
+
+async function loadIndexedPages(pageIds) {
+  const assertScope = capturePageLoadScope();
   syncLoadedPageRecords();
-  await currentPageCache.ensure(
-    pageId === design.activePageId ? [pageId] : [design.activePageId, pageId],
-  );
+  await currentPageCache.ensure([design.activePageId, ...pageIds], assertScope);
   assertScope();
   const records = new Map(
     currentPageCache
@@ -935,16 +992,17 @@ async function ensureDesignPageLoaded(pageId) {
   }
   await loadReferencedDesignResources();
   assertScope();
-  return design.pages.find((page) => page.id === pageId);
 }
 
-async function ensureAllDesignPagesLoaded() {
+async function ensureAllDesignPagesLoaded(stillCurrent) {
   const assertScope = captureDocumentScope();
-  if (!currentPageCache) return;
+  if (!currentPageCache) return true;
   syncLoadedPageRecords();
   const pageIds = design.pages.map((page) => page.id);
-  await currentPageCache.ensure(pageIds);
+  const loaded = await currentPageCache.ensure(pageIds, stillCurrent);
   assertScope();
+  // A stale cache snapshot must not replace newer, still-focused field edits.
+  if (!loaded || (stillCurrent && !stillCurrent())) return false;
   const records = new Map(
     currentPageCache.loadedPageIds().map((pageId) => [pageId, currentPageCache.get(pageId)]),
   );
@@ -966,6 +1024,7 @@ async function ensureAllDesignPagesLoaded() {
       }
     }
   }
+  return true;
 }
 
 async function compactIndexedPageRuntime() {
@@ -996,12 +1055,12 @@ async function compactIndexedPageRuntime() {
 
 async function activateDesignPage(pageId) {
   finishInlineTextEdit();
-  const assertScope = captureDocumentScope();
   let target = design.pages.find((page) => page.id === pageId);
   if (!target) throw new Error(`页面不存在：${pageId}`);
   if (pageId === design.activePageId) return false;
   resetPolishTargets();
   cancelInteraction();
+  const assertScope = isDesignPageLoaded(target) ? captureDocumentScope() : capturePageLoadScope();
   await ensureDesignPageLoaded(pageId);
   assertScope();
   await loadReferencedDesignResources();
@@ -1209,7 +1268,7 @@ function containingFrame(point) {
   );
 }
 
-function layerEntries() {
+function layerEntries(revealId) {
   const byId = new Map(),
     childrenByParent = new Map();
   // Reverse once while indexing so roots and siblings retain their canvas stack order.
@@ -1223,6 +1282,15 @@ function layerEntries() {
   }
   const entries = [];
   const expandCollapsed = Boolean(layerFilter.trim());
+  if (revealId && !expandCollapsed) {
+    const seen = new Set();
+    let ancestor = byId.get(revealId)?.parentId;
+    while (ancestor && !seen.has(ancestor)) {
+      seen.add(ancestor);
+      collapsedLayerIds.delete(ancestor);
+      ancestor = byId.get(ancestor)?.parentId;
+    }
+  }
   const visit = (node, depth) => {
     entries.push({ node, depth });
     if (collapsedLayerIds.has(node.id) && !expandCollapsed) return;
@@ -1305,9 +1373,14 @@ async function settleWorkspaceTransition() {
 
 function updateDirtyState() {
   dirty = serializeEditorState() !== savedSnapshot;
-  if (warnedExternalVersion) {
+  if (warnedExternalVersion === "missing") {
+    setSaveState("源文件未找到 · 请另存副本", "error");
+  } else if (warnedExternalVersion === "unreadable") {
+    setSaveState("源文件无法读取 · 请检查权限", "error");
+  } else if (warnedExternalVersion) {
     setSaveState(dirty ? "外部变更 · 本地有修改" : "源文件已在外部变更", "error");
   } else if (dirty) setSaveState("有修改", "dirty");
+  else if (!currentSourcePath) setSaveState("未保存");
   else setSaveState("已保存", "saved");
 }
 
@@ -1323,7 +1396,7 @@ function setRepoLinkState(message, kind = "idle") {
   elements.repoLinkState.dataset.kind = kind;
   const root = context.cwd ?? workspaceInfo?.root;
   elements.repoLinkState.title = window.codeshellPanel?.call
-    ? root ? `当前 Repo：${root}` : "尚未连接 Repo"
+    ? root ? `当前 Repo：${projectDisplayText(root)}` : "尚未连接 Repo"
     : "保存到此浏览器的 IndexedDB；未写入 CodeShell 或真实仓库文件。请保留完整备份。";
 }
 
@@ -1332,7 +1405,7 @@ function updateRepoLinkState() {
     setRepoLinkState("Repo 未连接", "error");
     return;
   }
-  const name = workspaceInfo?.name ?? context.cwd?.split("/").filter(Boolean).at(-1) ?? "Repo";
+  const name = projectDisplayText(workspaceInfo?.name ?? context.cwd?.split("/").filter(Boolean).at(-1) ?? "Repo");
   const branch = workspaceInfo?.gitBranch;
   setRepoLinkState(branch ? `${name} · ${branch}` : name, "linked");
 }
@@ -1378,7 +1451,7 @@ function keepValidStructuralMutation(previousDesign, previousSelectedId, previou
   }
 }
 
-function recoverySnapshot(workspaceRoot) {
+function recoverySnapshot(workspaceRoot, { preserveSource = true } = {}) {
   const requestedPath = elements.path.value.trim();
   const recoveryPath = safeDesignPath(requestedPath)
     ? requestedPath
@@ -1388,6 +1461,12 @@ function recoverySnapshot(workspaceRoot) {
   const hasSourceBaseline =
     typeof currentSourcePath === "string" && safeDesignPath(currentSourcePath);
   const savesToNewPath = hasSourceBaseline && recoveryPath !== currentSourcePath;
+  // Keep routine editing delta-only. When leaving the canvas, its file can
+  // change before the next read, so retain the original standalone baseline.
+  const detachedBase = hasSourceBaseline && !savesToNewPath &&
+    (preserveSource || warnedExternalVersion) &&
+    currentPersistenceMode === "single" && currentSourceContent
+      ? JSON.parse(currentSourceContent) : null;
   const currentState = captureDesignOperationState(design);
   const record = createDesignOperationRecord(savedOperationState ?? currentState, currentState);
   const stagedBinding = activeStagedFigmaBinding();
@@ -1409,7 +1488,7 @@ function recoverySnapshot(workspaceRoot) {
     path: recoveryPath,
     ...(savesToNewPath ? { basePath: currentSourcePath } : {}),
     record,
-    baseDocument: hasSourceBaseline ? null : clone(recoveryBaseDocument ?? createBlankDocument()),
+    baseDocument: hasSourceBaseline ? detachedBase : clone(recoveryBaseDocument ?? createBlankDocument()),
     baseModifiedAt: hasSourceBaseline ? currentSourceModifiedAt : null,
     baseRevision: hasSourceBaseline ? currentSourceRevision : null,
   };
@@ -1435,6 +1514,8 @@ function reportRecoveryFailure(error) {
 async function clearRecovery(expectedEpoch = workspaceEpoch, session = recoverySession) {
   assertWorkspaceEpoch(expectedEpoch);
   if (!session || session !== recoverySession) return;
+  clearTimeout(recoveryTimer);
+  recoveryWriteSequence += 1;
   try {
     await session.clear();
   } catch (error) {
@@ -1448,8 +1529,14 @@ async function persistRecovery(workspaceRoot, recoveryValue = recoverySnapshot(w
   if (workspaceLoading) return false;
   const expectedEpoch = workspaceEpoch;
   const session = recoverySession;
+  if (!session || workspaceRoot !== (context.cwd ?? null)) return false;
+  // The session serializes storage writes, but large drafts first wait for
+  // immutable parts. An older preparation cannot publish after a save or clear.
+  const request = ++recoveryWriteSequence;
+  const expectedDocument = documentEpoch;
+  const current = () => request === recoveryWriteSequence && session === recoverySession &&
+    expectedEpoch === workspaceEpoch && expectedDocument === documentEpoch;
   try {
-    if (!session || workspaceRoot !== (context.cwd ?? null)) return false;
     if (session.blocked) throw session.blocked;
     let persistedRecovery = recoveryValue;
     if (Object.hasOwn(recoveryValue, "figmaBinding") && recoveryValue.figmaBinding) {
@@ -1469,6 +1556,7 @@ async function persistRecovery(workspaceRoot, recoveryValue = recoverySnapshot(w
     assertWorkspaceEpoch(expectedEpoch);
     if (plan.mode === "external") {
       for (const part of plan.parts) {
+        if (!current()) return false;
         try {
           await bundleHostCall(
             "workspace.writeText",
@@ -1491,16 +1579,16 @@ async function persistRecovery(workspaceRoot, recoveryValue = recoverySnapshot(w
         }
       }
     }
-    assertWorkspaceEpoch(expectedEpoch);
+    if (!current()) return false;
     await session.save(plan.value);
-    assertWorkspaceEpoch(expectedEpoch);
+    if (!current()) return false;
     recoveryFailureWarned = false;
     recoveryIssue = "";
     renderRecoveryStatus();
     return true;
   } catch (error) {
-    if (expectedEpoch === workspaceEpoch && recoverySession === session) {
-      session?.block(error);
+    if (current()) {
+      session.block(error);
       reportRecoveryFailure(error);
       if (!recoveryFailureWarned) {
         recoveryFailureWarned = true;
@@ -1523,10 +1611,24 @@ function queueRecovery() {
   clearTimeout(recoveryTimer);
   if (workspaceLoading) return;
   const workspaceRoot = context.cwd ?? null;
-  const recoveryValue = recoverySnapshot(workspaceRoot);
+  const recoveryValue = recoverySnapshot(workspaceRoot, { preserveSource: !panelVisible() });
   recoveryTimer = setTimeout(() => {
     void persistRecovery(workspaceRoot, recoveryValue);
   }, 500);
+}
+
+function flushRecoveryDraft() {
+  clearTimeout(recoveryTimer);
+  if (!dirty || workspaceLoading) return;
+  void persistRecovery(context.cwd ?? null);
+}
+
+function preserveConflictingDraft(version) {
+  warnedExternalVersion = version;
+  documentAutosave.cancel();
+  updateDirtyState();
+  flushRecoveryDraft();
+  notify("源文件已在外部修改。当前画布已保留，请在“更多”中另存为副本。", "error");
 }
 
 function currentAutosaveState() {
@@ -1615,7 +1717,7 @@ function commitHistory() {
   syncGpuRenderer();
 }
 
-function restoreHistory(nextIndex) {
+function restoreHistory(nextIndex, editedPageIds) {
   if (nextIndex < 0 || nextIndex > history.length || nextIndex === historyIndex) return;
   while (historyIndex > nextIndex) {
     applyDesignOperationRecord(design, history[historyIndex - 1], "reverse");
@@ -1636,7 +1738,7 @@ function restoreHistory(nextIndex) {
       if (!currentPageCache.descriptor(page.id)) {
         currentPageCache.register(record, index);
       } else {
-        currentPageCache.set(page.id, record, { dirty: true });
+        currentPageCache.set(page.id, record, { dirty: !editedPageIds || editedPageIds.has(page.id) });
       }
     }
     design = normalizeCurrentDesignState(design);
@@ -1652,12 +1754,51 @@ function restoreHistory(nextIndex) {
   markChanged();
 }
 
-function undo() {
-  restoreHistory(historyIndex - 1);
+function indexedHistoryPages(record, redo) {
+  const edited = new Set(), required = new Set();
+  for (const operation of record.operations) {
+    if (operation.pageId) {
+      required.add(operation.pageId);
+      edited.add(operation.pageId);
+    } else if (operation.type === "set-document" && operation.field === "activePageId") {
+      required.add(redo ? operation.after : operation.before);
+    }
+  }
+  // A newly added or restored page lives in the record, not the index.
+  const pages = design.pages.filter(page => required.has(page.id));
+  return { pages, edited };
 }
 
-function redo() {
-  restoreHistory(historyIndex + 1);
+async function stepKeyboardHistory(delta) {
+  if (!currentPageCache) return restoreHistory(historyIndex + delta);
+  // Key repeats during a cold read move the requested cursor, never the live
+  // cursor. An opposite key can cancel the step before any mutation.
+  const pending = pendingHistoryLoad;
+  if (pending?.sequence === designStateSequence && pending.revision === liveRenderRevision) {
+    pending.target = clamp(pending.target + delta, 0, history.length);
+    return;
+  }
+  let target = clamp(historyIndex + delta, 0, history.length);
+  while (historyIndex !== target) {
+    const redo = target > historyIndex;
+    const record = history[redo ? historyIndex : historyIndex - 1];
+    if (!record) return;
+    const { pages, edited } = indexedHistoryPages(record, redo);
+    if (pages.some(page => !isDesignPageLoaded(page))) {
+      // Fetch all pages for this step before mutating even the active page ID.
+      const request = { sequence: designStateSequence, revision: liveRenderRevision, target };
+      pendingHistoryLoad = request;
+      try {
+        await loadIndexedPages(pages.map(page => page.id));
+        target = request.target;
+      } finally {
+        if (pendingHistoryLoad === request) pendingHistoryLoad = null;
+      }
+      continue;
+    }
+    // Navigating through history must not pin every page as dirty.
+    restoreHistory(historyIndex + (redo ? 1 : -1), edited);
+  }
 }
 
 function svgElement(name, attributes = {}) {
@@ -1762,16 +1903,19 @@ let interactionRenderFrame = 0;
 let viewportGesture = false;
 
 function scheduleViewportRender() {
-  if (viewportRenderFrame) return;
-  viewportRenderFrame = requestAnimationFrame(() => renderViewport());
+  if (!panelVisible() || viewportRenderFrame) return;
+  viewportRenderFrame = requestAnimationFrame(() => {
+    viewportRenderFrame = 0;
+    resumeViewport();
+  });
 }
 
 function renderViewport() {
   if (viewportRenderFrame) cancelAnimationFrame(viewportRenderFrame);
   viewportRenderFrame = 0;
+  if (!panelVisible()) return;
   renderSceneOverlays();
   elements.zoomValue.textContent = zoomLabel();
-  renderWorkspaceBackground();
   updateInlineTextEditorPosition();
   syncGpuRenderer();
 }
@@ -1816,6 +1960,7 @@ function renderScene() {
 }
 
 function renderSceneOverlays() {
+  if (!panelVisible()) return;
   renderWorkspaceBackground();
   const bounds = elements.stage.getBoundingClientRect();
   const viewDesign = interactionDesign();
@@ -1905,10 +2050,14 @@ function setTextNodeValue(node, value, { draft, affinity = "before", selection }
 
 function finishInlineTextEdit({ cancel = false, focusStage = false } = {}) {
   if (!inlineTextEdit) return;
+  if (pendingFieldExit?.field === elements.inlineTextEditor) pendingFieldExit = null;
   const edit = inlineTextEdit;
   const value = elements.inlineTextEditor.value;
   inlineTextEdit = null;
   elements.inlineTextEditor.hidden = true;
+  // Cancelling unchanged text must still publish edits queued before typing.
+  if (edit.pausedAutosaveScope && edit.pausedAutosaveScope === currentAutosaveState().scope)
+    documentAutosave.schedule();
   if (
     !cancel &&
     interactionIsCurrent(edit) &&
@@ -1995,8 +2144,9 @@ function beginInlineTextEdit(node) {
   if (window.matchMedia("(max-width: 680px)").matches) setResponsivePanel("inspector", false);
   renderAll();
   requestAnimationFrame(() => {
-    if (inlineTextEdit !== edit || !interactionIsCurrent(edit)) return;
+    if (!panelVisible() || !document.hasFocus() || inlineTextEdit !== edit || !interactionIsCurrent(edit)) return;
     updateInlineTextEditorPosition();
+    if (document.activeElement === elements.inlineTextEditor) return;
     elements.inlineTextEditor.focus({ preventScroll: true });
     elements.inlineTextEditor.select();
   });
@@ -2068,6 +2218,9 @@ function updateLayoutControlState() {
 }
 
 function renderProperties() {
+  // Replacing a focused property's value can end native composition without
+  // an end event. Drop it here even if the user switches straight back.
+  if (composition && !compositionIsCurrent(composition)) composition = null;
   const nodes = selectedNodes();
   const node = selectedNode();
   const single = nodes.length === 1 ? node : null;
@@ -2289,12 +2442,27 @@ function renderProperties() {
 }
 
 function focusLayerRow(id) {
-  requestAnimationFrame(() => {
-    const row = [...elements.layersList.querySelectorAll(".layer-row")].find(
-      (candidate) => candidate.dataset.id === id,
-    );
-    row?.focus();
-  });
+  // Render is synchronous. A deferred focus can steal the next key from search or the canvas.
+  const row = [...elements.layersList.children].find((candidate) => candidate.dataset.id === id);
+  if (!row) return;
+  const current = elements.layersList.querySelector('[tabindex="0"]');
+  if (current) current.tabIndex = -1;
+  row.tabIndex = 0;
+  row.focus({ preventScroll: true });
+  revealLayerRow(row);
+}
+
+function selectLayerRow(id, additive = false) {
+  if (additive) toggleSelection(id);
+  else selectOnly(id);
+  setActiveTool("select");
+  renderAll();
+  focusLayerRow(id);
+}
+
+function clearLayerSearch() {
+  layerFilter = elements.layerFilter.value = "";
+  renderLayers(true);
 }
 
 function toggleNodeVisibility(node) {
@@ -2305,10 +2473,41 @@ function toggleNodeVisibility(node) {
   markChanged();
 }
 
-function renderLayers() {
+let lastLayerSelection = null;
+let layerDrag = null;
+
+function clearLayerDrag() {
+  if (layerDrag?.target) delete layerDrag.target.dataset.drop;
+  layerDrag = null;
+}
+
+function revealLayerRow(row) {
+  const list = elements.layersList;
+  if (!row || !list.clientHeight) return;
+  const bounds = list.getBoundingClientRect();
+  const item = row.getBoundingClientRect();
+  if (item.top < bounds.top) list.scrollTop -= bounds.top - item.top;
+  else if (item.bottom > bounds.bottom) list.scrollTop += item.bottom - bounds.bottom;
+}
+
+function renderLayers(reveal = selectedId !== lastLayerSelection) {
+  lastLayerSelection = selectedId;
+  clearLayerDrag();
   elements.layersList.replaceChildren();
+  elements.locateLayer.disabled = !selectedId;
   const normalizedFilter = layerFilter.trim().toLowerCase();
-  const indexed = layerEntries();
+  const indexed = layerEntries(reveal ? selectedId : null);
+  const active = indexed.byId.get(selectedId);
+  const siblings = indexed.childrenByParent.get(active?.parentId || null) ?? [];
+  const canMove = active && selectedIds.size === 1 && !normalizedFilter &&
+    !isNodeEffectivelyLocked(active, design.nodes, indexed.byId);
+  const activeIndex = canMove ? siblings.indexOf(active) : -1;
+  for (const [button, step] of [[elements.moveLayerUp, -1], [elements.moveLayerDown, 1]]) {
+    const target = activeIndex >= 0 ? siblings[activeIndex + step] : null;
+    button.disabled = !target;
+    button.onclick = target ? () => placeLayer(active.id, target.id, step < 0) : null;
+  }
+  let activeRow;
   const entries = indexed.entries.filter(({ node }) => {
     if (!normalizedFilter) return true;
     return [node.name, node.id, node.type, node.notes]
@@ -2322,6 +2521,12 @@ function renderLayers() {
     const row = document.createElement("div");
     row.className = `layer-row${selectedIds.has(node.id) ? " active" : ""}`;
     row.dataset.id = node.id;
+    if (selectedId === node.id) activeRow = row;
+    row.setAttribute("draggable", String(!normalizedFilter && !isNodeEffectivelyLocked(node, design.nodes, indexed.byId)));
+    if (row.draggable) {
+      row.title = "拖动调整同级顺序，或按 Alt + ↑ / ↓";
+      row.setAttribute("aria-keyshortcuts", "Alt+ArrowUp Alt+ArrowDown");
+    }
     row.dataset.hidden = String(!isDesignNodeVisible(design, node, indexed.byId));
     row.role = "option";
     row.ariaSelected = String(selectedIds.has(node.id));
@@ -2329,7 +2534,8 @@ function renderLayers() {
     row.style.setProperty("--layer-depth", String(depth));
     row.tabIndex = node.id === rovingId ? 0 : -1;
 
-    const hasChildren = indexed.childrenByParent.has(node.id);
+    // A search lists independent matches, including descendants of folded parents.
+    const hasChildren = !normalizedFilter && indexed.childrenByParent.has(node.id);
     const disclosure = document.createElement("button");
     disclosure.className = "layer-disclosure";
     disclosure.type = "button";
@@ -2367,35 +2573,62 @@ function renderLayers() {
     visibility.addEventListener("click", (event) => {
       event.stopPropagation();
       toggleNodeVisibility(node);
+      focusLayerRow(node.id);
     });
     row.append(disclosure, kind, title, visibility);
-    row.addEventListener("click", (event) => {
-      if (event.shiftKey) toggleSelection(node.id);
-      else selectOnly(node.id);
-      setActiveTool("select");
-      renderAll();
-    });
+    row.addEventListener("click", (event) => selectLayerRow(node.id, event.shiftKey));
     row.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && layerFilter && !event.isComposing) {
+        event.preventDefault();
+        clearLayerSearch();
+        focusLayerRow(node.id);
+        return;
+      }
+      if (event.isComposing || event.metaKey || event.ctrlKey) {
+        if (event.key.startsWith("Arrow")) event.preventDefault();
+        return;
+      }
+      if (event.altKey && ["ArrowUp", "ArrowDown"].includes(event.key)) {
+        event.preventDefault();
+        if (!row.draggable) return;
+        const siblings = indexed.childrenByParent.get(node.parentId || null);
+        const up = event.key === "ArrowUp";
+        const target = siblings[siblings.indexOf(node) + (up ? -1 : 1)];
+        if (target) placeLayer(node.id, target.id, up);
+        focusLayerRow(node.id);
+        return;
+      }
       if (event.key.toLowerCase() === "v") {
         event.preventDefault();
         toggleNodeVisibility(node);
         focusLayerRow(node.id);
         return;
       }
-      if (hasChildren && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
+      if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
         event.preventDefault();
-        if (event.key === "ArrowLeft") collapsedLayerIds.add(node.id);
+        if (normalizedFilter) return;
+        const left = event.key === "ArrowLeft";
+        const folded = collapsedLayerIds.has(node.id);
+        if (left && (!hasChildren || folded)) {
+          if (node.parentId) selectLayerRow(node.parentId);
+          return;
+        }
+        if (!left && !folded) {
+          const child = indexed.childrenByParent.get(node.id)?.[0];
+          if (child) selectLayerRow(child.id);
+          return;
+        }
+        if (left) collapsedLayerIds.add(node.id);
         else collapsedLayerIds.delete(node.id);
         renderLayers();
         focusLayerRow(node.id);
         return;
       }
+      // The pointer can return to the canvas while the last clicked layer keeps focus.
+      if (event.code === "Space" && elements.stage.matches(":hover")) return;
       if (event.key === "Enter" || event.key === " ") {
         event.preventDefault();
-        if (event.shiftKey) toggleSelection(node.id);
-        else selectOnly(node.id);
-        renderAll();
-        focusLayerRow(node.id);
+        selectLayerRow(node.id, event.shiftKey);
         return;
       }
       const rows = [...elements.layersList.querySelectorAll(".layer-row")];
@@ -2410,16 +2643,14 @@ function renderLayers() {
               : event.key === "ArrowDown"
                 ? Math.min(rows.length - 1, index + 1)
                 : -1;
-      if (targetIndex < 0 || targetIndex === index) return;
+      if (targetIndex < 0) return;
       event.preventDefault();
-      const targetId = rows[targetIndex].dataset.id;
-      selectOnly(targetId);
-      setActiveTool("select");
-      renderAll();
-      focusLayerRow(targetId);
+      if (targetIndex === index) return;
+      selectLayerRow(rows[targetIndex].dataset.id);
     });
     elements.layersList.append(row);
   }
+  if (reveal) revealLayerRow(activeRow);
   if (entries.length === 0) {
     const empty = document.createElement("div");
     empty.className = "layers-empty";
@@ -2467,7 +2698,7 @@ function renderTokens() {
         )
       );
     };
-    name.addEventListener("input", () => {
+    bindCommittedInput(name, "input", () => {
       const candidate = name.value.slice(0, 80);
       const valid = validTokenName(candidate);
       name.dataset.invalid = String(!valid);
@@ -2496,7 +2727,7 @@ function renderTokens() {
     value.maxLength = 7;
     value.spellcheck = false;
     value.setAttribute("aria-label", `${token.name} 色值`);
-    value.addEventListener("input", () => {
+    bindCommittedInput(value, "input", () => {
       const valid = validHex(value.value);
       value.dataset.invalid = String(!valid);
       if (!valid) return;
@@ -2560,7 +2791,7 @@ function updateAuditStatus() {
 }
 
 function renderAuditStatus() {
-  if (auditStatusTimer !== undefined) return;
+  if (!panelVisible() || auditStatusTimer !== undefined) return;
   auditStatusTimer = window.setTimeout(() => {
     auditStatusTimer = undefined;
     updateAuditStatus();
@@ -2720,12 +2951,12 @@ function renderPageManager() {
   elements.addPageDialog.disabled = design.pages.length >= MAX_DESIGN_PAGES;
 }
 
-function renderAll() {
+function renderAll({ revealLayer } = {}) {
   updateDocumentTitle();
   renderPages();
   renderScene();
   renderProperties();
-  renderLayers();
+  renderLayers(revealLayer);
   renderTokens();
   renderAuditStatus();
   updateLayoutControlState();
@@ -2737,8 +2968,10 @@ function renderAll() {
   elements.toggleSnap.classList.toggle("active", snapEnabled);
   elements.toggleSnap.setAttribute("aria-pressed", String(snapEnabled));
   updateCursor();
-  reviewCommentsUI?.update();
-  prototypeUI?.update();
+  if (!workspaceLoading) {
+    reviewCommentsUI?.update();
+    prototypeUI?.update();
+  }
 }
 
 function validHex(value) {
@@ -2776,7 +3009,7 @@ function documentPoint(event) {
 }
 
 function pointerDown(event) {
-  if (interaction || !selectedRenderer().state().active || (event.button !== 0 && event.button !== 1))
+  if (!panelVisible() || interaction || !selectedRenderer().state().active || (event.button !== 0 && event.button !== 1))
     return;
   const before = {
     selectedId,
@@ -2887,7 +3120,7 @@ function pointerDown(event) {
           guides: [],
         };
       }
-      renderAll();
+      renderAll({ revealLayer: true });
     }
   } else {
     if (!canAddNodes(1)) return;
@@ -3415,12 +3648,23 @@ function pasteCopied() {
 }
 
 async function deleteSelected() {
-  await ensureAllDesignPagesLoaded();
+  const ids = [...selectedIds];
   const deletableRootIds = new Set(
     selectedNodes()
       .filter((node) => !isEffectivelyLocked(node))
       .map((node) => node.id),
   );
+  if (!deletableRootIds.size) return;
+  const scope = { workspaceEpoch, documentEpoch, pageId: design.activePageId };
+  const sequence = designStateSequence, revision = liveRenderRevision, focus = document.activeElement;
+  const stillCurrent = () => interactionIsCurrent(scope) && !workspaceLoading && !agentMutationActive &&
+    !interaction && !inlineTextEdit && focus === document.activeElement &&
+    sequence === designStateSequence && revision === liveRenderRevision &&
+    selectedIds.size === ids.length && ids.every(id => selectedIds.has(id));
+  if (!(await ensureAllDesignPagesLoaded(stillCurrent)) || !stillCurrent()) {
+    notify("选区或编辑状态已变化，已取消删除。请确认图层后重试。");
+    return;
+  }
   syncActivePageNodes();
   const deletableIds = new Set(designNodeRemovalIds(design, design.activePageId, deletableRootIds));
   if (deletableIds.size === 0) {
@@ -3560,6 +3804,31 @@ function releaseSelectedFrame() {
   markChanged();
 }
 
+function placeLayer(id, targetId, above) {
+  if (interaction || workspaceLoading || agentMutationActive || layerFilter.trim()) return;
+  const node = nodeById(id);
+  const target = nodeById(targetId);
+  if (!node || !target || node === target || node.parentId !== target.parentId || isEffectivelyLocked(node)) return;
+
+  // The sidebar lists the frontmost sibling first. Restore subtree order before reflow.
+  const ordered = design.nodes.filter((entry) => entry !== node);
+  ordered.splice(ordered.indexOf(target) + (above ? 1 : 0), 0, node);
+  normalizeNodeTreeOrder(ordered);
+  if (ordered.every((entry, i) => entry === design.nodes[i])) return;
+  const next = node.parentId ? clone(ordered) : ordered;
+  if (node.parentId) applyAutoLayouts(next, new Set([node.parentId]));
+  if (design.canvas.mode === "infinite" && !next.every(geometryWithinDesignBudget)) {
+    notify("排序后的图层超出坐标或尺寸范围，已保留原顺序", "error");
+    return;
+  }
+  design.nodes.splice(0, design.nodes.length, ...next);
+  selectOnly(id);
+  setActiveTool("select");
+  commitHistory();
+  markChanged(false);
+  renderAll({ revealLayer: true });
+}
+
 function setOrder(direction) {
   if (!moveSelectedNodes(design.nodes, selectedIds, direction)) return;
   applyAutoLayouts(
@@ -3609,12 +3878,33 @@ function setZoom(next, focalClient) {
 }
 
 let pendingBrowserFit = null;
+function scheduleInitialFit() {
+  if (panelVisible()) requestAnimationFrame(fitCanvas);
+  else pendingBrowserFit = { kind: "canvas" };
+}
+
+function resumeViewport() {
+  const pending = pendingBrowserFit;
+  if (!pending || pending.frame) return renderViewport();
+  // The visible event can precede layout. Keep the request for ResizeObserver
+  // instead of fitting a zero-size stage or polling for its dimensions.
+  if (!panelVisible() || !elements.stage.clientWidth || !elements.stage.clientHeight) return;
+  if (rendererMode === "browser") renderViewport(); // Start asynchronous geometry preparation.
+  if (pending.kind === "selection") fitSelection();
+  else fitCanvas();
+}
+
 function fitDesignWhenReady(kind) {
   if (pendingBrowserFit?.frame) cancelAnimationFrame(pendingBrowserFit.frame);
   pendingBrowserFit = null;
+  if (!panelVisible() || !elements.stage.clientWidth || !elements.stage.clientHeight) {
+    pendingBrowserFit = { kind };
+    return null;
+  }
   if (rendererMode !== "browser") return design;
   if (browserRenderer.geometry()) return interactionDesign();
   const pending = {
+    kind,
     workspaceEpoch, documentEpoch, pageId: design.activePageId,
     preferenceGeneration: rendererPreferenceGeneration,
     pan: { ...pan }, zoom, selected: [...selectedIds].sort().join("\n"),
@@ -3727,11 +4017,11 @@ async function mockHostCall(method, params = {}) {
   return browserLocalStore().call(method, params);
 }
 
-function agentSubmissionAvailable() {
+function agentSubmissionAvailable(state = context) {
   if (!window.codeshellPanel?.call) return false;
   return (
-    !Array.isArray(context.availableMethods) ||
-    (context.availableMethods.includes("agent.submitPrompt") && Boolean(context.sessionId))
+    !Array.isArray(state.availableMethods) ||
+    (state.availableMethods.includes("agent.submitPrompt") && Boolean(state.sessionId))
   );
 }
 
@@ -3926,6 +4216,7 @@ function captureSaveDocument({ quiet = false, automatic = false } = {}) {
           ? loadedFigmaBinding.value
           : undefined,
     sourcePath: currentSourcePath,
+    sourceContent: currentSourceContent,
     quiet,
     automatic,
   };
@@ -3950,7 +4241,7 @@ async function performSaveDocument(request) {
     if (automatic && (request.documentEpoch !== documentEpoch || elements.path.value.trim() !== path))
       throw new Error("设计或保存路径已切换；已取消旧稿的自动保存");
   };
-  let browserBatch;
+  let browserBatch, conflictingVersion;
   const saveCall = async (method, params, epoch = operationWorkspaceEpoch) => {
     checkSaveScope();
     assertWorkspaceEpoch(epoch);
@@ -4018,15 +4309,12 @@ async function performSaveDocument(request) {
     assertWorkspaceEpoch(operationWorkspaceEpoch);
     let sourceBinding = request.figmaBinding;
     if (sourceBinding === undefined && request.sourcePath) {
-      const original = await saveCall(
-        "workspace.readText",
-        { path: request.sourcePath },
-        operationWorkspaceEpoch,
-      );
+      const sourceContent = request.sourceContent ??
+        (await saveCall("workspace.readText", { path: request.sourcePath })).content;
       checkSaveScope();
       sourceBinding = await readFigmaBinding({
         path: request.sourcePath,
-        sourceContent: original.content,
+        sourceContent,
         call: saveCall,
         check: checkSaveScope,
         sha256: sha256Text,
@@ -4066,11 +4354,11 @@ async function performSaveDocument(request) {
       );
     } catch (writeError) {
       assertWorkspaceEpoch(operationWorkspaceEpoch);
-      if (automatic && request.sourcePath === null &&
+      if (!replacesCurrentSource &&
         /EEXIST|exists|changed since|conflict|已存在|冲突/iu.test(`${writeError?.code ?? ""} ${writeError?.message ?? ""}`)) {
         // An explicit create-only conflict belongs to the competing creator,
         // even when its bytes happen to equal our snapshot. Do not adopt that
-        // file as a baseline for the next automatic overwrite.
+        // file as a baseline for the next automatic overwrite, even on Save As.
         throw writeError;
       }
       let observed;
@@ -4087,7 +4375,17 @@ async function performSaveDocument(request) {
         }
         throw writeError;
       }
-      if (observed.content !== persistence.primarySource) throw writeError;
+      if (observed.content !== persistence.primarySource) {
+        if (replacesCurrentSource && request.documentEpoch === documentEpoch &&
+            path === currentSourcePath && path === elements.path.value.trim() &&
+            workspaceVersionChanged(
+              { revision: currentSourceRevision, modifiedAt: currentSourceModifiedAt },
+              { found: true, revision: observed.revision, modifiedAt: observed.modifiedAt },
+            )) {
+          conflictingVersion = observed.revision ?? `mtime:${observed.modifiedAt}`;
+        }
+        throw writeError;
+      }
       result = { ...observed, writeReceiptRecovered: true };
     }
     assertWorkspaceEpoch(operationWorkspaceEpoch);
@@ -4118,6 +4416,7 @@ async function performSaveDocument(request) {
       currentSourcePath = path;
       currentSourceModifiedAt = result.modifiedAt;
       currentSourceRevision = result.revision;
+      currentSourceContent = persistence.primarySource;
       currentDesignIndexManifest =
         persistence.mode === "indexed" ? clone(persistence.manifest) : null;
       const nextSavedOperationState = captureDesignOperationState(savedDesign);
@@ -4168,8 +4467,9 @@ async function performSaveDocument(request) {
       );
       savedOperationState = nextSavedOperationState;
       recoveryBaseDocument = null;
-      updateDirtyState();
-      setRepoLinkState("Repo · 已保存", "linked");
+      // Publish the new baseline immediately. Keep the in-progress status until
+      // the old recovery journal has been cleared or replaced by newer edits.
+      dirty = serializeEditorState() !== savedSnapshot;
       await hostCall("storage.set", {
         key: scopedStorageKey("lastPath", operationWorkspaceRoot),
         value: { workspaceRoot: operationWorkspaceIdentity, path },
@@ -4178,6 +4478,15 @@ async function performSaveDocument(request) {
       if (dirty) queueRecovery();
       else await clearRecovery(operationWorkspaceEpoch, operationRecoverySession);
       checkSaveScope();
+      if (documentEpoch === request.documentEpoch && elements.path.value.trim() === path) {
+        updateDirtyState();
+        setRepoLinkState("Repo · 已保存", "linked");
+      }
+      if (request.sourcePath !== path) {
+        scheduleExternalSync({ reset: true });
+        await rememberOpenedDesign(path, operationWorkspaceEpoch).catch(() => undefined);
+        checkSaveScope();
+      }
     } else {
       updateDirtyState();
       setSaveState(dirty ? "有修改" : "另存为", dirty ? "dirty" : "idle");
@@ -4204,6 +4513,10 @@ async function performSaveDocument(request) {
   } catch (error) {
     if (workspaceEpoch !== operationWorkspaceEpoch ||
       (automatic && (documentEpoch !== request.documentEpoch || elements.path.value.trim() !== path))) throw error;
+    if (conflictingVersion) {
+      preserveConflictingDraft(conflictingVersion);
+      throw error;
+    }
     const message = error instanceof Error ? error.message : "保存失败";
     queueRecovery();
     if (error?.designPublicationUnknown) renderAll();
@@ -4263,7 +4576,7 @@ async function settlePendingSaves() {
   }
 }
 
-async function openDocument(path, { discardChanges = false, onOpened = () => {} } = {}) {
+async function openDocument(path, { discardChanges = false, onOpened = () => {}, cancelled = () => false } = {}) {
   finishInlineTextEdit();
   cancelInteraction();
   resetPolishTargets();
@@ -4286,14 +4599,16 @@ async function openDocument(path, { discardChanges = false, onOpened = () => {} 
     await settlePendingSaves().catch(() => undefined);
   }
   assertWorkspaceEpoch(operationWorkspaceEpoch);
+  if (cancelled()) return false;
   const operationWorkspaceIdentity = context.cwd ?? null;
   const operationWorkspaceRoot = operationWorkspaceIdentity ?? "preview";
   const operationDocumentEpoch = documentEpoch;
   const operationSourcePath = currentSourcePath;
   const operationInputPath = elements.path.value;
   const operationStateRevision = currentDesignStateRevision();
-  const assertOpeningState = () => {
+  const canApplyOpen = () => {
     assertWorkspaceEpoch(operationWorkspaceEpoch);
+    if (cancelled()) return false;
     if (
       documentEpoch !== operationDocumentEpoch ||
       currentSourcePath !== operationSourcePath ||
@@ -4302,17 +4617,18 @@ async function openDocument(path, { discardChanges = false, onOpened = () => {} 
     ) {
       throw new Error("画布在打开文件期间发生了变化；已保留较新的本地状态");
     }
+    return true;
   };
   clearTimeout(recoveryTimer);
-  setSaveState("打开中…", "idle");
+  setSaveState("打开中…", "opening");
   const before = captureImportRollback();
   let appliedDocumentEpoch = null, appliedStateRevision = null;
   let assertOpenedDocument = null;
   try {
     const result = await hostCall("workspace.readText", { path });
-    assertOpeningState();
+    if (!canApplyOpen()) return false;
     const resolved = await resolveWorkspaceDesignSource(result, operationWorkspaceEpoch);
-    assertOpeningState();
+    if (!canApplyOpen()) return false;
     cancelInteraction();
     design = resolved.pageCache
       ? resolved.document
@@ -4331,6 +4647,7 @@ async function openDocument(path, { discardChanges = false, onOpened = () => {} 
     currentSourcePath = path;
     currentSourceModifiedAt = result.modifiedAt;
     currentSourceRevision = result.revision;
+    currentSourceContent = result.content;
     currentDesignIndexManifest = resolved.mode === "indexed" ? resolved.manifest : null;
     currentPageCache = resolved.pageCache ?? null;
     currentResourceCache = resolved.resourceCache ?? null;
@@ -4348,7 +4665,7 @@ async function openDocument(path, { discardChanges = false, onOpened = () => {} 
     assertOpenedDocument();
     setRepoLinkState("Repo · 已打开", "linked");
     renderAll();
-    requestAnimationFrame(fitCanvas);
+    scheduleInitialFit();
     await hostCall("storage.set", {
       key: scopedStorageKey("lastPath", operationWorkspaceRoot),
       value: { workspaceRoot: operationWorkspaceIdentity, path },
@@ -4359,11 +4676,14 @@ async function openDocument(path, { discardChanges = false, onOpened = () => {} 
     assertOpenedDocument();
     await rememberOpenedDesign(path, operationWorkspaceEpoch).catch(() => undefined);
     assertOpenedDocument();
+    scheduleExternalSync({ reset: true });
     notify(`已打开 ${path}`);
     void refreshRepoFilesPanel();
     return true;
   } catch (error) {
     if (workspaceEpoch !== operationWorkspaceEpoch) throw error;
+    // A completed edit, replacement or dismissed picker owns its own save status.
+    if (!assertOpenedDocument && !canApplyOpen()) return false;
     if (assertOpenedDocument) {
       try { assertOpenedDocument(); }
       catch { throw error; }
@@ -4382,8 +4702,12 @@ async function openDocument(path, { discardChanges = false, onOpened = () => {} 
 }
 
 async function checkExternalChange({ force = false } = {}) {
+  const busy = () => !panelVisible() || context.trusted !== true || workspaceLoading || agentMutationActive || importPublicationDepth > 0 ||
+    saveInFlight?.workspaceEpoch === workspaceEpoch || saveAsDialog.open ||
+    Boolean(fileSwitchPending || interaction || inlineTextEdit);
   if (
     !currentSourcePath ||
+    busy() ||
     elements.path.value.trim() !== currentSourcePath ||
     checkingExternalChange
   ) {
@@ -4391,100 +4715,141 @@ async function checkExternalChange({ force = false } = {}) {
   }
   const operationWorkspaceEpoch = workspaceEpoch;
   const operationDocumentEpoch = documentEpoch;
-  const operationStateRevision = currentDesignStateRevision();
+  const sequence = designStateSequence;
+  const liveRevision = liveRenderRevision;
+  const wasDirty = dirty;
   const sourcePath = currentSourcePath;
   const sourceRevision = currentSourceRevision;
   const sourceModifiedAt = currentSourceModifiedAt;
   const now = Date.now();
   if (!force && now - lastExternalCheckAt < 1_500) return false;
-  checkingExternalChange = true;
+  const request = {};
+  checkingExternalChange = request;
   lastExternalCheckAt = now;
+  const stillCurrent = () => checkingExternalChange === request && !busy() && operationWorkspaceEpoch === workspaceEpoch &&
+    operationDocumentEpoch === documentEpoch && currentSourcePath === sourcePath &&
+    currentSourceRevision === sourceRevision && currentSourceModifiedAt === sourceModifiedAt &&
+    elements.path.value.trim() === sourcePath && designStateSequence === sequence &&
+    liveRenderRevision === liveRevision && dirty === wasDirty;
   try {
     const disk = await hostCall("workspace.readText", { path: sourcePath });
-    assertWorkspaceEpoch(operationWorkspaceEpoch);
-    if (
-      operationDocumentEpoch !== documentEpoch ||
-      currentSourcePath !== sourcePath ||
-      currentSourceRevision !== sourceRevision ||
-      currentSourceModifiedAt !== sourceModifiedAt ||
-      currentDesignStateRevision() !== operationStateRevision
-    ) {
-      return false;
-    }
+    if (!stillCurrent()) return false;
     const changed =
       sourceRevision && disk.revision
         ? sourceRevision !== disk.revision
         : sourceModifiedAt != null && Math.abs(sourceModifiedAt - disk.modifiedAt) > 0.001;
     if (!changed) {
+      externalSyncDelay = Math.min(externalSyncDelay * 2, MAX_SYNC_DELAY);
       const hadExternalWarning = Boolean(warnedExternalVersion);
       warnedExternalVersion = null;
-      if (hadExternalWarning) updateDirtyState();
+      if (hadExternalWarning) {
+        updateDirtyState();
+        if (dirty) documentAutosave.schedule();
+      }
       return false;
     }
     const externalVersion = disk.revision ?? `mtime:${disk.modifiedAt}`;
+    const alreadyWarned = warnedExternalVersion === externalVersion;
+    externalSyncDelay = alreadyWarned
+      ? Math.min(externalSyncDelay * 2, MAX_SYNC_DELAY) : FIRST_SYNC_DELAY;
     if (!dirty) {
-      let before = null, appliedDocumentEpoch = null, appliedStateRevision = null;
+      // Editing during a slow resource read must remain based on the visible
+      // document and cannot be autosaved over the unseen external revision.
+      warnedExternalVersion = externalVersion;
+      // Color values and other change-only controls may be ahead of the model.
+      // Leave the field intact and read a fresh version after focus leaves it.
+      const deferForField = () => {
+        const field = pendingFieldExit?.field ?? document.activeElement;
+        if (!field?.matches("input, textarea, [contenteditable=true]")) return false;
+        // File filters and read-only CLI hints survive a canvas refresh.
+        if (elements.filesDialog.contains(field) || elements.repoFilesTab.contains(field)) return false;
+        deferredFieldSync = true;
+        setSaveState("外部变更 · 完成输入后核对", "error");
+        return true;
+      };
+      if (deferForField()) return true;
+      let before = null;
       try {
+        // Only a changed principal needs a full design fingerprint across async reads.
+        const operationStateRevision = currentDesignStateRevision();
         const resolved = await resolveWorkspaceDesignSource(disk, operationWorkspaceEpoch);
         const nextDesign = resolved.pageCache
           ? resolved.document
           : normalizeDocument(resolved.document ?? JSON.parse(resolved.source));
-        assertWorkspaceEpoch(operationWorkspaceEpoch);
-        if (
-          operationDocumentEpoch !== documentEpoch ||
-          currentSourcePath !== sourcePath ||
-          currentSourceRevision !== sourceRevision ||
-          currentSourceModifiedAt !== sourceModifiedAt ||
-          currentDesignStateRevision() !== operationStateRevision
-        ) {
-          return false;
-        }
+        if (!stillCurrent() || deferForField()) return false;
+        // Prepare the incoming cache and faces without mutating the active
+        // canvas, selection, undo history or write guards. Publish synchronously.
+        const resources = await Promise.all([...referencedDesignResourceIds(nextDesign)]
+          .map(id => resolved.resourceCache.load(id)));
+        if (!stillCurrent() || deferForField()) return false;
+        const operation = ownedFonts.begin();
+        const prepared = await ownedFonts.prepare(operation, resources, {
+          roles: designFontResourceRoles(allDesignNodes(nextDesign), nextDesign.resources ?? []),
+        });
+        if (!stillCurrent() || currentDesignStateRevision() !== operationStateRevision || deferForField()) return false;
         before = captureImportRollback();
+        ownedFonts.commit(operation, prepared);
         cancelInteraction();
         design = nextDesign;
         advanceDocumentEpoch();
+        layerFilter = elements.layerFilter.value = before.layerFilter;
+        for (const id of before.collapsedLayerIds) collapsedLayerIds.add(id);
         clearSelection();
         currentModifiedAt = disk.modifiedAt;
         currentRevision = disk.revision;
         currentSourceModifiedAt = disk.modifiedAt;
         currentSourceRevision = disk.revision;
+        currentSourceContent = disk.content;
         currentDesignIndexManifest = resolved.mode === "indexed" ? resolved.manifest : null;
         currentPageCache = resolved.pageCache ?? null;
         currentResourceCache = resolved.resourceCache ?? null;
         resourceDataUrls.clear();
+        for (const resource of resources) resourceDataUrls.set(resource.descriptor.id, resource.dataUrl);
+        fontResourcesReady = true;
         recoveryBaseDocument = null;
         currentPersistenceMode = resolved.mode;
         warnedExternalVersion = null;
         savedSnapshot = serializeEditorState();
         resetHistory();
         updateDirtyState();
-        appliedDocumentEpoch = documentEpoch;
-        appliedStateRevision = currentDesignStateRevision();
-        await loadReferencedDesignResources();
-        renderAll();
+        renderAll({ revealLayer: false });
+        elements.layersList.scrollTop = before.layerScrollTop;
         setRepoLinkState("Repo 已同步", "linked");
-        notify(`已同步 Agent 对 ${sourcePath} 的修改`);
+        notify(`已同步 ${sourcePath} 的外部修改`);
         return true;
       } catch (error) {
-        if (before && workspaceEpoch === operationWorkspaceEpoch && appliedDocumentEpoch === documentEpoch &&
-          appliedStateRevision === currentDesignStateRevision() && designPublicationSequence === before.publicationSequence)
+        if (before) {
+          if (workspaceEpoch !== operationWorkspaceEpoch || designPublicationSequence !== before.publicationSequence) return false;
           restoreImportRollback(before);
+        } else if (!stillCurrent()) return false;
         warnedExternalVersion = externalVersion;
-        setSaveState("Repo 文件无效", "error");
-        notify(error instanceof Error ? error.message : "Repo 中的设计文件无效", "error");
+        setSaveState("外部文件无效 · 已保留画布", "error");
+        // A CLI may still be writing the principal or its referenced parts.
+        // Retry the read without repeatedly interrupting the editor.
+        if (!alreadyWarned) {
+          const detail = error instanceof SyntaxError ? "设计文件不是完整的 JSON。" : error?.message ?? "";
+          notify(`无法同步 ${sourcePath}，已保留当前画布。${detail}`, "error");
+        }
         return true;
       }
     }
-    if (warnedExternalVersion === externalVersion) return true;
-    warnedExternalVersion = externalVersion;
-    setSaveState(dirty ? "外部变更 · 本地有修改" : "源文件已在外部变更", "error");
-    notify("源文件和本地画布都已变化。请从文件列表重新打开，或改名保存副本。", "error");
+    if (alreadyWarned) return true;
+    preserveConflictingDraft(externalVersion);
     return true;
-  } catch {
-    // A later explicit open or save surfaces missing/unreadable source details.
-    return false;
+  } catch (error) {
+    if (!stillCurrent()) return false;
+    externalSyncDelay = Math.min(externalSyncDelay * 2, MAX_SYNC_DELAY);
+    const warning = isMissingDesignSidecar(error) ? "missing" : "unreadable";
+    if (warnedExternalVersion === warning) return true;
+    warnedExternalVersion = warning;
+    updateDirtyState();
+    if (dirty) queueRecovery();
+    notify(warning === "missing"
+      ? `未找到 ${sourcePath}，文件可能已移动或重命名。当前画布已保留，可另存为新文件。`
+      : `无法读取 ${sourcePath}，已暂停自动保存。请检查访问权限或另存副本。`, "error");
+    return true;
   } finally {
-    checkingExternalChange = false;
+    if (checkingExternalChange === request) checkingExternalChange = null;
   }
 }
 
@@ -4494,69 +4859,98 @@ async function discoverDesignFiles() {
   if (fileDiscoveryCache && now - fileDiscoveryCachedAt < 3_000) {
     return fileDiscoveryCache;
   }
-  const queue = ["designs"];
-  const files = [];
-  const maxDirectories = 16;
-  const maxFiles = 200;
-  let truncated = false;
-  let processedDirectories = 0;
-  for (
-    let index = 0;
-    index < queue.length && index < maxDirectories && files.length < maxFiles;
-    index += 1
-  ) {
-    let listing;
-    try {
-      listing = await hostCall("workspace.list", { path: queue[index] });
-    } catch {
-      if (queue[index] === "designs") {
-        fileDiscoveryCache = { files: [], truncated: false };
-        fileDiscoveryCachedAt = Date.now();
-        return fileDiscoveryCache;
-      }
-      truncated = true;
-      continue;
-    }
-    processedDirectories += 1;
-    assertWorkspaceEpoch(operationWorkspaceEpoch);
-    if (listing?.truncated) truncated = true;
-    for (const entry of listing?.entries ?? []) {
-      if (entry.kind === "file" && entry.path.endsWith(".codesign.json")) {
-        if (files.length < maxFiles) files.push(entry);
-        else truncated = true;
-      } else if (
-        entry.kind === "directory" &&
-        entry.path !== "designs/codesign-data" &&
-        !queue.includes(entry.path)
-      ) {
-        queue.push(entry.path);
-      }
-    }
-  }
-  if (queue.length > maxDirectories || queue.length > processedDirectories) truncated = true;
+  const discovery = await discoverRepoDesignFiles(
+    (path) => hostCall("workspace.list", { path }),
+    () => assertWorkspaceEpoch(operationWorkspaceEpoch),
+  );
   assertWorkspaceEpoch(operationWorkspaceEpoch);
-  fileDiscoveryCache = {
-    files: files.sort((left, right) => left.path.localeCompare(right.path)),
-    truncated,
-  };
+  fileDiscoveryCache = discovery;
   fileDiscoveryCachedAt = Date.now();
   return fileDiscoveryCache;
 }
 
+function projectDisplayText(value) {
+  // A textarea normalizes CR and CRLF to LF. Use the console's :status
+  // string spelling for controls only, keeping literal backslashes intact.
+  const controls = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/gu;
+  if (!controls.test(value)) return value;
+  return JSON.stringify(value).replace(controls,
+    character => "\\u" + character.charCodeAt(0).toString(16).padStart(4, "0"));
+}
+
 function repoFilesSummary(workspace, discovery) {
   const count = discovery.files.length;
-  const repository = workspace?.name || "当前工作区";
+  const repository = projectDisplayText(workspace?.name || "当前工作区");
   const branch = workspace?.gitBranch ? ` · ${workspace.gitBranch}` : "";
   const trust = workspace?.trusted === false ? " · 只读" : "";
   const truncated = discovery.truncated ? " · 仅显示部分文件" : "";
   return `${repository}${branch}${trust} · ${count} 个设计${truncated}`;
 }
 
+// CLI paths are relative. Let users compare the exact root with :status
+// before opening a same-named file, without exposing it in every listing.
+let fileHintPress = null;
+function moveFileHintFocus(control, target) {
+  // Never repeat a held Delete onto the canvas or Enter into the filter
+  // when the focused example or path disappears after a trust change.
+  pressedPanelKeys.clear();
+  const search = elements.filesDialog.contains(control) ? elements.fileSearch : elements.repoFileSearch;
+  (target ?? search).focus({ preventScroll: true });
+}
+
+function hasPanelConsole(state) {
+  // Earlier hosts do not report whether the package includes a console.
+  return state.capabilities?.packageAssets?.hasConsole !== false;
+}
+
+function quotedPathDescription() {
+  return hasPanelConsole(context)
+    ? "与控制台 :status 的 project 核对完整 JSON 字符串"
+    : "项目路径以 JSON 字符串显示，特殊字符已转义";
+}
+
+function showProjectPath(button, expanded = false) {
+  if (fileHintPress === button) fileHintPress = null;
+  const root = window.codeshellPanel?.call && context.trusted ? context.cwd ?? workspaceInfo?.root : null;
+  const field = document.getElementById(button.getAttribute("aria-controls"));
+  if (document.activeElement === field || (!root && document.activeElement === button))
+    moveFileHintFocus(button, root ? button : null);
+  button.hidden = !root;
+  field.hidden = !root || !expanded;
+  field.value = field.hidden ? "" : projectDisplayText(root);
+  const quoted = !field.hidden && field.value !== root;
+  if (quoted) field.setAttribute("aria-description", quotedPathDescription());
+  else field.removeAttribute("aria-description");
+  button.setAttribute("aria-expanded", String(!field.hidden));
+  button.textContent = field.hidden ? "项目路径" : quoted ? "收起路径 · JSON" : "收起路径";
+}
+
+function syncFileConsole() {
+  // Leave any disclosed path and its selection intact on package changes.
+  for (const field of document.querySelectorAll(".file-project textarea[aria-description]"))
+    field.setAttribute("aria-description", quotedPathDescription());
+  const unavailable = !context.trusted || !window.codeshellPanel?.call || !hasPanelConsole(context);
+  for (const command of fileCliCommands) {
+    if (fileHintPress === command.parentElement) fileHintPress = null;
+    if (unavailable && document.activeElement === command) moveFileHintFocus(command);
+    command.setSelectionRange(0, 0);
+    command.parentElement.hidden = unavailable;
+  }
+}
+
+function resetFileHints() {
+  fileHintPress = null;
+  showProjectPath(elements.pickerProjectPath);
+  showProjectPath(elements.repoProjectPath);
+  syncFileConsole();
+}
+
 function updateDocumentTitle() {
   const title = document.querySelector("#document-title");
   const path = currentSourcePath ?? elements.path.value.trim();
-  if (title) title.textContent = designFileName(path);
-  elements.openFiles.title = `${path || "未命名设计"} · 点击切换文件 (⌘O)`;
+  const empty = !currentSourcePath && !dirty && path === DEFAULT_PATH;
+  if (title) title.textContent = empty ? "打开设计" : designFileName(path);
+  elements.openFiles.title = empty ? "打开项目设计文件 (⌘O / Ctrl+O)" : `${path || "未命名设计"} · 点击切换文件 (⌘O / Ctrl+O)`;
 }
 
 function recentDesignScope() {
@@ -4592,39 +4986,70 @@ function fileSwitchStatus(message, kind = "idle") {
   status.dataset.kind = kind;
 }
 
-function renderFileDialogInventory() {
-  if (!fileDialogInventory || fileDialogInventory.epoch !== workspaceEpoch) return;
-  const query = document.querySelector("#design-file-search")?.value ?? "";
-  const files = visibleDesignFiles(fileDialogInventory.files, {
-    query,
-    activePath: currentSourcePath ?? elements.path.value.trim(),
-    recent: recentlyOpenedDesigns.get(recentDesignScope()),
-  });
-  renderDesignFileRows(elements.filesList, files, { closeDialog: true, filtered: Boolean(query.trim()) });
-  fileSwitchStatus(query.trim() ? `${files.length} 个匹配文件` : "最近打开的文件优先；切换前会保存当前修改。");
+function designFileSearchQuery(value) {
+  const query = value.trim();
+  // A copied CLI path can include the JSON delimiters or just its escaped
+  // contents. Decode complete design paths only, keeping fragments literal.
+  const quoted = query.startsWith('"') && query.endsWith('"');
+  if (!quoted && !(query.startsWith("designs/") && query.includes("\\"))) return query;
+  try {
+    const path = JSON.parse(quoted ? query : `"${query}"`);
+    return safeDesignPath(path) ? path : query;
+  } catch {
+    return query;
+  }
 }
 
-function renderDesignFileRows(container, files, { closeDialog = false, filtered = false } = {}) {
+function renderFileInventory(closeDialog) {
+  const inventory = closeDialog ? fileDialogInventory : repoFileInventory;
+  if (!inventory?.files || inventory.epoch !== workspaceEpoch) return;
+  // A delayed inventory can arrive while the user is still choosing a word.
+  const search = closeDialog ? elements.fileSearch : elements.repoFileSearch;
+  const query = designFileSearchQuery(composition?.target === search && compositionIsCurrent(composition)
+    ? composition.value : search.value);
+  const files = visibleDesignFiles(inventory.files, {
+    query,
+    activePath: currentSourcePath,
+    recent: recentlyOpenedDesigns.get(recentDesignScope()),
+  });
+  const list = closeDialog ? elements.filesList : elements.repoFilesList;
+  renderDesignFileRows(list, files, { closeDialog, query });
+  const count = `${files.length} 个匹配文件` +
+    (files.length === 1 && files[0].path === currentSourcePath ? " · 回车检查更新" : "");
+  if (closeDialog) fileSwitchStatus(query ? count : "↑↓ 选择，回车打开。切换前自动保存。");
+  else elements.repoFilesSummary.textContent = query ? `${count} · ${inventory.summary}` : inventory.summary;
+}
+
+function renderDesignFileRows(container, files, { closeDialog = false, query = "" } = {}) {
+  const expectedEpoch = workspaceEpoch;
+  const inventory = closeDialog ? fileDialogInventory : null;
   container.replaceChildren();
+  container.scrollTop = 0;
   if (!files.length) {
     const empty = document.createElement("div");
     empty.className = "files-empty";
-    empty.textContent = filtered ? "没有匹配的设计文件，试试文件名或目录。" : "还没有设计文件。编辑画布后会自动保存。";
+    empty.textContent = safeDesignPath(query)
+      ? "列表中没有这条完整路径。请核对大小写，或按回车刷新列表并打开此文件。"
+      : query ? "没有匹配的设计文件，试试文件名或目录。" : "还没有设计文件。编辑画布后会自动保存。";
     container.append(empty);
     return;
   }
-  const activePath = currentSourcePath ?? elements.path.value.trim();
   for (const file of files) {
-    const active = file.path === activePath;
+    // A blank canvas has a proposed save path but no open file. The CLI can
+    // create that path while this panel stays mounted.
+    const active = file.path === currentSourcePath;
     const button = document.createElement("button");
     button.type = "button";
+    button.tabIndex = file === files[0] ? 0 : -1;
     button.className = "file-row";
     button.dataset.active = String(active);
+    button.dataset.path = file.path;
     button.role = "option";
     button.ariaSelected = String(active);
     if (active) button.setAttribute("aria-current", "page");
     const icon = document.createElement("span");
     icon.className = "file-icon";
+    icon.setAttribute("aria-hidden", "true");
     icon.textContent = active ? "✓" : "D";
     const copy = document.createElement("span");
     copy.className = "file-copy";
@@ -4646,33 +5071,56 @@ function renderDesignFileRows(container, files, { closeDialog = false, filtered 
     size.textContent =
       `${file.path === DEFAULT_PATH ? "默认 · " : ""}` +
       `${formatBytes(logicalBytes)}${storageLabel}`;
+    button.title = `${file.path} · ${size.textContent}` + (active ? " · 检查当前文件更新" : "");
     button.append(icon, copy, size);
     button.addEventListener("click", () => {
+      if (expectedEpoch !== workspaceEpoch || workspaceLoading || !button.isConnected) return;
       if (fileSwitchPending?.epoch === workspaceEpoch) return;
-      if (active) {
+      if (file.path === currentSourcePath) {
         if (closeDialog) elements.filesDialog.close();
+        else closeFileDrawer();
+        // Recheck through the same draft and revision guards used on resume.
+        scheduleExternalSync({ reset: true, immediate: true });
         return;
       }
-      const expectedEpoch = workspaceEpoch;
-      const transition = { epoch: expectedEpoch };
+      const transition = { epoch: expectedEpoch, container, applied: false };
       fileSwitchPending = transition;
       container.setAttribute("aria-busy", "true");
-      for (const row of container.querySelectorAll("button")) row.disabled = true;
+      // Native disabling blurs the focused option and sends Delete to the
+      // canvas. Keep that option focused; fileSwitchPending blocks repeats.
+      for (const row of container.querySelectorAll("button")) {
+        if (row === document.activeElement) row.setAttribute("aria-disabled", "true");
+        else row.disabled = true;
+      }
       if (closeDialog) fileSwitchStatus("正在保存当前修改并切换文件…");
-      void openDocument(file.path)
+      const cancelled = () => fileSwitchPending !== transition ||
+        (closeDialog && (inventory !== fileDialogInventory || !elements.filesDialog.open));
+      void openDocument(file.path, { cancelled, onOpened: () => { transition.applied = true; } })
         .then((opened) => {
           if (expectedEpoch !== workspaceEpoch || !opened) return;
-          if (closeDialog && elements.filesDialog.open) elements.filesDialog.close();
-          return refreshRepoFilesPanel();
+          if (closeDialog && !cancelled()) elements.filesDialog.close();
+          else if (!closeDialog) closeFileDrawer();
         })
         .catch((error) => {
-          if (expectedEpoch === workspaceEpoch && closeDialog) fileSwitchStatus(error instanceof Error ? error.message : "切换失败，当前设计已保留", "error");
+          if (expectedEpoch !== workspaceEpoch || !closeDialog || cancelled()) return;
+          fileSwitchStatus(isMissingDesignSidecar(error)
+            ? `未找到 ${file.path} 或其依赖文件。当前设计已保留，请重新打开列表核对路径。`
+            : error instanceof Error ? error.message : "切换失败，当前设计已保留", "error");
         })
         .finally(() => {
-          if (fileSwitchPending === transition) fileSwitchPending = null;
-          if (expectedEpoch !== workspaceEpoch) return;
+          if (fileSwitchPending !== transition) return;
+          if (cancelled()) releasePendingFileOpen(container);
+          fileSwitchPending = null;
+          if (expectedEpoch !== workspaceEpoch || (closeDialog && inventory !== fileDialogInventory)) return;
           container.removeAttribute("aria-busy");
-          for (const row of container.querySelectorAll("button")) row.disabled = false;
+          for (const row of container.querySelectorAll("button")) {
+            row.disabled = false;
+            row.removeAttribute("aria-disabled");
+          }
+          if (document.activeElement === document.body) {
+            if (button.isConnected) button.focus();
+            else if (!closeDialog && !elements.repoFilesTab.hidden) elements.repoFileSearch.focus();
+          }
         });
     });
     container.append(button);
@@ -4685,8 +5133,9 @@ async function loadDesignFileInventory({ force = false } = {}) {
     fileDiscoveryCachedAt = 0;
   }
   const operationWorkspaceEpoch = workspaceEpoch;
+  const cachedWorkspace = !force && elements.repoFilesTab.hidden ? workspaceInfo : null;
   const [workspace, discovery] = await Promise.all([
-    hostCall("workspace.info", {}),
+    cachedWorkspace ?? hostCall("workspace.info", {}),
     discoverDesignFiles(),
   ]);
   assertWorkspaceEpoch(operationWorkspaceEpoch);
@@ -4697,18 +5146,28 @@ async function loadDesignFileInventory({ force = false } = {}) {
 
 async function refreshRepoFilesPanel({ force = false } = {}) {
   const operationWorkspaceEpoch = workspaceEpoch;
+  const request = { epoch: operationWorkspaceEpoch, files: null };
+  repoFileInventory = request;
   elements.repoFilesSummary.textContent = "正在读取 Repo…";
+  // An autosave can refresh this drawer even while the Host is hidden.
+  // Dropping focus to the body would send Backspace/Delete to the canvas.
+  const focusedPath = elements.repoFilesList.contains(document.activeElement)
+    ? document.activeElement.dataset.path : null;
+  if (focusedPath) elements.refreshRepoFiles.focus({ preventScroll: true });
   elements.repoFilesList.replaceChildren();
   try {
     const inventory = await loadDesignFileInventory({ force });
-    if (workspaceEpoch !== operationWorkspaceEpoch) return;
-    elements.repoFilesSummary.textContent = inventory.summary;
-    renderDesignFileRows(elements.repoFilesList, visibleDesignFiles(inventory.discovery.files, {
-      activePath: currentSourcePath ?? elements.path.value.trim(),
-      recent: recentlyOpenedDesigns.get(recentDesignScope()),
-    }));
+    if (request !== repoFileInventory) return;
+    request.files = inventory.discovery.files;
+    request.summary = inventory.summary;
+    renderFileInventory(false);
+    if (focusedPath && document.activeElement === elements.refreshRepoFiles) {
+      const row = [...elements.repoFilesList.children].find(item => item.dataset.path === focusedPath);
+      if (row) row.focus();
+      else elements.repoFilesSummary.textContent = "原路径已不在列表中，请重新选择。" + elements.repoFilesSummary.textContent;
+    }
   } catch (error) {
-    if (workspaceEpoch !== operationWorkspaceEpoch) return;
+    if (request !== repoFileInventory) return;
     elements.repoFilesSummary.textContent = "无法读取 Repo 设计文件";
     const empty = document.createElement("div");
     empty.className = "files-empty";
@@ -4717,29 +5176,38 @@ async function refreshRepoFilesPanel({ force = false } = {}) {
   }
 }
 
+function releasePendingFileOpen(container) {
+  if (fileSwitchPending?.container !== container || fileSwitchPending.applied) return;
+  fileSwitchPending = null;
+  container.removeAttribute("aria-busy");
+  if (elements.saveState.dataset.kind === "opening") updateDirtyState();
+}
+
 async function showFiles() {
   const operationWorkspaceEpoch = workspaceEpoch;
+  const request = { epoch: operationWorkspaceEpoch, files: null };
+  releasePendingFileOpen(elements.filesList);
   elements.filesList.replaceChildren();
   elements.filesList.removeAttribute("aria-busy");
   elements.workspaceSummary.textContent = "正在读取工作区…";
-  const search = document.querySelector("#design-file-search");
-  if (search) search.value = "";
-  fileDialogInventory = null;
+  fileDialogInventory = request;
   fileSwitchStatus("正在读取文件…");
-  elements.filesDialog.showModal();
-  search?.focus();
+  if (!elements.filesDialog.open) {
+    elements.fileSearch.value = "";
+    showProjectPath(elements.pickerProjectPath);
+    elements.filesDialog.showModal();
+    elements.fileSearch.focus();
+  }
   try {
     const inventory = await loadDesignFileInventory({ force: true });
-    assertWorkspaceEpoch(operationWorkspaceEpoch);
+    if (request !== fileDialogInventory || !elements.filesDialog.open) return;
     elements.workspaceSummary.textContent = inventory.summary;
-    fileDialogInventory = { epoch: operationWorkspaceEpoch, files: inventory.discovery.files };
-    renderFileDialogInventory();
+    request.files = inventory.discovery.files;
+    renderFileInventory(true);
   } catch (error) {
-    if (workspaceEpoch !== operationWorkspaceEpoch) {
-      if (elements.filesDialog.open) elements.filesDialog.close();
-      return;
-    }
+    if (request !== fileDialogInventory || !elements.filesDialog.open) return;
     elements.workspaceSummary.textContent = "无法读取工作区";
+    fileSwitchStatus("无法列出设计文件，请检查工作区访问权限后重新打开。", "error");
     const empty = document.createElement("div");
     empty.className = "files-empty";
     empty.textContent = error instanceof Error ? error.message : "读取失败";
@@ -5199,6 +5667,8 @@ function captureImportRollback() {
     selectedId,
     selectedIds: new Set(selectedIds),
     collapsedLayerIds: new Set(collapsedLayerIds),
+    layerFilter,
+    layerScrollTop: elements.layersList.scrollTop,
     documentEpoch,
     designStateSequence,
     lastAgentTransaction,
@@ -5207,6 +5677,7 @@ function captureImportRollback() {
     currentSourcePath,
     currentSourceModifiedAt,
     currentSourceRevision,
+    currentSourceContent,
     currentDesignIndexManifest,
     currentPageCache,
     currentResourceCache,
@@ -5234,6 +5705,7 @@ function restoreImportRollback(before) {
   historyState = before.historyState;
   selectedId = before.selectedId;
   selectedIds = before.selectedIds;
+  layerFilter = elements.layerFilter.value = before.layerFilter;
   collapsedLayerIds.clear();
   for (const id of before.collapsedLayerIds) collapsedLayerIds.add(id);
   documentEpoch = before.documentEpoch;
@@ -5244,6 +5716,7 @@ function restoreImportRollback(before) {
   currentSourcePath = before.currentSourcePath;
   currentSourceModifiedAt = before.currentSourceModifiedAt;
   currentSourceRevision = before.currentSourceRevision;
+  currentSourceContent = before.currentSourceContent;
   currentDesignIndexManifest = before.currentDesignIndexManifest;
   currentPageCache = before.currentPageCache;
   currentResourceCache = before.currentResourceCache;
@@ -5262,7 +5735,8 @@ function restoreImportRollback(before) {
   const fontsRestored = ownedFonts.restoreLease(before.fontLease);
   fontResourcesReady = fontsRestored && before.fontResourcesReady && !fontPageHidden;
   updateDirtyState();
-  renderAll();
+  renderAll({ revealLayer: false });
+  elements.layersList.scrollTop = before.layerScrollTop;
   if (dirty) {
     queueRecovery();
     documentAutosave.schedule();
@@ -5359,7 +5833,6 @@ async function performDesignWithHtmlImport(
   resourceDataUrls.clear();
   advanceDocumentEpoch();
   clearSelection();
-  collapsedLayerIds.clear();
   commitHistory();
   if (targetPath) elements.path.value = targetPath;
   onReplaced();
@@ -5792,13 +6265,13 @@ function newDocument({
   recoveryBaseDocument = clone(design);
   advanceDocumentEpoch();
   clearSelection();
-  collapsedLayerIds.clear();
   currentModifiedAt = null;
   currentRevision = null;
   warnedExternalVersion = null;
   currentSourcePath = null;
   currentSourceModifiedAt = null;
   currentSourceRevision = null;
+  currentSourceContent = null;
   currentDesignIndexManifest = null;
   currentPageCache = null;
   currentResourceCache = null;
@@ -6159,10 +6632,20 @@ async function submitElementComment() {
   });
 }
 
+// Keep candidates local until compositionend. Preedit must not update the
+// design, trigger autosave or replace the currently visible search results.
+function bindCommittedInput(input, eventName, apply) {
+  input.addEventListener(eventName, (event) => {
+    if (eventName === "input" && composition?.target === input) composition.apply = apply;
+    else if (!event.isComposing) apply();
+  });
+}
+
 function bindPropertyInput(input, update, eventName = "input", layoutEffect = "none") {
-  input.addEventListener(eventName, () => {
+  bindCommittedInput(input, eventName, () => {
     const node = selectedNode();
     if (!node || isEffectivelyLocked(node)) return;
+    const indexedBefore = currentPageCache ? JSON.stringify(node) : null;
     const previousNodes = design.canvas.mode === "infinite" ? clone(design.nodes) : null;
     const before = isContainerNode(node) ? { ...node } : node.textRanges !== undefined ? clone(node) : null;
     try {
@@ -6199,6 +6682,11 @@ function bindPropertyInput(input, update, eventName = "input", layoutEffect = "n
       notify("此次修改会使图层超出坐标或尺寸范围，已保留原设计", "error");
       return;
     }
+    // History groups a whole focus session. Autosave needs the changed page
+    // now, or serializeEditorState will reuse its previous on-disk hash.
+    if (indexedBefore !== null && currentPageCache?.has(design.activePageId) &&
+        JSON.stringify(selectedNode()) !== indexedBefore)
+      currentPageCache.markDirty(design.activePageId);
     markChanged();
   });
   // Empty operation records are ignored, while a valid intermediate input in
@@ -6207,27 +6695,64 @@ function bindPropertyInput(input, update, eventName = "input", layoutEffect = "n
 }
 
 function bindCanvasInput(input, update, eventName = "input") {
-  input.addEventListener(eventName, () => {
+  bindCommittedInput(input, eventName, () => {
     update(input.value);
     markChanged();
   });
   input.addEventListener("change", commitHistory);
 }
 
+// Leaving a frame fires change and blur before window.blur. If there is no
+// local destination, wait one task to distinguish that transfer from a click
+// on empty space in the editor. Never refocus a field over another control.
+function resolveFieldExit(pending) {
+  if (pending !== pendingFieldExit || !panelVisible() || !document.hasFocus()) return;
+  pendingFieldExit = null;
+  const { field } = pending;
+  if (!interactionIsCurrent(pending) || field.value !== pending.value || document.activeElement === field) return;
+  if (pending.external && document.activeElement === document.body) {
+    field.focus({ preventScroll: true });
+    return;
+  }
+  pending.finish();
+}
+
+function scheduleFieldExit() {
+  if (pendingFieldExit) window.setTimeout(resolveFieldExit, 0, pendingFieldExit);
+}
+
+function handleFieldExit({ target: field, relatedTarget }, finish) {
+  if (relatedTarget) return finish();
+  pendingFieldExit = { field, finish, value: field.value, workspaceEpoch, documentEpoch,
+    pageId: design.activePageId, external: !document.hasFocus() };
+  scheduleFieldExit();
+}
+
+document.addEventListener("focusin", () => {
+  if (pendingFieldExit) resolveFieldExit(pendingFieldExit);
+});
+
 function bindColorTextInput(input, currentValue, update, allowTransparent = false) {
   const isValid = (value) => validHex(value) || (allowTransparent && value === "transparent");
   input.addEventListener("input", () => {
     input.dataset.invalid = String(!isValid(input.value.trim().toLowerCase()));
   });
-  input.addEventListener("change", () => {
+  const resetInvalid = () => {
+    input.value = currentValue();
+    input.dataset.invalid = "false";
+    notify(
+      allowTransparent ? "请输入六位十六进制色值或 transparent" : "请输入六位十六进制色值",
+      "error",
+    );
+  };
+  input.addEventListener("blur", event => {
+    if (input.dataset.invalid === "true" && !isValid(input.value.trim().toLowerCase()))
+      handleFieldExit(event, resetInvalid);
+  });
+  input.addEventListener("change", event => {
     const value = input.value.trim().toLowerCase();
     if (!isValid(value)) {
-      input.value = currentValue();
-      input.dataset.invalid = "false";
-      notify(
-        allowTransparent ? "请输入六位十六进制色值或 transparent" : "请输入六位十六进制色值",
-        "error",
-      );
+      if (!event.isTrusted || document.activeElement === input) resetInvalid();
       return;
     }
     update(value);
@@ -6303,6 +6828,7 @@ bindPropertyInput(propertyInputs.text, (node, value) => {
   if (node.type === "text") setTextNodeValue(node, value, { affinity: selection?.affinity ?? "before", selection });
 });
 propertyInputs.text.addEventListener("beforeinput", () => {
+  if (composition?.target === propertyInputs.text && textInputSelections.has(propertyInputs.text)) return;
   const start = propertyInputs.text.selectionStart, end = propertyInputs.text.selectionEnd;
   textInputSelections.set(propertyInputs.text, { start, end, affinity: start === end ? "before" : "after" });
 });
@@ -6818,7 +7344,8 @@ function activateInspectorTab(button, { focus = false } = {}) {
   document.querySelector("#design-tab").hidden = button.dataset.tab !== "design";
   document.querySelector("#delivery-tab").hidden = button.dataset.tab !== "delivery";
   elements.repoFilesTab.hidden = button.dataset.tab !== "files";
-  if (button.dataset.tab === "files") void refreshRepoFilesPanel();
+  if (button.dataset.tab === "files") showRepoFilesPanel();
+  else showProjectPath(elements.repoProjectPath);
   if (focus) button.focus();
 }
 for (const [index, button] of inspectorTabs.entries()) {
@@ -6872,10 +7399,61 @@ elements.groupSelection.addEventListener("click", groupSelectedNodes);
 elements.releaseFrame.addEventListener("click", releaseSelectedFrame);
 elements.makeComponent.addEventListener("click", makeSelectedComponent);
 elements.createInstance.addEventListener("click", createSelectedComponentInstance);
-elements.layerFilter.addEventListener("input", () => {
+bindCommittedInput(elements.layerFilter, "input", () => {
   layerFilter = elements.layerFilter.value;
-  renderLayers();
+  renderLayers(!layerFilter.trim());
 });
+elements.layerFilter.addEventListener("keydown", (event) => {
+  if (event.isComposing || event.ctrlKey || event.metaKey || event.altKey) return;
+  if (event.key === "Escape" && layerFilter) {
+    event.preventDefault();
+    clearLayerSearch();
+    return;
+  }
+  if (!["ArrowDown", "ArrowUp", "Enter"].includes(event.key)) return;
+  event.preventDefault();
+  const list = elements.layersList;
+  const row = event.key === "ArrowUp" ? list.lastElementChild : list.firstElementChild;
+  if (row?.dataset.id) selectLayerRow(row.dataset.id);
+});
+elements.locateLayer.addEventListener("click", clearLayerSearch);
+elements.layersList.addEventListener("dragstart", (event) => {
+  const row = event.target.closest(".layer-row");
+  if (!panelVisible() || !row?.draggable || interaction || workspaceLoading || agentMutationActive) {
+    event.preventDefault();
+    return;
+  }
+  layerDrag = { row, parentId: nodeById(row.dataset.id)?.parentId };
+  event.dataTransfer.effectAllowed = "move";
+  event.dataTransfer.setData("application/x-design-layer", row.dataset.id);
+});
+elements.layersList.addEventListener("dragover", (event) => {
+  if (!layerDrag) return;
+  const target = event.target.closest(".layer-row");
+  if (layerDrag.target) delete layerDrag.target.dataset.drop;
+  layerDrag.target = null;
+  if (!target || target === layerDrag.row || nodeById(target.dataset.id)?.parentId !== layerDrag.parentId) return;
+  event.preventDefault();
+  event.dataTransfer.dropEffect = "move";
+  const bounds = target.getBoundingClientRect();
+  target.dataset.drop = event.clientY < bounds.top + bounds.height / 2 ? "above" : "below";
+  layerDrag.target = target;
+});
+elements.layersList.addEventListener("dragleave", (event) => {
+  if (layerDrag?.target && !elements.layersList.contains(event.relatedTarget)) {
+    delete layerDrag.target.dataset.drop;
+    layerDrag.target = null;
+  }
+});
+elements.layersList.addEventListener("drop", (event) => {
+  if (!layerDrag) return;
+  event.preventDefault();
+  const { row, target } = layerDrag;
+  const above = target?.dataset.drop === "above";
+  clearLayerDrag();
+  if (target && target.contains(event.target)) placeLayer(row.dataset.id, target.dataset.id, above);
+});
+elements.layersList.addEventListener("dragend", clearLayerDrag);
 elements.stage.addEventListener("pointerdown", pointerDown);
 elements.stage.addEventListener("pointermove", pointerMove);
 elements.stage.addEventListener("pointerup", pointerUp);
@@ -6884,7 +7462,7 @@ elements.stage.addEventListener("lostpointercapture", (event) =>
   cancelInteraction(event.pointerId),
 );
 elements.stage.addEventListener("dblclick", (event) => {
-  if (activeTool !== "select") return;
+  if (!panelVisible() || activeTool !== "select") return;
   const point = documentPoint(event);
   let id = canvasHit(point)?.id;
   if (
@@ -6904,14 +7482,20 @@ elements.inlineTextEditor.addEventListener("keydown", (event) => {
     finishInlineTextEdit({ cancel: event.key === "Escape", focusStage: true });
   }
 });
-elements.inlineTextEditor.addEventListener("blur", () => finishInlineTextEdit());
+elements.inlineTextEditor.addEventListener("focus", () => {
+  if (inlineTextEdit) inlineTextEdit.activated = true;
+});
+elements.inlineTextEditor.addEventListener("blur", event => {
+  if (inlineTextEdit) handleFieldExit(event, () => finishInlineTextEdit());
+});
 elements.inlineTextEditor.addEventListener("beforeinput", () => {
   if (inlineTextEdit) {
+    if (composition?.target === elements.inlineTextEditor && inlineTextEdit.selection) return;
     const start = elements.inlineTextEditor.selectionStart, end = elements.inlineTextEditor.selectionEnd;
     inlineTextEdit.selection = { start, end, affinity: start === end ? "before" : "after" };
   }
 });
-elements.inlineTextEditor.addEventListener("input", () => {
+bindCommittedInput(elements.inlineTextEditor, "input", () => {
   if (!inlineTextEdit?.draft) return;
   try {
     const selection = inlineTextEdit.selection;
@@ -6929,6 +7513,7 @@ elements.stage.addEventListener(
   "wheel",
   (event) => {
     event.preventDefault();
+    if (!panelVisible()) return;
     viewportGesture = true;
     if (event.ctrlKey || event.metaKey) {
       setZoom(zoom * Math.exp(-event.deltaY * 0.006), { x: event.clientX, y: event.clientY });
@@ -7011,24 +7596,121 @@ elements.repairQuality.addEventListener("click", () => {
 });
 elements.exportSvg.addEventListener("click", () => void exportSvg());
 elements.openFiles.addEventListener("click", () => void showFiles());
-document.querySelector("#design-file-search")?.addEventListener("input", renderFileDialogInventory);
-document.querySelector("#design-file-search")?.addEventListener("keydown", (event) => {
-  if (!["ArrowDown", "Enter"].includes(event.key)) return;
-  event.preventDefault();
-  const first = elements.filesList.querySelector(".file-row:not(:disabled)");
-  if (event.key === "Enter") first?.click();
-  else first?.focus();
+// A pointer can go down in one project and up over the same control in
+// another. Keyboard and assistive activations don't have a pointer press.
+function bindFileHint(control, activate) {
+  control.addEventListener("pointerdown", () => {
+    fileHintPress = panelVisible() && !workspaceLoading ? control : null;
+  });
+  control.addEventListener("click", event => {
+    event.preventDefault();
+    if (!panelVisible() || workspaceLoading || (event.detail && fileHintPress !== control)) return;
+    fileHintPress = null;
+    activate();
+  });
+}
+const fileCliCommands = document.querySelectorAll(".file-cli input");
+for (const command of fileCliCommands) {
+  const select = () => { if (panelVisible() && !command.parentElement.hidden) command.select(); };
+  command.addEventListener("focus", select);
+  // Clicking an existing selection otherwise collapses it after click.
+  command.parentElement.addEventListener("mousedown", event => {
+    if (event.button === 0) event.preventDefault();
+  });
+  bindFileHint(command.parentElement, select);
+  command.addEventListener("blur", () => command.setSelectionRange(0, 0));
+  command.addEventListener("keydown", event => {
+    // Enter would submit the file dialog. The example has no file actions.
+    if (event.key === "Enter" || ((event.ctrlKey || event.metaKey) && ["o", "s"].includes(event.key.toLowerCase())))
+      event.preventDefault();
+  });
+}
+for (const button of [elements.pickerProjectPath, elements.repoProjectPath]) {
+  button.addEventListener("keydown", event => {
+    if (event.repeat && event.key === "Enter") event.preventDefault();
+  });
+  bindFileHint(button, () => showProjectPath(button, button.getAttribute("aria-expanded") !== "true"));
+}
+elements.filesDialog.addEventListener("close", () => {
+  if (elements.filesDialog.open) return;
+  showProjectPath(elements.pickerProjectPath);
+  releasePendingFileOpen(elements.filesList);
 });
-elements.filesList.addEventListener("keydown", (event) => {
-  if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
-  const rows = [...elements.filesList.querySelectorAll(".file-row:not(:disabled)")];
-  if (!rows.length) return;
-  event.preventDefault();
-  const index = rows.indexOf(event.target.closest(".file-row"));
-  const next = event.key === "Home" ? 0 : event.key === "End" ? rows.length - 1
-    : Math.max(0, Math.min(rows.length - 1, index + (event.key === "ArrowDown" ? 1 : -1)));
-  rows[next]?.focus();
-});
+function bindFileNavigation(search, list) {
+  const picker = list === elements.filesList;
+  const inventory = () => picker ? fileDialogInventory : repoFileInventory;
+  let retryRequest = null;
+  const cancelRetry = () => { retryRequest = null; };
+  search.addEventListener("blur", cancelRetry);
+  search.addEventListener("compositionstart", cancelRetry);
+  const render = () => {
+    cancelRetry();
+    // Only a user changing this filter supersedes a pending choice. Autosave
+    // can also refresh the list while the selected file is still loading.
+    releasePendingFileOpen(list);
+    renderFileInventory(picker);
+  };
+  const options = () => [...list.querySelectorAll('.file-row:not(:disabled):not([aria-disabled="true"])')];
+  // A CLI may have created the exact file while this inventory was hidden.
+  // Refresh on explicit Enter only, and never open a different first match.
+  const retryPath = async () => {
+    const path = designFileSearchQuery(search.value);
+    if (!safeDesignPath(path) || !inventory()?.files || fileSwitchPending || workspaceLoading) return;
+    const refresh = picker ? showFiles() : refreshRepoFilesPanel({ force: true });
+    const request = inventory();
+    retryRequest = request;
+    await refresh;
+    if (request !== retryRequest) return;
+    cancelRetry();
+    if (request !== inventory() || !panelVisible() || document.activeElement !== search) return;
+    const match = options()[0];
+    if (match?.dataset.path === path) match.click();
+  };
+  // Starting a replacement still cancels a slow open. Re-enable the same
+  // matches until the replacement is confirmed.
+  search.addEventListener("input", () => {
+    if (composition?.target === search && fileSwitchPending?.container === list) render();
+  });
+  bindCommittedInput(search, "input", render);
+  search.addEventListener("keydown", (event) => {
+    if (event.isComposing) return;
+    if (event.key === "Escape" && search.value) {
+      event.preventDefault();
+      search.value = "";
+      render();
+      return;
+    }
+    if (!["ArrowDown", "ArrowUp", "Enter"].includes(event.key)) return;
+    event.preventDefault();
+    const rows = options();
+    if (event.key === "Enter") {
+      if (event.repeat) return;
+      if (rows.length) rows[0].click();
+      else void retryPath();
+    } else rows.at(event.key === "ArrowUp" ? -1 : 0)?.focus();
+  });
+  // One Tab stop for the list, including after pointer selection.
+  list.addEventListener("focusin", (event) => {
+    if (!event.target.matches(".file-row")) return;
+    const previous = list.querySelector('.file-row[tabindex="0"]');
+    if (previous) previous.tabIndex = -1;
+    event.target.tabIndex = 0;
+  });
+  list.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && event.repeat) event.preventDefault();
+    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+    const rows = options();
+    if (!rows.length) return;
+    event.preventDefault();
+    const index = rows.indexOf(event.target);
+    if (event.key === "ArrowUp" && index === 0) return search.focus();
+    const next = event.key === "Home" ? 0 : event.key === "End" ? rows.length - 1
+      : index + (event.key === "ArrowDown" ? 1 : -1);
+    rows[next]?.focus();
+  });
+}
+bindFileNavigation(elements.fileSearch, elements.filesList);
+bindFileNavigation(elements.repoFileSearch, elements.repoFilesList);
 elements.refreshRepoFiles.addEventListener(
   "click",
   () => void refreshRepoFilesPanel({ force: true }),
@@ -7086,8 +7768,11 @@ elements.openDelivery.addEventListener("click", () => {
 elements.designFromPrd.addEventListener("click", () => void submitProductBriefToAgent());
 elements.generateFrontend.addEventListener("click", () => void generateFrontendFromPanel());
 elements.compareImplementation.addEventListener("click", () => void compareFrontendFromPanel());
-elements.toggleInspector.addEventListener("click", () => {
-  setResponsivePanel("inspector", !elements.workspace.classList.contains("inspector-open"));
+elements.toggleInspector.addEventListener("click", (event) => {
+  const open = !elements.workspace.classList.contains("inspector-open");
+  setResponsivePanel("inspector", open);
+  if (open && !elements.repoFilesTab.hidden) showRepoFilesPanel();
+  if (open && !event.detail) inspectorTabs.find(tab => tab.classList.contains("active"))?.focus();
 });
 elements.toggleLayers.addEventListener("click", () => {
   setResponsivePanel("layers", !elements.workspace.classList.contains("layers-open"));
@@ -7115,7 +7800,30 @@ document.addEventListener("pointerdown", (event) => {
   if (!elements.compactActions.contains(event.target)) elements.compactActions.open = false;
 });
 
+function dismissIdleToast() {
+  // An earlier open confirmation can intercept the drawer's first tap or scroll.
+  if (elements.toast.dataset.kind === "idle") elements.toast.hidden = true;
+}
+
+function showRepoFilesPanel() {
+  dismissIdleToast();
+  showProjectPath(elements.repoProjectPath);
+  void refreshRepoFilesPanel({ force: true });
+}
+
+function closeFileDrawer() {
+  if (elements.repoFilesTab.hidden || !window.matchMedia("(max-width: 680px)").matches ||
+      !elements.workspace.classList.contains("inspector-open")) return;
+  setResponsivePanel("inspector", false);
+  elements.toggleInspector.focus();
+}
+
+window.matchMedia("(max-width: 680px)").addEventListener("change", ({ matches }) => {
+  if (matches && !elements.workspace.classList.contains("inspector-open")) showProjectPath(elements.repoProjectPath);
+});
+
 function setResponsivePanel(panel, open) {
+  if (!open || panel !== "inspector") showProjectPath(elements.repoProjectPath);
   for (const name of ["inspector", "layers"]) {
     const expanded = name === panel && open;
     elements.workspace.classList.toggle(`${name}-open`, expanded);
@@ -7124,6 +7832,10 @@ function setResponsivePanel(panel, open) {
     button.setAttribute("aria-expanded", String(expanded));
     button.title = `${expanded ? "关闭" : "打开"}${label}`;
     button.setAttribute("aria-label", button.title);
+  }
+  if (open && panel === "layers") {
+    dismissIdleToast();
+    renderLayers(true);
   }
 }
 elements.submitAi.addEventListener("click", () => void submitToAgent());
@@ -7200,6 +7912,100 @@ elements.path.addEventListener("change", () => {
   void refreshRepoFilesPanel();
 });
 
+function compositionIsCurrent(state) {
+  if (state.workspaceEpoch !== workspaceEpoch) return false;
+  // File filters belong to the project. Layer filters follow the document
+  // across pages. Property edits belong to the original page and selection.
+  if (state.target === elements.fileSearch || state.target === elements.repoFileSearch) return true;
+  if (state.target === elements.layerFilter) return state.documentEpoch === documentEpoch;
+  return interactionIsCurrent(state) && selectedId === state.selectedId;
+}
+
+function startComposition({ target }) {
+  if (typeof target.value !== "string") return;
+  composition = {
+    target, value: target.value, start: target.selectionStart, end: target.selectionEnd, direction: target.selectionDirection,
+    workspaceEpoch, documentEpoch, pageId: design.activePageId, selectedId, suspended: !panelVisible(),
+  };
+  textInputSelections.delete(target);
+  if (target === elements.inlineTextEditor && inlineTextEdit) inlineTextEdit.selection = undefined;
+}
+window.addEventListener("compositionstart", startComposition, true);
+window.addEventListener("compositionupdate", (event) => {
+  if (event.target !== composition?.target) startComposition(event);
+  else if (panelVisible()) composition.suspended = false;
+}, true);
+window.addEventListener("compositionend", ({ target, data }) => {
+  if (target !== composition?.target) return;
+  const finished = composition;
+  composition = null;
+  if (!compositionIsCurrent(finished)) return;
+  const { value, start, end, direction } = finished;
+  // Chromium may remove the original selection on cancellation. Its IME
+  // beforeinput is also non-cancelable, even if the Host has hidden us.
+  if (!panelVisible() || (data === "" && start < end && target.value === value.slice(0, start) + value.slice(end))) {
+    target.value = value;
+    if (start != null) target.setSelectionRange(start, end, direction);
+  } else if (value !== target.value) finished.apply?.();
+}, true);
+window.addEventListener("focusout", ({ target }) => {
+  if (target === composition?.target) composition = null;
+}, true);
+
+// A mounted Host panel can be hidden while the browser still has focus.
+// Capture before layer shortcuts, native text insertion and Space activation.
+const pressedPanelKeys = new Set();
+let panelPointerId = null;
+function resetPanelPresses() {
+  pressedPanelKeys.clear();
+  panelPointerId = null;
+  spacePressed = false;
+  lastTextPointer = null;
+}
+
+// Chromium still sends a native click when the same toolbar button survives
+// a Host hide, trust change or project switch between pointerdown and pointerup. Keyboard
+// and assistive activations have no pointer press to match.
+window.addEventListener("pointerdown", event => {
+  if (event.isPrimary && event.button === 0) panelPointerId = panelVisible() ? event.pointerId : null;
+}, true);
+window.addEventListener("pointercancel", event => {
+  if (event.pointerId === panelPointerId) panelPointerId = null;
+}, true);
+function guardPanelClick(event) {
+  if (!event.isTrusted || !event.detail) return;
+  if (panelVisible() && panelPointerId !== null &&
+      (event.pointerId == null || event.pointerId === panelPointerId)) return;
+  event.preventDefault();
+  event.stopImmediatePropagation();
+}
+for (const type of ["click", "dblclick"]) window.addEventListener(type, guardPanelClick, true);
+
+function guardPanelInput(event) {
+  if (panelVisible()) {
+    // A Host hide may interrupt a composition without sending compositionend.
+    if (composition?.suspended && !event.isComposing && event.keyCode !== 229 && event.type !== "keyup")
+      composition = null;
+    if (event.type === "beforeinput") return;
+    if (event.type === "keydown" && !event.repeat) pressedPanelKeys.add(event.code);
+    const pressed = pressedPanelKeys.has(event.code);
+    if (event.type === "keyup") pressedPanelKeys.delete(event.code);
+    if (pressed) {
+      // A final key may carry only 229, even after compositionend. Suppress
+      // implicit form submission and search clearing, but allow text input.
+      if (event.type === "keydown" && (event.isComposing || event.keyCode === 229 || composition?.target === event.target)) {
+        if (event.key === "Enter" || event.key === "Escape") event.preventDefault();
+        event.stopImmediatePropagation();
+      }
+      return;
+    }
+  }
+  event.preventDefault();
+  event.stopImmediatePropagation();
+}
+for (const type of ["keydown", "keyup", "beforeinput"])
+  window.addEventListener(type, guardPanelInput, true);
+
 window.addEventListener("keydown", (event) => {
   if (event.defaultPrevented) return;
   if (agentMutationActive || workspaceLoading) {
@@ -7219,7 +8025,7 @@ window.addEventListener("keydown", (event) => {
   }
   const activeTag = document.activeElement?.tagName;
   const editing = ["INPUT", "TEXTAREA", "SELECT"].includes(activeTag);
-  const interactive = editing || activeTag === "BUTTON" || activeTag === "A";
+  const interactive = editing || activeTag === "BUTTON" || activeTag === "A" || activeTag === "SUMMARY";
   const command = event.metaKey || event.ctrlKey;
   const dialogOpen = Boolean(document.querySelector("dialog[open]"));
   if (dialogOpen) return;
@@ -7253,8 +8059,8 @@ window.addEventListener("keydown", (event) => {
   }
   if (command && event.key.toLowerCase() === "z" && !editing) {
     event.preventDefault();
-    if (event.shiftKey) redo();
-    else undo();
+    void stepKeyboardHistory(event.shiftKey ? 1 : -1).catch(error =>
+      notify(error instanceof Error ? error.message : "无法恢复设计历史", "error"));
     return;
   }
   if (command && event.key.toLowerCase() === "a" && !editing) {
@@ -7368,17 +8174,70 @@ window.addEventListener("keyup", (event) => {
   }
 });
 
-window.addEventListener("blur", () => {
-  finishInlineTextEdit();
-  spacePressed = false;
+function cancelPanelGestures() {
+  if (composition) composition.suspended = true;
+  resetPanelPresses();
+  clearLayerDrag();
   cancelInteraction();
   updateCursor();
+}
+
+function pauseFieldEditing() {
+  if (pendingFieldExit) pendingFieldExit.external = true;
+  // Keep unfinished text and its caret intact without retrying a deferred save
+  // throughout the hidden period. Leave ordinary and in-flight saves alone.
+  if (inlineTextEdit && documentAutosave.cancel())
+    inlineTextEdit.pausedAutosaveScope = currentAutosaveState().scope;
+}
+
+window.addEventListener("blur", () => {
+  // Enter may have created the overlay without reaching its focus frame yet.
+  if (inlineTextEdit && !inlineTextEdit.activated) finishInlineTextEdit({ cancel: true });
+  pauseFieldEditing();
+  cancelPanelGestures();
 });
 window.addEventListener("resize", () => scheduleViewportRender(true));
 new ResizeObserver(() => scheduleViewportRender(true)).observe(elements.stageWrap);
+function pausePanelWork() {
+  cancelPanelGestures();
+  resetFileHints();
+  pauseFieldEditing();
+  if (viewportRenderFrame) cancelAnimationFrame(viewportRenderFrame);
+  viewportRenderFrame = 0;
+  if (pendingBrowserFit?.frame) {
+    cancelAnimationFrame(pendingBrowserFit.frame);
+    pendingBrowserFit = { kind: pendingBrowserFit.kind };
+  }
+  if (auditStatusTimer !== undefined) window.clearTimeout(auditStatusTimer);
+  auditStatusTimer = undefined;
+  scheduleExternalSync({ reset: true });
+  flushRecoveryDraft();
+}
+
+function refreshPanelVisibility() {
+  if (!panelVisible()) {
+    pausePanelWork();
+    syncGpuRenderer();
+    return;
+  }
+  // Refresh only the drawing surface. Rebuilding inspector controls would
+  // discard uncommitted field values and their caret or selection.
+  resumeViewport();
+  scheduleFieldExit();
+  renderAuditStatus();
+  scheduleExternalSync({ reset: true, immediate: true });
+}
+
+document.addEventListener("visibilitychange", refreshPanelVisibility);
+document.addEventListener("focusout", () => {
+  if (!deferredFieldSync) return;
+  deferredFieldSync = false;
+  scheduleExternalSync({ immediate: true });
+});
 window.addEventListener("pagehide", (event) => {
   fontPageLifecycle += 1;
   fontPageHidden = true;
+  pausePanelWork();
   fontPageRestorable = event.persisted === true;
   fontResourcesReady = false;
   try { ownedFonts.suspend(); }
@@ -7403,38 +8262,45 @@ window.addEventListener("pageshow", (event) => {
       await loadReferencedDesignResources();
       if (fontPageHidden || lifecycle !== fontPageLifecycle || expectedWorkspaceEpoch !== workspaceEpoch || expectedDocumentEpoch !== documentEpoch) return;
       liveRenderRevision += 1;
-      // Only the chosen renderer resumes; the other remains inactive.
-      await selectedRenderer().resume();
-      if (fontPageHidden || lifecycle !== fontPageLifecycle || expectedWorkspaceEpoch !== workspaceEpoch || expectedDocumentEpoch !== documentEpoch) return;
-      renderAll();
+      refreshPanelVisibility();
     } catch (error) {
       if (!fontPageHidden && lifecycle === fontPageLifecycle && expectedWorkspaceEpoch === workspaceEpoch && expectedDocumentEpoch === documentEpoch)
         notify(error instanceof Error ? error.message : "页面恢复时字体加载失败，请重新打开设计", "error");
     }
   })();
 });
-window.addEventListener("focus", () => void checkExternalChange());
+window.addEventListener("focus", () => {
+  scheduleFieldExit();
+  void checkExternalChange();
+});
 window.addEventListener("beforeunload", (event) => {
   finishInlineTextEdit();
-  if (externalSyncTimer) window.clearInterval(externalSyncTimer);
-  if (auditStatusTimer !== undefined) window.clearTimeout(auditStatusTimer);
   if (!dirty) return;
-  clearTimeout(recoveryTimer);
-  const workspaceRoot = context.cwd ?? null;
-  void persistRecovery(workspaceRoot, recoverySnapshot(workspaceRoot));
+  flushRecoveryDraft();
   event.preventDefault();
   event.returnValue = "";
 });
 
 function updateContext(next) {
-  const wasVisible = context.visible === true;
+  const wasVisible = context.visible !== false;
+  const wasTrusted = context.trusted === true;
+  const hadConsole = hasPanelConsole(context);
   const previousWorkspaceRoot = typeof context.cwd === "string" ? context.cwd : null;
-  const nextContext =
-    next && typeof next === "object" && !Array.isArray(next)
-      ? { ...next, busy: next.busy === true, trusted: next.trusted === true }
-      : { busy: false, trusted: false };
+  // Some bridges reuse and mutate nested capability objects and method lists.
+  const nextContext = next && typeof next === "object" && !Array.isArray(next) ? structuredClone(next) : {};
+  nextContext.busy = nextContext.busy === true;
+  nextContext.trusted = nextContext.trusted === true;
   const workspaceChanged = contextInitialized && projectContextChanged(context, nextContext);
+  // A host can replay the current context on focus. Keep the latest snapshot
+  // for tools, but only rebuild controls for inputs they actually consume.
+  // A visibility-only change still pauses or resumes the viewport below.
+  const controlsChanged = !contextInitialized || workspaceChanged ||
+    wasTrusted !== nextContext.trusted || context.busy !== nextContext.busy ||
+    context.theme !== nextContext.theme || hadConsole !== hasPanelConsole(nextContext) ||
+    context.capabilities?.packageAssets?.wasm !== nextContext.capabilities?.packageAssets?.wasm ||
+    agentSubmissionAvailable() !== agentSubmissionAvailable(nextContext);
   if (workspaceChanged) {
+    pendingFieldExit = null;
     documentAutosave.cancel();
     finishInlineTextEdit();
     resetPolishTargets();
@@ -7449,6 +8315,7 @@ function updateContext(next) {
     currentSourcePath = null;
     currentSourceModifiedAt = null;
     currentSourceRevision = null;
+    currentSourceContent = null;
     currentDesignIndexManifest = null;
     currentPageCache = null;
     currentResourceCache = null;
@@ -7459,6 +8326,23 @@ function updateContext(next) {
     warnedExternalVersion = null;
     fileDiscoveryCache = null;
     fileDiscoveryCachedAt = 0;
+    fileDialogInventory = null;
+    repoFileInventory = null;
+    workspaceInfo = null;
+    fileSwitchPending = null;
+    checkingExternalChange = null;
+    lastExternalCheckAt = 0;
+    recentlyOpenedDesigns.clear();
+    elements.filesDialog.close();
+    elements.filesList.replaceChildren();
+    elements.filesList.removeAttribute("aria-busy");
+    elements.repoFilesList.replaceChildren();
+    elements.repoFilesList.removeAttribute("aria-busy");
+    elements.fileSearch.value = "";
+    elements.repoFileSearch.value = "";
+    saveAsDialog.close();
+    saveAsPath.value = "";
+    saveAsStatus.textContent = "";
     savedSnapshot = "";
     workspaceEpoch += 1;
     portableBackupUI?.contextChanged();
@@ -7470,13 +8354,19 @@ function updateContext(next) {
     recoveryStoredValue = null;
     recoveryFailureWarned = false;
     elements.path.disabled = false;
+  } else if (contextInitialized && wasTrusted !== nextContext.trusted) {
+    cancelPanelGestures();
   }
   context = nextContext;
-  if (workspaceChanged) {
-    chooseRenderer("gpu", {persist:false});
-    void loadRendererPreference(workspaceEpoch);
+  if (workspaceChanged || wasTrusted !== context.trusted) resetFileHints();
+  else if (hadConsole !== hasPanelConsole(context)) syncFileConsole();
+  if (workspaceChanged) chooseRenderer("gpu", {persist:false});
+  if (wasVisible !== (context.visible !== false)) refreshPanelVisibility();
+  else if (controlsChanged) {
+    syncGpuRenderer();
+    if (wasTrusted !== (context.trusted === true)) scheduleExternalSync({ reset: true, immediate: true });
   }
-  syncGpuRenderer();
+  if (!controlsChanged) return;
   contextInitialized = true;
   reviewCommentsUI?.update();
   prototypeUI?.update();
@@ -7484,7 +8374,7 @@ function updateContext(next) {
   applyContextTheme(context.theme);
   updateRepoLinkState();
   const workspaceUnavailable = context.trusted !== true;
-  elements.save.disabled = workspaceUnavailable;
+  elements.save.disabled = workspaceUnavailable || saveInFlight?.workspaceEpoch === workspaceEpoch;
   elements.exportSvg.disabled = workspaceUnavailable;
   elements.openFiles.disabled = workspaceUnavailable;
   elements.refreshRepoFiles.disabled = workspaceUnavailable;
@@ -7525,12 +8415,6 @@ function updateContext(next) {
       notify(error instanceof Error ? error.message : "无法读取 Repo 设计文件", "error");
     });
     void workspaceTransition;
-  }
-  if (!wasVisible && context.visible === true) void checkExternalChange();
-  if (wasVisible && context.visible === false && dirty) {
-    clearTimeout(recoveryTimer);
-    const workspaceRoot = context.cwd ?? null;
-    void persistRecovery(workspaceRoot, recoverySnapshot(workspaceRoot));
   }
 }
 
@@ -7573,7 +8457,7 @@ async function restoreRecovery(
   const baselinePath = recovery.version === 2 ? recovery.basePath : recovery.path;
   if (typeof baselinePath !== "string" || !safeDesignPath(baselinePath))
     throw new Error("恢复草稿的基础设计路径无效");
-  let diskSnapshot = "";
+  let diskContent = null;
   let diskModifiedAt = null;
   let diskRevision = null;
   let diskFound = false;
@@ -7592,6 +8476,7 @@ async function restoreRecovery(
     diskFound = true;
     diskModifiedAt = disk.modifiedAt;
     diskRevision = disk.revision;
+    diskContent = disk.content;
     const resolved = await resolveWorkspaceDesignSource(disk, expectedWorkspaceEpoch);
     diskIndexManifest = resolved.mode === "indexed" ? resolved.manifest : null;
     diskPageCache = resolved.pageCache ?? null;
@@ -7608,32 +8493,47 @@ async function restoreRecovery(
     baseDesign = normalizeDocument(recovery.baseDocument);
   }
   assertWorkspaceEpoch(expectedWorkspaceEpoch);
-  const recoveryBaseChanged = workspaceVersionChanged(
+  const hasRecoveryBinding =
+    Object.hasOwn(recovery, "figmaBinding") || Object.hasOwn(recovery, "figmaBindingRef");
+  // Undoing every edit can leave an empty journal. With neither an embedded
+  // document nor a binding to replay, the current disk version is sufficient.
+  const emptyDelta = recovery.version === 1 && !recovery.baseDocument && !hasRecoveryBinding &&
+    Array.isArray(recovery.record.operations) && recovery.record.operations.length === 0;
+  const recoveryBaseChanged = !emptyDelta && workspaceVersionChanged(
     { modifiedAt: recovery.baseModifiedAt, revision: recovery.baseRevision },
     { found: diskFound, modifiedAt: diskModifiedAt, revision: diskRevision },
   );
   if (recovery.version === 2 && recoveryBaseChanged)
     throw new Error("另存草稿的基础设计已变化；原草稿已保留，请下载备份并使用原版本恢复");
+  // IDs are local to a revision. Replaying on a different file can silently
+  // skip same-ID additions, then clear the journal as if it had been saved.
+  if (recoveryBaseChanged && !recovery.baseDocument)
+    throw new Error("恢复草稿的基础设计已变化，原记录已保留。请下载备份并使用原版本恢复。");
+  // An unrelated file can now occupy a missing source or a new draft's destination.
+  // Replay against the captured base and leave the competing file create-protected.
+  const detached = recoveryBaseChanged && Boolean(recovery.baseDocument);
+  if (detached) {
+    baseDesign = normalizeDocument(recovery.baseDocument);
+    diskIndexManifest = diskPageCache = diskResourceCache = null;
+    diskPersistenceMode = "single";
+  }
   const checkRecoveryScope = () => assertWorkspaceEpoch(expectedWorkspaceEpoch);
   const recoveryCall = (method, params) => bundleHostCall(method, params, expectedWorkspaceEpoch);
   let baselineBinding = null;
   if (diskFound) {
-    const original = await recoveryCall("workspace.readText", { path: baselinePath });
     checkRecoveryScope();
     // If the disk base changed, a recorded recovery binding remains authoritative
     // for the recovered draft; never associate it with the new disk version.
     if (!recoveryBaseChanged)
       baselineBinding = await readFigmaBinding({
         path: baselinePath,
-        sourceContent: original.content,
+        sourceContent: diskContent,
         call: recoveryCall,
         check: checkRecoveryScope,
         sha256: sha256Text,
       });
   }
   let recoveredBinding = baselineBinding;
-  const hasRecoveryBinding =
-    Object.hasOwn(recovery, "figmaBinding") || Object.hasOwn(recovery, "figmaBindingRef");
   if (Object.hasOwn(recovery, "figmaBinding"))
     recoveredBinding =
       recovery.figmaBinding === null ? null : parseFigmaBinding(recovery.figmaBinding);
@@ -7658,18 +8558,20 @@ async function restoreRecovery(
   resourceDataUrls.clear();
   advanceDocumentEpoch();
   clearSelection();
-  const targetsBaseline = recovery.path === baselinePath;
+  const hasDiskBase = diskFound && !detached;
+  const targetsBaseline = hasDiskBase && recovery.path === baselinePath;
   currentModifiedAt = targetsBaseline ? recovery.baseModifiedAt : null;
   currentRevision = targetsBaseline ? recovery.baseRevision : null;
   warnedExternalVersion = recoveryBaseChanged
     ? (diskRevision ?? (diskFound ? `mtime:${diskModifiedAt}` : "missing"))
     : null;
-  currentSourcePath = diskFound ? baselinePath : null;
-  currentSourceModifiedAt = recovery.baseModifiedAt;
-  currentSourceRevision = recovery.baseRevision;
+  currentSourcePath = hasDiskBase ? baselinePath : null;
+  currentSourceModifiedAt = hasDiskBase ? recovery.baseModifiedAt : null;
+  currentSourceRevision = hasDiskBase ? recovery.baseRevision : null;
+  currentSourceContent = recoveryBaseChanged ? null : diskContent;
   currentDesignIndexManifest = diskIndexManifest;
   currentPersistenceMode = diskPersistenceMode;
-  recoveryBaseDocument = diskFound ? null : clone(baseDesign);
+  recoveryBaseDocument = hasDiskBase ? null : clone(baseDesign);
   elements.path.value = recovery.path;
   resetHistory();
   await ensureAllDesignPagesLoaded();
@@ -7732,7 +8634,7 @@ async function restoreRecovery(
   checkRecoveryScope();
   updateDirtyState();
   renderAll();
-  requestAnimationFrame(fitCanvas);
+  scheduleInitialFit();
   if (dirty) {
     notify(
       recoveryBaseChanged
@@ -7756,19 +8658,23 @@ async function restoreRecovery(
   return true;
 }
 
+function startupBlankDocument() {
+  const repoName = workspaceInfo?.name ?? context.cwd?.split("/").filter(Boolean).at(-1) ?? "Repo";
+  return createBlankDocument(`${repoName} design`);
+}
+
 function resetToRepoBlankDocument() {
   cancelInteraction();
-  const repoName = workspaceInfo?.name ?? context.cwd?.split("/").filter(Boolean).at(-1) ?? "Repo";
-  design = createBlankDocument(`${repoName} design`);
+  design = startupBlankDocument();
   recoveryBaseDocument = clone(design);
   advanceDocumentEpoch();
   clearSelection();
-  collapsedLayerIds.clear();
   currentModifiedAt = null;
   currentRevision = null;
   currentSourcePath = null;
   currentSourceModifiedAt = null;
   currentSourceRevision = null;
+  currentSourceContent = null;
   currentDesignIndexManifest = null;
   currentPageCache = null;
   currentResourceCache = null;
@@ -7778,20 +8684,30 @@ function resetToRepoBlankDocument() {
   currentPersistenceMode = "single";
   warnedExternalVersion = null;
   elements.path.value = DEFAULT_PATH;
-  savedSnapshot = "";
+  // The untouched startup canvas is a clean editing baseline. It has no
+  // disk version and must not create recovery records on hide or unload.
+  savedSnapshot = serializeEditorState();
   resetHistory();
   updateDirtyState();
   pristineBlankSnapshot = { documentEpoch, path: elements.path.value, source: serializeDesign() };
   renderAll();
-  requestAnimationFrame(fitCanvas);
+  scheduleInitialFit();
 }
 
 function setWorkspaceLoading(loading) {
-  if (loading) cancelInteraction();
+  if (loading) cancelPanelGestures();
   workspaceLoading = loading;
+  scheduleExternalSync({ reset: true });
   syncGpuRenderer();
   document.querySelector(".topbar").inert = loading;
   elements.workspace.inert = loading;
+  if (!loading) {
+    // These actions depend on a ready design. A second Host notification
+    // may never arrive after the first project or a project switch.
+    reviewCommentsUI?.update();
+    prototypeUI?.update();
+    renderAgentAvailability();
+  }
 }
 
 async function initializeWorkspaceDocument(expectedWorkspaceEpoch = workspaceEpoch) {
@@ -7799,6 +8715,10 @@ async function initializeWorkspaceDocument(expectedWorkspaceEpoch = workspaceEpo
   setWorkspaceLoading(true);
   document.querySelector("#recovery-reload").disabled = true;
   try {
+    // A renderer change finishes inline text. Keep the canvas inert until
+    // the current project's renderer and editing preferences have settled.
+    await loadWorkspacePreferences(expectedWorkspaceEpoch);
+    assertWorkspaceEpoch(expectedWorkspaceEpoch);
     const initializationWorkspaceIdentity = context.cwd ?? null;
     const workspaceRoot = initializationWorkspaceIdentity ?? "preview";
     if (context.trusted !== true) {
@@ -7829,21 +8749,31 @@ async function initializeWorkspaceDocument(expectedWorkspaceEpoch = workspaceEpo
     if (session !== recoverySession) return;
     recoveryStoredValue = structuredClone(recovery);
     workspaceInfo = nextWorkspaceInfo;
+    if (context.cwd == null) resetFileHints();
     updateRepoLinkState();
     try {
       if (
         await restoreRecovery(recovery, expectedWorkspaceEpoch, initializationWorkspaceIdentity)
       ) {
-        setRepoLinkState("Repo · 已恢复", "linked");
-        return;
-      }
-      if (recovery !== null && recovery !== undefined)
+        // Old builds journaled the untouched startup canvas on hide. Only this
+        // exact, successfully replayed placeholder may yield to file discovery.
+        const placeholder = !dirty && !currentSourcePath && !stagedFigmaBinding &&
+          recovery.version === 1 && recovery.path === DEFAULT_PATH &&
+          recovery.baseRevision === null && recovery.baseModifiedAt === null &&
+          isEmptyDesignOperationRecord(recovery.record) &&
+          JSON.stringify(recovery.baseDocument) === JSON.stringify(startupBlankDocument());
+        if (!placeholder) {
+          setRepoLinkState("Repo · 已恢复", "linked");
+          return;
+        }
+      } else if (recovery !== null && recovery !== undefined)
         throw new Error("恢复记录格式或项目不匹配；原记录已保留，请先备份核对。");
     } catch (error) {
       assertWorkspaceEpoch(expectedWorkspaceEpoch);
       session.block(error);
       reportRecoveryFailure(error);
     }
+    let failedPath = null;
     if (
       lastPath &&
       typeof lastPath === "object" &&
@@ -7857,23 +8787,29 @@ async function initializeWorkspaceDocument(expectedWorkspaceEpoch = workspaceEpo
         return;
       } catch {
         if (expectedWorkspaceEpoch !== workspaceEpoch) return;
+        failedPath = lastPath.path;
       }
     }
     const discovery = await discoverDesignFiles();
     assertWorkspaceEpoch(expectedWorkspaceEpoch);
-    const initialFile = chooseRepoDesignFile(discovery.files);
+    const initialFile = chooseRepoDesignFile(discovery.files.filter(file =>
+      file.path !== failedPath && safeDesignPath(file.path)));
     if (initialFile) {
       await openDocument(initialFile.path, { discardChanges: true });
+      assertWorkspaceEpoch(expectedWorkspaceEpoch);
       setRepoLinkState("Repo · 自动打开", "linked");
+      if (failedPath) notify(`无法打开上次的 ${failedPath}，已改为打开 ${initialFile.path}。`, "error");
       return;
     }
     resetToRepoBlankDocument();
     setRepoLinkState("Repo · 新设计", "linked");
-    notify("当前 Repo 还没有设计文件；保存后会创建 designs/design.codesign.json");
+    if (failedPath) notify(`无法打开上次的 ${failedPath}，已显示空白画布，请核对文件路径。`, "error");
+    else notify("当前 Repo 还没有设计文件；保存后会创建 designs/design.codesign.json");
   } finally {
     if (expectedWorkspaceEpoch === workspaceEpoch) {
       setWorkspaceLoading(false);
       document.querySelector("#recovery-reload").disabled = false;
+      if (!repoFileInventory && context.trusted === true) void refreshRepoFilesPanel();
     }
   }
 }
@@ -7919,13 +8855,25 @@ document.querySelector("#recovery-reload").addEventListener("click", async () =>
   if (expectedEpoch === workspaceEpoch) renderRecoveryStatus();
 });
 
-function startExternalSync() {
-  if (externalSyncTimer) window.clearInterval(externalSyncTimer);
-  externalSyncTimer = window.setInterval(() => {
-    if (context.trusted === true && context.visible !== false) {
-      void checkExternalChange();
+function scheduleExternalSync({ reset = false, immediate = false } = {}) {
+  if (externalSyncTimer !== null) window.clearTimeout(externalSyncTimer);
+  externalSyncTimer = null;
+  if (reset) {
+    checkingExternalChange = null;
+    deferredFieldSync = false;
+    externalSyncDelay = FIRST_SYNC_DELAY;
+    lastExternalCheckAt = 0;
+  }
+  if (!panelVisible() || workspaceLoading || !currentSourcePath || context.trusted !== true) return;
+  const timer = window.setTimeout(async () => {
+    try {
+      await checkExternalChange({ force: immediate });
+    } finally {
+      // A hidden, replaced or freshly resumed workspace owns the next timer.
+      if (externalSyncTimer === timer) scheduleExternalSync();
     }
-  }, 2_000);
+  }, immediate ? 0 : externalSyncDelay);
+  externalSyncTimer = timer;
 }
 
 function designLayerIndex() {
@@ -10244,7 +11192,6 @@ async function initialize() {
   setWorkspaceLoading(true);
   resetHistory();
   renderAll();
-  requestAnimationFrame(fitCanvas);
   // Subscribe before the asynchronous initial read. A newer event always wins
   // over that read, including two cloud projects mounted at the same cwd.
   let receivedContextEvent = false;
@@ -10263,15 +11210,6 @@ async function initialize() {
 
   initialContextPending = false;
   const initializationWorkspaceEpoch = workspaceEpoch;
-  await loadRendererPreference(initializationWorkspaceEpoch);
-  if (initializationWorkspaceEpoch !== workspaceEpoch) return;
-  const uiPreferences = await hostCall("storage.get", { key: "uiPreferences" }).catch(() => null);
-  if (initializationWorkspaceEpoch !== workspaceEpoch) return;
-  if (uiPreferences && typeof uiPreferences === "object") {
-    if (typeof uiPreferences.showGrid === "boolean") showGrid = uiPreferences.showGrid;
-    if (typeof uiPreferences.snapEnabled === "boolean") snapEnabled = uiPreferences.snapEnabled;
-    renderAll();
-  }
   try {
     await initializeWorkspaceDocument(initializationWorkspaceEpoch);
   } catch (error) {
@@ -10280,8 +11218,6 @@ async function initialize() {
     setRepoLinkState("Repo 读取失败", "error");
     notify(error instanceof Error ? error.message : "无法读取 Repo 设计文件", "error");
   }
-  await refreshRepoFilesPanel({ force: true });
-  startExternalSync();
 }
 
 portableBackupUI = mountPortableBackup({
@@ -10416,11 +11352,11 @@ async function getCurrentFigmaBinding() {
   if (!currentSourcePath) return null;
   const check = captureDeliveryScope(),
     path = currentSourcePath;
-  const original = await bundleHostCall("workspace.readText", { path });
+  const sourceContent = currentSourceContent ?? (await bundleHostCall("workspace.readText", { path })).content;
   check();
   const value = await readFigmaBinding({
     path,
-    sourceContent: original.content,
+    sourceContent,
     call: bundleHostCall,
     check,
     sha256: sha256Text,
@@ -10587,18 +11523,22 @@ saveAsButton.addEventListener("click", () => {
 });
 saveAsDialog.querySelector("#save-as-cancel").addEventListener("click", () => saveAsDialog.close());
 saveAsDialog.querySelector("#save-as-confirm").addEventListener("click", async () => {
+  const expectedEpoch = workspaceEpoch;
+  const path = saveAsPath.value.trim();
   try {
     await enqueueAgentMutation(() =>
       manageDesignFile({
         action: "save_as",
-        path: saveAsPath.value.trim(),
+        path,
         expected_state_revision: currentDesignStateRevision(),
       }),
     );
+    if (expectedEpoch !== workspaceEpoch) return;
     saveAsDialog.close();
     notify("已保存独立设计副本");
   } catch (error) {
-    saveAsStatus.textContent = error instanceof Error ? error.message : "另存失败";
+    if (expectedEpoch === workspaceEpoch)
+      saveAsStatus.textContent = error instanceof Error ? error.message : "另存失败";
   }
 });
 

@@ -684,6 +684,39 @@ test("hiding the window preserves a running batch and resumes scheduling when vi
 });
 
 
+test("turning off automatic selection cancels a running batch and suppresses continuation after a manual scan", async () => {
+  await withController(async ({ controller, calls, elements, timers, document, tickContinuation, finishHeld }) => {
+    await tickContinuation();
+    controller.setAutoRefresh(false);
+    finishHeld();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(calls.filter(call => call.method === "process.cancel").length, 1);
+    const scans = () => calls.filter(call => call.method === "process.spawn").length;
+    const before = scans();
+    assert.equal(elements.scanToggle.hidden, true);
+    assert.match(elements.scanProgress.textContent, /自动续批已关闭/u);
+    assert.match(elements.watchSummary.textContent, /选股自动刷新已关闭/u);
+    assert.equal(await controller.followStock("SH600036", "offline watch"), true);
+    for (let count = 0; count < 3; count++) {
+      controller.setActive(false, { backgroundWatch: true });
+      document.visibilityState = "hidden";
+      document.listeners.get("visibilitychange")();
+      document.visibilityState = "visible";
+      document.listeners.get("visibilitychange")();
+      controller.setActive(true);
+    }
+    assert.equal(scans(), before);
+    assert.equal(timers.size, 0);
+    await controller.refresh({ manual: true });
+    assert.equal(scans(), before + 1);
+    assert.equal(timers.size, 0);
+    assert.match(elements.scanProgress.textContent, /自动续批已关闭/u);
+    controller.setAutoRefresh(true);
+    assert.match(elements.watchSummary.textContent, /按交易时段检查更新/u);
+    assert([...timers.values()].some(timer => timer.delay === 5_000));
+  }, { holdContinuation: true });
+});
+
 test("long-term watch preserves a conflicting draft and blocks scans until explicit reload", async () => {
   await withController(async ({ controller, elements, calls, notifications, setStored, stored }) => {
     setStored({ version: 2, stocks: [{ symbol: "SH600036", name: "other device" }], sectors: [] });

@@ -7,20 +7,71 @@
 面板用于查看整理结果、版本差异和历史内容，手工表单作为补充。知识库的命名版本与软件版本、
 简历版本、面试练习和 AI 评分分别维护，保存知识库版本不会自动生成简历。
 
+## 从终端回到面板
+
+打开项目时优先恢复上次选中的页面和岗位。首次打开空项目时，可在经历库标题旁直接添加材料，
+有未完成的手工草稿时同一入口会显示“继续编辑”。按 Tab、Enter 可以跳过备份和导航区域，
+直接进入当前页面，再按 Tab 访问页面操作。
+
+没有上次页面或经历库草稿时，已有投递的项目会打开“今日”。进行中的投递按跟进日期排列，
+选中一条即可定位到该岗位的下一步输入框。没有进行中的投递、已用 CLI 保存简历的项目会打开
+“简历”，先显示当前文档，历史版本和已保存文件可通过“版本”和“文件”切换。
+
 ## 不开面板也能读写
 
-内置 Skill 可通过本地 Node CLI 读写当前项目，无需先打开面板。当前支持四个操作：
+在常驻控制台里输入 `run get_job_search_context --counts`，可直接查看项目是否已初始化、
+有多少条岗位、简历和经历记录。这个命令不需要请求文件或模型，不显示记录正文，也不写入文件。
+初次打开空目录会返回 `initialized: false` 和零计数。每次执行都会重新读取已保存的数据。
+
+想找具体岗位或简历，在常驻控制台里运行以下命令。第二条示例筛选同时含有“北岸”和“前端”的记录。
+
+```text
+run get_job_search_context --summary
+run get_job_search_context --summary --search "北岸 前端"
+run get_job_search_context --summary --search 已投递
+```
+
+查看申请进度时，可用桌面上的阶段名称搜索，例如“已投递”或“面试中”。关键词也会匹配
+公司和职位等索引字段，核对阶段时看返回的 `status`，它仍使用 `applied`、`interviewing` 等代码。
+
+`--summary` 每次各显示最多 5 个岗位和 5 份简历。要继续翻页，把任一非空的 `nextCursor`
+作为 `--cursor` 加在原命令末尾，例如 `--cursor 5`。搜索范围包括编号、
+公司、职位、阶段、简历标题、类型及关联岗位编号，忽略英文大小写。标题可能含姓名，共享屏幕时
+可只用 `--counts`。两种方式都不需要请求文件，独立终端省略 `--project` 时只读当前目录。
+
+回到桌面后，“岗位”搜索框也支持组合关键词，例如“北岸 前端 已投递”。桌面还会搜索地点、
+薪资、来源和 JD 正文。只想看某个阶段时，使用“投递阶段”下拉框，其他筛选仍然生效。
+
+要定位具体记录，把岗位的 `id` 粘贴到“岗位”搜索框，按 Enter 打开对应详情。已有筛选挡住目标时，
+按 Enter 会取消不兼容的筛选。要严格按编号查找旧记录，可输入 `id:岗位编号`，避免命中引用该编号的 JD。
+把简历的 `id` 粘贴到“简历 → 版本”可定位原版本，按 Enter 只聚焦卡片，不会执行“恢复为新版本”。
+
+```sh
+node "<selected-package>/app/tools/job-hunt.mjs" --help
+node "<selected-package>/app/tools/job-hunt.mjs" run get_job_search_context --counts --project "<current-project>"
+node "<selected-package>/app/tools/job-hunt.mjs" run get_job_search_context --summary --search "北岸 前端" --project "<current-project>"
+```
+
+内置 Skill 也可通过本地 Node CLI 读写当前项目。当前支持七个操作。
 
 | 操作 | 范围 |
 | --- | --- |
 | `get_job_search_context` | 有边界的项目上下文、知识库记录和历史版本 |
+| `get_job_research_digest` | 只读已有岗位和调研记录，返回摘要 |
+| `save_job_opportunities` | 保存岗位或资料尚不完整的线索 |
+| `save_job_research` | 为已有岗位保存带来源的调研记录 |
 | `save_candidate_context` | 五种互斥增量模式：`source`、`episode`、`qa`、`library_version`、`career_update` |
 | `save_resume_draft` | 按需保存 Base Resume 或 JD 定制版 |
 | `save_resume_qa_answer` | 保存已有简历事实条目的回答 |
 
-完整的旧 `profile` + `repositories` + `work_history` 参数仍然兼容。岗位导入、调研、面试评分、Trace 等其余十二个操作仍走 Panel。保存经历和问答不会触发简历生成。
+完整的旧 `profile` + `repositories` + `work_history` 参数仍然兼容。面试评分、Trace 等操作仍走 Panel。保存经历和问答不会触发简历生成。
 
 直接 Chat / TUI 通过 `project-runtime` Skill 使用项目当前选中的包：确认 `${CODESHELL_SKILL_DIR}/../../..` 下 manifest 与 CLI，再读取 `ops` 中的实际参数。需要 PATH 中的 Node.js ≥20.10；写入前必须在实际 CodeShell Bash 中确认 Host 注入的 `CODESHELL_WORKSPACE_WRITE_PROTOCOL=1`，不得自行设置。该能力由 CodeShell 0.9.36+ 提供，版本号不能代替探针。
+
+用 `ops` 查看输入规则。需要保存资料时才运行 `init`，它会创建缺失的项目文件和模板。
+读取详情时改用 `--input-file`，把查到的编号填入 `{"scope":"job","job_id":"岗位编号"}`
+或 `{"scope":"resume","resume_id":"简历编号"}`。原有 `{"scope":"summary"}` 是项目上下文，
+可能包含选中岗位、薪资和简历信息。
 
 ```sh
 node "<selected-package>/app/tools/job-hunt.mjs" ops
@@ -148,11 +199,15 @@ CodeShell Session 中进行；模拟面试则全程留在面板中逐题作答�
 - Agent 批量找到或手动导入的完整岗位先进入“待筛选”收件箱；列表卡片与残缺 JD 不计入岗位数量，只保留为可删除、可继续补全的线索；“看过”不等于“感兴趣”，也不会自动开始做简历、调研、题库或 Roadmap
 - 待筛选卡片可直接标记“感兴趣 / 忽略”；只有明确关注的岗位进入任务编排器、关注数和平均匹配度统计
 - JD 岗位池采用左右阅读器：左侧搜索、筛选和排序岗位，右侧直接阅读完整 JD、核验说明与来源；匹配分析和投递进度收进次级折叠区
+- 从公司情报、JD 收件箱或活动记录打开具体岗位时，自动定位到对应卡片和详情，只放宽会隐藏该岗位的筛选条件，保留排序。窄屏下点卡片即可阅读，点“返回列表”回到原卡片
 - 岗位卡只保留扫读所需的公司、职位、地点、薪资、完整度、时效和状态；“感兴趣 / 忽略 / 问 Agent / 原始页”收到右侧固定操作栏
 - 收件箱岗位可在岗位池右侧直接阅读完整 JD；简历定制、公司调研和面试准备入口会等到你明确标记“感兴趣”后才开放
 - 岗位搜索会从当前候选人目标方向智能预填，并按项目保存关键词、地点、经验、发布时间、工作方式、排除条件、渠道和数量
 - 每张岗位卡同时显示 JD 完整度与发布/核验时效；受限渠道、来源页面和保存数量进入对应 Session Trace
 - 每个岗位可记录待筛选、感兴趣、准备、投递、招聘沟通、面试、Offer、未通过、撤回和归档阶段，并保存下一步、提醒日期、备注与不可丢失的时间线
+- 编辑投递进度时，切换岗位或筛选后可回到原岗位继续填写。写入失败也可重试。未保存的修改仅在当前页面暂存，点击“放弃修改”、刷新页面或切换项目后清除
+- 面板打开期间，CLI 更新项目后，筛选和未冲突的投递输入会保留。若双方修改同一字段或原岗位已被删除，面板暂停写入。在“查看同步详情”核对后，可选择“放弃本次修改并重新读取”。文件读取失败时，本页输入仍然保留
+- 面板隐藏时暂停定时检查，重新显示、从页面缓存恢复或网络重连时核对项目版本。若保存前的读取被中断，重连后请核对输入并手动重试保存。面板不会自动重发这次保存
 - Agent 可根据用户明确提供的招聘进展更新岗位阶段；生成简历或模拟面试不会被误判成已经投递或进入真实面试
 - 按规范化链接或“渠道 + 公司 + 职位 + 地点”自动去重，并保留原始来源
 - 自动读取当前项目中的 `CODESHELL.md` 与已验证资料，不要求手动添加其他 Repo
@@ -277,9 +332,8 @@ Skill 在实际 CodeShell Bash 中读取 `CODESHELL_WORKSPACE_WRITE_PROTOCOL`，
 面板发起的任务仍通过原 Tool 写入并结束 Trace。已打开的面板会检测外部修改：无未保存
 编辑时自动重新读取，有编辑时提示冲突并停止覆盖。
 
-第一版 CLI 仅支持 `get_job_search_context`、`save_candidate_context`、
-`save_resume_qa_answer`、`save_resume_draft` 四个操作。其余十二个 Tool、可视化预览和
-PDF 导出仍走面板。决策保存在私有经历的 decision/reason/tradeoffs 字段和长期事实问答中；旧简历 `decision` QA 继续保留并链接到问答库。
+CLI 支持的操作见上方列表和 `ops`，可视化预览和 PDF 导出仍走面板。
+决策保存在私有经历的 decision/reason/tradeoffs 字段和长期事实问答中；旧简历 `decision` QA 继续保留并链接到问答库。
 终端用法和后续分期见[能力包方案](../../docs/todo/job-hunt-capability-pack-design.md)。
 
 ## 安装

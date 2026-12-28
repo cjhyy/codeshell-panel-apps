@@ -1483,10 +1483,11 @@ async function installHostStub(
     localDataAvailable = true,
     liveRefreshFailure = "",
     versionedStorage = true,
+    initiallyHidden = false,
   } = {},
 ) {
   await target.addInitScript(
-    ([fixtureCsv, fixtureFingerprint, seed, expectedWorkspaceRoot, fixedNow, rejectedKeys, fileSeed, rejectedWritePaths, seededAutomations, rejectedAutomationNames, rejectedAutomationDeleteIds, fixtureLiveSnapshot, fixtureSelectionSnapshot, fixtureStockDetailSnapshot, fixtureUsStockDetailSnapshot, fixtureHistoryLibrarySummary, fixtureRuntimeNames, fixtureLocalDataAvailable, fixtureLiveRefreshFailure, fixtureVersionedStorage]) => {
+    ([fixtureCsv, fixtureFingerprint, seed, expectedWorkspaceRoot, fixedNow, rejectedKeys, fileSeed, rejectedWritePaths, seededAutomations, rejectedAutomationNames, rejectedAutomationDeleteIds, fixtureLiveSnapshot, fixtureSelectionSnapshot, fixtureStockDetailSnapshot, fixtureUsStockDetailSnapshot, fixtureHistoryLibrarySummary, fixtureRuntimeNames, fixtureLocalDataAvailable, fixtureLiveRefreshFailure, fixtureVersionedStorage, fixtureHidden]) => {
       const persisted = window.localStorage.getItem("quant-lab-e2e-storage");
       const store = new Map(persisted ? JSON.parse(persisted) : seed);
       const persistedFiles = window.localStorage.getItem("quant-lab-e2e-files");
@@ -1547,6 +1548,7 @@ async function installHostStub(
       };
       window.__panelContext = {
         cwd: expectedWorkspaceRoot,
+        ...(fixtureHidden ? { visible: false } : {}),
         trusted: true,
         busy: false,
         availableMethods: ["storage.get", "storage.set", "process.find", "process.resolveEntry", "process.spawn", "process.cancel", "tasks.start", "tasks.find", "tasks.get", "tasks.cancel", "filesystem.getKnownDirectory", "workspace.list", "workspace.readText", "workspace.writeText", "agent.submitPrompt", "agent.task.start", "agent.task.get", "automations.list", "automations.create", "automations.update", "automations.delete", "external.open", "notifications.send", ...(fixtureVersionedStorage ? ["storage.getSnapshot", "storage.compareAndSet", "automations.createUnique", "automations.updateIfRevision", "automations.deleteIfRevision"] : [])],
@@ -2003,6 +2005,7 @@ async function installHostStub(
       localDataAvailable,
       liveRefreshFailure,
       versionedStorage,
+      initiallyHidden,
     ],
   );
 }
@@ -4555,6 +4558,316 @@ async function openScenario(storageSeed, options) {
   return { scenarioContext, scenarioPage };
 }
 
+// A Desktop webview can have a visible DOM while its Host binding is hidden.
+// Even local status and cache reads must wait for a foreground or explicit action.
+for (const tab of ["today", "watch", "research"]) {
+  const seed = tab === "today" ? [] : [[activeTabKey, tab]];
+  // Isolate the Watch restore from optional close-of-day history maintenance.
+  if (tab === "watch") seed.push([scopedStorageKey("selectionAutoRefresh", workspaceRoot),
+    { format: "quant.selection-refresh/1", enabled: false }]);
+  const { scenarioContext, scenarioPage: p } = await openScenario(seed, { initiallyHidden: true });
+  const show = () => p.evaluate(() => {
+    window.__panelContext.visible = true;
+    for (const handler of window.__contextChangedHandlers) handler(structuredClone(window.__panelContext));
+  });
+  const launches = () => p.evaluate(() => window.__hostCalls.filter(c => c.method === "process.spawn")
+    .map(c => ({ entry: c.params.entryHandle, args: c.params.args })));
+  const waitForInputs = () => p.waitForFunction(tab => tab === "research"
+    ? document.querySelector("#run-state").textContent === "已完成"
+    : !document.querySelector("#selection-refresh-once").disabled, tab);
+  await waitForInputs();
+  assert.deepEqual(await p.evaluate(() => [window.__panelContext.visible, document.visibilityState]), [false, "visible"]);
+  assert.equal(await p.locator(`[data-module-tab="${tab}"]`).getAttribute("aria-selected"), "true");
+  assert.deepEqual(await launches(), [], "a hidden binding must not start native processes for " + tab);
+  if (tab === "today") {
+    await p.click("#selection-refresh-once");
+    await waitForInputs();
+    assert.deepEqual((await launches()).filter(call => !call.args.includes("--read-local")).map(call => call.entry).sort(),
+      ["entry:build-a-share-selection", "entry:build-market-pulse"], "a manual refresh still runs one round");
+    await p.reload();
+    await waitForInputs();
+    assert.deepEqual(await launches(), []);
+  }
+  await show();
+  await show();
+  await p.waitForFunction(tab => {
+    const entries = window.__hostCalls.filter(c => c.method === "process.spawn");
+    return (tab === "watch" || entries.some(c => c.params.entryHandle === "entry:initialize-a-share-history" && c.params.args.includes("--status"))) &&
+      (tab === "research" || entries.some(c => c.params.entryHandle === "entry:build-a-share-selection" && c.params.args.includes("--read-local")));
+  }, tab);
+  const calls = await launches();
+  assert.equal(calls.filter(c => c.entry === "entry:initialize-a-share-history").length, tab === "watch" ? 0 : 1);
+  assert.equal(calls.filter(c => c.entry === "entry:build-a-share-selection").length, tab === "research" ? 0 : 1);
+  await scenarioContext.close();
+}
+
+{
+  const { scenarioContext, scenarioPage: p } = await openScenario([], { initiallyHidden: true });
+  await p.waitForFunction(() => !document.querySelector("#selection-refresh-once").disabled);
+  await p.click("#module-tab-holdings");
+  await p.locator("#portfolio-empty").waitFor();
+  assert.equal(await p.evaluate(() => window.__hostCalls.some(c => c.method === "process.spawn")), false,
+    "explicitly opening Holdings while hidden must not load the deferred home module");
+  await scenarioContext.close();
+}
+
+// A saved opt-out must win before any collector runs, even if its read arrives
+// after local data, after several visibility changes or after a project switch.
+{
+  const key = scopedStorageKey("selectionAutoRefresh", workspaceRoot);
+  const secondRoot = "/tmp/quant-refresh-second";
+  const secondKey = scopedStorageKey("selectionAutoRefresh", secondRoot);
+  const { scenarioContext, scenarioPage: p } = await openScenario([]);
+  const toggle = p.locator("#selection-auto-refresh");
+  const once = p.locator("#selection-refresh-once");
+  const ready = () => p.waitForFunction(() =>
+    ["ready", "warning"].includes(document.querySelector("#live-market-board").dataset.state) &&
+    document.querySelector("#a-share-selection-workbench").dataset.state === "ready" &&
+    !document.querySelector("#selection-refresh-once").disabled);
+  const network = () => p.evaluate(() => window.__hostCalls
+    .filter(({ method, params }) => method === "process.spawn" &&
+      ["entry:build-market-pulse", "entry:build-a-share-selection"].includes(params.entryHandle) &&
+      !params.args.includes("--read-local"))
+    .map(({ params }) => params.entryHandle).sort());
+  const cycleVisibility = () => p.evaluate(() => {
+    for (const visible of [false, true, false, true, false, true]) {
+      window.__panelContext.visible = visible;
+      for (const handler of window.__contextChangedHandlers) handler(structuredClone(window.__panelContext));
+    }
+  });
+  await ready();
+  assert.equal(await toggle.isChecked(), true);
+  assert.equal(await p.evaluate(key => window.__storage.has(key), key), false);
+  assert.deepEqual(await network(), ["entry:build-market-pulse"]);
+  await toggle.uncheck();
+  await p.waitForFunction(key => window.__storage.get(key)?.enabled === false, key);
+  await p.reload();
+  await ready();
+  assert.equal(await toggle.isChecked(), false);
+  assert.match(await p.locator("#selection-status").textContent(), /已保留.*选股快照/u);
+  assert.match(await p.locator("#live-market-countdown").textContent(), /已关闭/u);
+  await cycleVisibility();
+  await p.click('[data-module-tab="watch"]');
+  await p.click('[data-module-tab="today"]');
+  await ready();
+  assert.deepEqual(await network(), []);
+  await once.click();
+  await ready();
+  await cycleVisibility();
+  assert.deepEqual(await network(), ["entry:build-a-share-selection", "entry:build-market-pulse"]);
+  assert.equal(await toggle.isChecked(), false);
+  // Another panel wins the versioned write. A failed opt-in is never allowed
+  // to start a collector, even while the original write is in flight.
+  await p.evaluate(key => { window.__holdStorageWrites.add(key); }, key);
+  await toggle.click();
+  await p.waitForFunction(key => window.__pendingStorageWrites.has(key), key);
+  await cycleVisibility();
+  await p.evaluate(key => {
+    window.__storage.set(key, { ...window.__storage.get(key), extra: 1 });
+    window.__pendingStorageWrites.get(key)();
+    window.__rejectStorageReads.add(key);
+  }, key);
+  await p.locator("#selection-refresh-reload").click();
+  await p.waitForFunction(() => document.querySelector("#selection-refresh-status").textContent.includes("设置读取失败"));
+  await p.evaluate(key => window.__rejectStorageReads.delete(key), key);
+  await p.locator("#selection-refresh-reload").click();
+  await p.waitForFunction(() => !document.querySelector("#selection-auto-refresh").disabled);
+  assert.equal(await toggle.isChecked(), false);
+  assert.deepEqual(await network(), ["entry:build-a-share-selection", "entry:build-market-pulse"]);
+  await p.evaluate(({ secondKey, secondRoot }) => {
+    window.__hostCalls.length = 0;
+    window.__holdStorageReads.add(secondKey);
+    window.__switchWorkspace(secondRoot);
+  }, { secondKey, secondRoot });
+  await ready();
+  assert.equal(await toggle.isDisabled(), true);
+  assert.equal(await p.evaluate(key => window.__pendingStorageReads.has(key), secondKey), true);
+  await cycleVisibility();
+  assert.deepEqual(await network(), []);
+  await p.evaluate(root => window.__switchWorkspace(root), workspaceRoot);
+  await ready();
+  await p.evaluate(key => {
+    window.__holdStorageReads.delete(key);
+    window.__pendingStorageReads.get(key)();
+  }, secondKey);
+  await cycleVisibility();
+  assert.equal(await toggle.isChecked(), false);
+  assert.deepEqual(await network(), []);
+  await p.evaluate(root => window.__switchWorkspace(root), secondRoot);
+  await ready();
+  assert.equal(await toggle.isChecked(), true);
+  assert.deepEqual(await network(), ["entry:build-market-pulse"]);
+  await p.evaluate(key => {
+    window.__storage.set(key, { format: "quant.selection-refresh/1", enabled: false });
+    window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+  }, secondKey);
+  await p.waitForFunction(() => !document.querySelector("#selection-auto-refresh").disabled);
+  await cycleVisibility();
+  assert.equal(await toggle.isChecked(), false);
+  assert.deepEqual(await network(), ["entry:build-market-pulse"]);
+  await scenarioContext.close();
+}
+
+// Two panel documents for one project. The bridge fixture keeps one storage
+// map per document, so copy only A's committed record into B's Host storage.
+{
+  const key = scopedStorageKey("selectionAutoRefresh", workspaceRoot);
+  const a = await openScenario([]);
+  const b = await openScenario([]);
+  const writer = a.scenarioPage;
+  const reader = b.scenarioPage;
+  for (const panel of [writer, reader]) await panel.waitForFunction(() =>
+    document.querySelector("#live-market-board").dataset.state === "ready" &&
+    !document.querySelector("#selection-refresh-once").disabled);
+  const network = () => reader.evaluate(() => window.__hostCalls
+    .filter(call => call.method === "process.spawn" &&
+      ["entry:build-a-share-selection", "entry:build-market-pulse"].includes(call.params.entryHandle) &&
+      !call.params.args.includes("--read-local"))
+    .map(call => call.params.entryHandle).sort());
+  const hostVisibility = visible => reader.evaluate(visible => {
+    window.__panelContext.visible = visible;
+    for (const handler of window.__contextChangedHandlers) handler(structuredClone(window.__panelContext));
+  }, visible);
+  const documentVisibility = visible => reader.evaluate(visible => {
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: visible ? "visible" : "hidden" });
+    document.dispatchEvent(new Event("visibilitychange"));
+  }, visible);
+  const reads = () => reader.evaluate(key => window.__hostCalls.filter(call =>
+    call.method === "storage.getSnapshot" && call.params.key === key).length, key);
+  const toggle = reader.locator("#selection-auto-refresh");
+  const settled = () => reader.waitForFunction(() => !document.querySelector("#selection-auto-refresh").disabled);
+  await hostVisibility(false);
+  await writer.locator("#selection-auto-refresh").uncheck();
+  await writer.waitForFunction(key => window.__storage.get(key)?.enabled === false, key);
+  const saved = await writer.evaluate(key => window.__storage.get(key), key);
+  await reader.evaluate(({ key, saved }) => {
+    window.__hostCalls.length = 0;
+    window.__storage.set(key, saved);
+    window.__holdStorageReads.add(key);
+    window.__quantLabNow = "2026-08-27T02:00:00.000Z"; // local selection is now due
+  }, { key, saved });
+  await hostVisibility(true);
+  await reader.waitForFunction(key => window.__pendingStorageReads.has(key) ||
+    window.__hostCalls.some(call => call.method === "process.spawn" && !call.params.args.includes("--read-local")), key);
+  assert.deepEqual(await network(), [], "a due selection must wait for the new foreground read");
+  assert.equal(await toggle.isDisabled(), true);
+  await reader.evaluate(key => {
+    window.__holdStorageReads.delete(key);
+    window.__pendingStorageReads.get(key)();
+  }, key);
+  await settled();
+  assert.equal(await toggle.isChecked(), false);
+  assert.deepEqual(await network(), []);
+  assert.equal(await reads(), 1);
+
+  // A second foreground transition must supersede a slow 'enabled' read.
+  // Host-visible alone does not authorize collection in a hidden document.
+  await documentVisibility(false);
+  await hostVisibility(false);
+  await reader.evaluate(key => {
+    window.__storage.delete(key);
+    window.__pendingStorageReads.delete(key);
+    window.__holdStorageReads.add(key);
+  }, key);
+  await hostVisibility(true);
+  assert.equal(await reads(), 1);
+  await documentVisibility(true);
+  await reader.waitForFunction(key => window.__pendingStorageReads.has(key), key);
+  await documentVisibility(false);
+  await reader.evaluate(({ key, saved }) => {
+    window.__storage.set(key, saved);
+    window.__holdStorageReads.delete(key);
+  }, { key, saved });
+  await documentVisibility(true);
+  await settled();
+  await reader.evaluate(key => window.__pendingStorageReads.get(key)(), key);
+  await hostVisibility(true);
+  await documentVisibility(true);
+  assert.equal(await reads(), 3);
+  assert.equal(await toggle.isChecked(), false);
+  assert.deepEqual(await network(), []);
+
+  // A pending opt-in receipt may itself be older than a new project record.
+  await reader.evaluate(key => { window.__holdStorageWrites.add(key); }, key);
+  await toggle.click();
+  await reader.waitForFunction(key => window.__pendingStorageWrites.has(key), key);
+  await hostVisibility(false);
+  await hostVisibility(true);
+  await reader.evaluate(({ key, saved }) => {
+    window.__pendingStorageWrites.get(key)();
+    window.__storage.set(key, saved);
+    window.__holdStorageWrites.delete(key);
+  }, { key, saved });
+  await settled();
+  assert.equal(await toggle.isChecked(), false);
+  assert.equal(await reads(), 4);
+  assert.deepEqual(await network(), []);
+
+  // A queued launch from the previous visible period is still unstarted.
+  await hostVisibility(false);
+  await reader.evaluate(key => {
+    window.__storage.delete(key);
+    window.__entries = [];
+    const bridge = window.codeshellPanel.call.bind(window.codeshellPanel);
+    window.codeshellPanel.call = async (method, params) => {
+      if (method === "process.resolveEntry" && ["build-market-pulse", "build-a-share-selection"].includes(params.name))
+        await new Promise(resolve => window.__entries.push(resolve));
+      return bridge(method, params);
+    };
+    window.__restoreBridge = () => { window.codeshellPanel.call = bridge; };
+  }, key);
+  await hostVisibility(true);
+  await reader.waitForFunction(() => window.__entries.length === 2);
+  await hostVisibility(false);
+  await reader.evaluate(({ key, saved }) => {
+    window.__storage.set(key, saved);
+    window.__pendingStorageReads.delete(key);
+    window.__holdStorageReads.add(key);
+  }, { key, saved });
+  await hostVisibility(true);
+  await reader.waitForFunction(key => window.__pendingStorageReads.has(key), key);
+  await reader.evaluate(() => {
+    window.__restoreBridge();
+    for (const release of window.__entries) release();
+  });
+  await reader.waitForFunction(() => !document.querySelector("#selection-refresh-once").disabled);
+  assert.deepEqual(await network(), [], "unstarted automatic launches must not escape the foreground gate");
+  await reader.evaluate(key => {
+    window.__holdStorageReads.delete(key);
+    window.__pendingStorageReads.get(key)();
+  }, key);
+  await settled();
+  assert.equal(await toggle.isChecked(), false);
+
+  // A valid opt-in restores both collectors. A subsequent failed read must
+  // block automatic work, while an explicit one-shot still works exactly once.
+  await documentVisibility(false);
+  await reader.evaluate(key => window.__storage.delete(key), key);
+  await documentVisibility(true);
+  await settled();
+  await reader.waitForFunction(() => !document.querySelector("#selection-refresh-once").disabled);
+  assert.equal(await toggle.isChecked(), true);
+  assert.deepEqual(await network(), ["entry:build-a-share-selection", "entry:build-market-pulse"]);
+  await documentVisibility(false);
+  await reader.evaluate(key => {
+    window.__hostCalls.length = 0;
+    window.__rejectStorageReads.add(key);
+    window.__quantLabNow = "2026-08-28T02:00:00.000Z";
+  }, key);
+  await documentVisibility(true);
+  await reader.locator("#selection-refresh-reload").waitFor();
+  assert.match(await reader.locator("#selection-refresh-status").innerText(), /设置读取失败/u);
+  assert.deepEqual(await network(), []);
+  await reader.locator("#selection-refresh-once").click();
+  await reader.waitForFunction(() => !document.querySelector("#selection-refresh-once").disabled);
+  await hostVisibility(false);
+  await hostVisibility(true);
+  assert.deepEqual(await network(), ["entry:build-a-share-selection", "entry:build-market-pulse"]);
+  assert.equal(await reads(), 1, "failed settings require explicit recovery");
+  await a.scenarioContext.close();
+  await b.scenarioContext.close();
+}
+
 // The new beginner flow exercises real controls and invalidates stale reports.
 {
   const { scenarioContext, scenarioPage: p } = await openScenario([], { versionedStorage: true });
@@ -4577,6 +4890,79 @@ async function openScenario(storageSeed, options) {
   assert.match(await p.locator("#plain-research-report").textContent(), /200000.00/);
   await p.evaluate(() => window.__switchWorkspace("/tmp/quant-plain-second"));
   assert.equal(await p.locator("#plain-research-report").isHidden(), true);
+  await scenarioContext.close();
+}
+
+// Check a loaded research page once on return, including older Hosts without
+// compare-and-set. A slow check must never authorize a stale edit.
+for (const versionedStorage of [false, true]) {
+  const { scenarioContext, scenarioPage: p } = await openScenario(
+    [...seededStorage, [activeTabKey, "research"]], { versionedStorage });
+  await p.waitForFunction(() => document.querySelector("#run-state").textContent === "已完成" &&
+    !document.querySelector("#history-refresh").disabled);
+  const visible = next => p.evaluate(next => {
+    window.__panelContext.visible = next;
+    for (const handler of window.__contextChangedHandlers) handler(structuredClone(window.__panelContext));
+  }, next);
+  const methods = () => p.evaluate(key => window.__hostCalls
+    .filter(call => call.params.key === key || ["process.spawn", "tasks.start"].includes(call.method))
+    .map(call => call.method), configurationKey);
+  const read = versionedStorage ? "storage.getSnapshot" : "storage.get";
+  await visible(false);
+  await p.evaluate(key => {
+    window.__hostCalls.length = 0;
+    const other = structuredClone(window.__storage.get(key));
+    other.strategy.fast = 23;
+    other.futureConfigurationField = "other-window";
+    window.__storage.set(key, other);
+    const invoke = window.codeshellPanel.call.bind(window.codeshellPanel);
+    window.codeshellPanel.call = async (method, params) => {
+      const answer = await invoke(method, params);
+      if (params?.key === key && window.rejectCheck) throw Error("offline");
+      if (params?.key === key && ["storage.getSnapshot", "storage.get"].includes(method) && !window.releaseCheck)
+        await new Promise(resolve => { window.releaseCheck = resolve; });
+      return answer;
+    };
+  }, configurationKey);
+  await visible(true);
+  await visible(true);
+  await p.waitForFunction(() => Boolean(window.releaseCheck));
+  await p.fill("#fee-bps", "7");
+  assert.deepEqual(await methods(), [read]);
+  await p.evaluate(() => window.releaseCheck());
+  await p.waitForFunction(() => document.querySelector("#backtest-storage-status").textContent.includes("其他页面或设备"));
+  assert.equal(await p.inputValue("#fast-period"), "17");
+  assert.equal(await p.inputValue("#fee-bps"), "7");
+  assert.equal(await p.evaluate(key => window.__storage.get(key).strategy.fast, configurationKey), 23);
+  assert.deepEqual(await methods(), [read], "no stale write, background collection or automatic retry");
+  const backup = p.waitForEvent("download");
+  await p.click("#backtest-storage-reload");
+  const draft = JSON.parse(await readFile(await (await backup).path(), "utf8"));
+  assert.equal(draft.fields.feeBps, "7");
+  await p.waitForFunction(() => document.querySelector("#fast-period").value === "23");
+  assert.deepEqual(await methods(), [read, read]);
+  await p.fill("#fast-period", "24");
+  await p.waitForFunction(key => window.__storage.get(key).strategy.fast === 24, configurationKey);
+  assert.equal(await p.evaluate(key => window.__storage.get(key).futureConfigurationField, configurationKey), "other-window");
+  await visible(false);
+  await visible(true);
+  await p.waitForFunction(() => document.querySelector("#backtest-storage-status").textContent.includes("一致"));
+  const checked = [read, read, versionedStorage ? "storage.compareAndSet" : "storage.set", read];
+  assert.deepEqual(await methods(), checked);
+  await p.click('[data-module-tab="stock"]');
+  await p.evaluate(() => {
+    window.rejectCheck = true;
+    for (const value of ["hidden", "visible"]) {
+      Object.defineProperty(document, "visibilityState", { value, configurable: true });
+      document.dispatchEvent(new Event("visibilitychange"));
+    }
+  });
+  assert.deepEqual(await methods(), checked, "an inactive Research tab should not be polled");
+  await p.click('[data-module-tab="research"]');
+  await p.waitForFunction(() => document.querySelector("#backtest-storage-status").textContent.includes("无法核对"));
+  await p.fill("#fast-period", "25");
+  assert.deepEqual(await methods(), [...checked, read], "failed checks must not permit blind writes");
+  assert.equal(await p.evaluate(key => window.__storage.get(key).strategy.fast, configurationKey), 24);
   await scenarioContext.close();
 }
 
@@ -4705,7 +5091,7 @@ for (const versionedStorage of [true, false]) {
   });
   await p.click('[data-module-tab="research"]');
   await p.waitForFunction(() => !document.querySelector("#fast-period").disabled);
-  if (!versionedStorage) assert.match(await p.locator("#backtest-storage-status").textContent(), /不支持冲突检查/u);
+  if (!versionedStorage) assert.match(await p.locator("#backtest-storage-status").textContent(), /无法在写入时检查冲突/u);
   await p.fill("#fast-period", "18");
   await p.waitForFunction(() => document.querySelector("#backtest-storage-status").textContent.includes("未确认保存"));
   await p.fill("#fast-period", "19");
@@ -5915,6 +6301,92 @@ const newsFiles = {
   "data/news/subscriptions.json": `${JSON.stringify(newsSubscriptions, null, 2)}\n`,
   "data/news/feed.json": `${JSON.stringify(newsFeed, null, 2)}\n`,
 };
+
+// A CLI page can contain indistinguishable titles. Use its actual ID to find
+// the same record, even after an external edit or deletion during a draft.
+{
+  const { mkdir, mkdtemp, rm, writeFile } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { main } = await import(pathToFileURL(join(panelDir, "tools", "quant-lab.mjs")).href);
+  const path = "portfolio/journal.json";
+  const at = "2026-08-25T09:00:00.000Z";
+  const source = { title: "X".repeat(160), body: "同名记录", tags: [], links: [] };
+  const entries = [7, 6, 5, 4, 3, 2, 1].map(i => createNote(source, {
+    id: `record-0${i}-`.padEnd(96, "a"), now: at,
+  }));
+  const journal = notes => serializeNotes({ ...createEmptyNotes(at), entries: notes });
+  const project = await mkdtemp(join(tmpdir(), "quant-notes-"));
+  let id;
+  try {
+    await mkdir(join(project, "portfolio"));
+    await writeFile(join(project, path), journal(entries));
+    await writeFile(join(project, "request.json"), "{}");
+    const { result } = await main(["notes", "--summary", "--page", "2", "--project", project, "--input-file", "request.json"]);
+    assert.equal(result.entries.length, 2);
+    id = result.entries[0].id;
+    assert.equal(id, entries[1].id);
+  } finally {
+    await rm(project, { recursive: true, force: true });
+  }
+  const { scenarioContext, scenarioPage: p } = await openScenario([[activeTabKey, "notes"]], {
+    workspaceFiles: { [path]: journal(entries) },
+  });
+  await p.setViewportSize({ width: 320, height: 720 });
+  await p.waitForSelector(".note-card");
+  const fits = () => p.evaluate(() => ["#module-notes", "#notes-list", ".note-card", "#notes-form"]
+    .every(selector => { const el = document.querySelector(selector); return el.scrollWidth <= el.clientWidth; }));
+  assert.equal(await fits(), true);
+  assert.equal(await p.locator(".note-card").nth(5).getAttribute("data-note-id"), id);
+  await p.fill("#notes-filter-id", id.slice(0, -1));
+  assert.equal(await p.locator(".note-card").count(), 0);
+  await p.fill("#notes-filter-id", id);
+  assert.equal(await p.locator(".note-card .note-id").innerText(), `ID ${id}`);
+  await p.locator(".note-actions button").filter({ hasText: "编辑" }).click();
+  await p.fill("#notes-body", "本地未保存的修改");
+  const replaceFile = content => p.evaluate(({ path, content }) => {
+    window.__files.set(path, { content, modifiedAt: "200", revision: "200" });
+  }, { path, content });
+  const confirm = async (selector, pattern, accept = false) => {
+    let message;
+    p.once("dialog", dialog => {
+      message = dialog.message();
+      return accept ? dialog.accept() : dialog.dismiss();
+    });
+    await p.click(selector);
+    assert.match(message, pattern);
+  };
+  await confirm("#notes-new", /放弃/u);
+  await replaceFile("{invalid");
+  await p.click("#notes-reload");
+  await p.waitForFunction(() => document.querySelector("#notes-live").textContent.includes("读取失败"));
+  assert.equal(await p.isDisabled("#notes-save"), true);
+  const renamed = createNote({ ...source, title: "另一个窗口的新标题" },
+    { id, createdAt: at, now: "2026-08-26T09:00:00.000Z", revision: 2 });
+  const remaining = entries.filter(note => note.id !== id);
+  await replaceFile(journal([...remaining, renamed]));
+  await p.click("#notes-reload");
+  await p.waitForFunction(() => document.querySelector(".note-card h3")?.textContent === "另一个窗口的新标题");
+  assert.match(await p.innerText("#notes-edit-status"), /另一个窗口的新标题/u);
+  assert.equal((await p.innerText(".note-card header")).includes(renamed.updatedAt), true);
+  assert.equal(await fits(), true);
+  await confirm("#notes-save", /确认覆盖/u);
+  assert.equal(await p.inputValue("#notes-body"), "本地未保存的修改");
+  await replaceFile(journal(remaining));
+  await confirm("#notes-save", /确认覆盖/u, true);
+  await p.waitForFunction(() => document.querySelector("#notes-save").textContent === "另存为新笔记");
+  assert.equal(await p.locator(".note-card").count(), 0);
+  await confirm("#notes-save", /另存/u);
+  assert.equal(await p.inputValue("#notes-body"), "本地未保存的修改");
+  assert.equal(await p.evaluate(() => window.__hostCalls.some(call =>
+    ["workspace.writeText", "process.spawn", "tasks.start", "agent.task.start"].includes(call.method))), false);
+  await confirm("#notes-save", /另存/u, true);
+  await p.waitForFunction(() => document.querySelector(".note-card .note-body")?.textContent === "本地未保存的修改");
+  const newId = await p.inputValue("#notes-filter-id");
+  assert.notEqual(newId, id);
+  assert.equal(await p.locator(".note-card").getAttribute("data-note-id"), newId);
+  assert.equal(await p.evaluate(() => window.__hostCalls.filter(call => call.method === "workspace.writeText").length), 1);
+  await scenarioContext.close();
+}
 
 // M5 link resolution is visible in the real DOM: a deleted transaction stays
 // as an orphan, while a still-present news item whose fingerprint changed is

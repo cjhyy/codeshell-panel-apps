@@ -36,6 +36,39 @@ File opening and playback recheck actual files and use an authorized directory;
 a path in task JSON is never a directory grant. External CLI outputs require the
 original directory to be selected before panel file actions.
 
+Use space-separated words to find downloads by title, source (聊天 / 终端 / 面板),
+task ID, URL, directory or output filename. Task filters apply to both the cards
+and queue details. **Start pending downloads** starts only matching pending
+records in the current list. Pausing, continuing and configuring the shared queue
+still affect the whole project. Chat queries use the unfiltered records.
+In History, **Check files** and **Clear results** apply only to matching records
+at click time. **Clear filters** restores the full list.
+
+While visible, the panel checks pending and active tasks every five seconds.
+After three matching, complete reads with no outstanding work, automatic
+discovery slows to ten seconds, then twenty seconds. A new external job can
+take up to twenty seconds to appear in an idle panel under normal conditions.
+A click, keystroke, Chat context request or manual refresh wakes the observer.
+Partial lists, warnings and failed reads keep the regular cadence.
+
+If CodeShell preloads a hidden panel, project records load without starting a
+Node helper. Task discovery and environment checks wait for the first display,
+user interaction or Chat request that needs them. Chat can read or cancel a task
+as soon as its first queue snapshot is available, even during a slow tool check.
+
+When the Host hides the panel, periodic shared worker queries stop. Chat can
+still request a current snapshot on demand. Showing the panel refreshes the
+list without starting downloads. Refused execution stays paused until a manual
+retry. With a Host project scope and browser storage, reopening the panel
+selects the last explicitly viewed shared task, even when it has since moved to
+History. Only its ID is saved as a view preference. If a partial list omits that
+ID, the panel displays it for verification and waits for a matching record.
+
+After a failed list or queue read, shared controls pause and the last known records
+remain visible. A successful refresh restores controls. Reconnecting never
+replays pending commands. If a terminal changes the queue while the panel is
+saving, the panel shows the newer settings and identifies the rejected change.
+
 ## AI search accounts
 
 AI search defaults to anonymous lookup. Its YouTube and Bilibili account selectors
@@ -76,8 +109,14 @@ own current Host executable grants; no opaque handles or credentials are cached.
 The initial task list includes queue state, avoiding redundant native startup
 queries. Short process lifecycle calls back off within a fixed budget only when
 the Host explicitly rejects them with `RATE_LIMITED`; unknown replies are never
-replayed. Failed commands await a bounded stop request, and the Host retains
-execution custody until the actual process has exited.
+replayed. If an input write has an unknown result, the panel requests cancellation
+without sending EOF. The task and environment helpers discard input and exit if
+EOF does not arrive within 15 seconds. This deadline ends before execution starts.
+Failed commands await a bounded stop request, and the Host retains execution
+custody until the actual process has exited. Scheduled idle reads wait for the
+environment helper to finish. Manual refresh remains available. Hiding the panel
+pauses scheduled reads of both the shared service and Host task queue. Reopening
+refreshes them without resuming queued work.
 
 The panel distinguishes connecting to the Host, restoring tasks and records,
 requesting a helper process, and checking tool results. A pending process request
@@ -116,17 +155,107 @@ video. Dependency changes are observed by the next cached environment check.
 ## Standalone CLI
 
 Resolve `app/tools/video-download.mjs` from the project's selected installed
-package, not a development checkout. `ops` describes current commands and schemas.
+package. `ops` describes current commands and schemas.
 All commands except `ops`/`help` require an explicit absolute `--project`.
+
+### Continue a panel task from the terminal
+
+Use the same project directory and execution host as the panel. Expand
+**当前项目 → 目录、标识与 CLI** in the header to compare the directory with
+the console's `:status` or `jobs --summary` result. If the same path exists
+on multiple hosts, check the execution environment and project identifiers
+when provided. The save location can differ from the project directory.
+If the directory label includes **JSON**, compare the entire quoted string
+with the `project` field in `:status`. Line breaks and direction controls appear as
+escapes. The panel still uses the original path for operations.
+
+When CodeShell reports that the package has no resident console, the heading
+reads **当前项目 → 目录与标识**. You can still verify the project, select a full
+task UUID and use the standalone commands below.
+
+Click the `jobs --summary` example or press Tab from the expanded heading to
+select it. Selecting the example does not execute it or access the clipboard.
+Copy it into the same project's resident Video Download CLI to list shared tasks.
+Use `:commands --read-only 摘要` to find both read commands
+and `:help jobs` for filters. In the `:help status` example, replace
+`<full-uuid>` with the complete task ID from the same project.
+If the directory contains a C0 control character such as a newline, the CLI
+cannot read task records. The panel offers `:status` to verify that directory.
+
+For duplicate titles, use the six-character suffix beside the source label to
+filter the list (for example, `#789abc`). In Task details or an expanded History
+row, click the **full UUID** or press Tab to select it for copying into `--job`.
+The internal `cli:` prefix belongs only to the panel. The following checks are read-only.
+
+```sh
+tool="<package>/app/tools/video-download.mjs"
+project="/absolute/path/to/project"
+node "$tool" jobs --project "$project" --summary --status failed
+node "$tool" jobs --project "$project" --summary --id-suffix 789abc
+node "$tool" queue --project "$project"
+node "$tool" status --project "$project" --summary --job "<full-uuid>"
+```
+
+In the resident console, use `jobs --summary --status failed` or
+`jobs --summary --id-suffix "#789abc"`. Both filters can be combined.
+Matching happens within the first 1,000 scanned entries before the 100-record
+limit. The panel shows full IDs when two tasks share a suffix or its list is
+truncated. A CLI filter can find older matches outside the panel's current list.
+
+In Tasks or History, paste a full UUID or `#789abc` to match only task IDs.
+You can keep the surrounding single or double quotes from the terminal.
+Without the `#`, a six-character suffix also matches text in titles, URLs
+and filenames. Verify the full ID and attempt with
+`status --summary --job "<full-uuid>"` before acting.
+
+`--summary` keeps the full ID, attempt, status, source, update time and any
+cancellation time, archive time or error code. It omits task links, titles,
+request keys, file details and task messages. `jobs --summary` still includes
+the absolute project directory in `result.project`, even for an empty list.
+Remove it before sharing a receipt. The default full records and replies to
+actions such as `retry` may contain sensitive URLs. Keep those replies private.
+
+`jobs` returns up to 100 unarchived records. If a known ID is missing, check
+the project with `:status` in the resident console, then run
+`status --summary --job "<full-uuid>"`. A result with `archivedAt` is archived
+and hidden from the list even though it still reports its last download status.
+Use `:commands 归档` or `:help status` to find this lookup.
+
+For an unarchived task, copy a full ID from `result.jobs[].id` or the
+`result.id` field of `status` into **任务**. If the task has already finished,
+**在下载记录中查找** carries the same ID into History.
+If `result.truncated` is true or `result.warnings` lists unreadable IDs, an
+empty result can be incomplete. Check the affected ID with `status` before
+resubmitting. If directory access fails, the entire list request fails.
+After repairing access or a damaged record, repeat the same read in the
+running console. An empty list creates no project state. Account-backed Host
+tasks use the panel's separate authorized queue.
+
+| Observed state | How to continue |
+| --- | --- |
+| `pending` | Use **开始下载** or `start` with the current `--expected-attempt`. |
+| `queued` | Check `queue`. If paused, **恢复队列** or `resume` resumes the whole project. |
+| `running` with `cancelRequestedAt` | Wait for the worker to exit and check `status` again. |
+| `cancelled` or `failed` | Review the result in History. An explicit retry keeps the ID and advances the attempt. |
+| `interrupted` | Verify the original process has exited before retrying. See [Queue admission and recovery](#queue-admission-and-recovery-0243). |
+| `completed` | Check the files in History or run `check` against that ID. |
+
+A terminal status of `cancelled`, `failed` or `interrupted` can produce exit
+code 1 with a valid JSON result. Inspect `result.status` and `result.attempt`.
+Returning to the panel refreshes the latest record without creating another
+attempt. Select **查看下载记录** to open the matching History row.
+
+### Command examples
 
 ```sh
 node "<package>/app/tools/video-download.mjs" ops
 node "<package>/app/tools/video-download.mjs" doctor --project "/path/to/project"
 node "<package>/app/tools/video-download.mjs" inspect --project "/path/to/project" --input-file inspect.json
 node "<package>/app/tools/video-download.mjs" search --project "/path/to/project" --input-file search.json
-node "<package>/app/tools/video-download.mjs" download --project "/path/to/project" --input-file download.json --background --request-key "stable-operation-id" --source chat
+node "<package>/app/tools/video-download.mjs" download --project "/path/to/project" --input-file download.json --background --request-key "stable-operation-id" --source cli
 node "<package>/app/tools/video-download.mjs" jobs --project "/path/to/project"
 node "<package>/app/tools/video-download.mjs" status --project "/path/to/project" --job "<task-id>"
+node "<package>/app/tools/video-download.mjs" start --project "/path/to/project" --job "<task-id>" --expected-attempt 1 --background
 node "<package>/app/tools/video-download.mjs" cancel --project "/path/to/project" --job "<task-id>"
 node "<package>/app/tools/video-download.mjs" retry --project "/path/to/project" --job "<task-id>" --expected-attempt 1 --background
 node "<package>/app/tools/video-download.mjs" check --project "/path/to/project" --job "<task-id>"
@@ -134,7 +263,7 @@ node "<package>/app/tools/video-download.mjs" archive --project "/path/to/projec
 node "<package>/app/tools/video-download.mjs" queue --project "/path/to/project"
 ```
 
-Input examples:
+Example download request
 
 ```json
 {
@@ -161,6 +290,13 @@ first. `start --job <id> --expected-attempt <n> --background` starts a pending t
 A retry retains its task ID and original request and increments its attempt.
 Provide the observed attempt when automating retries so a lost reply cannot
 restart a later completed attempt.
+
+When working alongside another terminal or a panel, pass the attempt from
+`status` to `cancel`, `check` and `archive` as well. For example,
+`cancel --job <id> --expected-attempt 2` affects only attempt 2. If another
+client has already retried the job, the command returns `ATTEMPT_CONFLICT`.
+Read `status` before deciding what to do next. Without this option these
+commands target the current attempt. Panel actions include the displayed attempt.
 
 The same request key atomically returns the original submission. Reusing a key
 with different content is rejected. Keep the frozen request and key while its
@@ -202,6 +338,18 @@ Changing the project's execution binding invalidates the current page, preservin
 unsaved links for copying and discarding late results. Reopen to load the current
 project. Accepted workers keep their original project. No background operation
 is restarted by opening, closing or migrating a panel.
+
+Host storage takes precedence, including when a project is empty. When the Host
+offers only browser storage, the panel separates queues, download history and
+saved searches by environment, project, execution root and directory. Older
+Hosts that omit project identity entirely retain their directory-only storage.
+An incomplete identity cannot open those records.
+
+Old global history and directory-only records stay in the original browser
+profile. A project with a verified identity never imports them automatically.
+To move items, verify the original environment and project in the previous
+installation, then copy only the links or search terms you want. Review any
+private URL parameters before pasting.
 
 ## Package architecture and validation
 

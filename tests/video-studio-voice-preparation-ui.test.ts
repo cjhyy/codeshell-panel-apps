@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createProject, type Asset, type Project } from "../apps/video-studio/src/model";
+import { createVoiceoverUI } from "../apps/video-studio/src/voiceover-ui";
 import type {
   MediaJob,
   ProductionController,
@@ -290,6 +291,54 @@ test("quiet restoration preserves voice drafts and defers shared library and eng
   assert.equal(f.catalogCalls(), 1);
   assert.equal(libraryCalls, 1);
   assert.deepEqual(await f.ui.initialization(), draft);
+});
+
+test("a replacement reusing project and asset IDs cannot borrow a different recording's draft", async () => {
+  const f = fixture();
+  await f.ui.load({ runtime: false });
+  await f.select();
+  const voiceover = createVoiceoverUI({ enabled: false } as ProductionController, {
+    projectId: () => f.project().id, assets: () => f.project().assets, frame: () => 0,
+    assertEditable() {}, changed() {}, queued() {},
+  });
+  await voiceover.usePreparedVoice((await f.ui.initialization())!);
+  assert.match(voiceover.render(), /这是我本人录下的参考声音/);
+  const key = `video-studio-voice-preparation-${f.project().id}`;
+  const original = structuredClone(f.storage.get(key));
+  const project = f.project();
+  f.changeProject({ ...project, assets: [{ ...reference, mediaId: media("b") }] });
+  await f.ui.load({ runtime: false });
+  assert.doesNotMatch(voiceover.render(), /这是我本人录下的参考声音/);
+  assert.doesNotMatch(f.ui.render(), /这是我本人录下的参考声音/);
+  assert.match(f.ui.render(), /重新选择录音/);
+  assert.deepEqual(f.storage.get(key), original, "Opening the replacement preserves the old draft");
+  f.changeProject(project);
+  await f.ui.load({ runtime: false });
+  assert.equal((await f.ui.initialization())?.referenceText, "这是我本人录下的参考声音。");
+  assert.deepEqual(f.requests, []);
+  voiceover.dispose();
+});
+
+test("older voice drafts retain their original recording across a same-ID import", async () => {
+  const f = fixture();
+  const key = `video-studio-voice-preparation-${f.project().id}`;
+  const legacy = {
+    schemaVersion: 1, scope: f.scope(), projectId: f.project().id, recipes: [],
+    selection: { modelId: "audio8-tts", referenceAssetId: reference.id, referenceText: "旧录音" },
+  };
+  f.storage.set(key, legacy);
+  await f.ui.load({ runtime: false });
+  assert.match(f.ui.render(), /旧录音/);
+  assert.equal(f.writes.length, 0);
+  f.failWrites(true);
+  await assert.rejects(f.ui.rememberReference(), /磁盘已满/);
+  assert.deepEqual(f.storage.get(key), legacy);
+  f.failWrites(false);
+  await f.ui.rememberReference();
+  assert.deepEqual(f.storage.get(key), { ...legacy, referenceMediaId: reference.mediaId });
+  assert.throws(() => validateVoiceRecipes(
+    { ...legacy, referenceMediaId: "/private/audio" }, f.scope(), f.project().id,
+  ));
 });
 
 test("saved reference recording is playable and discoverable before or during model installation", async () => {

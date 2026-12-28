@@ -21,23 +21,28 @@ export class NotesStoreConflictError extends Error {
   }
 }
 
-async function readRaw(hostCall, epoch) {
+async function readRaw(hostCall, epoch, previousFile) {
   checkEpoch(epoch.expectedEpoch, epoch.currentEpoch);
   const listing = await hostCall("workspace.list", { path: "portfolio" });
   checkEpoch(epoch.expectedEpoch, epoch.currentEpoch);
   if (!listing || !Array.isArray(listing.entries) || listing.truncated) {
     throw new Error("portfolio listing is invalid or truncated");
   }
-  const exists = listing.entries.some((item) => item?.kind === "file" && (item.path === NOTES_PATH || item.name === "journal.json"));
-  if (!exists) return { exists: false, content: null, modifiedAt: null, revision: null };
+  const entry = listing.entries.find((item) => item?.path === NOTES_PATH || item?.name === "journal.json");
+  if (!entry) return { exists: false, content: null, modifiedAt: null, revision: null };
+  if (entry.kind !== "file") throw Object.assign(new Error("A regular journal file is required"), { code: "INVALID_PATH" });
+  // Only a visibility check supplies a verified file. Manual reloads and
+  // pre-write conflict checks always read the file, regardless of revision.
+  if (entry.revision != null && entry.revision === previousFile?.revision) return previousFile;
   const result = await hostCall("workspace.readText", { path: NOTES_PATH });
   checkEpoch(epoch.expectedEpoch, epoch.currentEpoch);
   if (!result || typeof result.content !== "string") throw new Error("workspace.readText returned invalid notes content");
   return { exists: true, content: result.content, modifiedAt: result.modifiedAt ?? null, revision: result.revision ?? null };
 }
 
-export async function loadNotes(hostCall, { expectedEpoch, currentEpoch } = {}) {
-  const file = await readRaw(hostCall, { expectedEpoch, currentEpoch });
+export async function loadNotes(hostCall, { expectedEpoch, currentEpoch, previous } = {}) {
+  const file = await readRaw(hostCall, { expectedEpoch, currentEpoch }, previous?.file);
+  if (previous?.document && file.content === previous.file?.content) return { file, document: previous.document };
   return { file, document: file.exists ? parseNotes(file.content) : null };
 }
 
@@ -49,11 +54,14 @@ function sameFile(base, current) {
   return base.content === current.content;
 }
 
-function nextId(document, now) {
+function nextId(document, now, copiedFrom) {
   const stem = `note-${new Date(now).toISOString().replace(/[-:.TZ]/gu, "").slice(0, 14)}`;
-  if (!document.entries.some((entry) => entry.id === stem)) return stem;
+  // The original can disappear within the same second a draft is saved as a copy.
+  const taken = new Set(document.entries.map(entry => entry.id));
+  if (copiedFrom) taken.add(copiedFrom);
+  if (!taken.has(stem)) return stem;
   let suffix = 2;
-  while (document.entries.some((entry) => entry.id === `${stem}-${suffix}`)) suffix += 1;
+  while (taken.has(`${stem}-${suffix}`)) suffix += 1;
   return `${stem}-${suffix}`;
 }
 
@@ -61,7 +69,7 @@ function applyChange(document, change, now) {
   const next = structuredClone(document);
   let note = null;
   if (change.type === "create") {
-    note = createNote(change.draft, { id: nextId(next, now), now });
+    note = createNote(change.draft, { id: nextId(next, now, change.copiedFrom), now });
     if (next.entries.some((entry) => entry.id === note.id)) throw new Error("duplicate note id");
     next.entries.push(note);
   } else {

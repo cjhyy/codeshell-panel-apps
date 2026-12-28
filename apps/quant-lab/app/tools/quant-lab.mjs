@@ -11,17 +11,19 @@ import {
   analyzeDataset,
   evaluateWatchItem,
   fingerprintBars,
+  isSafeProjectPath,
   parameterSweep,
   parseOhlcvCsv,
   runBacktest,
   walkForward,
 } from "../engine.mjs";
 import { deriveHoldings, parseTransactions } from "../portfolio.mjs";
-import { MAX_NOTES_BYTES, NOTES_PATH, buildReviewTimeline, parseNotes } from "../notes.mjs";
+import { MAX_NOTES_BYTES, NOTES_PATH, buildReviewTimeline, isNoteId, parseNotes } from "../notes.mjs";
 
 const INPUT_BYTES = 64 * 1024;
 const DATA_BYTES = 16 * 1024 * 1024;
 const OUTPUT_BYTES = 16 * 1024 * 1024;
+const NOTES_PAGE_SIZE = 5;
 const MAX_BARS = 100_000;
 const MAX_WORK = 20_000_000;
 const number = { type: "number" };
@@ -79,7 +81,7 @@ const ranges = object(
   ),
 );
 const primitiveRule = {
-  type: choice("price-below", "rsi-oversold", "drawdown-from-high", "signal-entry", "compound"),
+  type: choice("price-below", "rsi-oversold", "drawdown-from-high", "signal-entry"),
   price: number,
   period: integer(2, MAX_BARS),
   threshold: number,
@@ -87,18 +89,48 @@ const primitiveRule = {
   pct: number,
   strategy,
 };
-const rule = object(
-  {
+const priceThreshold = {
+  if: { properties: { type: { const: "price-below" } } },
+  then: { required: ["price"], properties: { price: { type: "number", exclusiveMinimum: 0 } } },
+};
+const rule = {
+  ...object({
     ...primitiveRule,
+    type: choice(...primitiveRule.type.enum, "compound"),
     operator: choice("and", "or"),
-    conditions: { ...array(object(primitiveRule, ["type"]), 4), minItems: 2 },
-  },
-  ["type"],
-);
+    conditions: { ...array({ ...object(primitiveRule, ["type"]), ...priceThreshold }, 4), minItems: 2 },
+  }, ["type"]),
+  allOf: [
+    priceThreshold,
+    { if: { properties: { type: { const: "compound" } } }, then: { required: ["operator", "conditions"] } },
+  ],
+};
+// Publish the same cross-field constraints enforced by research and observe.
+const experiment = {
+  oneOf: [{ required: ["preset"] }, { required: ["configuration"] }],
+  not: { required: ["preset", "ranges"] },
+};
+const preset = choice(...RESEARCH_PRESETS.map(item => item.id));
 const schemas = {
-  presets: object({}),
-  research: object({ csv: string, demo: { type: "boolean" }, preset: choice(...RESEARCH_PRESETS.map(item => item.id)), configuration, ranges,
-    market: choice("cn", "us"), format: choice("json", "markdown"), options: object({ inSampleBars: integer(30, MAX_BARS), outOfSampleBars: integer(10, MAX_BARS), warmupBars: integer(0, MAX_BARS) }) }),
+  presets: {
+    description: "直接输入 presets 即可列出本地研究预设，无需项目数据。把预设 id 填入 research 请求的 preset 字段。",
+    ...object({}),
+  },
+  research: {
+    description: "用 --input-file 指定项目内的 JSON 文件。数据选 csv 或 demo=true 合成样本，规则选 preset 或完整 configuration。只有自定义规则可指定 ranges。",
+    ...object({
+      csv: string,
+      demo: { type: "boolean", const: true },
+      preset, configuration, ranges,
+      market: choice("cn", "us"),
+      format: {
+        ...choice("json", "markdown"),
+        description: "两种取值均返回 JSON，Markdown 报告在 result.markdown 中。",
+      },
+      options: object({ inSampleBars: integer(30, MAX_BARS), outOfSampleBars: integer(10, MAX_BARS), warmupBars: integer(0, MAX_BARS) }),
+    }),
+    allOf: [{ oneOf: [{ required: ["csv"] }, { required: ["demo"] }] }, experiment],
+  },
   dataset: object({ csv: string }, ["csv"]),
   backtest: object({ csv: string, configuration, includeSeries: { type: "boolean" } }, [
     "csv",
@@ -126,20 +158,41 @@ const schemas = {
     },
     ["csv", "configuration", "ranges"],
   ),
-  watch: object(
-    {
+  watch: {
+    description: "根据本地 CSV 检查一次，不启动持续监控。price-below 需要正数 price，signal-entry 需要规则或 item 中的 strategy。compound 用 and 或 or 组合 2 到 4 条简单规则，不能嵌套。",
+    ...object({
       csv: string,
       item: object({ symbol: { ...string, maxLength: 32 }, rule, strategy }, ["symbol", "rule"]),
-    },
-    ["csv", "item"],
-  ),
-  portfolio: object({ ledger: string }),
-  notes: object({ path: string, ledger: string }),
+    }, ["csv", "item"]),
+  },
+  portfolio: {
+    description: "直接输入 portfolio 查看持仓数量、成本和现金。默认读取项目账本 portfolio/transactions.json，缺少文件时返回 FILE_NOT_FOUND，不会创建文件。改用其他账本时，用 --input-file 指定请求 JSON，将 ledger 设为账本的项目相对路径。查询不请求行情，不提供实时市值或浮动盈亏。",
+    ...object({ ledger: string }),
+  },
+  notes: {
+    description: `notes --summary [--page N] 按最近更新列出笔记 ID 与标题。默认第 1 页，每页 ${NOTES_PAGE_SIZE} 条。page 是当前页，total 是总条数，totalPages 是总页数。缺少笔记文件时返回 FILE_NOT_FOUND，查询不会创建文件。空笔记本保留第 1 页，total=0。读取失败时请检查文件格式和读取权限。notes --id <完整ID> 区分大小写，只返回匹配的单条笔记详情。两种查询互斥，均可指定 path，不能带 ledger。单独运行 notes 返回全部笔记和时间线。`,
+    ...object({ path: string, ledger: string }),
+  },
 };
-schemas.observe = observationInputSchema(object({
-  csv: string, preset: choice(...RESEARCH_PRESETS.map(item => item.id)), configuration, ranges,
-  market: choice("cn", "us"), options: schemas.research.properties.options,
-}, ["csv"]));
+const observation = observationInputSchema({
+  ...object({
+    csv: string, preset, configuration, ranges,
+    market: choice("cn", "us"), options: schemas.research.properties.options,
+  }, ["csv"]),
+  ...experiment,
+});
+schemas.observe = {
+  description: "plan 会写入项目，需要 task 指定本地 csv 和 preset 或完整 configuration。tick、status、stop 只接受 action 和 runId。每次 tick 执行一轮，控制台不会定时运行。",
+  ...observation,
+  properties: {
+    ...observation.properties,
+    runId: { ...observation.properties.runId, pattern: "^[a-z0-9][a-z0-9-]{0,47}$" },
+  },
+  oneOf: [
+    { properties: { action: { const: "plan" } }, required: ["task"] },
+    { properties: { action: choice("tick", "status", "stop") }, maxProperties: 2 },
+  ],
+};
 const aliases = {
   analyze: "dataset",
   "dataset/analyze": "dataset",
@@ -187,9 +240,9 @@ function validate(value, schema, path = "input", depth = 0) {
   if (schema.type === "object") {
     if (!value || typeof value !== "object" || Array.isArray(value))
       throw failure("INVALID_INPUT", `${path}: object required`);
-    for (const key of Object.keys(value)) {
+    for (const [index, key] of Object.keys(value).entries()) {
       if (!Object.hasOwn(schema.properties, key))
-        throw failure("INVALID_INPUT", `${path}.${key}: unknown field`);
+        throw failure("INVALID_INPUT", `${path}: unknown field at property ${index + 1}`);
       validate(value[key], schema.properties[key], `${path}.${key}`, depth + 1);
     }
     for (const key of schema.required)
@@ -220,28 +273,19 @@ function validate(value, schema, path = "input", depth = 0) {
 }
 
 function projectPath(value) {
-  if (
-    typeof value !== "string" ||
-    !value ||
-    value.length > 512 ||
-    isAbsolute(value) ||
-    /[\\:\u0000-\u001f\u007f]/u.test(value) ||
-    value
-      .split("/")
-      .some(
-        (part) =>
-          !part || part === "." || part === ".." || part.startsWith(".") || part === "node_modules",
-      )
-  )
+  if (!isSafeProjectPath(value))
     throw failure(
       "INVALID_PATH",
-      "Data paths must be project-relative files without hidden, parent or symlink components",
+      "Use a project-relative file without hidden, parent, reserved, node_modules or symlink components",
     );
   return value;
 }
 
-async function readProjectFile(root, value, maximum) {
+async function readProjectFile(root, value, maximum, location) {
   projectPath(value);
+  // JSON escapes can leave lone surrogates after strict UTF-8 decoding.
+  // Node would encode them as U+FFFD and could open a different file.
+  if (!value.isWellFormed()) throw failure("INVALID_PATH", `${location}: path must be valid Unicode`);
   let current = root;
   let handle;
   try {
@@ -283,8 +327,12 @@ async function readProjectFile(root, value, maximum) {
       throw failure("INVALID_INPUT", "File must contain valid UTF-8 text");
     }
   } catch (error) {
+    // Native filesystem errors can include both the private request value and
+    // the absolute project directory. Report only the public input location.
     if (error.code === "ENOENT")
-      throw failure("FILE_NOT_FOUND", `Project file is missing: ${value}`);
+      throw failure("FILE_NOT_FOUND", `${location}: project file is missing`);
+    if (error.syscall && error.code)
+      throw failure(error.code, `${location}: could not read the project file`);
     throw error;
   } finally {
     await handle?.close();
@@ -368,9 +416,47 @@ function validateConfiguration(input) {
   }
 }
 
-export async function runQuantLab(command, input, { project = process.cwd() } = {}) {
+function validationMessage(error) {
+  // The portfolio validator appends unknown JSON keys verbatim to the path.
+  // Keep only the schema-defined container and its array indices.
+  if (error.name === "PortfolioValidationError" && error.issues.some(issue => issue.code === "unknown-field")) {
+    return error.issues.map(({ path, code, message }) => {
+      if (code === "unknown-field")
+        path = /^(?:accounts|instruments|transactions)\[\d+\](?:\.source)?(?=\.)/u.exec(path)?.[0] ?? "$";
+      return `${path}: ${message}`;
+    }).join("; ");
+  }
+  return error.message;
+}
+
+function notesSummary(entries, page) {
+  const total = entries.length;
+  const totalPages = Math.max(1, Math.ceil(total / NOTES_PAGE_SIZE));
+  if (!Number.isSafeInteger(page) || page < 1 || page > totalPages)
+    throw failure("INVALID_ARGUMENT", `--page 需要 1 到 ${totalPages} 的整数，共 ${total} 条笔记`);
+  const start = (page - 1) * NOTES_PAGE_SIZE;
+  return {
+    page, pageSize: NOTES_PAGE_SIZE, total, totalPages,
+    entries: entries
+      .toSorted((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id))
+      .slice(start, start + NOTES_PAGE_SIZE)
+      .map(({ id, title }) => ({ id, title })),
+  };
+}
+
+function validateNotesOptions(command, notesPage, noteId) {
+  if (notesPage !== undefined && command !== "notes")
+    throw failure("INVALID_ARGUMENT", "--summary 仅适用于 notes");
+  if (noteId === undefined) return;
+  if (command !== "notes") throw failure("INVALID_ARGUMENT", "--id 仅适用于 notes");
+  if (notesPage !== undefined) throw failure("INVALID_ARGUMENT", "--id 不能与 --summary 或 --page 同用");
+  if (!isNoteId(noteId)) throw failure("INVALID_ARGUMENT", "--id 需要完整笔记 ID，请先用 notes --summary 查看");
+}
+
+export async function runQuantLab(command, input, { project = process.cwd(), notesPage, noteId } = {}) {
   const selectedPackage = await packageIdentity();
   command = aliases[command] ?? command;
+  validateNotesOptions(command, notesPage, noteId);
   if (command === "ops" || command === "--help")
     return {
       ok: true,
@@ -398,11 +484,11 @@ export async function runQuantLab(command, input, { project = process.cwd() } = 
         readOnly: false,
         readOnlyCommands: Object.keys(schemas).filter(name => name !== "observe"),
         input:
-          "--input-file <project-relative.json> or one JSON object on stdin; --project defaults to cwd",
+          "Use --input-file <project-relative.json>. Only the standalone CLI accepts one JSON object on stdin. The console reads one command per line. --project defaults to cwd and is fixed at launch.",
       },
     };
   if (!Object.hasOwn(schemas, command))
-    throw failure("INVALID_ARGUMENT", `Unknown command: ${command ?? "(missing)"}; use ops`);
+    throw failure("INVALID_ARGUMENT", "A supported command is required; use ops");
   validate(input, schemas[command]);
   validateConfiguration(input);
   if (command === "presets") return { ok: true, command, package: selectedPackage, result: { presets: RESEARCH_PRESETS, note: "实验规则，不承诺收益；cn 默认双边各5.5bps/滑点10bps，us为1/5bps，均为研究假设。" } };
@@ -430,9 +516,9 @@ export async function runQuantLab(command, input, { project = process.cwd() } = 
       let bars, metadata = null;
       if (input.csv) {
         if (!input.csv.toLowerCase().endsWith(".csv")) throw failure("INVALID_PATH", "csv must name a .csv file");
-        bars = parseOhlcvCsv(await readProjectFile(root, input.csv, DATA_BYTES));
+        bars = parseOhlcvCsv(await readProjectFile(root, input.csv, DATA_BYTES, "input.csv"));
         let sidecar;
-        try { sidecar = await readProjectFile(root, input.csv.replace(/\.csv$/i, ".meta.json"), INPUT_BYTES); }
+        try { sidecar = await readProjectFile(root, input.csv.replace(/\.csv$/i, ".meta.json"), INPUT_BYTES, "input.csv metadata"); }
         catch (error) { if (error.code !== "FILE_NOT_FOUND") throw error; }
         if (sidecar !== undefined) metadata = parseResearchMetadata(sidecar, bars);
       }
@@ -440,7 +526,7 @@ export async function runQuantLab(command, input, { project = process.cwd() } = 
     } else if (command === "portfolio") {
       const path = input.ledger ?? "portfolio/transactions.json";
       const { ledger, fingerprint } = parseTransactions(
-        await readProjectFile(root, path, DATA_BYTES),
+        await readProjectFile(root, path, DATA_BYTES, input.ledger ? "input.ledger" : path),
       );
       result = {
         path,
@@ -453,20 +539,30 @@ export async function runQuantLab(command, input, { project = process.cwd() } = 
           "No current prices supplied; market value and unrealized P&L remain unavailable.",
       };
     } else if (command === "notes") {
+      if ((notesPage !== undefined || noteId !== undefined) && input.ledger)
+        throw failure("INVALID_INPUT", "笔记摘要和单条详情不使用账本，请移除 ledger");
       const path = input.path ?? NOTES_PATH;
-      const document = parseNotes(await readProjectFile(root, path, MAX_NOTES_BYTES));
-      const ledger = input.ledger
-        ? parseTransactions(await readProjectFile(root, input.ledger, DATA_BYTES)).ledger
-        : undefined;
-      result = {
-        path,
-        document,
-        timeline: buildReviewTimeline({ notes: document.entries, ledger }),
-      };
+      const document = parseNotes(await readProjectFile(root, path, MAX_NOTES_BYTES, input.path ? "input.path" : NOTES_PATH));
+      if (notesPage !== undefined) {
+        result = { path, ...notesSummary(document.entries, notesPage) };
+      } else if (noteId !== undefined) {
+        const note = document.entries.find(entry => entry.id === noteId);
+        if (!note) throw failure("NOTE_NOT_FOUND", "未找到该笔记，请用 notes --summary 核对完整 ID 和大小写");
+        result = { path, note };
+      } else {
+        const ledger = input.ledger
+          ? parseTransactions(await readProjectFile(root, input.ledger, DATA_BYTES, "input.ledger")).ledger
+          : undefined;
+        result = {
+          path,
+          document,
+          timeline: buildReviewTimeline({ notes: document.entries, ledger }),
+        };
+      }
     } else {
       if (!input.csv.toLowerCase().endsWith(".csv"))
         throw failure("INVALID_PATH", "csv must name a .csv file");
-      const bars = parseOhlcvCsv(await readProjectFile(root, input.csv, DATA_BYTES));
+      const bars = parseOhlcvCsv(await readProjectFile(root, input.csv, DATA_BYTES, "input.csv"));
       if (bars.length > MAX_BARS)
         throw failure("INPUT_TOO_LARGE", `CSV accepts at most ${MAX_BARS} bars`);
       const dataset = {
@@ -531,31 +627,50 @@ export async function runQuantLab(command, input, { project = process.cwd() } = 
       }
     }
   } catch (error) {
-    if (error.name?.endsWith("ValidationError")) throw failure("INVALID_INPUT", error.message);
+    if (command === "notes" && notesPage !== undefined && !input.path) {
+      if (error.code === "FILE_NOT_FOUND")
+        throw failure(error.code, `未找到 ${NOTES_PATH}。查询不会创建文件。新项目可在「笔记」保存第一条后再查。`);
+      if (error.code === "EACCES" || error.code === "EPERM")
+        throw failure(error.code, `无法读取 ${NOTES_PATH}，请检查项目读取权限后重试。`);
+      if (error.name === "NotesValidationError")
+        throw failure("INVALID_INPUT", `请检查 ${NOTES_PATH} 的笔记格式。${validationMessage(error)}`);
+    }
+    if (error.name?.endsWith("ValidationError")) throw failure("INVALID_INPUT", validationMessage(error));
     if (error.code) throw error;
     throw failure("INVALID_INPUT", error.message);
   }
   return { ok: true, command, package: selectedPackage, result };
 }
 
-export async function main(argv = process.argv.slice(2)) {
+export async function main(argv = process.argv.slice(2), { readStdin = true } = {}) {
   let command,
     project = process.cwd(),
     inputFile;
   const used = new Set();
+  let page = 1, noteId;
   for (let index = 0; index < argv.length; index++) {
     const token = argv[index];
-    if (["--project", "--input-file"].includes(token)) {
+    if (["--project", "--input-file", "--summary", "--page", "--id"].includes(token)) {
       if (used.has(token)) throw failure("INVALID_ARGUMENT", `Duplicate option: ${token}`);
       used.add(token);
+      if (token === "--summary") continue;
       const value = argv[++index];
       if (!value || value.startsWith("--"))
         throw failure("INVALID_ARGUMENT", `${token} requires a value`);
       if (token === "--project") project = value;
-      else inputFile = value;
+      else if (token === "--id") noteId = value;
+      else if (token === "--page") {
+        if (!/^[1-9]\d*$/u.test(value) || !Number.isSafeInteger(Number(value)))
+          throw failure("INVALID_ARGUMENT", "--page 需要从 1 开始的整数");
+        page = Number(value);
+      } else inputFile = value;
     } else if (!command && (token === "--help" || !token.startsWith("-"))) command = token;
-    else throw failure("INVALID_ARGUMENT", `Unknown argument: ${token}`);
+    else throw failure("INVALID_ARGUMENT", `Unknown argument ${index + 1}; use ops`);
   }
+  if (used.has("--page") && !used.has("--summary"))
+    throw failure("INVALID_ARGUMENT", "请使用 notes --summary --page N");
+  const notesPage = used.has("--summary") ? page : undefined;
+  validateNotesOptions(command, notesPage, noteId);
   if (command === "ops" || command === "--help") {
     if (inputFile) throw failure("INVALID_ARGUMENT", "ops does not accept an input file");
     return runQuantLab(command, {}, { project });
@@ -570,11 +685,12 @@ export async function main(argv = process.argv.slice(2)) {
     } catch {
       throw failure("INVALID_PATH", "The selected project directory is unavailable");
     }
-    text = await readProjectFile(root, inputFile, INPUT_BYTES);
+    text = await readProjectFile(root, inputFile, INPUT_BYTES, "--input-file");
+    if (!text.trim()) throw failure("INVALID_INPUT", "--input-file must contain a JSON object");
   } else {
     const chunks = [];
     let bytes = 0;
-    if (!process.stdin.isTTY)
+    if (readStdin && !process.stdin.isTTY)
       for await (const chunk of process.stdin) {
         bytes += chunk.length;
         if (bytes > INPUT_BYTES)
@@ -587,7 +703,9 @@ export async function main(argv = process.argv.slice(2)) {
       throw failure("INVALID_INPUT", "Input must contain valid UTF-8 text");
     }
   }
-  return runQuantLab(command, text.trim() ? json(text) : {}, { project });
+  return runQuantLab(command, text.trim() ? json(text) : {}, {
+    project, notesPage, noteId,
+  });
 }
 
 const invokedPath = process.argv[1]
@@ -614,6 +732,7 @@ if (invokedPath && pathToFileURL(invokedPath).href === import.meta.url) {
         "INVALID_INPUT",
         "INVALID_PATH",
         "FILE_NOT_FOUND",
+        "NOTE_NOT_FOUND",
         "INPUT_TOO_LARGE",
         "WORK_LIMIT",
       ].includes(code)

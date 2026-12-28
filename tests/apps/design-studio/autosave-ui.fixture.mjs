@@ -15,7 +15,7 @@ export const source = name => serializeDesignDocument(normalizeDesignDocument({
   activePageId: "page-1", pages: [{ id: "page-1", name: "One", children: [] }],
 }));
 
-export async function fixture(t, { blank = false, browserOnly = false, sourceOverrides = new Map(), sourceRoot = root, initialSource, gpu = false, extraFiles = new Map() } = {}) {
+export async function fixture(t, { blank = false, browserOnly = false, sourceOverrides = new Map(), sourceRoot = root, initialSource, gpu = false, visible = true, clock = false, extraFiles = new Map() } = {}) {
   const serveRoot = `${resolve(sourceRoot)}${sep}`;
   const files = new Map(), records = new Map(), calls = [], errors = [], dialogs = [];
   for (const [path, content] of extraFiles) files.set(`/project/A:${path}`, content);
@@ -80,9 +80,9 @@ export async function fixture(t, { blank = false, browserOnly = false, sourceOve
       }
       throw Error(`Unsupported ${method}`);
     });
-    await page.addInitScript(gpu => {
+    await page.addInitScript(({ gpu, visible }) => {
       let scope = "/project/A", listener;
-      const state = { cwd: scope, sessionId: scope, trusted: true, visible: true, busy: false,
+      const state = { cwd: scope, sessionId: scope, trusted: true, visible, busy: false,
         ...(gpu ? { capabilities: { packageAssets: { wasm: true, fetch: "package" } } } : {}),
         availableMethods: ["storage.getSnapshot", "storage.compareAndSet", "storage.get", "storage.set", "workspace.info", "workspace.list", "workspace.readText", "workspace.writeText"] };
       window.tools = {};
@@ -91,8 +91,11 @@ export async function fixture(t, { blank = false, browserOnly = false, sourceOve
         on: (name, callback) => { if (name === "context.changed") listener = callback; }, registerTool(name, callback) { window.tools[name] = callback; },
       };
       window.switchAutosaveProject = next => { scope = next; state.cwd = next; state.sessionId = next; listener?.({ ...state }); };
-    }, gpu);
+      window.updateAutosaveContext = patch => { Object.assign(state, patch); listener?.({ ...state }); };
+      window.showPanel = next => { state.visible = next; listener?.({ ...state }); };
+    }, { gpu, visible });
   }
+  if (clock) await page.clock.install({ time: new Date("2026-01-01T00:00:00Z") });
   await page.goto(`http://127.0.0.1:${server.address().port}/index.html`);
   await page.waitForFunction(() => !document.querySelector(".workspace").inert);
   async function rename(name) { await page.locator("#prop-document-name").fill(name); }

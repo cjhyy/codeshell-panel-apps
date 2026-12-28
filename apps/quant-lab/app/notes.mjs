@@ -24,7 +24,9 @@ function object(value, path) {
 
 function exact(value, allowed, path) {
   object(value, path);
-  for (const key of Object.keys(value)) if (!allowed.includes(key)) fail("unknown-field", `${path}.${key}`, "field is not allowed");
+  // Unknown keys may contain private text from an unrelated entry. Report
+  // only the validated container and its array indices to all readers.
+  for (const key of Object.keys(value)) if (!allowed.includes(key)) fail("unknown-field", path, "field is not allowed");
 }
 
 function string(value, path, maximum, { empty = false } = {}) {
@@ -72,9 +74,13 @@ function iso(value, path) {
   return new Date(milliseconds).toISOString();
 }
 
+export function isNoteId(value) {
+  return typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/u.test(value);
+}
+
 function noteId(value, path) {
   const result = string(value, path, 96);
-  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/u.test(result)) {
+  if (!isNoteId(result)) {
     fail("invalid-id", path, "safe note id required");
   }
   return result;

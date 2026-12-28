@@ -706,7 +706,7 @@ export function createMarketInsightsController(options) {
         ? `已读取最近 ${insights.length} 份快报${totalInsights > insights.length ? `（项目共 ${totalInsights} 份）` : ""}；按需查看，使用前请核对数据日期。${skipped ? `另有 ${skipped} 份未通过校验、未显示。` : ""}`
         : skipped
           ? `没有可显示的快报；${skipped} 份文件未通过校验。`
-          : "实时行情已独立自动刷新；需要复盘时，可按需保存一份盘面解读。";
+          : "盘面按选股页设置刷新，需要复盘时可保存一份盘面解读。";
       elements.state.dataset.tone = skipped ? "warning" : "idle";
       render();
     } catch (error) {

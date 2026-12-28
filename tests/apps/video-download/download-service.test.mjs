@@ -79,9 +79,9 @@ function fixture({ run, call, changed } = {}) {
       if (invalidated)
         throw Object.assign(new Error("project changed"), { code: "PROJECT_CHANGED" });
     },
-    onChanged(records, result) {
+    onChanged(records, result, details) {
       changes.push({ records, result });
-      changed?.(records, result);
+      changed?.(records, result, details);
     },
     onError(value) {
       errors.push(value);
@@ -138,6 +138,203 @@ test("an empty project keeps discovering tasks submitted by Chat without panel-c
   await until(() => app.service.records.length === 1);
   assert(app.runs.length >= 2);
   assert(app.runs.every(({ input }) => input.action === "list"));
+});
+
+function observationClock(t) {
+  let tick;
+  t.mock.method(globalThis, "setInterval", (callback, interval) => {
+    assert.equal(interval, 5000);
+    tick = callback;
+    return {};
+  });
+  return async (ticks = 1) => {
+    for (let i = 0; i < ticks; i++) {
+      tick();
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+  };
+}
+
+test("confirmed idle snapshots back off in steps and a newly discovered CLI job restores every tick", async (t) => {
+  const tick = observationClock(t);
+  let snapshot = { jobs: [], queue: queue() };
+  const app = fixture({ run: () => response(snapshot) });
+  t.after(() => app.service.destroy());
+  await app.service.startObserving();
+  const observed = [];
+  for (let i = 1; i <= 24; i++) {
+    const before = app.runs.length;
+    await tick();
+    if (app.runs.length > before) observed.push(i * 5);
+  }
+  assert.deepEqual(observed, [5, 10, 20, 40, 60, 80, 100, 120]);
+  snapshot = { jobs: [job()], queue: queue({ active: 1 }) };
+  await tick(4);
+  assert.deepEqual(app.service.records, [job()]);
+  const before = app.runs.length;
+  await tick(12);
+  assert.equal(app.runs.length - before, 12);
+  assert(app.runs.every(({ input }) => input.action === "list"));
+});
+
+test("only complete, idle and unchanged history can reduce automatic list reads", async (t) => {
+  const tick = observationClock(t);
+  const done = job({ status: "completed", updatedAt: 240 });
+  let snapshot = { jobs: [done], queue: queue() };
+  const app = fixture({ run: () => response(snapshot) });
+  t.after(() => app.service.destroy());
+  await app.service.startObserving();
+  await tick(4);
+  assert.equal(app.runs.length, 4);
+  snapshot = { jobs: [done], queue: queue({ revision: 2 }) };
+  await tick(5);
+  assert.equal(app.runs.length, 6, "new queue revisions restore the 5 s cadence");
+  for (const change of [
+    { jobs: [], truncated: true },
+    { jobs: [], warnings: [{ code: "RECORD_UNREADABLE" }] },
+    { jobs: [], queue: queue({ active: 1 }) },
+    { jobs: [], queue: queue({ warnings: [{ code: "INVALID_SLOT" }] }) },
+    ...["pending", "queued", "running", "cancelling", "paused", "restored"].map(
+      (status) => ({ jobs: [job({ status })] }),
+    ),
+  ]) {
+    snapshot = { queue: queue(), ...change };
+    const before = app.runs.length;
+    await tick(6);
+    assert.equal(app.runs.length - before, 6, JSON.stringify(change));
+  }
+});
+
+test("only identical idle data can reuse history, and a failed read forces a fresh display", async (t) => {
+  const done = job({ status: "completed", files: [{ path: "video.mp4", bytes: 9 }] });
+  let snapshot = { jobs: [done], queue: queue() };
+  const identical = [];
+  const app = fixture({
+    run() {
+      if (!snapshot) throw new Error("offline");
+      return response(snapshot);
+    },
+    changed(_records, _result, details) { identical.push(details.sameIdleList); },
+  });
+  t.after(() => app.service.destroy());
+  const read = async (expected) => {
+    await app.service.refresh();
+    assert.equal(identical.at(-1), expected);
+  };
+  await read(false);
+  await read(true);
+  done.files[0].bytes++;
+  await read(false);
+  snapshot = null;
+  await assert.rejects(app.service.refresh(), /offline/);
+  snapshot = { jobs: [done], queue: queue() };
+  await read(false);
+  await read(true);
+  snapshot.truncated = true;
+  await read(false);
+  snapshot = { jobs: [job()], queue: queue({ active: 1 }) };
+  await read(false);
+  await read(false);
+  assert.equal(app.runs.length, 9, "each explicit refresh must still read the project");
+});
+
+test("explicit reads, visibility, and user activity wake idle polling without repeating work", async (t) => {
+  const tick = observationClock(t);
+  const app = fixture();
+  t.after(() => app.service.destroy());
+  await app.service.startObserving();
+  for (const wake of [
+    () => app.service.refresh(),
+    () => { app.service.setVisible(false); app.service.setVisible(true); },
+    () => { app.service.wake(); app.service.wake(); },
+  ]) {
+    await tick(4);
+    const count = app.runs.length;
+    await wake();
+    await new Promise((resolve) => setImmediate(resolve));
+    await tick(1);
+    assert.equal(app.runs.length - count, 2);
+  }
+  app.service.pauseObserving();
+  const count = app.runs.length;
+  app.service.wake();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(app.runs.length, count);
+  assert(app.runs.every(({ input }) => input.action === "list"));
+});
+
+test("a failed discovery or a user command ends idle backoff immediately", async (t) => {
+  const tick = observationClock(t);
+  let unavailable = false;
+  const app = fixture({
+    run: ({ input }) => {
+      if (unavailable) throw new Error("offline");
+      return response(input.action === "list" ? { jobs: [], queue: queue() } : job());
+    },
+  });
+  t.after(() => app.service.destroy());
+  await app.service.startObserving();
+  await tick(4);
+  unavailable = true;
+  await tick(4);
+  assert.equal(app.service.stale, true);
+  unavailable = false;
+  await tick();
+  assert.equal(app.service.stale, false);
+  await tick(4);
+  const count = app.runs.length;
+  await app.service.start(id, 1);
+  await tick();
+  assert.deepEqual(app.runs.slice(count).map(({ input }) => input.action), ["start", "list"]);
+});
+
+test("a disconnected list drops waiting commands and the next read reacquires service handles", async (t) => {
+  const lost = deferred();
+  let generation = 1;
+  const app = fixture({
+    call(method) {
+      if (method === "process.find") return { available: true, handle: `node-${generation}` };
+      if (method === "process.resolveEntry") return { handle: `service-${generation}` };
+    },
+    run({ executableHandle, entryHandle, input }, count) {
+      if (count === 2) return lost.promise;
+      if (executableHandle !== `node-${generation}` || entryHandle !== `service-${generation}`)
+        throw new Error("expired grant");
+      if (input.action !== "list") return response(job());
+      return response({ jobs: [job({ attempt: generation })], queue: queue() });
+    },
+  });
+  t.after(() => app.service.destroy());
+  await app.service.refresh();
+  const reading = app.service.refresh();
+  await until(() => app.runs.length === 2);
+  const cancelling = app.service.cancel(id);
+  generation++;
+  lost.reject(Object.assign(new Error("disconnected"), { code: "OPERATION_FAILED" }));
+  await assert.rejects(reading, /disconnected/);
+  await assert.rejects(cancelling, { code: "SERVICE_STALE" });
+  assert.equal(app.service.records[0].attempt, 1);
+  await app.service.refresh();
+  assert.equal(app.service.records[0].attempt, 2);
+  assert.deepEqual(app.runs.map(({ input }) => input.action), ["list", "list", "list"]);
+  assert.equal(app.calls.filter(({ method }) => method === "process.resolveEntry").length, 2);
+});
+
+test("a missed queue update blocks actions until the full list and queue are fresh together", async (t) => {
+  const app = fixture({
+    run({ input }, count) {
+      if (count === 2) throw new Error("lost the queue read");
+      return response(input.action === "list" ? { jobs: [job()], queue: queue() } : queue());
+    },
+  });
+  t.after(() => app.service.destroy());
+  await app.service.refresh();
+  await assert.rejects(app.service.getQueue(), /lost the queue read/);
+  await app.service.getQueue();
+  await assert.rejects(app.service.pump(), { code: "SERVICE_STALE" });
+  await app.service.refresh();
+  assert.equal(app.service.stale, false);
+  assert.deepEqual(app.runs.map(({ input }) => input.action), ["list", "queue", "queue", "list"]);
 });
 
 test("concurrent refresh requests coalesce and never overlap service calls", async (t) => {
@@ -214,6 +411,25 @@ test("task mutations route IDs and attempts without inferring worker completion"
   );
   assert.deepEqual(app.service.records, []);
   assert.equal(app.calls.filter(({ method }) => method === "process.find").length, 1);
+});
+
+test("an attempt conflict refreshes once without applying the stale command to the new attempt", async (t) => {
+  const app = fixture({
+    run: ({ input }) => input.action === "list"
+      ? response({ jobs: [job({ attempt: 2 })], queue: queue({ active: 1 }) })
+      : { ...failure("ATTEMPT_CONFLICT"), code: 1 },
+  });
+  t.after(() => app.service.destroy());
+  for (const action of ["cancel", "archive", "check"]) {
+    const before = app.runs.length;
+    await assert.rejects(app.service[action](id, 0), { code: "INVALID_ARGUMENT" });
+    await assert.rejects(app.service[action](id, 1), { code: "ATTEMPT_CONFLICT" });
+    assert.deepEqual(app.runs.slice(before).map(({ input }) => input), [
+      { action, id, expectedAttempt: 1 },
+      { action: "list" },
+    ]);
+    assert.equal(app.service.records[0].attempt, 2);
+  }
 });
 
 test("panel submission snapshots media fields and retains save-only and copy settings", async (t) => {
@@ -297,14 +513,16 @@ test("an explicitly uncertain backend receipt is read back without being treated
 });
 
 test("an explicit backend rejection is surfaced without resubmission or an unrelated recovery read", async (t) => {
-  const app = fixture({ run: () => ({ ...failure("QUEUE_CONFLICT"), code: 1 }) });
-  t.after(() => app.service.destroy());
-  await assert.rejects(
-    app.service.configure({ expectedRevision: 0, paused: false, maxConcurrent: 2 }),
-    { code: "QUEUE_CONFLICT" },
-  );
-  assert.equal(app.runs.length, 1);
-  assert.equal(app.service.queue, null);
+  for (const code of ["QUEUE_CONFLICT", "INPUT_TIMEOUT"]) {
+    const app = fixture({ run: () => ({ ...failure(code), code: 1 }) });
+    t.after(() => app.service.destroy());
+    await assert.rejects(
+      app.service.configure({ expectedRevision: 0, paused: false, maxConcurrent: 2 }),
+      { code },
+    );
+    assert.equal(app.runs.length, 1);
+    assert.equal(app.service.queue, null);
+  }
 });
 
 test("mismatched mutation results are uncertain and a recovery list owns the visible truth", async (t) => {

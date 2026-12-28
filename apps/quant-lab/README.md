@@ -1,6 +1,27 @@
 # 投资工作台 Panel App
 
-0.51.0（未发布候选）加入 Host 共享行情后台服务：开启“后台更新”后，CodeShell 运行期间关闭全部面板仍更新；Host 退出可以停止，重启先确认旧执行者退出再恢复。订阅按最后一次打开面板的账本同步，关页期间 CLI 改账本需重开后同步。没有 services 能力的兼容模式只在页面存活时更新；没有当前项目 reviewed entry 能力时只显示缓存。新 strict manifest 需要支持后台服务的 Host，旧 Host 应保留当前可用安装，不会运行 HOME 中猜出的其它包。
+0.51.0（未发布候选）加入 Host 共享行情后台服务。在「持仓 → 行情启动方式」管理当前项目的持仓与自选行情，即使项目还没有持仓也能调整。
+
+- 「打开面板时更新」是首次启用的默认方式。最后一个面板断开约 1 分钟后停止。
+- 「跟随 CodeShell 启动」在 CodeShell 运行期间持续更新，关闭全部面板也继续。退出 CodeShell 后服务可停止，重启时先确认旧进程退出再恢复。订阅按最后一次同步的账本和自选列表更新，关页期间通过 CLI 修改账本需重开面板才能同步。
+- 「关闭自动更新」保留已提交的行情快照，重开面板也不会自动改回按需。暂停保留启动方式，点击「继续行情」恢复。修改启动方式会解除暂停。「刷新状态」只读取后台服务状态，不会发起采集。
+
+「运行中」表示后台服务已启动。提示中的订阅数来自最近一次与宿主确认的持仓和关注列表。
+显示「暂无订阅」时，可去「关注」添加标的。持仓或关注记录仍在读取、未保存或发生冲突时，
+后台沿用上次确认的订阅。处理冲突并保存或重新读取后，已连接的面板会同步最新列表。
+
+首次打开默认进入「选股」，以后优先恢复上次的页面。选股页的「自动联网刷新」按项目保存，
+默认开启，空项目也会尝试联网。关闭后，重新打开只读取本地盘面和选股快照，停止自动续批、
+长期关注的选股扫描和盘面收盘回查。「联网刷新一次」会更新一次盘面并运行一批选股，
+不会重新开启自动刷新。若项目设置读取失败，自动刷新会暂时停用，可点「重读设置」重试。
+
+持仓和关注的报价由「持仓行情设置」独立控制。关闭或暂停后，持仓页只读取
+本地账本和已有历史行情，停止自动补齐。点击「联网补齐历史行情」可单次更新，不改变启动方式。
+开启报价后，持仓历史仅在面板内按需补齐，后台报价服务不会代替面板写回历史文件。
+选股、资讯、研究和已授权的自动化有各自的联网行为。需要完全离线地核对账本、笔记或 CSV 时，
+可使用下方的只读 CLI 命令。
+
+没有 services 能力的兼容模式只在页面存活时更新，没有当前项目 reviewed entry 能力时只显示缓存。新 strict manifest 需要支持后台服务的 Host，旧 Host 应保留当前可用安装，不会运行 HOME 中猜出的其它包。
 
 本候选新增 `resources` 权限，与 `process` 一起开放 Host 有界历史任务。安装或升级时由 Host 的既有权限审阅流程展示并确认；未授权时保留本地数据，不绕过任务授权。历史初始化、补齐及隔离历史库共用这一能力。
 历史新写入使用 v2 单 owner 协议，旧 v1 保持只读。若数据根仍有 v1 库则拒绝混协议写入；请先停用旧包后选择独立数据目录，不要手工删除现场锁。状态查询不会修复/重写库；修复是显式操作。有界历史批次使用 Host task，每次最多 20 个标的，关页不取消，下一批显式继续。
@@ -16,18 +37,93 @@ Skill 找到同一入口。先运行 `node <包目录>/app/tools/quant-lab.mjs o
 输入 JSON schema，再用 `--project <项目目录> --input-file <项目内请求.json>`
 或 stdin 提交一个请求。
 
-命令为 `dataset`、`backtest`、`parameter-sweep`、`walk-forward`、`watch`、
-`portfolio`、`notes`；`analyze` / `dataset/analyze` 与 `holdings` /
+只读研究命令有 `presets`、`research`、`dataset`、`backtest`、`parameter-sweep`、
+`walk-forward`、`watch`、`portfolio`、`notes`。`analyze` / `dataset/analyze` 与 `holdings` /
 `portfolio/holdings` 分别为别名。`dataset` 接受 `{"csv":"data/prices.csv"}`；
 `portfolio` 和 `notes` 接受 `{}`，分别读取 `portfolio/transactions.json` 与
 `portfolio/journal.json`。详细研究配置见包内
 [Runtime Skill](agent/skills/project-runtime/SKILL.md)。
 
+在常驻终端输入 `:commands --read-only 持仓` 可查找持仓命令，`:help portfolio` 查看用法。
+直接输入 `portfolio` 即可查看项目账本中的持仓数量、成本和现金。查询不请求行情，
+不提供实时市值或浮动盈亏。缺少 `portfolio/transactions.json` 时返回 `FILE_NOT_FOUND`，
+不会创建账本。
+
+在受信任的项目里，从「笔记」页打开「数据源」，展开「核对项目目录」即可查看当前目录。
+使用常驻 CLI 时，可与 `:status` 返回的 `result.project` 对照。点击只读命令或用 Tab
+聚焦即可全选，复制到已打开的投资工作台面板 CLI，按回车查询。宿主明确告知安装包
+没有常驻 CLI 时，面板会隐藏相关提示和示例，仍可核对目录和使用独立 CLI。
+
+在常驻终端里查找笔记时，输入 `notes --summary` 查看最近更新的 5 条笔记。
+每条只列出 `id` 和 `title`，更新时间相同时按 ID 排序。结果中的 `page` 是当前页，
+`pageSize` 是每页条数上限，`total` 是笔记总数，`totalPages` 是总页数。
+页码从 1 开始，省略时显示第 1 页。总页数大于 1 时可用
+`notes --summary --page 2` 翻页。越界页码会报错。
+
+「数据源」中的提示依据面板上次读取的结果。CLI 每次都重新读取当前项目的文件，
+不会创建目录或笔记文件。
+
+- 缺少 `portfolio/journal.json` 时返回 `FILE_NOT_FOUND`。先核对项目目录。
+  如果是新项目，可在「笔记」中保存第一条后再查。
+- 已有的空笔记本查询成功，保留第 1 页，`total` 为 `0`，`entries` 为 `[]`。
+- 文件格式错误时返回 `INVALID_INPUT`，权限不足时可能返回 `EACCES` 或 `EPERM`。
+  读取失败时无法确定条数。检查文件格式和读取权限后，在面板点「重新读取」或在 CLI 再次查询。
+
+只看一条正文时，把摘要里的完整 ID 用在 `notes --id "cli.1"` 中。ID 区分大小写。
+`result.note` 仅包含该条笔记，找不到时返回 `NOTE_NOT_FOUND`。单条查询和
+`--summary`、`--page` 互斥。两种查询都可用 `--input-file` 指定含 `path` 的
+请求文件，不能附带 `ledger`。单独运行 `notes` 会显示所有笔记和时间线。
+常驻终端可用 `:commands --read-only 笔记` 查找命令，用 `:help notes` 查看说明。
+独立 CLI 也支持摘要、翻页和单条查询。
+
+在同一项目的面板里打开「笔记」，把摘要的完整 `id` 粘贴到「笔记 ID」。
+可以粘贴 `cli.1` 或保留 JSON 双引号的 `"cli.1"`，不要复制标题或整行结果。
+卡片会显示 ID 和更新时间。同名笔记或标题改动后仍可按 ID 查找。回到受信任
+项目的「笔记」页时，面板会核对本地笔记并保留筛选条件和草稿。页面一直开在
+前台时，可点「重新读取」查看其他窗口的修改。切换项目会清空筛选条件。原笔记
+已修改时，覆盖需要再次确认。已删除时可选择另存为新 ID。取消确认会保留草稿。
+此处的草稿只保留在当前页面，关闭或切换项目前请先保存。
+
 stdout 始终为单个 JSON 结果，成功退出码 0，参数／数据拒绝退出码 2，包或运行
 失败退出码 1。请求最多 64 KiB，CSV／账本最多 16 MiB，CSV 最多 100,000 行；
 参数工作量与输出也有上限。数据路径只接受项目内相对路径，拒绝越界、隐藏路径
-和符号链接。CLI 只读、不联网、不启动后台任务；持仓没有附加最新行情时保持估值
-不可用，也不写入面板私有存储。行情、新闻与选股采集继续使用现有独立工具入口。
+和符号链接，也拒绝 `node_modules`、保留设备名和末尾带点或空格的路径段。
+上述命令不联网、不启动后台任务，也不写入面板私有存储。另有 `observe` 命令，会在
+项目的 `observations/` 下保存观察计划和执行记录。行情、新闻与选股采集使用独立工具。
+
+### 在终端和面板中检查同一份本地数据
+
+指定与面板相同的项目根目录。省略 `--project` 时，CLI 使用终端当前目录。
+`--input-file` 和其中的 `csv`、`path`、`ledger` 都相对于项目根目录解析。
+请求文件需要包含一个 JSON 对象。读取默认笔记可传 `{}` 或直接运行 `notes`。
+
+以下示例使用项目内已有的虚构样本 `data/market/SAMPLE.csv`，列名为
+`date,open,high,low,close,volume`。先把两个变量改为本机路径。
+
+```sh
+tool="/选中包/app/tools/quant-lab.mjs"
+project="/本地研究项目"
+node "$tool" presets
+printf '%s\n' '{"csv":"data/market/SAMPLE.csv"}' | node "$tool" dataset --project "$project"
+node "$tool" backtest --project "$project" <<'JSON'
+{
+  "csv": "data/market/SAMPLE.csv",
+  "configuration": {
+    "strategy": {"type": "sma-cross", "fast": 20, "slow": 50},
+    "initialCapital": 100000, "feeBps": 5, "slippageBps": 2, "stopLossPct": 8
+  }
+}
+JSON
+node "$tool" notes --summary --project "$project"
+node "$tool" notes --project "$project"
+```
+
+进入「研究」→「可选：单股独立回测」查看 `data/market/` 下的文件。独立 CSV
+只列出文件名，点击「校验并载入」后读取正文，来源和复权口径保持未知，不会自动补齐。
+添加或修改文件后，点「刷新目录」再载入。其他目录可用「高级：载入项目 CSV」。
+面板载入前保留演示数据，载入后可核对文件名、条数与日期区间。桌面宿主读取上限为
+480 KiB，较大的 CSV 可用 CLI 检查。已有元数据的文件若与正文不一致，更新会停止，
+请先备份并核对两份文件。没有 `portfolio/journal.json` 时，`notes` 会返回文件缺失。
 
 ## 待发布：手机研究与执行绑定保护
 

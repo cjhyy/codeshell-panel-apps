@@ -428,8 +428,10 @@ async function assertRenderedImage(f) {
 }
 
 test("HTML save waits make the actual UI inert and a failed untouched import restores the prior canvas", async (t) => {
-  const f = await fixture(t),
-    pause = await startPausedHtmlImport(f);
+  const f = await fixture(t);
+  const filter = f.page.locator("#layer-filter");
+  await filter.fill("heading");
+  const pause = await startPausedHtmlImport(f);
   assert.equal(
     await f.page.evaluate(() => document.body.inert),
     true,
@@ -443,6 +445,8 @@ test("HTML save waits make the actual UI inert and a failed untouched import res
   const metadata = await f.metadata();
   assert.equal(metadata.name, "A original");
   assert.equal((await readNode(f.page, "heading")).text, "A original heading");
+  assert.equal(await filter.inputValue(), "heading");
+  assert.equal(await f.page.locator('#layers-list [data-id="heading"]').count(), 1);
   assert.equal(await f.page.evaluate(() => document.body.inert), false);
   assert.equal(f.files.get(`A:${designPath}`), initialDocument("A"));
   assert.deepEqual(f.errors, []);
@@ -527,7 +531,13 @@ for (const action of ["edit", "new-document"])
         historyState: {},
         selectedId: null,
         selectedIds: new Set(),
+        pressedPanelKeys: new Set(["Space"]),
+        panelPointerId: 7,
+        spacePressed: true,
+        lastTextPointer: { nodeId: "old" },
+        pendingFieldExit: { value: "#12" },
         collapsedLayerIds: new Set(),
+        layerFilter: "",
         lastAgentTransaction: null,
         currentPageCache: null,
         currentResourceCache: null,
@@ -540,6 +550,7 @@ for (const action of ["edit", "new-document"])
         currentSourcePath: designPath,
         currentSourceModifiedAt: 1,
         currentSourceRevision: "old",
+        currentSourceContent: null,
         currentDesignIndexManifest: null,
         currentPersistenceMode: "single",
         savedSnapshot: "old",
@@ -575,7 +586,7 @@ for (const action of ["edit", "new-document"])
         requestAnimationFrame() {},
         gpuRenderer: renderer("gpu"),
         browserRenderer: renderer("browser"),
-        elements: { path: { value: designPath } },
+        elements: { path: { value: designPath }, layerFilter: { value: "" }, layersList: { scrollTop: 0 } },
       };
       state.serializeDesign = () => JSON.stringify(state.design);
       state.allDesignNodes = (value = state.design) => value.nodes;
@@ -583,6 +594,12 @@ for (const action of ["edit", "new-document"])
         `${state.documentEpoch}:${state.designStateSequence}:${state.elements.path.value}:${JSON.stringify(state.design)}`;
       let newer;
       state.saveDocument = async () => {
+        // Only a replacement invalidates input from the previous document.
+        assert.deepEqual([...state.pressedPanelKeys], noOp ? ["Space"] : []);
+        assert.equal(state.panelPointerId, noOp ? 7 : null);
+        assert.equal(state.spacePressed, noOp);
+        assert.deepEqual(state.lastTextPointer, noOp ? { nodeId: "old" } : null);
+        assert.deepEqual(state.pendingFieldExit, noOp ? { value: "#12" } : null);
         if (action === "edit") state.design.nodes[0].text = "Newer user edit";
         else {
           state.design = { name: "New document", nodes: [{ id: "new-document-node" }], pages: [] };
@@ -605,6 +622,9 @@ for (const action of ["edit", "new-document"])
         throw Error("Failed save after newer state");
       };
       const context = createContext(state);
+      const resetPresses = app.match(/^function resetPanelPresses\(\) \{.*?^\}/msu);
+      assert.ok(resetPresses);
+      runInContext(resetPresses[0], context);
       const epochStart = app.indexOf("function advanceDocumentEpoch()");
       const epochEnd = app.indexOf("function rendererResources()", epochStart);
       assert.ok(epochStart >= 0 && epochEnd > epochStart);

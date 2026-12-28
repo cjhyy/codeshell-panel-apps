@@ -20,6 +20,7 @@ export interface PanelBridge {
     cwd?: string;
     appId?: string;
     host?: string;
+    trusted?: boolean;
     sessionId?: string | null;
     environmentId?: string;
     projectId?: string;
@@ -27,7 +28,10 @@ export interface PanelBridge {
     theme?: string;
     visible?: boolean;
     availableMethods?: string[];
-    capabilities?: { tasks?: { executionRevision?: string } };
+    capabilities?: {
+      tasks?: { executionRevision?: string };
+      packageAssets?: { hasConsole?: boolean };
+    };
   }>;
   call(method: string, params?: unknown): Promise<unknown>;
   callResult?(method: string, params?: unknown): Promise<BridgeResult>;
