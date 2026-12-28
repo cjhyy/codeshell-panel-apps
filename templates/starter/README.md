@@ -6,16 +6,24 @@
 
 1. 将整个 `starter` 文件夹复制到新目录，例如 `apps/demo-counter/`。保留隐藏目录 `.codeshell-panel/`。
 2. 将 `.codeshell-panel/panel.json` 里的 `id` 改为 `demo-counter`，更新版本和所需权限。
-   终端菜单默认显示 `title.default`，桌面优先显示 `title.en` 或 `title["zh-CN"]`。请同步改名，
+   桌面和终端菜单会按语言选择标题。请同步修改 `title.default`、`title.en` 和 `title["zh-CN"]`，
    或将整个标题字段替换为 `"title": { "default": "Demo Counter" }`，让各处共用同一名称。
 3. 在 `agent/skills/project-runtime/SKILL.md` 里将 `starter-panel` 换成同一个 ID，并更新功能说明。
-4. 在 `app/` 中修改界面与业务逻辑。保留 `app/tools/` 下的脚本即可继续使用模板 CLI。
+4. 在 `app/` 中修改界面与业务逻辑。沿用模板 CLI 时，请保留 `app/tools/` 和 `app/counter.mjs`。
+   即使移除了计数按钮，`starter.mjs` 仍会导入计数模块。在新面板根目录运行
+   `node app/tools/console.mjs --help`，确认返回的 `result.panel` 是新 ID。
 5. 在 CodeShell 切到目标项目，在 **扩展 → Panel Apps → 选择源码文件夹** 选择 `apps/demo-counter/`，
    审查并安装。桌面端会绑定当前项目。切换到其他项目时，在该面板的项目列表中启用它。
 
-在本地对话右侧的 **＋** 菜单打开面板。进入 **＋ → 启动设置**，按 ID 找到面板，
-可设置自动打开或复制常驻 CLI 命令。
-还没有对话时，可从 **扩展 → Panel Apps → 终端启动页** 选择终端启动面板。桌面标签和终端启动页可分别设置。
+在可信项目的本地对话右侧，从 **＋** 菜单打开图形面板，或在 **＋ → 面板 CLI** 中按 ID 和版本
+选择控制台。输入 `:status` 核对 `panel` 和 `project`。
+
+在 **＋ → 启动设置** 中，**打开** 控制图形面板，**运行 CLI** 控制桌面终端，两项可独立设置。
+点面板名称可复制常驻命令。开启 **桌面启动时运行 CLI** 后，下次启动桌面端并首次进入该项目的
+可信本地对话时才运行。没有对话时会等待，不会新建对话。
+
+**扩展 → Panel Apps → 终端启动页** 只影响在本机交互终端直接输入 `code-shell` 时打开的页面。
+没有对话也能设置。保存时不会运行命令。
 
 这个模板无需构建。制作 ZIP 时，将 `.codeshell-panel/`、`app/`、`agent/` 和 `README.md`
 放在压缩包根目录。只打包 `app/` 会丢失清单和 Runtime Skill。
@@ -85,10 +93,12 @@ code-shell panel console demo-counter
 `code-shell panel console demo-counter --project "/path/to/另一个项目"`。更新安装包后也要重新启动。
 
 想在当前目录直接输入 `code-shell` 就进入面板，可在交互终端运行 `code-shell panel startup --choose`，
-输入序号或面板 ID 保存，输入 `0` 恢复普通聊天。也可用 `code-shell panel startup demo-counter` 直接指定。
+输入序号或面板 ID 保存，输入 `0` 恢复普通聊天，空行回车保留原设置。
+也可用 `code-shell panel startup demo-counter` 直接指定。
 想每次启动时再选，可运行 `code-shell panel startup --menu`。之后直接输入 `code-shell` 时，
 可在菜单中选择面板，也可按回车进入聊天。
 用 `code-shell panel startup` 查看状态，`code-shell repl` 临时进入聊天，`code-shell panel startup --off` 关闭。
+更新安装包或替换项目目录后，请重新核对版本和路径，再开启桌面 CLI 自启动或重新指定固定启动页。
 
 旧版 CodeShell CLI 若不支持 `panel` 命令，可用 `node -- "<package>/app/tools/console.mjs" --project .`。
 这里和下文的 `<package>` 都要替换成当前项目所选安装包的绝对路径。
