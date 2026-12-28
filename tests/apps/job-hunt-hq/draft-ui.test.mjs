@@ -2946,6 +2946,49 @@ async function cancelOverSelection(ime, field, direction = "backward") {
   assert.deepEqual(restored, [original, 2, 4, direction]);
 }
 
+test("desktop searches and strict tools preserve complete Unicode IDs without clipping pasted text", async t => {
+  const ascii = "job-" + "a".repeat(96);
+  const prefix = "job-" + "😺".repeat(48);
+  const full = prefix + "😺".repeat(48);
+  const ids = [ascii, prefix, full, 'job-"甲"'];
+  const project = {
+    schemaVersion: 2, careerLibraryMigrationVersion: 1,
+    jobs: ids.map((id, i) => ({
+      id, company: "示例" + i, title: "岗位" + i, status: "saved", location: "模拟地",
+      description: "岗位职责：负责示例功能。任职要求：协作与测试。".repeat(12) + "PRIVATE_" + i,
+    })),
+    versions: ids.map((versionId, i) => ({ versionId, kind: "base", title: "简历" + i, markdown: "# PRIVATE_" + i })),
+  };
+  const page = await fixture(t, { scoped: true, strictTools: true, projectSnapshots: { a: project } });
+  await ready(page);
+  await page.setViewportSize({ width: 320, height: 660 });
+  for (const scope of ["job", "resume"]) {
+    const job = scope === "job";
+    await page.locator(job ? '.side-nav [data-view-target="dashboard"]' : '.side-nav [data-view-target="resumes"]').click();
+    if (!job) await page.locator('[data-resume-workspace="versions"]').click();
+    const input = page.locator(job ? "#job-search-query" : "#resume-version-search");
+    const read = id => page.evaluate(args => window.__fixture.tools.get_job_search_context(args), { scope, [scope + "_id"]: id });
+    for (const id of [" ".repeat(20) + ascii + "x", prefix + "错号", full + "尾", JSON.stringify(ids[3])]) {
+      await input.fill("");
+      await page.keyboard.insertText(id);
+      await input.press("Enter");
+      assert.equal(await input.inputValue(), id);
+      assert.equal(await input.evaluate(el => document.activeElement === el), true);
+      await assert.rejects(read(id), /100|未找到/);
+    }
+    for (const [i, id] of ids.entries()) {
+      await input.fill("");
+      await page.keyboard.insertText(id);
+      await input.press("Enter");
+      const target = page.locator(job ? "#job-detail-title:focus" : ".resume-version-card:focus");
+      assert.ok((await target.textContent({ timeout: 1500 })).includes((job ? "岗位" : "简历") + i));
+      const record = (await read(id))[scope];
+      assert.ok((record.description ?? record.markdown).endsWith("PRIVATE_" + i));
+    }
+  }
+  assert.equal(await page.evaluate(() => window.__fixture.calls.some(c => c.method === "workspace.writeText")), false);
+});
+
 for (const kind of ["job", "resume"]) test("IME candidate keys preserve the CLI " + kind + " ID lookup", async t => {
   const page = kind === "job" ? await applicationFixture(t) : await fixture(t, { scoped: true });
   await ready(page);

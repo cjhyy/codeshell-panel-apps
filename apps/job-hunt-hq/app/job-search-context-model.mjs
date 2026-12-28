@@ -7,19 +7,27 @@ const contextIds = {
   episode_id: "episodeId", qa_id: "qaId", version_id: "versionId",
 };
 
+// JSON Schema measures Unicode code points. Slicing UTF-16 units here can
+// turn a valid ID into the ID of an entirely different private record.
+export function contextIdTooLong(id) {
+  return id.length > 100 && (id.length > 200 || [...id].length > 100);
+}
+
 // One transport mapping for both UI tools and the standalone CLI.
 export function jobSearchContextQuery(args = {}) {
-  const text = (value, limit) => typeof value === "string" ? value.trim().slice(0, limit) : "";
-  const query = { scope: text(args.scope, 40) || "summary" };
+  const query = { scope: text(args.scope).slice(0, 40) || "summary" };
   for (const [input, output] of Object.entries(contextIds)) {
-    const id = text(args[input], 100);
+    const id = text(args[input]);
+    if (contextIdTooLong(id)) {
+      throw Object.assign(new Error(`${input} 最多 100 个字符，请核对完整编号`), { code: "INVALID_ARGUMENT" });
+    }
     // Only omitted IDs may use a selection, the latest answer or the full list.
     if (Object.hasOwn(args, input) && !id) {
       throw Object.assign(new Error(`${input} 不能为空白，请填写有效编号`), { code: "INVALID_ARGUMENT" });
     }
     query[output] = id;
   }
-  return { ...query, status: text(args.status, 40), search: text(args.search, 200), cursor: Number.isInteger(args.cursor) ? args.cursor : 0, limit: Number.isInteger(args.limit) ? args.limit : 25 };
+  return { ...query, status: text(args.status).slice(0, 40), search: text(args.search).slice(0, 200), cursor: Number.isInteger(args.cursor) ? args.cursor : 0, limit: Number.isInteger(args.limit) ? args.limit : 25 };
 }
 
 export const JOB_SEARCH_CONTEXT_MAX_BYTES = 224 * 1024;

@@ -189,6 +189,7 @@ export function projectSnapshotPayload(source, { now = new Date().toISOString(),
   if (!payload.discoveryPreferences.keyword) payload.discoveryPreferences.keyword =
     normalizeDiscoveryPreferences(payload.discoveryPreferences, { profile: payload.profile }).keyword;
   const resumeOptions = {
+    strictIds: true,
     profileTarget: payload.profile?.target,
     profileRole: payload.profile?.role,
   };
@@ -214,6 +215,7 @@ export function hydrate(rootText, shards = new Map()) {
   delete snapshot.artifactStorage;
   const hydrated = { ...emptyProjectSnapshot(), ...snapshot };
   const resumeOptions = {
+    strictIds: true,
     profileTarget: hydrated.profile?.target,
     profileRole: hydrated.profile?.role,
   };

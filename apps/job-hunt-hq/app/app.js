@@ -1931,6 +1931,7 @@ function mergeState(input) {
     : "";
   next.profile.photoName = cleanText(next.profile.photoName, 160);
   const resumeOptions = {
+    strictIds: true,
     profileTarget: next.profile.target,
     profileRole: next.profile.role,
   };
@@ -4781,11 +4782,17 @@ function renderSourceFilter() {
 }
 
 function jobSearchTerms() {
-  return elements.jobSearchQuery.value.toLocaleLowerCase().split(/\s+/u).filter(Boolean);
+  // Limit the keyword work here. HTML maxlength silently clips a pasted ID
+  // before the input handler can distinguish it from a shorter record's key.
+  const query = elements.jobSearchQuery.value.trim();
+  if (jobSearchId) return [];
+  if (query.length > 120) return null;
+  return query.toLocaleLowerCase().split(/\s+/u).filter(Boolean);
 }
 
 function jobMatchesQuery(job, terms) {
   if (jobSearchId) return job.id === jobSearchId;
+  if (!terms) return false;
   if (!terms.length) return true;
   const text = [job.company, job.title, job.status, APPLICATION_STAGE_LABELS[job.status],
     job.location, job.salary, job.source, job.description]
@@ -5040,7 +5047,8 @@ function renderJobs() {
   elements.jobResetFilters.hidden = !elements.jobSearchQuery.value.trim() && state.jobSourceFilter === "all" &&
     state.jobFilter === "all" && state.statusFilter === "all";
   if (!jobs.length && (state.jobs.length || jobSearchId)) {
-    const message = !jobSearchId ? `没有符合条件的岗位。清除筛选可查看全部 ${state.jobs.length} 个岗位。`
+    const message = !jobSearchId && !jobSearchTerms() ? "关键词过长，请缩短后重试。"
+      : !jobSearchId ? `没有符合条件的岗位。清除筛选可查看全部 ${state.jobs.length} 个岗位。`
       : state.jobs.some(job => job.id === jobSearchId)
         ? "该岗位被筛选条件隐藏。回到搜索框按 Enter 即可定位。"
         : "未找到这个岗位 ID，请核对编号和当前项目。";

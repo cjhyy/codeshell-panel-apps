@@ -195,6 +195,62 @@ test("reused CLI rejects blank record IDs instead of falling back to private sel
   assert.deepEqual((await readdir(project)).sort(), [snapshotPath, "读取 指定记录.json"]);
 });
 
+test("reused CLI keeps complete Unicode IDs distinct in summary, private details and linked records", async t => {
+  const project = await tempProject(t);
+  const request = join(project, "指定记录.json");
+  const root = join(project, snapshotPath);
+  const prefix = "job-" + "😺".repeat(48); // 100 UTF-16 units
+  const full = prefix + "😺".repeat(48); // 100 Unicode code points
+  const quoted = 'job-"甲"';
+  const ids = [full, prefix, prefix.slice(0, 80), quoted];
+  const data = {
+    schemaVersion: 2, careerLibraryMigrationVersion: 1,
+    jobs: ids.map((id, i) => ({ id, description: "PRIVATE_JOB_" + i })),
+    resume: { versionId: full, kind: "base", markdown: "PRIVATE_RESUME_0" },
+    versions: [
+      ...ids.map((versionId, i) => ({ versionId, kind: "base", markdown: "PRIVATE_RESUME_" + i })),
+      { versionId: "linked", kind: "variant", jobId: full, baseResumeId: full, markdown: "PRIVATE_VARIANT" },
+    ],
+  };
+  await writeFile(root, JSON.stringify(data));
+  const read = async (scope, id) => {
+    await writeFile(request, JSON.stringify({ scope, [scope + "_id"]: id }));
+    return (await invokeCli(["run", "get_job_search_context", "--input-file", request], { cwd: project })).result;
+  };
+  for (const scope of ["job", "resume"]) {
+    for (const id of ["a".repeat(101), prefix + "错号", full + "尾", JSON.stringify(quoted)]) {
+      await assert.rejects(read(scope, id), error => {
+        assert.equal(error.code, "INVALID_ARGUMENT");
+        assert.doesNotMatch(error.message, /PRIVATE_|错号/);
+        return true;
+      });
+    }
+    for (const [index, id] of ids.entries()) {
+      const record = (await read(scope, id))[scope];
+      assert.equal(record.description ?? record.markdown, "PRIVATE_" + scope.toUpperCase() + "_" + index);
+    }
+  }
+  const details = await read("resume", "linked");
+  assert.equal(details.job.description, "PRIVATE_JOB_0");
+  assert.equal(details.baseResume.markdown, "PRIVATE_RESUME_0");
+  const { result } = await invokeCli(summaryCommand, { cwd: project });
+  assert.doesNotMatch(JSON.stringify(result), /PRIVATE_/);
+  assert.deepEqual(result.jobs.items.map(item => item.id), ids);
+  assert.deepEqual(result.resumes.items.map(item => item.id), [...ids, "linked"]);
+  assert.equal(result.resumes.items.at(-1).jobId, full);
+  assert.equal(await readFile(root, "utf8"), JSON.stringify(data));
+
+  data.jobs.push({ id: "a".repeat(100) + "PRIVATE_MARKER" });
+  await writeFile(root, JSON.stringify(data));
+  await assert.rejects(invokeCli(summaryCommand, { cwd: project }), { code: "INVALID_SNAPSHOT", message: /编号超过/ });
+  assert.equal(await readFile(root, "utf8"), JSON.stringify(data));
+  data.jobs.pop();
+  data.resume.versionId = full + "PRIVATE_MARKER";
+  await writeFile(root, JSON.stringify(data));
+  await assert.rejects(read("resume", full), { code: "INVALID_SNAPSHOT", message: /编号超过/ });
+  assert.equal(await readFile(root, "utf8"), JSON.stringify(data));
+});
+
 test("CLI summary finds desktop application stages without exposing free-form status text", async t => {
   const project = await tempProject(t);
   const jobs = [

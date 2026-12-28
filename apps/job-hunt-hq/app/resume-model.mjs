@@ -1045,25 +1045,29 @@ export function resumeRecordId(record) {
 
 export function normalizeResumeRecord(record, options = {}) {
   const source = record && typeof record === "object" && !Array.isArray(record) ? record : {};
-  const jobId = String(source.jobId || "")
-    .trim()
-    .slice(0, 80);
+  // Imported text is bounded to 100 Unicode code points. When reading an
+  // existing record, shortening a key can attach another person's details.
+  function key(value) {
+    const id = String(value || "").trim();
+    if (id.length <= 100) return id;
+    const bounded = [...id.slice(0, 200)].slice(0, 100).join("");
+    if (options.strictIds && bounded !== id) {
+      throw Object.assign(new Error("简历关联编号超过 100 个字符，请核对项目数据"), { code: "INVALID_SNAPSHOT" });
+    }
+    return bounded;
+  }
+  const jobId = key(source.jobId);
   const kind = normalizeResumeKind(source.kind, jobId);
   const fallbackCategory =
     options.profileTarget || options.profileRole || DEFAULT_BASE_RESUME_CATEGORY;
   return {
-    id: boundedText(source.id, 100),
-    versionId: boundedText(source.versionId, 100),
-    parentVersionId: boundedText(source.parentVersionId || source.parent_version_id, 100),
+    id: key(source.id),
+    versionId: key(source.versionId),
+    parentVersionId: key(source.parentVersionId || source.parent_version_id),
     revisionReason: boundedText(source.revisionReason || source.revision_reason, 160),
     kind,
     category: normalizeResumeCategory(source.category, fallbackCategory),
-    baseResumeId:
-      kind === "variant"
-        ? String(source.baseResumeId || "")
-            .trim()
-            .slice(0, 100)
-        : "",
+    baseResumeId: kind === "variant" ? key(source.baseResumeId) : "",
     jobId: kind === "variant" ? jobId : "",
     style: normalizeResumeStyle(source.style),
     pdfExports: normalizePdfExports(source.pdfExports),
@@ -1084,7 +1088,7 @@ export function collectResumeRecords(active, versions, options = {}) {
   const seen = new Set();
   for (const candidate of [active, ...(Array.isArray(versions) ? versions : [])]) {
     if (!candidate?.markdown) continue;
-    const record = normalizeResumeRecord(candidate, options);
+    const record = normalizeResumeRecord(candidate, { ...options, strictIds: true });
     const id = resumeRecordId(record);
     if (!id || seen.has(id)) continue;
     seen.add(id);

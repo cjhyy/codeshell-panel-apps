@@ -5,6 +5,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { APPLICATION_STAGE_LABELS, normalizeJobApplication } from "../application-model.mjs";
+import { contextIdTooLong } from "../job-search-context-model.mjs";
 import { jobHuntOperations } from "../ops/index.mjs";
 import { collectResumeRecords, resumeRecordId } from "../resume-model.mjs";
 import {
@@ -112,6 +113,9 @@ function catalogSummary(snapshot, { search = "", cursor = "0" }) {
     let total = 0;
     function visit(record) {
       const item = { id: idOf(record), ...project(record) };
+      if (contextIdTooLong(item.id) || contextIdTooLong(item.jobId || "")) {
+        throw Object.assign(new Error("项目中的岗位或简历编号超过 100 个字符，请核对项目数据"), { code: "INVALID_SNAPSHOT" });
+      }
       const fields = Object.values(item);
       if (item.status) fields.push(APPLICATION_STAGE_LABELS[item.status]);
       const text = fields.join(" ").toLowerCase();
@@ -128,7 +132,7 @@ function catalogSummary(snapshot, { search = "", cursor = "0" }) {
     return { items, total, cursor: Math.min(start, total), limit, nextCursor: next < total ? next : null };
   }
   return {
-    jobs: page(snapshot.jobs, job => label(job.id, 100), job => ({
+    jobs: page(snapshot.jobs, job => typeof job.id === "string" ? job.id.trim() : "", job => ({
       company: label(job.company, 80),
       title: label(job.title, 120), status: normalizeJobApplication(job).status,
     })),
