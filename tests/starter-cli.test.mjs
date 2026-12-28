@@ -109,17 +109,22 @@ test("counter help supplies a runnable file example matching the copied README",
 });
 
 test("a missing relative counter file points to the active project's context", async (t) => {
-  const { root, project } = await fixture(t);
+  const { root, project, run } = await fixture(t);
   const file = "counter data.json";
   const calculate = (cwd) => main(["counter", "--input-file", file], { cwd });
   const { operations } = (await main(["ops"])).result;
-  assert.match(operations.find((op) => op.name === "counter").description, /relative.*context/i);
+  const counter = operations.find((op) => op.name === "counter");
+  assert.match(counter.description, /relative.*working directory.*context without arguments/i);
   await writeFile(join(root, file), '{"value":9001}');
   assert.equal((await calculate(root)).result.value, 9002);
   await assert.rejects(calculate(project), { code: "ENOENT", message: /\bcontext\b/ });
   const { result } = await main(["context"], { cwd: project });
   assert.equal(result.root, await realpath(project));
   await writeFile(join(result.root, file), '{"value":8}');
+  // Looking up another project does not redirect subsequent one-shot commands.
+  assert.equal((await run(["context", "--project", root])).result.root, await realpath(root));
+  assert.equal((await run(["counter", "--input-file", file])).result.value, 9);
+  assert.equal((await run(["counter", "--input-file", join(root, file)])).result.value, 9002);
   assert.equal((await calculate(project)).result.value, 9);
 });
 

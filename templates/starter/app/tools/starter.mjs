@@ -9,11 +9,15 @@ import { incrementCount } from "../counter.mjs";
 const invalid = (message) => Object.assign(new Error(message), { code: "INVALID_ARGUMENT" });
 const counterUsage = 'counter --input-file "counter data.json"';
 const operations = [
-  { name: "context", readOnly: true, description: "Read the selected local project directory." },
+  {
+    name: "context",
+    readOnly: true,
+    description: "Report a local project path without changing the working directory.",
+  },
   {
     name: "counter",
     readOnly: true,
-    description: `Return value + amount (max ${Number.MAX_SAFE_INTEGER}, no writes). ${counterUsage} reads UTF-8 JSON up to 16 KiB. Relative paths use the directory shown by context.`,
+    description: `Return value + amount (max ${Number.MAX_SAFE_INTEGER}, no writes). ${counterUsage} reads UTF-8 JSON up to 16 KiB. Relative paths use the working directory. Run context without arguments to check it.`,
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -44,7 +48,9 @@ async function readInput(cwd, file) {
     // Native error messages include the resolved path. Show the directory only on request.
     const reason = getSystemErrorMap().get(errno)?.[1] ?? "check the path and permissions";
     const hint =
-      code === "ENOENT" && !isAbsolute(file) ? ". Run context to check the base directory." : "";
+      code === "ENOENT" && !isAbsolute(file)
+        ? ". Run context without arguments to check the working directory."
+        : "";
     throw Object.assign(new Error(`Cannot open --input-file (${reason})${hint}`), { code });
   });
   try {

@@ -124,13 +124,18 @@ node -- "<package>/app/tools/console.mjs" --project .
 
 ## 单次 CLI
 
+将 `<package>` 替换为当前项目所选安装包的绝对路径。单次脚本可以独立运行。
+不带参数的 `context` 显示相对路径的起点。`context --project` 只查询指定目录，
+不会切换下一条命令的工作目录。读取其他目录的文件时，给 `--input-file` 传绝对路径。
+
 在项目目录准备 UTF-8 文件 `counter data.json`，大小不超过 16 KiB。
-写入 `{"value":5,"amount":4}`，与常驻控制台 `:help counter` 中的 `inputExample` 一致。
+写入 `{"value":5,"amount":4}`，与 `ops` 返回的 `result.inputExamples.counter` 一致。
 从该目录依次运行以下命令，最后一条应返回 `{"ok":true,"result":{"value":9}}`。
 
 ```sh
 node -- "<package>/app/tools/starter.mjs" --help
-node -- "<package>/app/tools/starter.mjs" context --project .
+node -- "<package>/app/tools/starter.mjs" ops
+node -- "<package>/app/tools/starter.mjs" context
 node -- "<package>/app/tools/starter.mjs" counter --input-file "counter data.json"
 ```
 
