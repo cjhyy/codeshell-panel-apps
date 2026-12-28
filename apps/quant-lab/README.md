@@ -44,9 +44,10 @@ Skill 找到同一入口。先运行 `node <包目录>/app/tools/quant-lab.mjs o
 `portfolio/journal.json`。详细研究配置见包内
 [Runtime Skill](agent/skills/project-runtime/SKILL.md)。
 
-在受信任的项目里，从「笔记」页打开「数据源」，点击只读命令或用 Tab 聚焦即可全选。
-复制到已打开的投资工作台面板 CLI，按回车查询。需要核对项目时，可展开「核对项目目录」，
-与 CLI 中 `:status` 返回的 `result.project` 对照。
+在受信任的项目里，从「笔记」页打开「数据源」，展开「核对项目目录」即可查看当前目录。
+使用常驻 CLI 时，可与 `:status` 返回的 `result.project` 对照。点击只读命令或用 Tab
+聚焦即可全选，复制到已打开的投资工作台面板 CLI，按回车查询。宿主明确告知安装包
+没有常驻 CLI 时，面板会隐藏相关提示和示例，仍可核对目录和使用独立 CLI。
 
 在常驻终端里查找笔记时，输入 `notes --summary` 查看最近更新的 5 条笔记。
 每条只列出 `id` 和 `title`，更新时间相同时按 ID 排序。结果中的 `page` 是当前页，

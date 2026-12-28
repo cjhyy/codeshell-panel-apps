@@ -4653,6 +4653,7 @@ function updateContext(next) {
   const wasBusy = Boolean(context.busy);
   const wasVisible = context.visible !== false;
   const wasTrusted = context.trusted === true;
+  const previousConsole = context.capabilities?.packageAssets?.hasConsole;
   const hadInitializedContext = contextInitialized;
   // Host context events are complete permission-projected snapshots. Omitted
   // session/workspace fields must clear the old binding rather than inherit it.
@@ -4753,6 +4754,8 @@ function updateContext(next) {
   contextInitialized = true;
   if (workspaceChanged || wasVisible !== (context.visible !== false) || wasTrusted !== context.trusted)
     dataSourcesController?.resetProjectCheck();
+  else if (previousConsole !== context.capabilities?.packageAssets?.hasConsole)
+    dataSourcesController?.syncConsoleHints();
   if (!workspaceChanged && hadInitializedContext && context.trusted !== wasTrusted) {
     if (context.trusted) void selectionRefresh.restore();
     else selectionRefresh.reset();

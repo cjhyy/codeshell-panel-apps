@@ -43,15 +43,30 @@ export function createDataSourcesController({
     if (document.activeElement === notesCommand) notesCommand.select();
   });
   notesCommand.addEventListener("blur", () => notesCommand.setSelectionRange(0, 0));
+  function releaseCommandSelection() {
+    if (document.activeElement !== notesCommand) return;
+    // Chromium can restore the document selection when a hidden input is shown
+    // again if its text was still selected at the moment it lost focus.
+    notesCommand.setSelectionRange(0, 0);
+    notesCommand.blur();
+  }
+  function syncConsoleHints() {
+    // Older Hosts omit this capability. The directory remains useful on its own.
+    const unavailable = getContext()?.capabilities?.packageAssets?.hasConsole === false;
+    if (unavailable) releaseCommandSelection();
+    el("notes-console-hint").hidden = unavailable;
+    el("sources-console-hint").hidden = unavailable;
+    el("sources-notes-example").hidden = unavailable || projectCheck.hidden || el("module-notes").hidden;
+  }
   let pendingPress = null;
   function resetProjectCheck() {
     pendingPress = null;
-    if (document.activeElement === notesCommand) notesCommand.blur();
+    releaseCommandSelection();
     projectCheck.open = false;
     projectPath.textContent = "";
     projectCheck.hidden = !getProjectDirectory();
     el("notes-project-hint").hidden = projectCheck.hidden;
-    el("sources-notes-example").hidden = projectCheck.hidden || el("module-notes").hidden;
+    syncConsoleHints();
   }
   // A native summary activates on Space or pointer release. It can stay
   // focused after the Host has switched projects or revoked trust.
@@ -227,6 +242,7 @@ export function createDataSourcesController({
   render();
   return {
     resetProjectCheck,
+    syncConsoleHints,
     get config() {
       return config;
     },

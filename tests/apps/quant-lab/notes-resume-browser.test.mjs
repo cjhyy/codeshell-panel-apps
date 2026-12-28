@@ -15,7 +15,7 @@ const journal = (title = "同名", revision = 1) => {
   return serializeNotes(doc);
 };
 
-async function withResidentNotes(check) {
+async function withResidentNotes(check, { hasConsole } = {}) {
   const browser = await chromium.launch({ headless: true });
   try {
     const context = await browser.newContext({ offline: true, serviceWorkers: "block", viewport: { width: 320, height: 640 } });
@@ -32,10 +32,11 @@ async function withResidentNotes(check) {
         name.endsWith(".css") ? "text/css" : "text/javascript";
       return route.fulfill({ body: await readFile(new URL(name, root)), contentType });
     });
-    await context.addInitScript(({ path, content }) => {
+    await context.addInitScript(({ path, content, hasConsole }) => {
       let changed;
       const host = { cwd: "/fixture/notes", trusted: true, visible: true,
         availableMethods: ["storage.get", "workspace.list", "workspace.readText"] };
+      if (hasConsole !== undefined) host.capabilities = { packageAssets: { hasConsole } };
       window.fixture = {
         content, reads: 0, calls: [], blocked: [],
         show(visible) { host.visible = visible; changed({ ...host }); },
@@ -80,7 +81,7 @@ async function withResidentNotes(check) {
           throw Error("Blocked fixture method");
         },
       };
-    }, { path: NOTES_PATH, content: journal() });
+    }, { path: NOTES_PATH, content: journal(), hasConsole });
     const page = await context.newPage();
     page.setDefaultTimeout(2500);
     page.on("pageerror", error => errors.push(error.message));
@@ -143,6 +144,66 @@ test("notes offers a selectable read-only panel CLI command without revealing th
     await page.keyboard.press("Escape");
     assert.equal(await selection(), "");
   }));
+
+test("notes without a resident CLI keep project verification and local editing without console hints", () =>
+  withResidentNotes(async (page, _resume, settle) => {
+    const calls = () => page.evaluate(() => window.fixture.calls);
+    const before = await calls();
+    const hint = await page.innerText("#notes-project-hint");
+    assert.match(hint, /核对项目目录/u);
+    assert.doesNotMatch(hint, /CLI/u);
+    await page.click("#notes-new");
+    await page.fill("#notes-title", "未保存的草稿");
+    await page.click("#data-sources-open");
+    assert.equal(await page.isVisible("#sources-notes-command"), false);
+    await page.locator("#sources-project-check summary").press("Enter");
+    assert.equal(await page.innerText("#sources-project-path"), "/fixture/notes");
+    assert.doesNotMatch(await page.innerText("#data-sources-dialog"), /CLI|:status|result\.project|notes --summary/u);
+    await page.keyboard.press("Tab");
+    assert.notEqual(await page.evaluate(() => document.activeElement.id), "sources-notes-command");
+    await page.keyboard.press("Escape");
+    await settle();
+    assert.equal(await page.inputValue("#notes-title"), "未保存的草稿");
+    await page.focus("#notes-title");
+    await page.evaluate(() => {
+      for (const hasConsole of [true, false])
+        window.fixture.update({ capabilities: { packageAssets: { hasConsole } } });
+    });
+    assert.equal(await page.evaluate(() => document.activeElement.id), "notes-title");
+    assert.equal(await page.inputValue("#notes-title"), "未保存的草稿");
+    assert.deepEqual(await calls(), before);
+  }, { hasConsole: false }));
+
+test("losing the resident CLI clears the current selection without extra calls or closing project verification", () =>
+  withResidentNotes(async (page, _resume, settle) => {
+    const calls = () => page.evaluate(() => window.fixture.calls);
+    const before = await calls();
+    const command = page.locator("#sources-notes-command");
+    const setAssets = packageAssets => page.evaluate(packageAssets =>
+      window.fixture.update({ capabilities: { packageAssets } }), packageAssets);
+    const cleared = async () => assert.ok(await command.evaluate(el =>
+      el !== document.activeElement && el.selectionStart === el.selectionEnd && !window.getSelection().toString()));
+    await page.click("#data-sources-open");
+    await page.click("#sources-project-check summary");
+    for (const restored of [{ hasConsole: true }, {}]) {
+      await command.click();
+      assert.equal(await command.evaluate(el => el.selectionEnd - el.selectionStart), "notes --summary".length);
+      await setAssets({ hasConsole: false });
+      await cleared();
+      assert.equal(await command.isVisible(), false);
+      assert.doesNotMatch(await page.innerText("#notes-project-hint"), /CLI/u);
+      assert.doesNotMatch(await page.innerText("#data-sources-dialog"), /CLI|:status|result\.project/u);
+      assert.equal(await page.isVisible("#sources-project-path"), true);
+      assert.equal(await page.innerText("#sources-project-path"), "/fixture/notes");
+      await setAssets(restored);
+      await cleared();
+      assert.equal(await command.isVisible(), true);
+      assert.match(await page.innerText("#notes-project-hint"), /CLI/u);
+      assert.match(await page.innerText("#sources-project-check"), /:status.*result\.project/su);
+    }
+    await settle();
+    assert.deepEqual(await calls(), before);
+  }, { hasConsole: true }));
 
 test("the panel CLI hint distinguishes a new project from empty and unreadable journals without extra reads", () =>
   withResidentNotes(async (page, resume, settle) => {
