@@ -12,6 +12,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { PNG } from "pngjs";
 import { cleanupPanelDesktopFixture, closeOwnedPanelElectron } from "./panel-desktop-cleanup.mjs";
 import { verifyLauncherStartup } from "./panel-desktop-startup.mjs";
+import { verifyGuestConsole } from "./panel-desktop-console-entry.mjs";
 import { verifyPanelTerminalExits } from "./panel-desktop-terminal-evidence.mjs";
 import { preparePanelDesktopNativeFixture, waitForPanelDesktopIdle } from "./panel-desktop-native-fixture.mjs";
 import { prepareManagedNodeNetworkFixture } from "./panel-desktop-managed-node-fixture.mjs";
@@ -618,21 +619,8 @@ app.on("session-created", session => {
     assert.equal(permissionDenied.ok, false);
     const networkDenied = await first.execute("fetch('https://example.invalid/desktop-acceptance').then(()=>false,()=>true)");
     assert.equal(networkDenied, true);
-    const checkConsoleRemoval = id === "starter-panel" && first.context.capabilities?.packageAssets?.hasConsole !== undefined;
-    async function verifyStarterConsole(guest, present) {
-      assert.equal(guest.panel.hasConsole === true, present);
-      assert.equal(guest.context.capabilities.packageAssets.hasConsole, present);
-      await untilGuest(guest, "document.getElementById('status').dataset.ready === 'true'");
-      const prompt = await guest.execute(`({
-        title: document.title,
-        hidden: document.getElementById("terminal").hidden,
-        command: document.querySelector("#terminal code").textContent,
-      })`);
-      assert.deepEqual(prompt, {
-        title: id, hidden: !present, command: present ? "code-shell panel console " + id : "",
-      });
-    }
-    if (checkConsoleRemoval) await verifyStarterConsole(first, true);
+    const checkConsoleRemoval = first.context.capabilities?.packageAssets?.hasConsole !== undefined;
+    if (checkConsoleRemoval) await verifyGuestConsole(first, true, untilGuest);
     if (id === "starter-panel") {
       assert.equal(await first.execute("document.getElementById('workspace').textContent"), projectA);
     }
@@ -698,8 +686,8 @@ app.on("session-created", session => {
     const current = await attach(projectA, id, "candidate-A");
     const advancedB = await attach(projectB, id, "candidate-B");
     if (checkConsoleRemoval) {
-      await verifyStarterConsole(current, false);
-      await verifyStarterConsole(advancedB, false);
+      await verifyGuestConsole(current, false, untilGuest);
+      await verifyGuestConsole(advancedB, false, untilGuest);
     }
     assert.notEqual(current.prepared.partition, first.prepared.partition);
     assert.notEqual(advancedB.prepared.partition, second.prepared.partition);
@@ -721,8 +709,8 @@ app.on("session-created", session => {
     assert.equal((await binding(projectA, id)).packageDigest, updated.packageDigest, "restoring B changed A's exact candidate selection");
     const retainedB = await attach(projectB, id, "restored-B");
     if (checkConsoleRemoval) {
-      await verifyStarterConsole(retainedB, true);
-      await verifyStarterConsole(current, false);
+      await verifyGuestConsole(retainedB, true, untilGuest);
+      await verifyGuestConsole(current, false, untilGuest);
     }
     if (manifest.permissions.includes("storage")) {
       const revokedB = await advancedB.call("storage.get", { key: markerKey }).catch(error => ({ ok: false, destroyed: String(error) }));
@@ -747,8 +735,8 @@ app.on("session-created", session => {
     }
     const rolledBack = await attach(projectA, id, "restored-A");
     if (checkConsoleRemoval) {
-      await verifyStarterConsole(rolledBack, true);
-      console.log("PASS Starter console removed and restored independently per project");
+      await verifyGuestConsole(rolledBack, true, untilGuest);
+      console.log(`PASS ${id} console removed and restored independently per project`);
     }
     if (manifest.permissions.includes("storage")) {
       const revokedA = await current.call("storage.get", { key: markerKey }).catch(error => ({ ok: false, destroyed: String(error) }));
@@ -768,7 +756,7 @@ app.on("session-created", session => {
       loadedTitle: first.globals.title, actualEntryHtmlBytes: first.globals.html,
       checks: ["review-install-ipc", "unbound-project-denied", "real-sandboxed-entry-and-package-module", "project-partition-isolation",
         ...(approved ? ["console-startup-scope-same-version-and-exact-restore"] : []),
-        ...(checkConsoleRemoval ? ["starter-console-entry-removed-and-restored"] : []),
+        ...(checkConsoleRemoval ? ["console-entry-removed-and-restored"] : []),
         manifest.permissions.includes("storage") ? "real-storage-cas-and-project-authority" : "undeclared-storage-denied",
         "changed-review-update-rejected-old-guest-and-data-preserved", "same-version-global-update-exact-digest-in-both-projects",
         "reviewed-other-project-restore-preserves-current-project-digest-and-authority",

@@ -402,6 +402,11 @@ still required. This mode does not exercise production credential storage. When 
 exposes terminal preferences, the standard six-app gate additionally checks
 project isolation, same-version package changes, exact restore and reset.
 
+On Hosts that report `capabilities.packageAssets.hasConsole`, the desktop
+check removes the interactive entry from each temporary update while keeping
+the one-shot tools. It checks the installed UI in both projects, restores one
+project at a time, and rechecks that console hints follow the selected package.
+
 Append `--startup` to the full gate to verify all six restored packages in one
 project on a Host with launcher startup controls and the Terminal → Panel CLI
 menu. The same isolated Electron instance enables all six switches in Extensions, stars Starter,
