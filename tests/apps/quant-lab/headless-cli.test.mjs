@@ -246,6 +246,39 @@ test("watch checks are deterministic and do not send notifications or create wor
   assert.deepEqual(await snapshot(f.project), before);
 });
 
+test("read-only portfolio help names the local holdings ledger and explains the empty request", async t => {
+  const f = await fixture(t);
+  const { inputSchemas, inputExamples, readOnlyCommands, aliases } = f.invoke("ops").result;
+  const schema = inputSchemas.portfolio;
+  assert.ok(readOnlyCommands.includes("portfolio"));
+  assert.equal(aliases.holdings, "portfolio");
+  assert.equal(aliases["portfolio/holdings"], "portfolio");
+  assert.match(schema.description, /持仓/u);
+  assert.match(schema.description, /账本.*portfolio\/transactions\.json/u);
+  assert.match(schema.description, /--input-file.*ledger/u);
+  assert.match(schema.description, /不.*行情/u);
+  assert.deepEqual(inputExamples.portfolio, {});
+  const missing = f.invoke("portfolio", inputExamples.portfolio, { expected: 2 });
+  assert.equal(missing.error.code, "FILE_NOT_FOUND");
+  assert.ok(schema.description.includes(missing.error.code));
+  assert.deepEqual(await readdir(f.project), []);
+  const ledger = JSON.stringify({
+    format: "codeshell.portfolio-transactions", version: 1, baseCurrency: "CNY",
+    accounts: [], instruments: [], transactions: [],
+  });
+  await mkdir(join(f.project, "portfolio"));
+  await writeFile(join(f.project, "portfolio/transactions.json"), ledger);
+  await writeFile(join(f.project, "archive.json"), ledger);
+  await writeFile(join(f.project, "request.json"), JSON.stringify({ ledger: "archive.json" }));
+  const before = await snapshot(f.project);
+  const result = f.invoke("portfolio", inputExamples.portfolio).result;
+  assert.equal(result.path, "portfolio/transactions.json");
+  assert.deepEqual(result.holdings.positionsByAccount, []);
+  const custom = f.invoke("holdings", undefined, { args: ["--input-file", "request.json"] }).result;
+  assert.deepEqual(custom, { ...result, path: "archive.json" });
+  assert.deepEqual(await snapshot(f.project), before);
+});
+
 test("holdings read the authoritative ledger and notes resolve links only with supplied context", async (t) => {
   const f = await fixture(t);
   await mkdir(join(f.project, "portfolio"));

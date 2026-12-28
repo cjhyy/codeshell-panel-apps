@@ -44,6 +44,11 @@ Skill 找到同一入口。先运行 `node <包目录>/app/tools/quant-lab.mjs o
 `portfolio/journal.json`。详细研究配置见包内
 [Runtime Skill](agent/skills/project-runtime/SKILL.md)。
 
+在常驻终端输入 `:commands --read-only 持仓` 可查找持仓命令，`:help portfolio` 查看用法。
+直接输入 `portfolio` 即可查看项目账本中的持仓数量、成本和现金。查询不请求行情，
+不提供实时市值或浮动盈亏。缺少 `portfolio/transactions.json` 时返回 `FILE_NOT_FOUND`，
+不会创建账本。
+
 在受信任的项目里，从「笔记」页打开「数据源」，展开「核对项目目录」即可查看当前目录。
 使用常驻 CLI 时，可与 `:status` 返回的 `result.project` 对照。点击只读命令或用 Tab
 聚焦即可全选，复制到已打开的投资工作台面板 CLI，按回车查询。宿主明确告知安装包

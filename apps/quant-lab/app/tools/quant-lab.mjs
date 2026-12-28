@@ -165,7 +165,10 @@ const schemas = {
       item: object({ symbol: { ...string, maxLength: 32 }, rule, strategy }, ["symbol", "rule"]),
     }, ["csv", "item"]),
   },
-  portfolio: object({ ledger: string }),
+  portfolio: {
+    description: "直接输入 portfolio 查看持仓数量、成本和现金。默认读取项目账本 portfolio/transactions.json，缺少文件时返回 FILE_NOT_FOUND，不会创建文件。改用其他账本时，用 --input-file 指定请求 JSON，将 ledger 设为账本的项目相对路径。查询不请求行情，不提供实时市值或浮动盈亏。",
+    ...object({ ledger: string }),
+  },
   notes: {
     description: `notes --summary [--page N] 按最近更新列出笔记 ID 与标题。默认第 1 页，每页 ${NOTES_PAGE_SIZE} 条。page 是当前页，total 是总条数，totalPages 是总页数。缺少笔记文件时返回 FILE_NOT_FOUND，查询不会创建文件。空笔记本保留第 1 页，total=0。读取失败时请检查文件格式和读取权限。notes --id <完整ID> 区分大小写，只返回匹配的单条笔记详情。两种查询互斥，均可指定 path，不能带 ledger。单独运行 notes 返回全部笔记和时间线。`,
     ...object({ path: string, ledger: string }),
