@@ -104,6 +104,9 @@ code-shell panel console demo-counter
 进入后输入 `:help` 查看控制台用法，输入 `:status` 核对面板和项目，输入 `context` 试运行。
 `:commands` 列出命令，`:help counter` 查看计数参数，`ops` 查看全部参数。按 Tab 补全。每行一条命令，含空格的参数用单引号、双引号或 JSON 数组传入。
 
+可以按面板上的中文查找只读命令。`:commands --read-only 当前工作区` 会列出 `context`，
+`:commands --read-only 计数` 会列出 `counter`。查询只显示命令名。
+
 如果 `:help` 列出 `:switch`，单独输入 `:switch` 即可关闭当前控制台，返回同一项目的菜单。
 临时选择或切换面板不会修改终端启动页。直接用 Node 启动、通过管道调用或使用旧版控制台时，
 请用 `:quit` 退出，再指定面板 ID 或对应的 Node 入口。

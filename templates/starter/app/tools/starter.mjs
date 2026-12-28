@@ -12,12 +12,15 @@ const operations = [
   {
     name: "context",
     readOnly: true,
-    description: "Report a local project path without changing the working directory.",
+    description:
+      "默认显示当前工作区路径。 Report a local project path without changing the working directory.",
   },
   {
     name: "counter",
     readOnly: true,
-    description: `Return value + amount (max ${Number.MAX_SAFE_INTEGER}, no writes). ${counterUsage} reads UTF-8 JSON up to 16 KiB. Relative paths use the working directory. Run context without arguments to check it.`,
+    description:
+      "CLI 只读计算 value + amount，面板的本页计数保持不变。 " +
+      `Return value + amount (max ${Number.MAX_SAFE_INTEGER}, no writes). ${counterUsage} reads UTF-8 JSON up to 16 KiB. Relative paths use the working directory. Run context without arguments to check it.`,
     inputSchema: {
       type: "object",
       additionalProperties: false,

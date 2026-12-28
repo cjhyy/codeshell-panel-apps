@@ -6,6 +6,7 @@ import {
   mkdtemp,
   mkdir,
   readFile,
+  readdir,
   realpath,
   rename,
   rm,
@@ -62,10 +63,15 @@ test("copied Starter package discovers operations and reads local context withou
     ops.result.operations.map((op) => op.name),
     ["context", "counter"],
   );
+  const [workspace, counter] = ops.result.operations;
+  assert.ok(workspace.readOnly === true && counter.readOnly === true);
+  assert.match(workspace.description, /当前工作区/);
+  assert.match(counter.description, /只读计算.*本页计数/);
   const context = await run(["context", "--project", "."]);
   assert.equal(context.ok, true);
   assert.equal(context.result.root, await realpath(project));
   assert.equal(context.result.persistence, "none");
+  assert.deepEqual(await readdir(project), []);
   const manifest = JSON.parse(
     await readFile(join(packageRoot, ".codeshell-panel/panel.json"), "utf8"),
   );
@@ -106,6 +112,8 @@ test("counter help supplies a runnable file example matching the copied README",
   assert.equal(status, 0);
   assert.deepEqual(receipt, { ok: true, result: { value: 9 } });
   assert.ok(readme.includes(JSON.stringify(receipt)));
+  assert.equal(await readFile(join(project, file), "utf8"), input);
+  assert.deepEqual(await readdir(project), [file]);
 });
 
 test("a missing relative counter file points to the active project's context", async (t) => {
