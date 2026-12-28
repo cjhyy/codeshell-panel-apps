@@ -7964,7 +7964,7 @@ function resetPanelPresses() {
 }
 
 // Chromium still sends a native click when the same toolbar button survives
-// a Host hide or project switch between pointerdown and pointerup. Keyboard
+// a Host hide, trust change or project switch between pointerdown and pointerup. Keyboard
 // and assistive activations have no pointer press to match.
 window.addEventListener("pointerdown", event => {
   if (event.isPrimary && event.button === 0) panelPointerId = panelVisible() ? event.pointerId : null;
@@ -8354,6 +8354,8 @@ function updateContext(next) {
     recoveryStoredValue = null;
     recoveryFailureWarned = false;
     elements.path.disabled = false;
+  } else if (contextInitialized && wasTrusted !== nextContext.trusted) {
+    cancelPanelGestures();
   }
   context = nextContext;
   if (workspaceChanged || wasTrusted !== context.trusted) resetFileHints();

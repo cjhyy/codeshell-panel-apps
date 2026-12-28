@@ -707,6 +707,48 @@ for (const action of ["mouse release", "Delete repeat"]) {
   });
 }
 
+test("resident Save ignores a mouse release across trust changes in the same project", { timeout: 10000 }, async t => {
+  const f = await residentLayers(t, { clock: true });
+  const { page } = f;
+  await page.locator("#compact-actions summary").click();
+  const save = page.locator("#save");
+  await save.hover();
+  await page.mouse.down();
+  await page.evaluate(() => {
+    window.updateAutosaveContext({ trusted: false });
+    window.updateAutosaveContext({ trusted: true });
+  });
+  await page.mouse.up();
+  await repaint(page);
+  assert.equal(f.calls.some(call => call.method === "workspace.writeText"), false);
+  const write = f.pauseCall("workspace.writeText", params => params.path === initialPath);
+  await save.click();
+  await write.entered;
+  write.release();
+  assert.deepEqual(f.errors, []);
+});
+
+test("resident layer actions discard a Space release across trust changes and accept a fresh press", async t => {
+  const f = await residentLayers(t, { clock: true });
+  const { page } = f;
+  await page.locator('.layer-row[data-id="back"]').click();
+  await page.locator("#duplicate-layer").focus();
+  await page.keyboard.down("Space");
+  await page.evaluate(() => {
+    window.updateAutosaveContext({ trusted: false });
+    window.updateAutosaveContext({ trusted: true });
+  });
+  await page.keyboard.up("Space");
+  await page.clock.fastForward(2000);
+  assert.equal(await page.locator(".layer-row").count(), 2);
+  assert.equal(f.calls.some(call => call.method === "workspace.writeText"), false);
+  await page.keyboard.down("Space");
+  await page.evaluate(() => window.updateAutosaveContext({}));
+  await page.keyboard.up("Space");
+  assert.equal(await page.locator(".layer-row").count(), 3);
+  assert.deepEqual(f.errors, []);
+});
+
 test("resident panel discards a button's Space release across a hide, then accepts a new press", async t => {
   const { page, errors } = await residentLayers(t);
   await page.locator('.layer-row[data-id="back"]').click();
