@@ -4325,6 +4325,58 @@ test("resident studio preserves an unfinished rename and commits it once after r
   assert.deepEqual(await metrics(), { ...initial, writes: initial.writes + 1 });
 });
 
+// Read the live scroller directly. A locator click would scroll an off-screen tab back into view.
+const activeStudioPage = (page) =>
+  page.locator('.rail-top [aria-pressed="true"]').evaluate((button) => {
+    const box = button.getBoundingClientRect();
+    return {
+      tab: button.dataset.tab,
+      focused: document.activeElement === button,
+      visible: box.left >= 0 && box.right <= innerWidth &&
+        button.contains(document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2)),
+    };
+  });
+
+test("switching a recent project keeps the current page visible on a narrow studio", async (t) => {
+  const page = await openPage(t, { viewport: { width: 320, height: 680 } });
+  const first = await saved(page);
+  await oldAction(page, "new").click();
+  await page.waitForFunction((id) => __mainHost.current().id !== id, first.id);
+  const second = await waitSaved(page);
+  await production(page, "jobs");
+  await oldAction(page, "projects").press("Enter");
+  await page.locator("#plan-dialog[open] .recent-project").press("Enter");
+  await page.waitForFunction((id) => __mainHost.current().id === id, first.id);
+  await waitSaved(page);
+  await cyclePanelVisibility(page);
+  assert.deepEqual(await activeStudioPage(page), { tab: "jobs", focused: false, visible: true });
+  assert.equal(await oldAction(page, "projects").evaluate((el) => el === document.activeElement), true);
+  await page.keyboard.press("Enter");
+  await page.locator(`#plan-dialog[open] [data-project="${second.id}"]`).waitFor();
+  await page.keyboard.press("Escape");
+  assert.equal(await oldAction(page, "projects").evaluate((el) => el === document.activeElement), true);
+  assert.equal((await saved(page)).id, first.id);
+});
+
+for (const width of [320, 390]) {
+  test(`narrow studio keeps keyboard navigation on the chosen page at ${width}px`, async (t) => {
+    const page = await openPage(t, { viewport: { width, height: 680 } });
+    const original = await saved(page);
+    await page.locator('.rail-top [data-tab="ai"]').focus();
+    await page.keyboard.press("Tab");
+    assert.equal(await page.evaluate(() => document.activeElement.dataset.tab), "jobs");
+    await page.keyboard.press("Enter");
+    await cyclePanelVisibility(page, 2);
+    assert.deepEqual(await activeStudioPage(page), { tab: "jobs", focused: true, visible: true });
+    await page.keyboard.press("Shift+Tab");
+    assert.equal(await page.evaluate(() => document.activeElement.dataset.tab), "ai");
+    await page.keyboard.press("Enter");
+    await settle(page);
+    assert.deepEqual(await activeStudioPage(page), { tab: "ai", focused: true, visible: true });
+    assert.deepEqual(await saved(page), original);
+  });
+}
+
 test("resident studio honors the first project picker click that commits a rename", async (t) => {
   const page = await openPage(t);
   await page.locator("#project-name").fill("现在打开最近工程");

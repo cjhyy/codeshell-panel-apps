@@ -2249,9 +2249,15 @@ function refreshStudioHeader(header: Element, next: Element): void {
     name.value = project.name;
     name.defaultValue = project.name;
   }
+  // Replacing the scrollable row loses keyboard focus and resets it to the first page.
   const nav = header.querySelector(".rail");
-  const nextNav = next.querySelector(".rail");
-  if (nav && nextNav && !nav.querySelector(`[data-tab="${tab}"].active`)) nav.replaceWith(nextNav);
+  if (nav && !nav.querySelector(`[data-tab="${tab}"].active`)) {
+    for (const button of nav.querySelectorAll<HTMLButtonElement>("[data-tab]")) {
+      const active = button.dataset.tab === tab;
+      button.classList.toggle("active", active);
+      button.setAttribute("aria-pressed", String(active));
+    }
+  }
   const actions = header.querySelector(".header-actions")!;
   const nextActions = next.querySelector(".header-actions")!;
   if (unavailable(actions.querySelector('[data-action="export"]')) !==
@@ -2357,6 +2363,8 @@ function renderStudioShell(): void {
   next.innerHTML = markup;
   const nextWorkspace = next.querySelector<HTMLElement>(".workspace")!;
   const sameDocument = renderedProjectId === project.id && renderedGeneration === generation;
+  const restoreProjectOpener = !sameDocument &&
+    active?.matches('#plan-dialog[open] [data-project], #plan-dialog[open] [data-action="open-project"]');
   workspace.className = nextWorkspace.className;
   workspace.dataset.narrowPanel = nextWorkspace.dataset.narrowPanel;
   for (const child of [...nextWorkspace.children]) {
@@ -2383,6 +2391,10 @@ function renderStudioShell(): void {
     else if (previous) previous.replaceWith(child);
     else studio.append(child);
   }
+  // A project switch replaces both the dialog and its opener, so the browser
+  // cannot return focus to the original button as it does on Escape.
+  if (restoreProjectOpener && panelVisible && !document.hidden && document.activeElement === document.body)
+    studio.querySelector<HTMLButtonElement>(".open-projects")?.focus({ preventScroll: true });
   renderedLegacyZoomScope = zoomScope;
 }
 
@@ -2483,6 +2495,8 @@ function render(): void {
     );
   editorVisible = Boolean(editorWorkspace && (tab === "media" || !legacyWorkspacePreview));
   studio.hidden = false;
+  if (!sameLibrary && !document.activeElement?.matches(".rail-top [data-tab]:not(.active)"))
+    studio.querySelector(".rail-top .active")?.scrollIntoView({ block: "nearest", inline: "nearest" });
   const workspaceElement = studio.querySelector(".workspace")!;
   workspaceElement.classList.toggle("editor-mode", editorVisible);
   workspaceElement.classList.toggle("editor-source-mode", editorVisible && sourcePreviewActive());
