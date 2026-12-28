@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -59,7 +59,7 @@ if (!process.env.PANEL_CONSOLE_FIXTURE) {
   );
   const project = join(home, "操作员's empty project");
   const ids = [];
-  for (const { output, manifest } of await discoverProjects()) {
+  async function install(output, manifest) {
     const source = { kind: "dir", path: output };
     const { reviewToken } = await previewLocalPanelApp(source);
     const installed = await installReviewedLocalPanelApp(
@@ -68,6 +68,10 @@ if (!process.env.PANEL_CONSOLE_FIXTURE) {
       new Date().toISOString(),
     );
     assert.equal(installed.id, manifest.id);
+  }
+  const packages = await discoverProjects();
+  for (const { output, manifest } of packages) {
+    await install(output, manifest);
     ids.push(manifest.id);
   }
   await mkdir(join(project, ".code-shell"), { recursive: true });
@@ -116,4 +120,37 @@ if (!process.env.PANEL_CONSOLE_FIXTURE) {
   run(["startup", "--off"]);
   assert.deepEqual(status(), { project, state: "off" });
   console.log("PASS removed bindings cannot autostart and existing choices can be cleared");
+
+  // Match the Starter walkthrough. Even identical titles and versions must
+  // resolve to the selected manifest ID after installing a renamed copy.
+  const starter = packages.find(({ manifest }) => manifest.id === "starter-panel");
+  const copies = ["a", "a".repeat(64)];
+  for (const id of copies) {
+    const directory = join(home, "copy-" + id);
+    await cp(starter.output, directory, { recursive: true });
+    const manifest = { ...starter.manifest, id };
+    await writeFile(join(directory, ".codeshell-panel/panel.json"), JSON.stringify(manifest));
+    const skill = join(directory, "agent/skills/project-runtime/SKILL.md");
+    await writeFile(skill, (await readFile(skill, "utf8")).replaceAll("starter-panel", id));
+    await install(directory, manifest);
+  }
+  await writeFile(settings, JSON.stringify({ panelAppBindings: copies }));
+  const { version } = starter.manifest;
+  for (const appId of copies) {
+    run(["startup", appId]);
+    const saved = { project, state: "ready", appId, version };
+    assert.deepEqual(status(), saved);
+    for (const id of copies) {
+      const receipts = cli(["console", id], ":status\ncontext\n:quit\n");
+      assert.deepEqual(receipts, [
+        { ok: true, result: { panel: id, project } },
+        { ok: true, result: { root: project, runtime: "node", persistence: "none" } },
+      ]);
+    }
+    assert.deepEqual(status(), saved, "one-time console changed the selected copy");
+  }
+  run(["startup", "--off"]);
+  await writeFile(settings, JSON.stringify({ panelAppBindings: [] }));
+  assert.deepEqual(await readdir(project), [".code-shell"]);
+  console.log("PASS matching Starter titles and versions with 1- and 64-character IDs");
 }
