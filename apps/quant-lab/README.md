@@ -52,9 +52,16 @@ Skill 找到同一入口。先运行 `node <包目录>/app/tools/quant-lab.mjs o
 每条只列出 `id` 和 `title`，更新时间相同时按 ID 排序。结果中的 `page` 是当前页，
 `pageSize` 是每页条数上限，`total` 是笔记总数，`totalPages` 是总页数。
 页码从 1 开始，省略时显示第 1 页。总页数大于 1 时可用
-`notes --summary --page 2` 翻页。已有的空笔记本保留第 1 页，`entries` 为
-`[]`。如果尚未创建笔记文件，查询会返回 `FILE_NOT_FOUND`。越界页码会报错。
-每次查询都读取当前项目的最新记录。
+`notes --summary --page 2` 翻页。越界页码会报错。
+
+「数据源」中的提示依据面板上次读取的结果。CLI 每次都重新读取当前项目的文件，
+不会创建目录或笔记文件。
+
+- 缺少 `portfolio/journal.json` 时返回 `FILE_NOT_FOUND`。先核对项目目录。
+  如果是新项目，可在「笔记」中保存第一条后再查。
+- 已有的空笔记本查询成功，保留第 1 页，`total` 为 `0`，`entries` 为 `[]`。
+- 文件格式错误时返回 `INVALID_INPUT`，权限不足时可能返回 `EACCES` 或 `EPERM`。
+  读取失败时无法确定条数。检查文件格式和读取权限后，在面板点「重新读取」或在 CLI 再次查询。
 
 只看一条正文时，把摘要里的完整 ID 用在 `notes --id "cli.1"` 中。ID 区分大小写。
 `result.note` 仅包含该条笔记，找不到时返回 `NOTE_NOT_FOUND`。单条查询和

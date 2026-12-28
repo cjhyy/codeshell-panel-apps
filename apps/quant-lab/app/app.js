@@ -5558,6 +5558,7 @@ function linkedNoteCount(target) {
 notesController = createNotesController({
   hostCall,
   root: elements.notesRoot,
+  commandStatus: document.getElementById("sources-notes-status"),
   currentEpoch: () => workspaceEpoch,
   now: currentInstant,
   resolveAShare: (value) => resolveAShareStock(value, aShareStockDirectory),

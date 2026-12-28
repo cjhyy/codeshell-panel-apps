@@ -2450,8 +2450,9 @@
         </details>
         <div id="sources-notes-example" hidden>
           <label for="sources-notes-command">面板 CLI · 只读笔记查询</label>
-          <input id="sources-notes-command" type="text" readonly value="notes --summary" autocomplete="off" spellcheck="false" aria-describedby="sources-notes-help" />
+          <input id="sources-notes-command" type="text" readonly value="notes --summary" autocomplete="off" spellcheck="false" aria-describedby="sources-notes-help sources-notes-status" />
           <small id="sources-notes-help">点击或用 Tab 全选，复制到常驻 CLI 后回车。<br>按更新时间列出最多 5 条笔记的 ID 和标题。</small>
+          <small id="sources-notes-status" role="status" hidden></small>
         </div>
         <p>按数据用途接入。这里显示实际支持的能力，行情时点和来源故障单独保留。</p>
         <form id="sources-form">

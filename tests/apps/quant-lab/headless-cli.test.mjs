@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { spawnSync } from "node:child_process";
 import {
+  chmod,
   cp,
   mkdir,
   mkdtemp,
@@ -338,6 +339,54 @@ test("notes --summary pages only titles and IDs from the selected project, witho
   const help = f.invoke("ops").result.inputSchemas.notes.description;
   assert.match(help, /notes --summary.*--page.*totalPages/u);
   assert.deepEqual([await snapshot(project), await snapshot(cwd)], before);
+});
+
+test("notes --summary explains missing journals without creating them or confusing failed reads with zero notes", async t => {
+  const f = await fixture(t);
+  const read = (expected = 0) => f.invoke("notes", undefined, { args: ["--summary"], expected });
+  const help = f.invoke("ops").result.inputSchemas.notes.description;
+  assert.match(help, /FILE_NOT_FOUND.*不会创建.*total\s*=\s*0/u);
+  const portfolio = join(f.project, "portfolio");
+  const journal = join(portfolio, "journal.json");
+  for (const directory of [f.project, portfolio]) {
+    if (directory === portfolio) await mkdir(directory);
+    const missing = read(2);
+    assert.deepEqual(Object.keys(missing).sort(), ["error", "ok"]);
+    assert.equal(missing.ok, false);
+    assert.equal(missing.error.code, "FILE_NOT_FOUND");
+    assert.match(missing.error.message, /portfolio\/journal\.json.*不会创建.*保存第一条/u);
+    assert.deepEqual(await readdir(directory), []);
+  }
+  const custom = f.invoke("notes", { path: "PRIVATE_MARKER.json" }, { args: ["--summary"], expected: 2 });
+  assert.equal(custom.error.code, "FILE_NOT_FOUND");
+  assert.match(custom.error.message, /input\.path/u);
+  assert.doesNotMatch(custom.error.message, /PRIVATE_|保存第一条/u);
+  const raw = '{"PRIVATE_MARKER":';
+  await writeFile(journal, raw);
+  const damaged = read(2);
+  assert.equal(damaged.error.code, "INVALID_INPUT");
+  assert.match(damaged.error.message, /笔记格式.*invalid-json.*\$notes/u);
+  assert.doesNotMatch(damaged.error.message, /PRIVATE_|保存第一条/u);
+  assert.equal(Object.hasOwn(damaged, "result"), false);
+  assert.equal(await readFile(journal, "utf8"), raw);
+  const empty = serializeNotes(createEmptyNotes("2026-10-01T00:00:00Z"));
+  await writeFile(journal, empty);
+  if (process.platform !== "win32" && process.getuid() !== 0) {
+    await chmod(journal, 0);
+    try {
+      const denied = read(1);
+      assert.match(denied.error.code, /^(EACCES|EPERM)$/u);
+      assert.match(denied.error.message, /读取权限/u);
+      assert.doesNotMatch(denied.error.message, /保存第一条/u);
+      assert.equal(Object.hasOwn(denied, "result"), false);
+    } finally {
+      await chmod(journal, 0o600);
+    }
+  }
+  assert.deepEqual(read().result, {
+    path: "portfolio/journal.json", page: 1, pageSize: 5, total: 0, totalPages: 1, entries: [],
+  });
+  assert.equal(await readFile(journal, "utf8"), empty);
 });
 
 test("notes --id selects just one exact record without leaking other notes or falling back to full output", async t => {

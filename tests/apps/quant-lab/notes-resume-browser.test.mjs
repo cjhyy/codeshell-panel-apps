@@ -144,6 +144,38 @@ test("notes offers a selectable read-only panel CLI command without revealing th
     assert.equal(await selection(), "");
   }));
 
+test("the panel CLI hint distinguishes a new project from empty and unreadable journals without extra reads", () =>
+  withResidentNotes(async (page, resume, settle) => {
+    await page.evaluate(() => {
+      window.fixture.fault = "missing";
+      window.fixture.changeProject("/fixture/new");
+    });
+    await settle();
+    const calls = () => page.evaluate(() => window.fixture.calls);
+    const before = await calls();
+    await page.click("#data-sources-open");
+    const status = () => page.innerText("#sources-notes-example");
+    assert.match(await status(), /FILE_NOT_FOUND.*不会创建.*保存第一条/su);
+    assert.deepEqual(await calls(), before);
+    assert.ok(await page.locator("#data-sources-dialog").evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+    const empty = serializeNotes(createEmptyNotes("2026-10-01T00:00:00Z"));
+    await page.evaluate(() => { window.fixture.fault = ""; });
+    await resume(empty);
+    assert.match(await status(), /空笔记本.*total\s*=\s*0/su);
+    assert.doesNotMatch(await status(), /FILE_NOT_FOUND|读取失败/u);
+    await resume('{"PRIVATE_MARKER":');
+    assert.match(await status(), /读取失败.*格式/su);
+    assert.doesNotMatch(await status(), /PRIVATE_|FILE_NOT_FOUND|total\s*=\s*0|保存第一条/u);
+    await page.evaluate(() => { window.fixture.fault = "read"; });
+    await resume(journal());
+    assert.match(await status(), /读取失败.*权限/su);
+    assert.doesNotMatch(await status(), /PRIVATE_|FILE_NOT_FOUND|total\s*=\s*0|保存第一条/u);
+    await page.evaluate(() => { window.fixture.fault = ""; });
+    await resume(journal());
+    assert.doesNotMatch(await status(), /读取失败|FILE_NOT_FOUND|total\s*=\s*0/u);
+    assert.equal(await page.inputValue("#sources-notes-command"), "notes --summary");
+  }));
+
 test("the notes CLI command never keeps a selection across hidden or untrusted contexts", () =>
   withResidentNotes(async (page, _resume, settle) => {
     const command = page.locator("#sources-notes-command");

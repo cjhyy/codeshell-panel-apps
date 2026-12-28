@@ -167,7 +167,7 @@ const schemas = {
   },
   portfolio: object({ ledger: string }),
   notes: {
-    description: `notes --summary [--page N] 按最近更新列出笔记 ID 与标题。默认第 1 页，每页 ${NOTES_PAGE_SIZE} 条。page 是当前页，total 是总条数，totalPages 是总页数。空列表保留第 1 页。notes --id <完整ID> 区分大小写，只返回匹配的单条笔记详情。两种查询互斥，均可指定 path，不能带 ledger。单独运行 notes 返回全部笔记和时间线。`,
+    description: `notes --summary [--page N] 按最近更新列出笔记 ID 与标题。默认第 1 页，每页 ${NOTES_PAGE_SIZE} 条。page 是当前页，total 是总条数，totalPages 是总页数。缺少笔记文件时返回 FILE_NOT_FOUND，查询不会创建文件。空笔记本保留第 1 页，total=0。读取失败时请检查文件格式和读取权限。notes --id <完整ID> 区分大小写，只返回匹配的单条笔记详情。两种查询互斥，均可指定 path，不能带 ledger。单独运行 notes 返回全部笔记和时间线。`,
     ...object({ path: string, ledger: string }),
   },
 };
@@ -624,6 +624,14 @@ export async function runQuantLab(command, input, { project = process.cwd(), not
       }
     }
   } catch (error) {
+    if (command === "notes" && notesPage !== undefined && !input.path) {
+      if (error.code === "FILE_NOT_FOUND")
+        throw failure(error.code, `未找到 ${NOTES_PATH}。查询不会创建文件。新项目可在「笔记」保存第一条后再查。`);
+      if (error.code === "EACCES" || error.code === "EPERM")
+        throw failure(error.code, `无法读取 ${NOTES_PATH}，请检查项目读取权限后重试。`);
+      if (error.name === "NotesValidationError")
+        throw failure("INVALID_INPUT", `请检查 ${NOTES_PATH} 的笔记格式。${validationMessage(error)}`);
+    }
     if (error.name?.endsWith("ValidationError")) throw failure("INVALID_INPUT", validationMessage(error));
     if (error.code) throw error;
     throw failure("INVALID_INPUT", error.message);

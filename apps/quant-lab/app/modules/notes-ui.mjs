@@ -65,6 +65,7 @@ function recordSummary(item, ctx) {
 export function createNotesController({
   hostCall,
   root,
+  commandStatus,
   currentEpoch,
   context,
   now = () => new Date(),
@@ -157,6 +158,15 @@ export function createNotesController({
     elements.save.disabled = state.loading || state.saving || Boolean(state.readError);
     for (const control of [elements.title, elements.body, elements.tags, elements.cancel, elements.newButton])
       control.disabled = state.saving;
+    if (commandStatus) {
+      const hint = state.loading || state.saving ? ""
+        : state.readError ? "面板读取失败，条数未知。请检查文件格式和读取权限后重新读取。"
+        : state.file?.exists === false ? "缺少笔记文件时返回 FILE_NOT_FOUND，查询不会创建文件。新项目可在「笔记」保存第一条后再查。"
+        : state.document?.entries.length === 0 ? "面板上次读取的是空笔记本。此时查询成功，返回 total=0。"
+        : "";
+      commandStatus.textContent = hint;
+      commandStatus.hidden = !hint;
+    }
   }
 
   function canDiscardDraft() {
