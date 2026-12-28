@@ -6740,7 +6740,7 @@
   "nativeEntries": {
     "video-studio": {
       "entry": "app/tools/video-studio.mjs",
-      "sha256": "3fe5b57dbd00ab376e9b8da812b9a94c24f93fe06d5c6dfa0852531cea7b93b4"
+      "sha256": "b516c7642cff586adae607e761864792576e58f7978cc5d96808970fecb5af7c"
     },
     "folder-scan": {
       "entry": "app/tools/folder-scan.mjs",

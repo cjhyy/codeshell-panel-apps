@@ -132,6 +132,13 @@ test("relocated installed CLI discovers commands and Skill without a project, cr
   assert.equal(overview.readOnly, true);
   assert.match(overview.description, /CLI.*桌面/);
   assert.deepEqual(overview.inputSchema.required, []);
+  const inspect = result.result.commands.find(({ name }) => name === "inspect");
+  for (const command of [overview, inspect]) {
+    assert.match(command.description, /序列/);
+    assert.match(command.description, /版本/);
+  }
+  assert.match(inspect.description, /result\.inspectInput/);
+  assert.match(inspect.description, /inspect --input-file page\.json/);
   assert.deepEqual(await readdir(f.project), []);
   const manifest = JSON.parse(
     await readFile(join(f.installed, ".codeshell-panel/panel.json"), "utf8"),
@@ -149,6 +156,7 @@ test("overview guides an empty CLI project and summarizes a saved timeline witho
   assert.equal(empty.projectFile, "video-studio-cli.json");
   assert.equal(empty.result.exists, false);
   assert.equal("revision" in empty.result, false);
+  assert.equal("inspectInput" in empty.result, false);
   assert.match(empty.result.note, /CLI.*桌面/);
   assert.match(empty.result.next, /init/);
   assert.deepEqual(await readdir(f.project), []);
@@ -236,6 +244,36 @@ test("read-only CLI distinguishes bad request, supplied document and saved slot 
   assert.deepEqual(await f.bytes(), saved);
 });
 
+test("inspect rejects explicit null selectors instead of exposing a wider or repeated page", async (t) => {
+  const f = await fixture(t);
+  await f.run("init");
+  const doc = await f.document();
+  doc.production = { note: "PRIVATE_MARKER" };
+  await writeFile(join(f.project, "video-studio-cli.json"), JSON.stringify(doc));
+  const snapshot = await f.bytes();
+  const { result } = await f.run("overview");
+  const input = { path: "/production", expectedRevision: result.revision };
+  const last = await f.run("inspect", input);
+  assert.equal(last.result.page.nextOffset, null);
+  for (const [field, value] of [
+    ["path", null],
+    ["offset", last.result.page.nextOffset],
+    ["limit", null],
+    ["expectedRevision", result.documentRevision],
+  ]) {
+    const reply = await f.run("inspect", { ...input, [field]: value });
+    assert.equal(reply.status, 2, field);
+    assert.equal(reply.error.code, "INVALID_INPUT");
+    assert.ok(reply.error.message.includes(field));
+    if (field === "offset") assert.match(reply.error.message, /nextOffset/);
+    if (field === "expectedRevision") assert.match(reply.error.message, /result\.revision/);
+    assert.doesNotMatch(JSON.stringify(reply), /PRIVATE_MARKER/);
+  }
+  assert.equal((await f.run("inspect")).result.page.path, "");
+  assert.equal((await f.run("inspect", { path: "" })).result.page.path, "");
+  assert.deepEqual(await f.bytes(), snapshot);
+});
+
 test("init preserves existing documents and inspect uses exact bounded editor-domain pages", async (t) => {
   const f = await fixture(t),
     missing = await f.run("inspect");
@@ -311,6 +349,12 @@ test("overview locates a late active sequence and inspect identifies collapsed i
   const { result: overview } = await f.run("overview");
   assert.equal(overview.revision, imported.result.revision);
   assert.equal(overview.activeSequencePath, "/sequences/47");
+  assert.deepEqual(overview.inspectInput, {
+    path: overview.activeSequencePath, expectedRevision: overview.revision,
+  });
+  const direct = await f.run("inspect", overview.inspectInput);
+  assert.equal(direct.result.page.path, overview.activeSequencePath);
+  assert.equal(direct.result.page.entries.find(({ key }) => key === "id").value, overview.activeSequenceId);
   const read = async (input) => {
     const reply = await f.run("inspect", { expectedRevision: overview.revision, ...input });
     assert.equal(reply.status, 0);
@@ -348,11 +392,12 @@ test("overview locates a late active sequence and inspect identifies collapsed i
     documentFile: await f.input(document), expectedRevision: overview.revision,
   });
   assert.equal(reordered.ok, true);
-  const stale = await f.run("inspect", {
-    path: overview.activeSequencePath, expectedRevision: overview.revision,
-  });
+  const stale = await f.run("inspect", overview.inspectInput);
   assert.equal(stale.error.code, "REVISION_CONFLICT");
-  assert.equal((await f.run("overview")).result.activeSequencePath, "/sequences/2");
+  assert.match(stale.error.message, /overview/);
+  const fresh = (await f.run("overview")).result;
+  assert.equal(fresh.activeSequencePath, "/sequences/2");
+  assert.equal((await f.run("inspect", fresh.inspectInput)).result.page.path, "/sequences/2");
 });
 
 test("edit shares the planner domain, commits once, rolls back invalid batches and rejects stale CAS", async (t) => {

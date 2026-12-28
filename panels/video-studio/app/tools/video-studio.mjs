@@ -22666,7 +22666,10 @@ async function suppliedDocument(path) {
 }
 function expected(value) {
   if (typeof value !== "string" || !/^sha256:[a-f0-9]{64}$/.test(value))
-    throw cliError("INVALID_INPUT", "写入需要 inspect 返回的 expectedRevision");
+    throw cliError(
+      "INVALID_INPUT",
+      "expectedRevision 须使用 overview 或 inspect 返回的 result.revision 字符串。documentRevision 是文档修订号。"
+    );
   return value;
 }
 function bounded2(value) {
@@ -22688,7 +22691,7 @@ var commands = [
     name: "overview",
     readOnly: true,
     inputSchema: objectSchema({}),
-    description: "只读查看所选目录的 CLI 工程。空目录也可用，不创建文件，不读取桌面面板工程或原素材。"
+    description: "只读查看所选目录的 CLI 工程版本、当前序列和素材数量。空目录也可用，不创建文件，不读取桌面面板工程或原素材。"
   },
   {
     name: "init",
@@ -22715,7 +22718,7 @@ var commands = [
       limit: { type: "integer", minimum: 1, maximum: 100 },
       format: { enum: ["tree", "json"] }
     }),
-    description: "将示例保存为 page.json，执行 inspect --input-file page.json。path 可用 overview 的 activeSequencePath、/sequences 或 /assets。翻页时保持 expectedRevision 一致。"
+    description: "只读分页查看 CLI 工程。将 overview 的 result.inspectInput 单独保存为 page.json，执行 inspect --input-file page.json 查看当前序列。path 取自 result.activeSequencePath，版本 expectedRevision 取自 result.revision。示例读取 /assets 的首个素材，改用 /sequences 可查看序列。翻页时保持版本一致，nextOffset 为 null 时停止。"
   },
   {
     name: "validate",
@@ -22994,10 +22997,12 @@ async function runProjectCli(argv, cwd = process.cwd()) {
     if (command === "overview") {
       const index2 = document2.sequences.findIndex((item) => item.id === document2.activeSequenceId);
       const sequence6 = document2.sequences[index2];
+      const activeSequencePath = `/sequences/${index2}`;
       return result({
         exists: true,
         ...summary(document2),
-        activeSequencePath: `/sequences/${index2}`,
+        activeSequencePath,
+        inspectInput: { path: activeSequencePath, expectedRevision: stored.revision },
         revision: stored.revision,
         activeSequence: {
           name: sequence6.name,
@@ -23009,12 +23014,24 @@ async function runProjectCli(argv, cwd = process.cwd()) {
         },
         mediaChecked: false,
         note: projectNote,
-        next: "执行 inspect 查看详情。编辑或导入时，将最新的 result.revision 填入 expectedRevision。"
+        next: "将 result.inspectInput 单独保存为 page.json，执行 inspect --input-file page.json 查看当前序列。编辑或导入时，将最新的 result.revision 填入 expectedRevision。"
       });
     }
     if (input.expectedRevision !== void 0 && expected(input.expectedRevision) !== stored.revision)
-      throw cliError("REVISION_CONFLICT", "工程已变化，请重新读取并重新规划");
+      throw cliError(
+        "REVISION_CONFLICT",
+        command === "inspect" ? "工程版本已变化，请重新执行 overview，核对路径和 result.revision 后再读取。" : "工程已变化，请重新读取并重新规划"
+      );
     if (command === "inspect") {
+      if (input.path === null)
+        throw cliError(
+          "INVALID_INPUT",
+          "path 须为 JSON 指针字符串。当前序列可用 overview 的 result.activeSequencePath。"
+        );
+      if (input.offset === null)
+        throw cliError("INVALID_INPUT", "offset 须为非负整数。nextOffset 为 null 表示已到最后一页。");
+      if (input.limit === null)
+        throw cliError("INVALID_INPUT", "limit 须为 1 到 100 的整数。使用默认分页大小时请省略此字段。");
       const { expectedRevision: _, ...request } = input;
       const session = await EditorSession.open({
         read: async () => ({ data: document2, revision: 1 }),

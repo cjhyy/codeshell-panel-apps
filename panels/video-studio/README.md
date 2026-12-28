@@ -592,9 +592,12 @@ node "<package>/app/tools/video-studio.mjs" edit --project "<project>" --input-f
 `overview` 返回版本、素材数和活动序列的画幅、帧率、片段数与时长，可用 `inspect`
 分页查看详情。此处只统计工程记录，不检查原素材能否读取。
 
-查看当前序列时，将 `overview` 返回的 `result.activeSequencePath` 和 `result.revision`
-分别填入 `inspect` 的 `path` 和 `expectedRevision`。路径按数组位置定位，工程版本变化后
-请重新读取。窄终端可用 `{"path":"/assets","limit":1}` 分页查看素材，或将路径改为
+查看当前序列时，将 `overview` 返回的 `result.inspectInput` 对象单独保存为 `page.json`，
+在常驻控制台执行 `inspect --input-file page.json`。该对象的 `path` 和 `expectedRevision`
+分别取自 `result.activeSequencePath` 和 `result.revision`。路径按数组位置定位，版本变化后
+请重新执行 `overview` 并核对路径。翻页时保留版本，将 `result.page.nextOffset` 填入
+`offset`，遇到 `null` 就停止。省略 `path` 会读取工程根目录，可能显示其他素材的详情。
+窄终端可用 `{"path":"/assets","limit":1}` 分页查看素材，或将路径改为
 `/sequences` 查看序列。重名时按 ID 区分，普通项看 `entry.value.id`，折叠项看 `entry.id`。
 
 CLI 使用项目内独立的 `video-studio-cli.json`，不会自动读取、替换面板当前工程或

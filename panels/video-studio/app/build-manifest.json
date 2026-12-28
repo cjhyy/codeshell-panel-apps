@@ -3,7 +3,7 @@
   "builder": "esbuild@0.28.2",
   "entry": "src/main.ts",
   "files": {
-    ".codeshell-panel/panel.json": "95cb6524a5697abd03b253349d125844887c35441abdd66e3dba4a1c1aa094bc",
+    ".codeshell-panel/panel.json": "7ca839e20601e7c3dfaad8de8336e8caad133ea85ddf536c8ce886219e1385b9",
     "agent/skills/editor-v2/SKILL.md": "21812b375d4994d18162ba4087ec0c8a00b1c01f191285ca09aeabf056fac7fa",
     "agent/skills/narration-workflow/SKILL.md": "23c63ea09d8055246608601cb068d4489e03e91a74924ab541288760b66c4b78",
     "agent/skills/project-runtime/SKILL.md": "d478c3400f0b519ab3fcce53e5250ce1259fb0d3721c46b99d74530d42c66170",
@@ -43,8 +43,8 @@
     "app/tools/folder-scan.mjs": "524b085b5cbb4c5750ba7345b22711fb314ea5338a67822752a95cc150613d25",
     "app/tools/media-runtime.mjs": "9e064e3acc5c02fe5360682090649b5b1b2bd45a03ffb13ed3c659dec529ad8d",
     "app/tools/panel-console.mjs": "00dd39005a1128930f35010b3ff5c0e6f4bdadf0011d6d0128f6c87140553640",
-    "app/tools/video-studio.mjs": "3fe5b57dbd00ab376e9b8da812b9a94c24f93fe06d5c6dfa0852531cea7b93b4",
+    "app/tools/video-studio.mjs": "b516c7642cff586adae607e761864792576e58f7978cc5d96808970fecb5af7c",
     "app/tools/voice-runtime.mjs": "43229bc9c285484b3fed83866110f3bd121964ec27c9d954eae3e9392f4546d6",
-    "README.md": "e44c340e16b39cf559d494d2d809e228991552f1535621efc754ffae778a142c"
+    "README.md": "a232b7bc21ea2ebe4403d9398cd7fdd5688baa9a105f997d993c45cdccf8b9eb"
   }
 }
