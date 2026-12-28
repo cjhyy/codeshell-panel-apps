@@ -422,6 +422,62 @@ test('a completed cloud PDF remains downloadable when its receipt save fails and
   assert.equal(await page.evaluate(() => window.__fixture.calls.filter(call => call.method === 'tasks.start').length), 1);
 });
 
+test("project details hide console hints only for explicit absence and preserve focus and drafts", async t => {
+  const page = await fixture(t, { scoped: true, hostContext: { capabilities: { packageAssets: { hasConsole: false } } } });
+  await ready(page);
+  await page.setViewportSize({ width: 320, height: 640 });
+  const setConsole = value => page.evaluate(value => window.__fixture.switch("a", {
+    capabilities: value === undefined ? undefined : { packageAssets: { hasConsole: value } },
+  }), value);
+  await page.locator('.side-nav [data-view-target="materials"]').press("Enter");
+  await page.locator('[data-data-workspace="sync"]').press("Enter");
+  const details = page.locator("#project-details");
+  const command = page.locator("#project-cli-counts");
+  await page.locator("#project-details > summary").press("Enter");
+  await page.locator("#project-directory > summary").press("Enter");
+  await page.waitForFunction(() => document.querySelector("#project-directory-path").textContent === "/workspace",
+    undefined, { timeout: 2000 });
+  assert.doesNotMatch(await details.innerText(), /CLI|:status|--counts/);
+  assert.equal(await command.isVisible(), false);
+  await page.keyboard.press("Tab");
+  assert.equal(await page.locator("#sync-project-context:focus").count(), 1);
+  for (const value of [true, undefined, 0, "false"]) {
+    await setConsole(false);
+    await setConsole(value);
+    assert.equal(await command.isVisible(), true);
+    assert.match(await details.innerText(), /:status/);
+    assert.equal(await page.locator("#sync-project-context:focus").count(), 1);
+  }
+
+  await page.evaluate(() => {
+    window.__fixture.sendClicks = 0;
+    document.querySelector("#send-session-instruction").addEventListener("click", event => {
+      event.stopImmediatePropagation();
+      window.__fixture.sendClicks++;
+    }, { capture: true });
+  });
+  await page.locator("#open-session-bridge").press("Enter");
+  const instruction = page.locator("#session-instruction");
+  await instruction.fill("仅用于测试的草稿");
+  await instruction.evaluate(input => input.setSelectionRange(1, 5, "backward"));
+  await setConsole(false);
+  assert.deepEqual(await instruction.evaluate(input => [document.activeElement === input, input.selectionStart,
+    input.selectionEnd, input.selectionDirection]), [true, 1, 5, "backward"]);
+  await setConsole(true);
+  await command.focus();
+  await setConsole(false);
+  assert.equal(await page.locator("#project-details > summary:focus").count(), 1);
+  assert.equal(await command.isVisible(), false);
+  assert.equal(await page.locator("#project-directory-path").textContent(), "/workspace");
+  await page.keyboard.press("Control+Enter");
+  assert.equal(await page.evaluate(() => window.__fixture.sendClicks), 0);
+  assert.equal(await instruction.inputValue(), "仅用于测试的草稿");
+  await instruction.press("Meta+Enter");
+  assert.equal(await page.evaluate(() => window.__fixture.sendClicks), 1);
+  assert.equal(await page.evaluate(() => window.__fixture.calls.some(call =>
+    ["workspace.writeText", "agent.submitPrompt"].includes(call.method))), false);
+});
+
 test("same-name project directories are visible only on request and cleared across a switch or hide", async t => {
   const base = "/PRIVATE_PARENT_" + "x".repeat(48);
   const paths = { a: base + "/甲 组/求职清单", b: base + "/乙 组/求职清单" };

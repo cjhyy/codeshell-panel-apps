@@ -1447,7 +1447,9 @@ const sourceReadinessPanel = document.querySelector(".source-readiness");
 const candidateSourceOverview = document.querySelector(".candidate-source-overview");
 const sourceProvenanceFlow = document.querySelector(".source-provenance-flow");
 const projectDetailsPanel = document.querySelector("#project-details");
+const projectConsoleHints = projectDetailsPanel.querySelectorAll("[data-requires-console]");
 const projectCliCounts = document.querySelector("#project-cli-counts");
+let projectCliFocusFallback = null;
 const projectDirectory = document.querySelector("#project-directory");
 const projectDirectoryPath = document.querySelector("#project-directory-path");
 const projectDirectoryToggle = projectDirectory.querySelector("summary");
@@ -2251,6 +2253,14 @@ function updateContext(next) {
   // Host events are complete permission-projected snapshots. A lost identity
   // or permission must clear the previous value instead of inheriting it.
   context = { ...nextContext };
+  const noConsole = context.capabilities?.packageAssets?.hasConsole === false;
+  if (noConsole && document.activeElement === projectCliCounts && !bindingChanged && !panelHidden() && document.hasFocus()) {
+    // Keep the example's shortcut protection until the user moves focus.
+    const summary = projectDetailsPanel.querySelector(":scope > summary");
+    summary.focus({ preventScroll: true });
+    if (document.activeElement === summary) projectCliFocusFallback = summary;
+  }
+  for (const hint of projectConsoleHints) hint.hidden = noConsole;
   if (bindingChanged) {
     jobSearchId = elements.jobSearchQuery.value = "";
     elements.resumeVersionSearch.value = "";
@@ -16006,6 +16016,7 @@ function bindEvents() {
   }, true);
   document.addEventListener("focusout", event => {
     if (textComposition?.target === event.target) textComposition = null;
+    if (event.target === projectCliFocusFallback) projectCliFocusFallback = null;
   }, true);
   document.addEventListener("beforeinput", event => {
     if (textComposition?.target === event.target) {
@@ -17497,7 +17508,7 @@ function bindEvents() {
 
   bindPanelKeydown(document, (event) => {
     if (trapPanelInterviewFocus(event)) return;
-    const onCliExample = event.target === projectCliCounts;
+    const onCliExample = event.target === projectCliCounts || event.target === projectCliFocusFallback;
     if (
       !elements.sessionBridge.hidden &&
       (event.metaKey || event.ctrlKey) &&
