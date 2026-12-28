@@ -4885,6 +4885,17 @@ function moveFileHintFocus(control, target) {
   (target ?? search).focus({ preventScroll: true });
 }
 
+function hasPanelConsole(state) {
+  // Earlier hosts do not report whether the package includes a console.
+  return state.capabilities?.packageAssets?.hasConsole !== false;
+}
+
+function quotedPathDescription() {
+  return hasPanelConsole(context)
+    ? "与控制台 :status 的 project 核对完整 JSON 字符串"
+    : "项目路径以 JSON 字符串显示，特殊字符已转义";
+}
+
 function showProjectPath(button, expanded = false) {
   if (fileHintPress === button) fileHintPress = null;
   const root = window.codeshellPanel?.call && context.trusted ? context.cwd ?? workspaceInfo?.root : null;
@@ -4895,22 +4906,30 @@ function showProjectPath(button, expanded = false) {
   field.hidden = !root || !expanded;
   field.value = field.hidden ? "" : projectDisplayText(root);
   const quoted = !field.hidden && field.value !== root;
-  if (quoted) field.setAttribute("aria-description", "与控制台 :status 的 project 核对完整 JSON 字符串");
+  if (quoted) field.setAttribute("aria-description", quotedPathDescription());
   else field.removeAttribute("aria-description");
   button.setAttribute("aria-expanded", String(!field.hidden));
   button.textContent = field.hidden ? "项目路径" : quoted ? "收起路径 · JSON" : "收起路径";
+}
+
+function syncFileConsole() {
+  // Leave any disclosed path and its selection intact on package changes.
+  for (const field of document.querySelectorAll(".file-project textarea[aria-description]"))
+    field.setAttribute("aria-description", quotedPathDescription());
+  const unavailable = !context.trusted || !window.codeshellPanel?.call || !hasPanelConsole(context);
+  for (const command of fileCliCommands) {
+    if (fileHintPress === command.parentElement) fileHintPress = null;
+    if (unavailable && document.activeElement === command) moveFileHintFocus(command);
+    command.setSelectionRange(0, 0);
+    command.parentElement.hidden = unavailable;
+  }
 }
 
 function resetFileHints() {
   fileHintPress = null;
   showProjectPath(elements.pickerProjectPath);
   showProjectPath(elements.repoProjectPath);
-  const unavailable = !context.trusted || !window.codeshellPanel?.call;
-  for (const command of fileCliCommands) {
-    if (unavailable && document.activeElement === command) moveFileHintFocus(command);
-    command.setSelectionRange(0, 0);
-    command.parentElement.hidden = unavailable;
-  }
+  syncFileConsole();
 }
 
 function updateDocumentTitle() {
@@ -7537,7 +7556,7 @@ function bindFileHint(control, activate) {
 }
 const fileCliCommands = document.querySelectorAll(".file-cli input");
 for (const command of fileCliCommands) {
-  const select = () => { if (panelVisible()) command.select(); };
+  const select = () => { if (panelVisible() && !command.parentElement.hidden) command.select(); };
   command.addEventListener("focus", select);
   // Clicking an existing selection otherwise collapses it after click.
   command.parentElement.addEventListener("mousedown", event => {
@@ -8175,6 +8194,7 @@ window.addEventListener("beforeunload", (event) => {
 function updateContext(next) {
   const wasVisible = context.visible !== false;
   const wasTrusted = context.trusted === true;
+  const hadConsole = hasPanelConsole(context);
   const previousWorkspaceRoot = typeof context.cwd === "string" ? context.cwd : null;
   const nextContext =
     next && typeof next === "object" && !Array.isArray(next)
@@ -8238,6 +8258,7 @@ function updateContext(next) {
   }
   context = nextContext;
   if (workspaceChanged || wasTrusted !== context.trusted) resetFileHints();
+  else if (hadConsole !== hasPanelConsole(context)) syncFileConsole();
   if (workspaceChanged) {
     chooseRenderer("gpu", {persist:false});
     void loadRendererPreference(workspaceEpoch);

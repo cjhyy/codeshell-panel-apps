@@ -547,6 +547,59 @@ test("320px project paths match CLI control escapes while opening designs in the
   assert.deepEqual(f.errors, []);
 });
 
+test("a package without a console keeps both file pickers and project verification usable", { timeout: 10000 }, async t => {
+  const f = await setup(t);
+  const { page } = f;
+  await page.setViewportSize({ width: 320, height: 568 });
+  const root = "/项目/设计\n工作区";
+  f.files.set(root + ":" + defaultPath, source("Default"));
+  f.files.set(root + ":" + secondPath, source("Target"));
+  const setConsole = hasConsole => page.evaluate(value =>
+    window.updateAutosaveContext({ capabilities: { packageAssets: { hasConsole: value } } }), hasConsole);
+  await setConsole(false);
+  await page.evaluate(cwd => window.switchAutosaveProject(cwd), root);
+  await page.waitForFunction(() => !document.querySelector(".workspace").inert &&
+    document.querySelector("#prop-document-name").value === "Default");
+  await page.keyboard.press("Control+o");
+  const picker = page.locator("#files-dialog");
+  await picker.locator(".file-row").first().waitFor();
+  assert.equal(await picker.locator(".file-cli").isHidden(), true);
+  assert.equal(await picker.locator("footer p").isVisible(), true);
+  await page.keyboard.press("Shift+Tab");
+  await page.keyboard.press("Enter");
+  const field = picker.getByLabel("当前项目路径");
+  await field.selectText();
+  for (const value of [false, true, false, undefined, false]) {
+    await setConsole(value);
+    assert.equal(await picker.locator(".file-cli").isVisible(), value !== false);
+    assert.equal((await field.getAttribute("aria-description") ?? "").includes(":status"), value !== false);
+    assert.equal(await field.evaluate(el => el === document.activeElement && el.value.slice(el.selectionStart, el.selectionEnd)),
+      JSON.stringify(root));
+  }
+  await page.keyboard.press("Escape");
+  await page.locator("#toggle-inspector").press("Enter");
+  await page.keyboard.press("End");
+  const drawer = page.locator("#repo-files-tab");
+  await drawer.locator(".file-row").first().waitFor();
+  assert.equal(await drawer.locator(".file-cli").isHidden(), true);
+  const search = drawer.getByRole("searchbox");
+  await search.fill(secondPath);
+  await setConsole(true);
+  const command = drawer.locator(".file-cli input");
+  await command.click();
+  await page.keyboard.down("Delete");
+  await setConsole(false);
+  await page.keyboard.down("Delete");
+  await page.keyboard.up("Delete");
+  assert.equal(await command.isHidden(), true);
+  assert.equal(await command.evaluate(el => el.selectionStart === el.selectionEnd), true);
+  assert.equal(await search.evaluate(el => el === document.activeElement && el.value), secondPath);
+  await page.keyboard.press("Enter");
+  await page.waitForFunction(() => document.querySelector("#prop-document-name").value === "Target");
+  noWrites(f);
+  assert.deepEqual(f.errors, []);
+});
+
 test("project paths are cleared on hide and close without repeating keys into a restored picker", { timeout: 10000 }, async t => {
   const f = await setup(t);
   const { page } = f;
