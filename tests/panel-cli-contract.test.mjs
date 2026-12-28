@@ -894,6 +894,48 @@ test("Tab completes a read-only example flag and a filtered search without dispa
   }
 });
 
+test("Tab offers only declared first flags on read operations and never inserts values", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "console-read-options-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const entry = join(root, "entry.mjs");
+  const adapter = new URL("../shared/panel-console.mjs", import.meta.url).href;
+  const lines = [
+    "run  list  --s", "run list --f", "run list --p", "run list --b", "run list --d",
+    "run list --filter --s", "run list --summary --s", "run save --s", "run unsafe --s",
+    "run other --s", "run list --suf",
+  ];
+  await writeFile(entry, `
+    import { runConsole } from ${JSON.stringify(adapter)};
+    import { Readable } from "node:stream";
+    const keys = JSON.parse(process.env.LINES).map(line => line + "\\t\\r").join("") + ":quit\\r";
+    const input = Readable.from(Array.from(keys, key => Buffer.from(key)), { objectMode: false, highWaterMark: 1 });
+    Object.defineProperty(process, "stdin", { value: input });
+    for (const stream of [process.stdin, process.stdout, process.stderr])
+      Object.defineProperty(stream, "isTTY", { value: true });
+    process.stdin.setRawMode = () => {};
+    await runConsole("fixture", async (argv) => {
+      if (argv[0] === "ops") return { result: [
+        { name: "list", description: "do not infer --suffix", readOnly: true },
+        { name: "save", readOnly: false }, { name: "unsafe", readOnly: "true" },
+      ] };
+      return { argv };
+    }, {
+      example: ["run", "list", "--summary"],
+      readOptions: {
+        "run list": ["--summary", "--filter", "--project", "--bad value", "--dir=private", 0],
+        "run save": ["--summary"], "run unsafe": ["--summary"], "run other": ["--summary"],
+      },
+    });
+  `);
+  const run = execute(process.execPath, [entry], {
+    cwd: root, env: { HOME: root, PATH: "", LINES: JSON.stringify(lines) }, timeout: 10000,
+  });
+  run.child.stdin.end();
+  const rows = (await run).stdout.trim().split("\n").map(JSON.parse);
+  const expected = ["run list --summary", "run list --filter", ...lines.slice(2)];
+  assert.deepEqual(rows, expected.map(line => ({ argv: line.split(/\s+/u) })));
+});
+
 test("a reply preserves the cursor inside the partially edited next command", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "console-typeahead-"));
   t.after(() => rm(root, { recursive: true, force: true }));

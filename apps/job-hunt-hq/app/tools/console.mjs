@@ -8,5 +8,6 @@ await runConsole(
   {
     extra: ["init", "observe"],
     example: ["run", "get_job_search_context", "--counts"],
+    readOptions: { "run get_job_search_context": ["--summary"] },
   },
 );

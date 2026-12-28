@@ -22,5 +22,5 @@ await runConsole(
       process.off("SIGTERM", stop);
     }
   },
-  { example: ["jobs", "--summary"] },
+  { example: ["jobs", "--summary"], readOptions: { status: ["--summary"] } },
 );

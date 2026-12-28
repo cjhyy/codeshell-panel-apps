@@ -201,19 +201,21 @@ async function* terminalLines(terminal) {
 }
 
 // Finish flags only after the operator has typed the command and a space.
-// A welcome example is an argument list, never a source of free-form values
-// to insert into the editor. Only a known read's single option is eligible.
-function consoleCompleter(commands, choices, example) {
+// Both the welcome example and package hints must name a public read.
+// Complete only the first option, never values or paths from help text.
+function consoleCompleter(commands, choices, example, readOptions) {
   const lookups = [...commands.keys()].map((command) => ":help " + command);
-  const name = example.slice(0, -1).join(" ");
-  const flag = example.at(-1);
-  const option =
-    commands.get(name)?.readOnly === true &&
-    typeof flag === "string" &&
-    /^--[a-z][a-z0-9-]*$/u.test(flag) &&
-    flag !== "--project"
-      ? flag
-      : null;
+  const options = new Map();
+  const addOptions = (name, flags) => {
+    if (commands.get(name)?.readOnly !== true || !Array.isArray(flags)) return;
+    const values = options.get(name) ?? new Set();
+    for (const flag of flags)
+      if (typeof flag === "string" && /^--[a-z][a-z0-9-]*$/u.test(flag) && flag !== "--project")
+        values.add(flag);
+    if (values.size) options.set(name, values);
+  };
+  addOptions(example.slice(0, -1).join(" "), example.slice(-1));
+  for (const [name, flags] of Object.entries(readOptions)) addOptions(name, flags);
   return (line) => {
     const prefix = line.slice(0, line.lastIndexOf(" ") + 1);
     let candidates = choices;
@@ -221,8 +223,9 @@ function consoleCompleter(commands, choices, example) {
     else if (line.startsWith(":commands ")) {
       const terms = prefix.trim().toLowerCase().split(/\s+/u);
       candidates = terms.includes("--read-only") ? [] : [prefix + "--read-only"];
-    } else if (option && prefix.trim().replace(/\s+/gu, " ") === name) {
-      candidates = [prefix + option];
+    } else {
+      const flags = options.get(prefix.trim().replace(/\s+/gu, " "));
+      if (flags) candidates = Array.from(flags, (flag) => prefix + flag);
     }
     return [candidates.filter((candidate) => candidate.startsWith(line)), line];
   };
@@ -247,7 +250,7 @@ function welcome(name, project, help, picker) {
   return title + "\n" + help.usage + "\n示例  " + example + "    Tab 补全，↑ ↓ 浏览本次输入。\n";
 }
 
-export async function runConsole(name, invoke, { extra = [], example = ["ops"] } = {}) {
+export async function runConsole(name, invoke, { extra = [], example = ["ops"], readOptions = {} } = {}) {
   let terminal;
   let pretty = false;
   const write = (receipt) => {
@@ -306,7 +309,7 @@ export async function runConsole(name, invoke, { extra = [], example = ["ops"] }
         prompt: name + "> ",
         historySize: 32,
         removeHistoryDuplicates: true,
-        completer: consoleCompleter(catalog, choices, example),
+        completer: consoleCompleter(catalog, choices, example, readOptions),
       });
       // Raw-mode terminals deliver Ctrl+C to readline. Forward it to the same
       // cancellation handlers as a signal from a non-interactive parent.

@@ -198,6 +198,14 @@ export async function verifyPanelPicker({ host, entry, project, ids, status }) {
   }, 0, project, 40);
   console.log("PASS 40-column terminal keeps the full example on one line and help intact");
   const order = [saved.appId, ...ids.filter((id) => id !== saved.appId)];
+  const firstOptions = {
+    "design-studio": ["run list --filter", "run inspect --path"],
+    "job-hunt-hq": ["run get_job_search_context --summary"],
+    "quant-lab": ["notes --summary", "notes --id"],
+    "video-download": ["status --summary"],
+    "video-studio": ["inspect --input-file"],
+    "starter-panel": ["counter --input-file"],
+  };
   await session([], "en_US.UTF-8", async (send, expect) => {
     await expect("Panel startup active.");
     for (const [index, id] of order.entries()) {
@@ -214,6 +222,16 @@ export async function verifyPanelPicker({ host, entry, project, ids, status }) {
       send("\r");
       await expect('{"ok":true,"result":{"commands":[]}}');
       await expect(id + "> ");
+      // Edit the first flag, then erase the line without executing it.
+      // The next answer must still come from this console in this project.
+      for (const command of firstOptions[id]) {
+        send(command.slice(0, command.indexOf("--") + 3) + "\t");
+        const input = await expect(command);
+        assert.ok(!input.includes('"ok":'));
+        send("\x15:status\r");
+        await expect(JSON.stringify({ ok: true, result: { panel: id, project } }));
+        await expect(id + "> ");
+      }
       if (id === "job-hunt-hq") {
         send("run get_job_search_context --c\t");
         const input = await expect("run get_job_search_context --counts");

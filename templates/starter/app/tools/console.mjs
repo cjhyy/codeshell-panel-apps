@@ -20,5 +20,8 @@ if (typeof id !== "string" || !/^[a-z][a-z0-9-]{0,63}$/.test(id)) {
   );
   process.exitCode = 1;
 } else {
-  await runConsole(id, (argv) => main(argv), { example: ["context"] });
+  await runConsole(id, (argv) => main(argv), {
+    example: ["context"],
+    readOptions: { counter: ["--input-file"] },
+  });
 }
