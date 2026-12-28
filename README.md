@@ -52,9 +52,12 @@ its supported commands and data-sharing boundary.
 快捷键菜单也能搜索「面板启动设置」或 `Panel startup`。总览里「打开」控制图形面板，「运行 CLI」控制常驻终端。
 每项默认关闭。下次启动桌面端后，首次进入该项目的可信本地对话时生效。
 关闭开关会保留当前进程，输入 `:quit` 可立即退出。
-想在桌面里直接输入命令，打开「＋ → 面板 CLI」，核对项目路径和版本后选择面板。
-已经打开的控制台可以按 ⌘K 或 Ctrl+K，搜索 `CLI` 加面板 ID 找回。
-每次选择都会打开一个独立终端标签。退出后可以在原标签点「重新打开」。
+在项目目录运行 `code-shell panel startup --desktop`，可核对哪些面板已设为随桌面启动。
+
+打开「＋ → 面板 CLI」，按 `/` 筛选名称或面板 ID。搜索框内回车移动到首项，再按回车确认。
+选择上方已有标签可接着输入。选择下方带版本的条目会在当前项目新开一个独立终端，请先核对目录和版本。
+已有终端也可以从「＋ → 已有 CLI」或按 ⌘K 或 Ctrl+K，搜索 `CLI` 加面板 ID 找回。
+进程退出后可以在原标签点「重新打开」。
 
 在项目目录运行 `code-shell panel console`，按序号或 ID 选择一个面板，连续操作当前项目。
 在该命令打开的交互控制台输入 `:switch` 可切换面板，保留原来的启动页设置。
@@ -67,6 +70,7 @@ node -- "<selected-package>/app/tools/console.mjs" --project "<current-project>"
 ```
 
 输入 `:commands` 速览命令，`:help` 查看用法，`ops` 查看完整参数，`:status` 核对项目，`:quit` 退出。
+用 `:commands --read-only` 查看面板标为只读的操作。该筛选只影响列表，仍请核对实际执行的命令。
 在 Starter 中输入 `:help counter` 可单独查看计数命令的参数。
 交互终端支持 Tab 补全和上下键查找本次输入。
 普通参数按空白分隔，文件名含空格时用引号包住，例如 `counter --input-file "counter data.json"`。
