@@ -3,6 +3,7 @@ import test from "node:test";
 import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
+  chmod,
   cp,
   mkdir,
   mkdtemp,
@@ -187,6 +188,41 @@ test("overview guides an empty CLI project and summarizes a saved timeline witho
   assert.deepEqual(await readdir(f.project), before);
   assert.deepEqual(await f.bytes(), original);
   assert.deepEqual(await readdir(f.env.HOME), []);
+});
+
+test("read-only CLI reports a missing project directory without disclosing its path", async (t) => {
+  const f = await fixture(t);
+  const reply = f.decode(spawnSync(process.execPath, [
+    f.cli, "overview", "--project", join(f.root, "PRIVATE_PROJECT"),
+  ], { cwd: f.root, env: f.env, encoding: "utf8", timeout: 10000 }));
+  assert.equal(reply.error.code, "ENOENT");
+  assert.doesNotMatch(JSON.stringify(reply), /PRIVATE_PROJECT|video-studio-cli-/);
+  assert.match(reply.error.message, /--project.*目录/);
+  assert.equal("result" in reply, false);
+});
+
+test("read-only CLI protects project paths when directory traversal fails", async (t) => {
+  if (process.platform === "win32" || process.getuid() === 0)
+    return t.skip("Requires non-privileged POSIX directory traversal permissions");
+  const f = await fixture(t);
+  const created = await f.run("init", { name: "PRIVATE_PROJECT" });
+  const data = await f.bytes();
+  await chmod(f.project, 0o600);
+  try {
+    for (const command of ["overview", "inspect"]) {
+      const reply = f.decode(spawnSync(process.execPath, f.args(command), {
+        cwd: f.root, env: f.env, encoding: "utf8", timeout: 10000,
+      }));
+      assert.equal(reply.error.code, "EACCES");
+      assert.doesNotMatch(JSON.stringify(reply), /PRIVATE_PROJECT|video-studio-cli-/);
+      assert.match(reply.error.message, /video-studio-cli\.json.*权限/);
+      assert.equal("result" in reply, false);
+    }
+  } finally {
+    await chmod(f.project, 0o700);
+  }
+  assert.equal((await f.run("overview")).result.revision, created.result.revision);
+  assert.deepEqual(await f.bytes(), data);
 });
 
 test("read-only CLI distinguishes bad request, supplied document and saved slot without echoing file data", async (t) => {

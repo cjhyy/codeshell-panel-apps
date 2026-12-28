@@ -21608,14 +21608,19 @@ async function readJsonFile(path, limit, source3) {
     throw cliError("INVALID_INPUT", `${source3} 文件不是有效 JSON${at}`);
   }
 }
+function projectLookupFailed(error, source3 = "--project") {
+  const code = error.code ?? "OPERATION_FAILED";
+  const detail = code === "ENOENT" || code === "ENOTDIR" ? "工程目录不存在或已移动，请检查目录路径" : "无法访问工程目录，请检查路径和权限";
+  throw cliError(code, `${source3} ${detail}`);
+}
 async function createProjectStore(project) {
-  const supplied = resolve7(project), suppliedInfo = await lstat7(supplied);
+  const supplied = resolve7(project), suppliedInfo = await lstat7(supplied).catch(projectLookupFailed);
   if (!suppliedInfo.isDirectory() || suppliedInfo.isSymbolicLink())
     throw cliError("UNSAFE_PATH", "CLI 项目须为真实目录，不能是符号链接");
-  const root = await realpath6(supplied), identity2 = await lstat7(root);
+  const root = await realpath6(supplied).catch(projectLookupFailed), identity2 = await lstat7(root).catch(projectLookupFailed);
   const checkRoot = async () => {
-    const current = await lstat7(root);
-    if (!current.isDirectory() || current.isSymbolicLink() || current.dev !== identity2.dev || current.ino !== identity2.ino || await realpath6(root) !== root)
+    const current = await lstat7(root).catch(projectLookupFailed);
+    if (!current.isDirectory() || current.isSymbolicLink() || current.dev !== identity2.dev || current.ino !== identity2.ino || await realpath6(root).catch(projectLookupFailed) !== root)
       throw cliError("UNSAFE_PATH", "CLI 项目目录已改变");
   };
   const pathFor = async (path, createParents = false) => {
@@ -21632,10 +21637,14 @@ async function createProjectStore(project) {
       try {
         info = await lstat7(current);
       } catch (error) {
-        if (error.code !== "ENOENT") throw error;
+        const failure2 = error;
+        if (failure2.code !== "ENOENT") {
+          if (path === PROJECT_FILE) projectLookupFailed(failure2, PROJECT_FILE);
+          throw error;
+        }
         if (createParents && index2 < parts.length - 1) {
-          await mkdir17(current, { mode: 448 }).catch(async (failure2) => {
-            if (failure2.code !== "EEXIST") throw failure2;
+          await mkdir17(current, { mode: 448 }).catch(async (failure3) => {
+            if (failure3.code !== "EEXIST") throw failure3;
           });
           info = await lstat7(current);
         }

@@ -94,22 +94,34 @@ export async function readJsonFile(
   }
 }
 
+/** File system diagnostics include the absolute path, even before readJsonFile runs. */
+function projectLookupFailed(
+  error: NodeJS.ErrnoException,
+  source: "--project" | typeof PROJECT_FILE = "--project",
+): never {
+  const code = error.code ?? "OPERATION_FAILED";
+  const detail = code === "ENOENT" || code === "ENOTDIR"
+    ? "工程目录不存在或已移动，请检查目录路径"
+    : "无法访问工程目录，请检查路径和权限";
+  throw cliError(code, `${source} ${detail}`);
+}
+
 /** One independent project slot. Lock ownership and CAS protect concurrent CLI commands. */
 export async function createProjectStore(project: string) {
   const supplied = resolve(project),
-    suppliedInfo = await lstat(supplied);
+    suppliedInfo = await lstat(supplied).catch(projectLookupFailed);
   if (!suppliedInfo.isDirectory() || suppliedInfo.isSymbolicLink())
     throw cliError("UNSAFE_PATH", "CLI 项目须为真实目录，不能是符号链接");
-  const root = await realpath(supplied),
-    identity = await lstat(root);
+  const root = await realpath(supplied).catch(projectLookupFailed),
+    identity = await lstat(root).catch(projectLookupFailed);
   const checkRoot = async () => {
-    const current = await lstat(root);
+    const current = await lstat(root).catch(projectLookupFailed);
     if (
       !current.isDirectory() ||
       current.isSymbolicLink() ||
       current.dev !== identity.dev ||
       current.ino !== identity.ino ||
-      (await realpath(root)) !== root
+      (await realpath(root).catch(projectLookupFailed)) !== root
     )
       throw cliError("UNSAFE_PATH", "CLI 项目目录已改变");
   };
@@ -133,7 +145,11 @@ export async function createProjectStore(project: string) {
       try {
         info = await lstat(current);
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        const failure = error as NodeJS.ErrnoException;
+        if (failure.code !== "ENOENT") {
+          if (path === PROJECT_FILE) projectLookupFailed(failure, PROJECT_FILE);
+          throw error;
+        }
         if (createParents && index < parts.length - 1) {
           await mkdir(current, { mode: 0o700 }).catch(async (failure) => {
             if (failure.code !== "EEXIST") throw failure;
