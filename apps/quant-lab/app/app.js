@@ -37,7 +37,7 @@ import {
   resolveAShareStock,
 } from "./modules/a-share-instruments.mjs";
 import { createAShareStockDetailController } from "./modules/a-share-stock-detail-ui.mjs";
-import { createAShareSelectionController } from "./modules/a-share-selection-ui.mjs";
+import { createAShareSelectionController, selectionAsOf } from "./modules/a-share-selection-ui.mjs";
 import {
   aShareCloseProbeRetryMs,
   chinaMarketClock,
@@ -757,10 +757,10 @@ function cancelPanelPress() {
 }
 
 function selectionState() {
-  return { ready: bootstrap.isOpen(), visible: panelVisible(), module: activeModule, backgroundRestored: backgroundWatchRestored };
+  return { ready: bootstrap.isOpen() && context.trusted === true, visible: panelVisible(), module: activeModule, backgroundRestored: backgroundWatchRestored };
 }
 function automaticSelectionAllowed() {
-  return selectionVisible && selectionRefresh.enabled && selectionState().visible;
+  return context.trusted === true && selectionVisible && selectionRefresh.enabled && selectionState().visible;
 }
 function syncSelectionActivity() {
   const current = selectionState();
@@ -1285,7 +1285,7 @@ function renderSelectionCockpit() {
         ? scanCoverage
           ? `${scanProgress ? `${scanProgress.completedSectors}/${scanProgress.totalSectors} 行业完成 · ` : ""}${scanCoverage.historyAvailable}/${scanCoverage.historyRequested} 只成分历史 · ${counts.confirmed} 只确认 · ${counts.waiting} 只等待`
           : `${counts.themes} 个主题 · ${counts.confirmed} 只确认 · ${counts.waiting} 只等待`
-        : "历史库更新后需重新执行"
+        : historyReady ? "历史库更新后需重新执行" : `${counts.confirmed} 只确认 · ${counts.waiting} 只等待`
       : "板块 → 排名 → 时机",
     selectionReady ? libraryApplied && !historyUpdating ? "ready" : "warning" : "pending",
   );
@@ -1310,16 +1310,26 @@ function renderSelectionCockpit() {
         ? "正在检查历史库…"
         : historyLibraryState.recoveryFailed ? "检查历史库状态" : "去初始化历史库";
     primary.disabled = historyLibraryState.initializing || historyLibraryState.checking;
-    elements.selectionCockpitSummary.textContent = historyLibraryState.initializing
-      ? "正在准备历史数据；完成后可直接执行今日选股。"
-      : historyLibraryState.recoveryFailed ? "历史库状态读取失败，已有数据已保留。请到数据准备重新读取状态。" : "第一步先准备历史数据，再执行市场更新、选股和跟踪。";
-    quickSelection.dataset.mode = "prepare";
-    quickSelection.disabled = historyLibraryState.initializing || historyLibraryState.checking;
-    quickSelection.querySelector("b").textContent = historyLibraryState.initializing
-      ? "正在准备选股"
-      : historyLibraryState.checking
-        ? "正在检查数据"
-        : "开始选股";
+    if (selectionReady) {
+      const historyStatus = historyLibraryState.initializing ? "历史库正在初始化"
+        : historyLibraryState.checking ? "正在检查历史库"
+        : historyLibraryState.recoveryFailed ? "历史库状态读取失败" : "历史库尚未初始化";
+      elements.selectionCockpitSummary.textContent =
+        `${historyStatus}。已有选股结果可查看，行情截至 ${selectionAsOf(aShareSelectionSnapshot)}。`;
+    } else {
+      elements.selectionCockpitSummary.textContent = historyLibraryState.initializing
+        ? "正在准备历史数据；完成后可直接执行今日选股。"
+        : historyLibraryState.recoveryFailed ? "历史库状态读取失败，已有数据已保留。请到数据准备重新读取状态。" : "第一步先准备历史数据，再执行市场更新、选股和跟踪。";
+    }
+    quickSelection.dataset.mode = selectionReady ? "result" : "prepare";
+    quickSelection.disabled = !selectionReady && primary.disabled;
+    quickSelection.querySelector("b").textContent = selectionReady
+      ? "查看已有结果"
+      : historyLibraryState.initializing
+        ? "正在准备选股"
+        : historyLibraryState.checking
+          ? "正在检查数据"
+          : "开始选股";
   } else if (historyUpdating) {
     primary.dataset.cockpitPrimary = "history";
     primary.textContent = "历史数据自动补齐中…";
@@ -4209,13 +4219,16 @@ async function ensureActiveModule({ deferNative = false } = {}) {
   });
   // Even read-only --status and --read-local require native processes. Restore
   // inputs for explicit actions, leaving the module itself pending until shown.
+  const selectionInputs = () => shared("selection-inputs", async () => {
+    if (epoch !== workspaceEpoch) return;
+    await Promise.all([dataSourcesController.load(), aShareSelectionController.load({ watchOnly: true })]);
+  });
+  const selection = async () => {
+    await selectionInputs();
+    if (epoch === workspaceEpoch) await aShareSelectionController.load();
+  };
   if (deferNative && moduleId === "research") return researchInputs();
-  if (deferNative && ["today", "watch"].includes(moduleId)) {
-    return shared("selection-inputs", async () => {
-      if (epoch !== workspaceEpoch) return;
-      await Promise.all([dataSourcesController.load(), aShareSelectionController.load({ watchOnly: true })]);
-    });
-  }
+  if (deferNative && ["today", "watch"].includes(moduleId)) return selectionInputs();
   return shared(moduleId, async () => {
     if (epoch !== workspaceEpoch) return;
     switch (moduleId) {
@@ -4226,12 +4239,15 @@ async function ensureActiveModule({ deferNative = false } = {}) {
         setTimeout(() => { if (epoch === workspaceEpoch) void shared("watchlist", loadWatchlist); }, 0);
         break;
       case "today":
-        await Promise.all([base(), shared("watchlist", loadWatchlist), dataSourcesController.load(), marketInsightsController.load(), historyDataController.refreshHistorySummaryFromLocal()]);
-        if (epoch !== workspaceEpoch) return;
-        await Promise.all([aShareSelectionController.load(), selectionSignalLabController.load()]);
+        // A saved selection is already validated on read. The history check
+        // publishes its own state and must never hold up the existing results.
+        void historyDataController.refreshHistorySummaryFromLocal().catch(error => {
+          if (epoch === workspaceEpoch) notify(error.message, "error");
+        });
+        await Promise.all([selection(), base(), shared("watchlist", loadWatchlist), marketInsightsController.load(), selectionSignalLabController.load()]);
         break;
       case "watch":
-        await Promise.all([shared("watchlist", loadWatchlist), dataSourcesController.load(), aShareSelectionController.load(), alertsController.load()]);
+        await Promise.all([selection(), shared("watchlist", loadWatchlist), alertsController.load()]);
         break;
       case "news": await Promise.all([newsController.load(epoch), socialRadarController.load(epoch)]); break;
       case "notes": await notesController.load(epoch); break;
@@ -6378,7 +6394,7 @@ dataSourcesController = createDataSourcesController({
     aShareSelectionController.reset();
     backgroundWatchRestored = false; backgroundWatchRevision++; backgroundWatchRestoreFlight = null;
     clearTimeout(backgroundWatchRestoreTimer); backgroundWatchRestoreTimer = null;
-    bootstrap.invalidate("today"); bootstrap.invalidate("watch");
+    bootstrap.invalidate("today"); bootstrap.invalidate("watch"); bootstrap.invalidate("selection-inputs");
     if (!canApplySelectionSource(selectionState())) return { deferred: true };
     await aShareSelectionController.load();
     if (epoch !== workspaceEpoch || !canApplySelectionSource(selectionState())) return { deferred: true };
