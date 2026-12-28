@@ -1016,11 +1016,21 @@ test("a reply preserves the cursor inside the partially edited next command", as
     env: { HOME: root, PATH: "" },
     timeout: 10000,
   });
+  // Wait for each redraw to keep the two typed keys in separate reads.
+  // Node 20 readline appends multi-key pastes even with a mid-line cursor.
+  const edits = [[":stus", "a"], [":staus", "t"]];
   let display = "";
   run.child.stderr.on("data", (chunk) => {
     display += chunk;
-    if (display.includes("fixture> :stus") && !run.child.stdin.writableEnded)
-      run.child.stdin.end("at\r:quit\r");
+    const [line, key] = edits[0] ?? [":status"];
+    if (!display.includes("fixture> " + line) || run.child.stdin.writableEnded) return;
+    display = "";
+    if (key) {
+      edits.shift();
+      run.child.stdin.write(key);
+    } else {
+      run.child.stdin.end("\r:quit\r");
+    }
   });
   // Both lines enter readline in one chunk. The first command still needs
   // asynchronous directory checks before it can redraw the second prompt.
