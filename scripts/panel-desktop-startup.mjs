@@ -137,7 +137,7 @@ async function verifyPanelTerminals(win, cwd, ids, receipts) {
       await win.locator('[data-panel-action="new-tab"]').click();
       const launcher = win.locator("[data-panel-launcher]");
       const search = launcher.getByRole("searchbox");
-      await search.fill("CLI");
+      await search.fill("CLI " + id);
       await launcher.getByText(/当前对话没有匹配的 CLI 标签|No matching CLI tabs/).waitFor();
       await search.press("Enter");
       assert.ok(await search.evaluate((el) => document.activeElement === el));
@@ -146,11 +146,15 @@ async function verifyPanelTerminals(win, cwd, ids, receipts) {
       const shortcut = launcher.locator("[data-panel-launcher-consoles]");
       assert.ok(await shortcut.evaluate((el) => document.activeElement === el));
       await win.keyboard.press("Enter");
+      await filter.waitFor({ timeout: 5_000 });
+      assert.equal(await filter.inputValue(), id);
+      assert.ok(await filter.evaluate((el) => el === document.activeElement));
     } else {
       await menu.click();
+      assert.equal(await filter.inputValue(), "");
+      await filter.fill(id);
     }
     const item = win.getByRole("menuitem", { name: new RegExp(id + " ·") });
-    await filter.fill(id);
     assert.equal(await rows.count(), 1);
     await filter.press("Enter");
     assert.ok(await item.evaluate((el) => el === document.activeElement));
