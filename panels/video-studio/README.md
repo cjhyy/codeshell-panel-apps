@@ -607,11 +607,22 @@ Host 私有任务。文件是正式 schema-2 编辑文档，时间为每秒 2400
 其中 `expectedRevision` 取自最近一次 `inspect` 返回的 `result.revision`。
 一次成功批次仅增加一个文档修订。已审批旁白依赖改变时撤销旧审批。
 
-`validate` 可验证当前槽位或显式 `documentFile`。`import` 接受
-`{expectedRevision,documentFile}`，将明确指定的 schema-2 JSON 导入 CLI 槽位。
-`export` 接受 `{output:"exports/project-v2.json",expectedRevision?}`，在项目内以
-仅新建方式导出 JSON。可用面板“工程备份”与“打开”操作显式交换这些文件；JSON 不含
-原媒体，不授予资源 ID 的访问权限，也不等于含媒体的 `.mimiproject` 工程包。
+`validate` 可验证当前 CLI 工程或显式指定的 `documentFile`。面板顶部的“打开工程”
+提供两个 JSON 交接入口。即使打开了同名文件，面板自动保存也只更新面板副本。
+
+- **从 CLI 到面板**　将 `{"output":"exports/project-v2.json"}` 保存为
+  `export.json`，也可加 `expectedRevision` 核对版本。在常驻控制台执行
+  `export --input-file export.json`，导出只会在项目目录中新建文件。
+  在面板点“打开工程 JSON”选择导出的文件。
+- **从面板到 CLI**　点“下载当前工程 JSON”。在 CLI 执行 `overview` 核对目标目录，
+  若 `result.exists` 为 `false` 且需要新建工程，先执行 `init`。
+  新建请求文件 `import.json`，`documentFile` 填下载的 schema-2 JSON 文件路径，
+  `expectedRevision` 填 CLI 的 `overview` 或 `init` 返回的 `result.revision`。
+  在常驻控制台执行 `import --input-file import.json` 会替换 CLI 工程。
+  版本冲突时重新核对目标工程和改动，再决定是否替换。
+
+JSON 不含原媒体，也不会授予资源 ID 的访问权限。需要一起携带媒体时请使用
+`.mimiproject` 工程包。
 
 `plan` 校验导出配置、原序列范围、帧数与音轨计划；输出明确区分请求范围样本数和
 完整序列音轨统计，不生成成片。`render` 在本机实际渲染并校验成片。录制、多机位同步和

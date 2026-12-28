@@ -1665,6 +1665,47 @@ test("shared studio windows protect pending edits and offer a local backup after
   assert.deepEqual(await windowDocument(b), local);
 });
 
+test("CLI exchange distinguishes panel autosave from the CLI file before and after switching", async (t) => {
+  const { file, run, initial, slot } = await cliExchangeProject();
+  const original = await readFile(slot);
+  const page = await openPage(t, {
+    viewport: { width: 320, height: 640 },
+    records: { "video-studio-current": null },
+  });
+  const open = oldAction(page, "projects");
+  assert.match(await open.getAttribute("title"), /JSON.*CLI/);
+  await open.press("Enter");
+  const dialog = page.locator("#plan-dialog[open]");
+  const section = dialog.getByRole("region", { name: "工程 JSON" });
+  const checkCollapsed = async () => {
+    assert.equal(await section.locator("details").evaluate((el) => el.open), false);
+    assert.match(await section.innerText(), /面板和 CLI 分开保存.*JSON 不含原素材/);
+  };
+  await checkCollapsed();
+  const chooser = await chooseProjectJSON(page);
+  await chooser.setFiles(file);
+  await page.waitForFunction((id) => __mainHost.current().id === id, initial.id);
+  await waitSaved(page);
+  await page.locator("#project-name").fill("仅在面板里编辑");
+  await page.locator("#project-name").press("Tab");
+  const current = await waitSaved(page);
+  await cyclePanelVisibility(page);
+  await open.press("Enter");
+  await checkCollapsed();
+  assert.match(await section.getByRole("status").innerText(), /面板工程.*仅在面板里编辑.*已自动保存/);
+  await section.locator("summary").press("Enter");
+  const help = await section.innerText();
+  assert.match(help, /video-studio-cli\.json.*overview.*init/);
+  assert.match(help, /export.*打开工程 JSON/);
+  assert.match(help, /下载当前工程 JSON.*import.*替换 CLI 工程.*documentFile.*expectedRevision.*result\.revision/);
+  assert.equal(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth), true);
+  const cli = await run("overview");
+  assert.equal(current.name, "仅在面板里编辑");
+  assert.equal(cli.name, initial.name);
+  assert.equal(cli.revision, initial.revision);
+  assert.deepEqual(await readFile(slot), original);
+});
+
 test("CLI exchange preserves a desktop edit made while the JSON file chooser was open", async (t) => {
   const { file, run, initial } = await cliExchangeProject();
   const page = await openPage(t);

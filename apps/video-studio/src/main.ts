@@ -1679,7 +1679,7 @@ function updateSave(): void {
     $("#save-state").title = projectError;
   }
   const current = studio.querySelector("[data-project-json-status]");
-  if (current) current.textContent = `当前工程　${project.name} · 修订 ${project.revision} · ${saveText}`;
+  if (current) current.textContent = `面板工程　${project.name} · 修订 ${project.revision} · ${saveText}`;
 }
 function refreshEditorSaveStatus(): void {
   const state = editorSession?.getState();
@@ -4261,15 +4261,16 @@ async function action(name: string, id?: string): Promise<void> {
         <p data-project-open-error role="alert"></p>
         <section class="project-json" aria-label="工程 JSON">
           <p data-project-json-status role="status">${esc(saveText)}</p>
-          <p>JSON 不含原素材。打开后可能需要重新连接原文件。</p>
+          <p>面板和 CLI 分开保存。JSON 不含原素材，打开后可能需要重新连接。</p>
           <div class="dialog-actions">
             ${editorSession ? button("download-current-project", "下载当前工程 JSON", "download") : ""}
             ${button("open-project", "打开工程 JSON", "folder", "primary")}
           </div>
           <details>
             <summary>与 CLI 交换工程</summary>
-            <p>面板和 CLI 分开保存。用 CLI 的 <code>export</code> 导出 JSON，在这里打开。</p>
-            <p>要替换 CLI 工程，先下载当前工程，用 <code>inspect</code> 核对目标。执行 <code>import</code> 时，<code>expectedRevision</code> 取自 <code>result.revision</code>，<code>documentFile</code> 填下载的文件路径。</p>
+            <p>CLI 工程保存在 <code>video-studio-cli.json</code>。用 <code>overview</code> 核对目录和版本。没有 CLI 工程时可用 <code>init</code> 新建。</p>
+            <p><strong>从 CLI 到面板</strong>　用 <code>export</code> 导出，再点“打开工程 JSON”。</p>
+            <p><strong>从面板到 CLI</strong>　点“下载当前工程 JSON”。<code>import</code> 会替换 CLI 工程。<code>documentFile</code> 填下载文件的路径，<code>expectedRevision</code> 填 CLI 返回的 <code>result.revision</code>。</p>
           </details>
         </section>`;
       refreshEditorSaveStatus();
@@ -5375,7 +5376,10 @@ projectInput.addEventListener("change", async () => {
     const target = readEditorDocument(next);
     if (!(await confirmProjectOpen(target.name)) || !current()) return;
     await replace(next, pick.identity);
-    toast(project.assets.length ? "工程已打开，缺失的原素材需要重新连接。" : "工程已打开");
+    toast(
+      "工程已打开。自动保存仅更新面板副本。" +
+        (project.assets.length ? "缺失的原素材需要重新连接。" : ""),
+    );
   } catch (error) {
     if (projectPick === pick) projectOpenError(pick.trigger, error);
   } finally {
