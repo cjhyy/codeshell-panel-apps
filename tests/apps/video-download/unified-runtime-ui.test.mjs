@@ -1649,6 +1649,46 @@ test("same-name projects and repeated CLI IDs can be verified before download or
   }
 });
 
+test("project path controls copy as the console status JSON string without changing the destination", async (t) => {
+  const name = 'Build\u202eLIVE\u2066"项目"\u2069\u009b\u2028\r\n\t\u001b';
+  const cwd = "/fixture/" + name;
+  const expected = String.raw`"/fixture/Build\u202eLIVE\u2066\"项目\"\u2069\u009b\u2028\r\n\t\u001b"`;
+  const page = await openPanel(t, {
+    width: 320, height: 644, projectCases: { "": { cwd, scope: { rootId: "root\u200fA" } } },
+  });
+  const details = page.locator("#project-details");
+  assert.equal(await details.locator("bdi").innerText(), expected.replace("/fixture/", ""));
+  await details.locator("summary").press("Enter");
+  const directory = details.locator("dd").first();
+  await directory.waitFor();
+  assert.match(await details.locator("dt").first().innerText(), /JSON/);
+  assert.equal(await details.locator("dd").last().innerText(), '"root\\u200fA"');
+  const selected = await directory.evaluate((node) => {
+    const selection = window.getSelection();
+    selection.selectAllChildren(node);
+    return selection.toString();
+  });
+  assert.equal(selected, expected);
+  assert.equal(JSON.parse(selected), cwd);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  const context = await page.evaluate(() => window.__tools.get_video_download_context());
+  assert.equal(context.destination.path, cwd);
+  await page.evaluate(() => window.__emit("context.changed", { trusted: false }));
+  assert.equal(await page.evaluate(() => window.getSelection().toString()), "");
+});
+
+test("plain project names preserve repeated spaces and literal backslashes", async (t) => {
+  const name = "Demo  build\\u202eLIVE  ";
+  const cwd = "/fixture/" + name;
+  const page = await openPanel(t, { width: 320, height: 644, projectCases: { "": { cwd } } });
+  const details = page.locator("#project-details");
+  assert.equal(await details.locator("bdi").innerText(), name);
+  await details.locator("summary").click();
+  await details.locator("dd").first().waitFor();
+  assert.equal(await details.locator("dd").first().innerText(), cwd);
+  assert.doesNotMatch(await details.locator("dt").first().innerText(), /JSON/);
+});
+
 test("a long project path on an older Host stays private and never invents project IDs", async (t) => {
   const cwd = "C:\\PRIVATE_ROOT\\" + "long-project-name".repeat(12);
   const page = await openPanel(t, {

@@ -165,6 +165,9 @@ Use the same project directory and execution host as the panel. Expand
 the console's `:status` or `jobs --summary` result. If the same path exists
 on multiple hosts, check the execution environment and project identifiers
 when provided. The save location can differ from the project directory.
+If the directory label includes **JSON**, compare the entire quoted string
+with the `project` field in `:status`. Line breaks and direction controls appear as
+escapes. The panel still uses the original path for operations.
 
 For duplicate titles, use the six-character suffix beside the source label to
 filter the list (for example, `#789abc`). Copy the **full UUID** from Task details or an

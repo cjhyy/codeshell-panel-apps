@@ -2511,6 +2511,17 @@ function currentConfiguration() {
   };
 }
 
+function projectDisplayText(value) {
+  // Match the console's :status JSON string when a field could hide a line
+  // break or change text direction. Never feed this spelling back to the Host.
+  const controls = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/gu;
+  if (!controls.test(value)) return value;
+  return JSON.stringify(value).replace(
+    controls,
+    (character) => "\\u" + character.charCodeAt(0).toString(16).padStart(4, "0"),
+  );
+}
+
 let syncProjectDetails;
 function bindProjectDetails({ cwd, projectScope }) {
   // A task's output directory and a user-selected destination can both differ
@@ -2520,7 +2531,9 @@ function bindProjectDetails({ cwd, projectScope }) {
   const summary = details.querySelector("summary");
   const name = summary.querySelector("bdi");
   const list = details.querySelector("dl");
-  const projectName = cwd.split(/[\\/]/).filter(Boolean).at(-1) || "根目录";
+  // Backslashes are ordinary filename characters on a POSIX project root.
+  const parts = cwd.startsWith("/") ? cwd.split("/") : cwd.split(/[\\/]/);
+  const projectName = projectDisplayText(parts.filter(Boolean).at(-1) || "根目录");
   syncProjectDetails = () => {
     // Older Hosts omit trusted. A denial or hide must clear the DOM now,
     // without waiting for the browser's asynchronous, coalesced toggle event.
@@ -2545,8 +2558,9 @@ function bindProjectDetails({ cwd, projectScope }) {
     function field(label, value) {
       const key = document.createElement("dt");
       const text = document.createElement("dd");
-      key.textContent = label;
-      text.textContent = value;
+      const shown = projectDisplayText(value);
+      key.textContent = shown === value ? label : label + " · JSON";
+      text.textContent = shown;
       list.append(key, text);
     }
     field("项目目录", cwd);

@@ -500,7 +500,7 @@ button {
   color: var(--ink);
   font-weight: 600;
   overflow: hidden;
-  white-space: nowrap;
+  white-space: pre;
   text-overflow: ellipsis;
 }
 #project-details dl {
