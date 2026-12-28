@@ -156,7 +156,8 @@ function displayPath(path) {
   );
 }
 
-function showWorkspace(text, label, { path = "", trusted = false, action = "", appId = "" } = {}) {
+function showWorkspace(text, label, options = {}) {
+  const { path = "", trusted = false, action = "", appId = "", hasConsole } = options;
   const shown = displayPath(path);
   const content = shown || text;
   if (workspaceText.textContent !== content || workspace.title !== shown) {
@@ -173,11 +174,13 @@ function showWorkspace(text, label, { path = "", trusted = false, action = "", a
   }
   if (action && retry.textContent !== action) retry.textContent = action;
   showContextControl(retry, Boolean(action));
-  const launch = appId ? `code-shell panel console ${appId}` : "";
+  const title = appId || initialTitle;
+  if (document.title !== title) document.title = title;
+  const launch = appId && hasConsole ? `code-shell panel console ${appId}` : "";
   if (command.textContent !== launch) {
+    clearSelectionIn(command);
     command.textContent = launch;
     showContextControl(terminal, Boolean(launch));
-    document.title = appId || initialTitle;
   }
 }
 
@@ -198,6 +201,8 @@ function renderContext(context) {
     path,
     trusted,
     appId: local ? id : "",
+    // Older Hosts omit package console metadata.
+    hasConsole: context?.capabilities?.packageAssets?.hasConsole !== false,
     action: trusted ? "" : "刷新工作区",
   });
 }

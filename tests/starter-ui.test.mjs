@@ -273,6 +273,49 @@ test("the trusted desktop shows the renamed panel's current console command only
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
 });
 
+test("a package without a console keeps its title and drops the launch command", async (t) => {
+  const page = await fixture(t, "pending", 320);
+  const title = await page.title();
+  const current = { appId: "team-counter", cwd: "/团队/项目", host: "desktop", trusted: true };
+  const withoutConsole = { packageAssets: { hasConsole: false } };
+  const withConsole = { packageAssets: { hasConsole: true } };
+  const update = (patch) =>
+    page.evaluate((ctx) => window.__listeners["context.changed"](ctx), { ...current, ...patch });
+  const command = page.locator("#terminal code");
+  const expected = "code-shell panel console " + current.appId;
+  const checkHidden = async () => {
+    assert.equal(await page.title(), current.appId);
+    assert.equal(await page.locator("#terminal").isVisible(), false);
+    assert.equal(await command.textContent(), "");
+    assert.equal(await page.evaluate(() => window.getSelection().toString()), "");
+  };
+  await page.evaluate((ctx) => window.__initialContext(ctx), {
+    ...current,
+    capabilities: withoutConsole,
+  });
+  await checkHidden();
+  await page.keyboard.press("Tab");
+  assert.equal(await focusId(page), "increment");
+  await update({ capabilities: withConsole });
+  await command.click();
+  assert.equal(await page.evaluate(() => window.getSelection().toString()), expected);
+  await update({ capabilities: withoutConsole });
+  await checkHidden();
+  assert.equal(await focusId(page), "context-title");
+
+  // A legacy Host reports package assets without console metadata.
+  await update({ capabilities: { packageAssets: { wasm: true, fetch: "package" } } });
+  assert.equal(await command.innerText(), expected);
+  await command.click();
+  await update({ cwd: "/另一团队/项目", capabilities: withoutConsole });
+  await checkHidden();
+  await update({ capabilities: withConsole });
+  assert.equal(await command.innerText(), expected);
+  await update({ trusted: false, capabilities: withConsole });
+  assert.equal(await page.title(), title);
+  assert.equal(await command.textContent(), "");
+});
+
 test("host failure is visible and a later context event recovers the view", async (t) => {
   const page = await fixture(t, "failure");
   await page.getByRole("status").filter({ hasText: "连接失败" }).waitFor();
