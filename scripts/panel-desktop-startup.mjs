@@ -363,6 +363,19 @@ export async function verifyLauncherStartup({ win, cwd, cases, ipc, harness, rec
     await verifyTotals(enabled ? 0 : wanted.length);
     assert.equal(await center.getByRole("article").count(), wanted.length);
     assert.equal(await center.getByRole("switch").count(), wanted.length * 2);
+    if (enabled) {
+      const search = center.getByRole("searchbox");
+      assert.equal(await center.locator("[data-startup-services]").count(), 1);
+      await search.fill("market-feed CLI");
+      const choice = center.getByRole("article");
+      assert.equal(await choice.count(), 1);
+      await choice.getByText(/quant-lab ·/).waitFor({ timeout: 10000 });
+      await choice.getByText(/^(后台服务|Background service) · market-feed$/).waitFor({ timeout: 10000 });
+      await search.press("Escape");
+      await verifyTotals(0);
+      assert.equal(await center.getByRole("switch").count(), wanted.length * 2);
+      console.log("PASS service and CLI filters locate the declared package without changing its startup choices");
+    }
     const toggles = center.getByRole("switch", {
       name: /桌面启动时运行|Run .* CLI at desktop startup/,
     });
