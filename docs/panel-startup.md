@@ -194,6 +194,9 @@ node -- "<selected-package>/app/tools/console.mjs" --project .
 输入 `:help` 加空格和完整命令名，可单独查看面板提供的说明、参数或示例。比如在设计工作台输入
 `:help run brief`，在 Starter 输入 `:help counter`。查帮助不会执行该操作。部分命令只提供名称，更多用法见面板文档。
 在交互式终端可用 Tab 补全命令名，↑ 和 ↓ 查找本次输入。历史记录仅在当前进程内存中保留最多 32 条。
+搜索词后输入 `--r` 再按 Tab 可补全 `--read-only`。在求职面板输入
+`run get_job_search_context --c` 后按 Tab 可补全示例中的 `--counts`。
+Tab 只补全输入，按回车才执行。
 结果默认每条一行。要阅读嵌套的参数或多条任务，在交互终端输入 `:format pretty`，再运行查询。
 用 `:format` 查看当前格式，`:format compact` 切回单行。仅当前控制台生效，重新打开或切换面板后恢复默认。
 超过 128 KiB 的结果仍以单行返回。管道和重定向始终使用单行 JSON。

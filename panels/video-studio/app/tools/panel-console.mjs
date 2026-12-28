@@ -174,6 +174,34 @@ async function* terminalLines(terminal) {
   }
 }
 
+// Finish flags only after the operator has typed the command and a space.
+// A welcome example is an argument list, never a source of free-form values
+// to insert into the editor. Only a known read's single option is eligible.
+function consoleCompleter(commands, choices, example) {
+  const lookups = [...commands.keys()].map((command) => ":help " + command);
+  const name = example.slice(0, -1).join(" ");
+  const flag = example.at(-1);
+  const option =
+    commands.get(name)?.readOnly === true &&
+    typeof flag === "string" &&
+    /^--[a-z][a-z0-9-]*$/u.test(flag) &&
+    flag !== "--project"
+      ? flag
+      : null;
+  return (line) => {
+    const prefix = line.slice(0, line.lastIndexOf(" ") + 1);
+    let candidates = choices;
+    if (line.startsWith(":help ")) candidates = lookups;
+    else if (line.startsWith(":commands ")) {
+      const terms = prefix.trim().toLowerCase().split(/\s+/u);
+      candidates = terms.includes("--read-only") ? [] : [prefix + "--read-only"];
+    } else if (option && prefix.trim().replace(/\s+/gu, " ") === name) {
+      candidates = [prefix + option];
+    }
+    return [candidates.filter((candidate) => candidate.startsWith(line)), line];
+  };
+}
+
 export async function runConsole(name, invoke, { extra = [], example = ["ops"] } = {}) {
   let terminal;
   let pretty = false;
@@ -219,11 +247,11 @@ export async function runConsole(name, invoke, { extra = [], example = ["ops"] }
     const discover = async () =>
       (commands ??= publicCommands(await invoke(["ops"], project), extra));
     if (interactive) {
-      const names = [...(await discover()).keys()];
+      const catalog = await discover();
+      const names = [...catalog.keys()];
       const choices = [...names, ":commands", ":status", ":help", ":quit"];
       if (picker) choices.push(":switch");
       if (tty) choices.push(":format pretty", ":format compact");
-      const lookups = names.map((command) => ":help " + command);
       process.stderr.write(
         name +
           " · " +
@@ -242,15 +270,7 @@ export async function runConsole(name, invoke, { extra = [], example = ["ops"] }
         prompt: name + "> ",
         historySize: 32,
         removeHistoryDuplicates: true,
-        completer: (line) => [
-          (line.startsWith(":help ")
-            ? lookups
-            : line.startsWith(":commands ")
-              ? [":commands --read-only"]
-              : choices
-          ).filter((choice) => choice.startsWith(line)),
-          line,
-        ],
+        completer: consoleCompleter(catalog, choices, example),
       });
       // Raw-mode terminals deliver Ctrl+C to readline. Forward it to the same
       // cancellation handlers as a signal from a non-interactive parent.

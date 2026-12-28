@@ -182,6 +182,22 @@ export async function verifyPanelPicker({ host, entry, project, ids, status }) {
       send(":status\r");
       await expect(JSON.stringify({ ok: true, result: { panel: id, project } }));
       await expect(id + "> ");
+      // Completion edits the current line. It must neither dispatch the
+      // lookup nor drop a keyword that was typed before the filter.
+      send(":commands no-such-action --re\t");
+      const completed = await expect(":commands no-such-action --read-only");
+      assert.ok(!completed.includes('"commands":'));
+      send("\r");
+      await expect('{"ok":true,"result":{"commands":[]}}');
+      await expect(id + "> ");
+      if (id === "job-hunt-hq") {
+        send("run get_job_search_context --c\t");
+        const input = await expect("run get_job_search_context --counts");
+        assert.ok(!input.includes('"ok":'));
+        send("\r");
+        const reply = await expect(id + "> ");
+        assert.ok(reply.includes('"ok":true'));
+      }
       send(":swi\t");
       await expect(":switch");
       send("\r");

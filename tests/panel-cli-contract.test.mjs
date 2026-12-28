@@ -704,6 +704,56 @@ test("terminal formatting is local, preserves controls and never changes piped J
   }
 });
 
+test("Tab completes a read-only example flag and a filtered search without dispatching either", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "console-flags-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const entry = join(root, "entry.mjs");
+  const adapter = new URL("../shared/panel-console.mjs", import.meta.url).href;
+  await writeFile(
+    entry,
+    `
+    import { runConsole } from ${JSON.stringify(adapter)};
+    import { Readable } from "node:stream";
+    // readline distinguishes an actual Tab key from a pasted tab character.
+    // Keep each keystroke in a separate chunk even under heavy load.
+    const keys = Array.from("run  context --c\\t\\r:commands 任务 --re\\t\\r:quit\\r");
+    const input = Readable.from(keys.map(key => Buffer.from(key)), { objectMode: false, highWaterMark: 1 });
+    Object.defineProperty(process, "stdin", { value: input });
+    for (const stream of [process.stdin, process.stdout, process.stderr])
+      Object.defineProperty(stream, "isTTY", { value: true });
+    process.stdin.setRawMode = () => {};
+    const [flag, readOnly] = JSON.parse(process.env.OPTIONS);
+    await runConsole("fixture", async (argv) => {
+      if (argv[0] === "ops") return { result: [
+        { name: "context", description: "任务", readOnly },
+        { name: "write", description: "任务", readOnly: false },
+      ] };
+      return { argv };
+    }, { example: ["run", "context", flag] });
+  `,
+  );
+  for (const [flag, readOnly, expected] of [
+    ["--counts", true, "--counts"],
+    ["--counts", false, "--c"],
+    ["--counts", "true", "--c"],
+    ["--counts PRIVATE", true, "--c"],
+    ["--counts=value", true, "--c"],
+  ]) {
+    const run = execute(process.execPath, [entry], {
+      cwd: root,
+      env: { HOME: root, PATH: "", OPTIONS: JSON.stringify([flag, readOnly]) },
+      timeout: 10000,
+    });
+    run.child.stdin.end();
+    const { stdout } = await run;
+    const rows = stdout.trim().split("\n").map(JSON.parse);
+    assert.deepEqual(rows, [
+      { argv: ["run", "context", expected] },
+      { ok: true, result: { commands: readOnly === true ? ["run context"] : [] } },
+    ]);
+  }
+});
+
 test("a reply preserves the cursor inside the partially edited next command", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "console-typeahead-"));
   t.after(() => rm(root, { recursive: true, force: true }));
