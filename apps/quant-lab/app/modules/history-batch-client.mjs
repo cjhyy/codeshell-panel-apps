@@ -22,7 +22,13 @@ function snapshotValue(snapshot) {
 export function createHistoryBatchClient({ hostCall, onHostEvent, contextState, currentEpoch, onTask = () => {} }) {
   let taskId = null, taskEpoch = null;
   const check = epoch => { if (epoch !== currentEpoch()) throw new Error("项目已切换；旧项目历史请求已停止提交"); };
-  const call = async (epoch, method, params) => { check(epoch); const result = await hostCall(method, params); check(epoch); return result; };
+  const call = async (epoch, method, params, signal) => {
+    check(epoch);
+    signal?.throwIfAborted();
+    const result = await hostCall(method, params, signal ? { signal } : undefined);
+    check(epoch);
+    return result;
+  };
   const supports = () => ["tasks.start", "tasks.find", "tasks.get", "tasks.cancel", "storage.getSnapshot", "storage.compareAndSet"]
     .every(name => contextState().availableMethods?.includes(name));
   async function find(intent, epoch) {
@@ -61,7 +67,7 @@ export function createHistoryBatchClient({ hostCall, onHostEvent, contextState, 
       const snapshot = snapshotValue(await call(epoch, "storage.getSnapshot", { key: keyFor(request) }));
       return snapshot.exists ? find(snapshot.value, epoch) : null;
     },
-    async run(request) {
+    async run(request, { signal } = {}) {
       if (!supports()) throw new Error("有界后台历史批次需要更新 CodeShell 并授权 tasks；已保留本地历史数据");
       const epoch = currentEpoch();
       if (!requestValue(request)) throw new Error("历史批次请求无效；每批必须限制在 20 项以内");
@@ -79,8 +85,9 @@ export function createHistoryBatchClient({ hostCall, onHostEvent, contextState, 
       const intent = unresolved ?? { format: "quant.history.batch/1", sequence,
         requestKey: `quant-history-v2:${sequence}:${globalThis.crypto.randomUUID()}`, request };
       let committed;
-      try { committed = unresolved ? { updated: true, snapshot: previous } : await call(epoch, "storage.compareAndSet", { key: KEY, expectedRevision: previous.revision, value: intent }); }
+      try { committed = unresolved ? { updated: true, snapshot: previous } : await call(epoch, "storage.compareAndSet", { key: KEY, expectedRevision: previous.revision, value: intent }, signal); }
       catch (error) {
+        signal?.throwIfAborted();
         const actual = snapshotValue(await call(epoch, "storage.getSnapshot", { key: KEY }));
         if (actual.value?.requestKey !== intent.requestKey) throw error;
         committed = { updated: true, snapshot: actual };
@@ -90,9 +97,12 @@ export function createHistoryBatchClient({ hostCall, onHostEvent, contextState, 
         if (!task) throw new Error("另一个页面正在提交历史批次，请读取状态后重试");
         return wait(task, epoch);
       }
+      // Visibility may have changed while the Host committed the intent.
+      // Leave its request key in place for recovery. Never cancel a started task.
+      signal?.throwIfAborted();
       try {
         task = await call(epoch, "tasks.start", { entry: "quant-history-batch", requestKey: intent.requestKey,
-          input: { request, directoryArguments: [{ argumentName: "--data-dir", directory: "app-data" }] }, recovery: "retry" });
+          input: { request, directoryArguments: [{ argumentName: "--data-dir", directory: "app-data" }] }, recovery: "retry" }, signal);
       } catch (error) { task = await find(intent, epoch); if (!task) throw error; }
       taskId = task.id; taskEpoch = epoch; onTask(task);
       return wait(task, epoch);

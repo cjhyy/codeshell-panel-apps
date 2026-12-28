@@ -765,6 +765,7 @@ function automaticSelectionAllowed() {
 function syncSelectionActivity() {
   const current = selectionState();
   const resumed = current.visible && !selectionVisible;
+  historyDataController?.syncActivity();
   if (current.visible !== selectionVisible) cancelPanelPress();
   selectionVisible = current.visible;
   // Host and document visibility can arrive in either order. Read once at
@@ -4843,7 +4844,7 @@ function updateContext(next) {
     // untrusted. Once trust is granted, re-read the project data directory so
     // an old A-share CSV joins the same automatic maintenance chain without
     // requiring a tab switch or app restart.
-    if (bootstrap.has("research")) void historyDataController.load();
+    if (bootstrap.has("research")) historyDataController.reloadWhenVisible();
   }
   if (
     wasBusy &&
