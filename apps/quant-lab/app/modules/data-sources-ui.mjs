@@ -6,6 +6,16 @@ import {
   STANDARD_INDUSTRY_EXAMPLE,
 } from "../data-source-config.mjs";
 
+function displayProjectDirectory(directory) {
+  // Preserve copyable paths. When escaping is necessary, match :status so a
+  // direction control and a literal backslash sequence stay distinguishable.
+  const quoted = JSON.stringify(directory).replace(
+    /[\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/gu,
+    ch => "\\u" + ch.charCodeAt(0).toString(16).padStart(4, "0"),
+  );
+  return quoted.slice(1, -1) === directory ? directory : quoted;
+}
+
 export function createDataSourcesController({
   hostCall,
   storageKey,
@@ -23,25 +33,41 @@ export function createDataSourcesController({
     generation = 0;
   const dialog = el("data-sources-dialog");
   const projectCheck = el("sources-project-check");
+  const toggle = projectCheck.querySelector("summary");
   const projectPath = el("sources-project-path");
+  let pendingPress = null;
   function resetProjectCheck() {
+    pendingPress = null;
     projectCheck.open = false;
     projectPath.textContent = "";
     projectCheck.hidden = !getProjectDirectory();
     el("notes-project-hint").hidden = projectCheck.hidden;
   }
-  projectCheck.querySelector("summary").addEventListener("click", event => {
+  // A native summary activates on Space or pointer release. It can stay
+  // focused after the Host has switched projects or revoked trust.
+  toggle.addEventListener("keydown", event => {
+    if (event.key === " " && !event.repeat && event.isTrusted) pendingPress = "space";
+  });
+  toggle.addEventListener("keyup", event => {
+    if (event.key !== " ") return;
+    if (pendingPress !== "space") event.preventDefault();
+    pendingPress = null;
+  });
+  toggle.addEventListener("pointerdown", event => {
+    pendingPress = event.isTrusted && event.isPrimary && event.button === 0 ? "pointer" : null;
+  });
+  toggle.addEventListener("pointercancel", () => { pendingPress = null; });
+  toggle.addEventListener("blur", () => { pendingPress = null; });
+  toggle.addEventListener("click", event => {
     const directory = getProjectDirectory();
-    if (!event.isTrusted || !dialog.open || !directory) {
+    const stalePointer = event.detail > 0 && pendingPress !== "pointer";
+    pendingPress = null;
+    if (!event.isTrusted || stalePointer || !dialog.open || !directory) {
       event.preventDefault();
       resetProjectCheck();
       return;
     }
-    // Match the console's JSON string, including escaped direction controls.
-    projectPath.textContent = projectCheck.open ? "" : JSON.stringify(directory).replace(
-      /[\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/gu,
-      ch => "\\u" + ch.charCodeAt(0).toString(16).padStart(4, "0"),
-    );
+    projectPath.textContent = projectCheck.open ? "" : displayProjectDirectory(directory);
   });
   // The dialog's close event is queued. Clear the directory synchronously
   // on current webviews and retain close as a fallback for older ones.

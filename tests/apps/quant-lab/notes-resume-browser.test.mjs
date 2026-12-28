@@ -130,17 +130,17 @@ test("users can compare same-name note projects with CLI status only on request"
     assert.equal(await value.textContent(), "");
     const reads = await page.evaluate(() => window.fixture.reads);
     await toggle.press("Enter");
-    assert.equal(await value.textContent(), JSON.stringify(b));
+    assert.equal(await value.textContent(), b);
     await toggle.press("Enter");
     assert.equal(await value.textContent(), "");
     await toggle.click();
-    assert.equal(await value.textContent(), JSON.stringify(b));
+    assert.equal(await value.textContent(), b);
     assert.equal(await page.evaluate(() => window.fixture.reads), reads);
     await switchTo(a);
     assert.equal(await value.textContent(), "");
     assert.equal(await project.evaluate(el => el.open), false);
     await toggle.click();
-    assert.equal(await value.textContent(), JSON.stringify(a));
+    assert.equal(await value.textContent(), a);
     await page.keyboard.press("Escape");
     await settle();
     assert.doesNotMatch(await page.content(), /甲 组|乙组/u);
@@ -199,6 +199,77 @@ test("project disclosure clears on hide, trust loss, same-path rebinding and dia
     assert.equal(await project.isVisible(), false);
     assert.equal(await page.locator("#notes-project-hint").isVisible(), false);
     await cleared();
+  }));
+
+test("a held project directory control cannot reveal a different or reauthorized context", () =>
+  withResidentNotes(async (page, _resume, settle) => {
+    await page.click("#data-sources-open");
+    const project = page.locator("#sources-project-check");
+    const toggle = project.locator("summary");
+    const value = page.locator("#sources-project-path");
+    const revealed = [];
+    for (const input of ["mouse", "Space", "Enter"]) {
+      const scope = { version: 1, environmentId: input, projectId: "sample", rootId: "root" };
+      for (const [transition, changes] of [
+        ["project", [{ cwd: "/fixture/" + input + "/研究" }]],
+        ["same-path identity", [{ projectScope: scope }]],
+        ["trust", [{ trusted: false }, { trusted: true }]],
+        ["visibility", [{ visible: false }, { visible: true }]],
+      ]) {
+        await toggle.focus();
+        if (input === "mouse") {
+          await toggle.hover();
+          await page.mouse.down();
+        } else await page.keyboard.down(input);
+        await page.evaluate(changes => {
+          for (const patch of changes) window.fixture.update(patch);
+        }, changes);
+        await settle();
+        if (input === "mouse") await page.mouse.up();
+        else {
+          await page.keyboard.down(input);
+          await page.keyboard.up(input);
+        }
+        const open = await project.evaluate(el => el.open);
+        if (open || await value.textContent()) revealed.push([input, transition]);
+        if (open) await toggle.click();
+      }
+    }
+    assert.deepEqual(revealed, []);
+    await toggle.click();
+    assert.equal(await value.textContent(), "/fixture/Enter/研究");
+    await toggle.press("Space");
+    assert.equal(await value.textContent(), "");
+    await toggle.press("Enter");
+    assert.equal(await value.textContent(), "/fixture/Enter/研究");
+  }));
+
+test("project directory distinguishes hidden controls from literal CLI escapes", () =>
+  withResidentNotes(async (page, _resume, settle) => {
+    const toggle = page.locator("#sources-project-check summary");
+    const value = page.locator("#sources-project-path");
+    await page.click("#data-sources-open");
+    const displayed = [];
+    for (const cwd of ["/fixture/甲\r组\t方向\u202e/研究", "/fixture/甲\\r组\\t方向\\u202e/研究"]) {
+      await page.evaluate(cwd => window.fixture.changeProject(cwd), cwd);
+      await settle();
+      assert.equal(await value.textContent(), "");
+      assert.equal(await page.evaluate(() => window.getSelection().toString()), "");
+      await toggle.click();
+      const text = await value.textContent();
+      assert.doesNotMatch(text, /[\r\t\u202e]/u);
+      assert.equal(text, JSON.stringify(cwd).replace("\u202e", "\\u202e"));
+      assert.equal(JSON.parse(text), cwd);
+      assert.equal(await page.evaluate(async () => (await window.codeshellPanel.getContext()).cwd), cwd);
+      await value.evaluate(el => window.getSelection().selectAllChildren(el));
+      assert.equal(await page.evaluate(() => window.getSelection().toString()), text);
+      displayed.push(text);
+    }
+    assert.notEqual(displayed[0], displayed[1]);
+    await page.evaluate(() => { window.fixture.show(false); window.fixture.show(true); });
+    await settle();
+    assert.equal(await value.textContent(), "");
+    assert.equal(await page.evaluate(() => window.getSelection().toString()), "");
   }));
 
 test("note ID filter never turns a longer or malformed terminal value into another ID", () =>
