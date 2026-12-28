@@ -4746,7 +4746,10 @@ async function checkExternalChange({ force = false } = {}) {
       // Color values and other change-only controls may be ahead of the model.
       // Leave the field intact and read a fresh version after focus leaves it.
       const deferForField = () => {
-        if (!document.activeElement?.matches("input, textarea, [contenteditable=true]")) return false;
+        const field = document.activeElement;
+        if (!field?.matches("input, textarea, [contenteditable=true]")) return false;
+        // File filters and read-only CLI hints survive a canvas refresh.
+        if (elements.filesDialog.contains(field) || elements.repoFilesTab.contains(field)) return false;
         deferredFieldSync = true;
         setSaveState("外部变更 · 完成输入后核对", "error");
         return true;
@@ -4979,7 +4982,8 @@ function renderFileInventory(closeDialog) {
   });
   const list = closeDialog ? elements.filesList : elements.repoFilesList;
   renderDesignFileRows(list, files, { closeDialog, query });
-  const count = `${files.length} 个匹配文件`;
+  const count = `${files.length} 个匹配文件` +
+    (files.length === 1 && files[0].path === currentSourcePath ? " · 回车检查更新" : "");
   if (closeDialog) fileSwitchStatus(query ? count : "↑↓ 选择，回车打开。切换前自动保存。");
   else elements.repoFilesSummary.textContent = query ? `${count} · ${inventory.summary}` : inventory.summary;
 }
@@ -5035,7 +5039,7 @@ function renderDesignFileRows(container, files, { closeDialog = false, query = "
     size.textContent =
       `${file.path === DEFAULT_PATH ? "默认 · " : ""}` +
       `${formatBytes(logicalBytes)}${storageLabel}`;
-    button.title = `${file.path} · ${size.textContent}`;
+    button.title = `${file.path} · ${size.textContent}` + (active ? " · 检查当前文件更新" : "");
     button.append(icon, copy, size);
     button.addEventListener("click", () => {
       if (expectedEpoch !== workspaceEpoch || workspaceLoading || !button.isConnected) return;
@@ -5043,6 +5047,8 @@ function renderDesignFileRows(container, files, { closeDialog = false, query = "
       if (file.path === currentSourcePath) {
         if (closeDialog) elements.filesDialog.close();
         else closeFileDrawer();
+        // Recheck through the same draft and revision guards used on resume.
+        scheduleExternalSync({ reset: true, immediate: true });
         return;
       }
       const transition = { epoch: expectedEpoch, container, applied: false };
@@ -7604,8 +7610,9 @@ function bindFileNavigation(search, list) {
     event.preventDefault();
     const rows = options();
     if (event.key === "Enter") {
+      if (event.repeat) return;
       if (rows.length) rows[0].click();
-      else if (!event.repeat) void retryPath();
+      else void retryPath();
     } else rows.at(event.key === "ArrowUp" ? -1 : 0)?.focus();
   });
   // One Tab stop for the list, including after pointer selection.
@@ -7616,6 +7623,7 @@ function bindFileNavigation(search, list) {
     event.target.tabIndex = 0;
   });
   list.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && event.repeat) event.preventDefault();
     if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
     const rows = options();
     if (!rows.length) return;

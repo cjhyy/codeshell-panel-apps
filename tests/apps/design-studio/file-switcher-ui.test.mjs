@@ -637,6 +637,75 @@ test("drawer path disclosure cannot carry a pointer press across project or visi
   assert.deepEqual(f.errors, []);
 });
 
+for (const drawer of [false, true]) {
+  test(`a focused ${drawer ? "file filter" : "CLI example"} allows sync on resume and Enter rechecks the active design`, { timeout: 10000 }, async t => {
+    const f = await fixture(t, { clock: true });
+    const { page } = f;
+    await page.clock.pauseAt(new Date("2026-01-01T00:00:05Z"));
+    if (drawer) await page.locator("#repo-files-tab-button").press("Enter");
+    else await page.keyboard.press("Control+o");
+    const container = page.locator(drawer ? "#repo-files-tab" : "#files-dialog");
+    await container.locator(".file-row").first().waitFor();
+    const search = container.getByRole("searchbox");
+    await search.fill(JSON.stringify(initialPath));
+    const field = drawer ? search : container.locator(".file-cli input");
+    await field.focus();
+    const reads = () => f.calls.filter(call => call.method === "workspace.readText" && call.path === initialPath).length;
+    const before = reads();
+    const updated = JSON.parse(source("CLI version"));
+    updated.pages.push({ id: "page-2", name: "CLI page", children: [] });
+    updated.activePageId = "page-2";
+    await page.evaluate(() => window.showPanel(false));
+    f.files.set("/project/A:" + initialPath, JSON.stringify(updated));
+    await page.clock.fastForward(9000);
+    assert.equal(reads(), before);
+    await page.evaluate(() => window.showPanel(true));
+    await page.clock.runFor(10);
+    await page.evaluate(() => window.codeshellPanel.call("workspace.info", {}));
+    assert.equal(await page.locator("#active-page").inputValue(), "page-2");
+    assert.equal(await field.evaluate(el => el === document.activeElement), true);
+    assert.equal(await search.inputValue(), JSON.stringify(initialPath));
+    assert.equal(reads(), before + 1);
+    assert.match(await container.locator(drawer ? "#repo-files-summary" : "#file-switch-status").textContent(), /回车检查更新/u);
+    f.files.set("/project/A:" + initialPath, source("CLI changed again"));
+    await search.focus();
+    await page.keyboard.down("Enter");
+    await page.clock.runFor(10);
+    if (drawer) await page.keyboard.down("Enter");
+    await page.keyboard.up("Enter");
+    await page.clock.runFor(10);
+    await page.evaluate(() => window.codeshellPanel.call("workspace.info", {}));
+    assert.equal(reads(), before + 2);
+    assert.equal(await page.locator("#prop-document-name").inputValue(), "CLI changed again");
+    noWrites(f);
+    assert.deepEqual(f.errors, []);
+  });
+}
+
+test("rechecking a conflicting active file keeps the draft available for Save As", { timeout: 10000 }, async t => {
+  const f = await fixture(t, { clock: true });
+  const { page } = f;
+  await page.clock.pauseAt(new Date("2026-01-01T00:00:05Z"));
+  await f.rename("Local draft");
+  await page.evaluate(() => window.showPanel(false));
+  const external = source("External revision");
+  f.files.set("/project/A:" + initialPath, external);
+  await page.evaluate(() => window.showPanel(true));
+  await page.clock.runFor(10);
+  await page.keyboard.press("Control+o");
+  await page.locator('#files-list [aria-current="page"]').press("Enter");
+  await page.clock.runFor(1200);
+  assert.match(await page.locator("#save-state").textContent(), /外部变更.*本地有修改/u);
+  assert.equal(await page.locator("#prop-document-name").inputValue(), "Local draft");
+  noWrites(f);
+  await openSaveAs(page, "designs/local.codesign.json");
+  await page.locator("#save-as-confirm").click();
+  await page.locator("#save-as-dialog").waitFor({ state: "hidden" });
+  assert.equal(JSON.parse(f.files.get("/project/A:designs/local.codesign.json")).name, "Local draft");
+  assert.equal(f.files.get("/project/A:" + initialPath), external);
+  assert.deepEqual(f.errors, []);
+});
+
 test("a new picker can open another file without waiting for a cancelled read", { timeout: 10000 }, async t => {
   const f = await setup(t);
   const { page } = f;

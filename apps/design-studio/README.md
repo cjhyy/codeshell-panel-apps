@@ -574,6 +574,9 @@ If the path contains quotation marks, paste the complete JSON string from
 
 Check `revision` for the saved file version and `activePageId` for the page
 that was active when saved. Unsaved desktop edits are excluded.
+To check for a newer saved version immediately, select the current file
+again in the picker or Files drawer. The panel keeps conflicting local edits.
+Use **更多 → 另存为** to save them to a separate design.
 
 `--filter` searches within the same discovery limits as `run list`. Path fragments
 match literally, ignoring case, with the most recently modified matches first.
