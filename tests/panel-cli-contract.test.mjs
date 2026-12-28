@@ -376,6 +376,46 @@ test("a renamed Starter console reports the installed manifest id and refuses te
   );
 });
 
+test("Starter never echoes broken manifest bytes or the installation path", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "console-manifest-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const installed = join(root, "PRIVATE_INSTALL");
+  await cp(new URL("../templates/starter", import.meta.url), installed, { recursive: true });
+  const manifest = join(installed, ".codeshell-panel/panel.json");
+  const entry = join(installed, "app/tools/console.mjs");
+  const run = (...args) => {
+    const task = execute(process.execPath, [entry, ...args], {
+      cwd: root,
+      env: { HOME: root, PATH: "" },
+      timeout: 5000,
+    });
+    task.child.stdin.end(":status\n:quit\n");
+    return task;
+  };
+  for (const content of [
+    '{"id": PRIVATE_MANIFEST}',
+    "null",
+    Buffer.concat([Buffer.from('{"id":"ok","k":"'), Buffer.from([255]), Buffer.from('"}')]),
+    undefined,
+  ]) {
+    if (content === undefined) await rm(manifest);
+    else await writeFile(manifest, content);
+    for (const args of [[], ["--help"]]) {
+      const failed = await run(...args).catch((error) => error);
+      assert.equal(failed.code, 1);
+      assert.equal(failed.stderr, "");
+      assert.doesNotMatch(failed.stdout, /PRIVATE_|console-manifest-/u);
+      assert.deepEqual(JSON.parse(failed.stdout), {
+        ok: false,
+        error: { code: "INVALID_PANEL_ID", message: "Invalid Panel App id." },
+      });
+    }
+  }
+  await writeFile(manifest, JSON.stringify({ id: "demo-recovered" }));
+  for (const args of [[], ["--help"]])
+    assert.equal(JSON.parse((await run(...args)).stdout).result.panel, "demo-recovered");
+});
+
 test("the resident console preserves quoted paths, CRLF and final commands without a newline", async (t) => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "console project ")));
   t.after(() => rm(root, { recursive: true, force: true }));

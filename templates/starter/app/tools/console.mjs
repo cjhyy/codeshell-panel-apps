@@ -3,7 +3,14 @@ import { main } from "./starter.mjs";
 import { runConsole } from "./panel-console.mjs";
 
 const manifest = new URL("../../.codeshell-panel/panel.json", import.meta.url);
-const { id } = JSON.parse(await readFile(manifest, "utf8"));
+let id;
+try {
+  const bytes = await readFile(manifest);
+  id = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes))?.id;
+} catch {
+  // Never print a parser excerpt or the installation path, even for --help.
+  // Use the same single receipt as an invalid ID below.
+}
 if (typeof id !== "string" || !/^[a-z][a-z0-9-]{0,63}$/.test(id)) {
   process.stdout.write(
     JSON.stringify({
