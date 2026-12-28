@@ -1449,6 +1449,8 @@ const sourceProvenanceFlow = document.querySelector(".source-provenance-flow");
 const projectDetailsPanel = document.querySelector("#project-details");
 const projectDirectory = document.querySelector("#project-directory");
 const projectDirectoryPath = document.querySelector("#project-directory-path");
+const projectDirectoryToggle = projectDirectory.querySelector("summary");
+let projectDirectoryPress = null;
 const repoSourceCard = document.querySelector("#repo-source-card");
 const experienceSourceCard = document.querySelector("#experience-source-card");
 if (elements.dataProfileWorkspace) {
@@ -2200,10 +2202,28 @@ function getContext() {
   });
 }
 
+function projectFolderName() {
+  if (!context.cwd) return "";
+  // A POSIX folder name can contain literal backslashes.
+  const separator = context.cwd.startsWith("/") ? "/" : /[\\/]/;
+  return context.cwd.split(separator).filter(Boolean).at(-1);
+}
+
+// Match the console's :status JSON for names with control characters. A
+// directional override can make two different directories look identical.
+function projectDisplayText(text) {
+  if (typeof text !== "string") return "";
+  const quoted = JSON.stringify(text).replace(
+    /[\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/gu,
+    character => "\\u" + character.charCodeAt(0).toString(16).padStart(4, "0"),
+  );
+  return quoted.slice(1, -1) === text ? text : quoted;
+}
+
 function renderWorkspaceLabel() {
-  const name = context.cwd ? context.cwd.split(/[\\/]/).filter(Boolean).at(-1) : "浏览器预览";
+  const name = context.cwd ? projectFolderName() : "浏览器预览";
   const status = projectReadInterrupted ? "读取中断，等待重试" : context.busy ? "Agent 忙碌中" : "已连接";
-  elements.workspaceName.textContent = name || "未绑定项目";
+  elements.workspaceName.textContent = projectDisplayText(name || "未绑定项目");
   elements.workspaceLabel.title = elements.workspaceName.textContent;
   elements.workspaceStatus.textContent = status;
   elements.workspaceLabel.closest(".workspace-state").classList.toggle("interrupted", projectReadInterrupted);
@@ -4082,8 +4102,7 @@ async function syncProjectContext({
     scope.check();
     if (!readActive()) return false;
     const entries = listing?.entries ?? [];
-    projectContext.name =
-      info?.name || context.cwd?.split(/[\\/]/).filter(Boolean).at(-1) || "当前项目";
+    projectContext.name = info?.name || projectFolderName() || "当前项目";
     projectContext.hasCodeshellFile = entries.some(
       (entry) => String(entry.name || "").toLowerCase() === "codeshell.md",
     );
@@ -4626,18 +4645,20 @@ function revealActiveNavigation() {
 // The directory may contain private names. Keep it out of the DOM until the
 // user asks, and never carry a disclosure into a different project or view.
 function closeProjectDirectory() {
+  projectDirectoryPress = null;
   projectDirectory.open = false;
   projectDirectoryPath.textContent = "";
 }
 
 function renderProjectDirectory() {
   projectDirectory.hidden = !(window.codeshellPanel?.call && context.trusted === true && context.cwd);
-  if (projectDirectory.hidden || !projectDirectory.open || !projectDetailsPanel.open ||
+  if (projectDirectory.hidden || !projectDetailsPanel.open ||
       state.activeView !== "materials" || elements.dataSyncWorkspace.hidden || panelHidden()) {
     closeProjectDirectory();
     return;
   }
-  if (projectDirectoryPath.textContent !== context.cwd) projectDirectoryPath.textContent = context.cwd;
+  const path = projectDirectory.open ? projectDisplayText(context.cwd) : "";
+  if (projectDirectoryPath.textContent !== path) projectDirectoryPath.textContent = path;
 }
 
 function renderDataWorkspace() {
@@ -7274,7 +7295,7 @@ function renderMaterials() {
     ? projectContext.snapshotError || "当前输入已保留，请重新读取项目后继续。"
     : "";
   elements.reloadProjectConflict.disabled = Boolean(projectSnapshotSaveInFlight || projectContext.snapshotReloading);
-  elements.projectContextName.textContent = projectContext.name;
+  elements.projectContextName.textContent = projectDisplayText(projectContext.name);
   elements.projectContextState.textContent = context.cwd ? "已绑定" : "未绑定";
   elements.codeshellFileState.textContent = projectContext.hasCodeshellFile ? "已发现" : "未发现";
   let snapshotLabel = "Agent 首次写回后创建";
@@ -7333,7 +7354,7 @@ function renderMaterials() {
     repositories: state.repos,
     baseResumeCount: baseCount,
   });
-  elements.sourceWorkspaceName.textContent = projectContext.name || "未绑定";
+  elements.sourceWorkspaceName.textContent = projectDisplayText(projectContext.name || "未绑定");
   elements.sourceWorkspaceState.textContent = context.cwd ? bootstrap.label : "未绑定工作区";
   elements.sourceProfileState.textContent = profileReady ? "个人资料已识别" : "个人资料待补充";
   elements.sourceExperienceState.textContent = `${state.experiences.length} 段工作经历`;
@@ -16358,6 +16379,31 @@ function bindEvents() {
   });
   projectDetailsPanel.addEventListener("toggle", renderProjectDirectory);
   projectDirectory.addEventListener("toggle", renderProjectDirectory);
+  // A summary can keep focus across a Host context switch. Its native Space
+  // and pointer activations complete on release, after the old grant expired.
+  projectDirectoryToggle.addEventListener("keydown", event => {
+    if (event.key !== " " && event.key !== "Enter") return;
+    if (event.repeat || composingText(event) || panelHidden() || projectDirectory.hidden) {
+      event.preventDefault();
+      return;
+    }
+    if (event.key === " ") projectDirectoryPress = "space";
+  });
+  projectDirectoryToggle.addEventListener("keyup", event => {
+    if (event.key !== " ") return;
+    if (projectDirectoryPress !== "space") event.preventDefault();
+    projectDirectoryPress = null;
+  });
+  projectDirectoryToggle.addEventListener("pointerdown", () => {
+    projectDirectoryPress = panelHidden() || projectDirectory.hidden ? null : "pointer";
+  });
+  projectDirectoryToggle.addEventListener("blur", () => { projectDirectoryPress = null; });
+  projectDirectoryToggle.addEventListener("pointercancel", () => { projectDirectoryPress = null; });
+  projectDirectoryToggle.addEventListener("click", event => {
+    if (panelHidden() || projectDirectory.hidden || (event.detail > 0 && projectDirectoryPress !== "pointer"))
+      event.preventDefault();
+    projectDirectoryPress = null;
+  });
   document.querySelectorAll("[data-source-section]").forEach((button) => {
     button.addEventListener("click", () => {
       const section = document.querySelector(`#${button.dataset.sourceSection}`);

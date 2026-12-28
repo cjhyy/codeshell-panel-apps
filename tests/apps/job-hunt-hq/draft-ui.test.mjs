@@ -85,7 +85,11 @@ async function fixture(t, options = {}) {
       const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(value)));
       return { exists: true, value, revision: 'sha256:' + [...new Uint8Array(digest)].map(n => n.toString(16).padStart(2, '0')).join('') };
     };
-    window.__fixture = { projects, calls, tools, switch(id) { current = id; listeners.forEach(fn => fn(ctx())); },
+    window.__fixture = { projects, calls, tools, switch(id, patch) {
+      current = id;
+      if (patch) options.hostContext = { ...options.hostContext, ...patch };
+      listeners.forEach(fn => fn(ctx()));
+    },
       failRead: options.failRead, failSnapshotBackup: options.failSnapshotBackup, hold: null, release: null,
       readOffline: options.readOffline, contextOffline: options.contextOffline, getContextCalls: 0 };
     if (options.lifecycle) {
@@ -348,6 +352,85 @@ test("same-name project directories are visible only on request and cleared acro
   await page.locator('.side-nav [data-view-target="dashboard"]').press("Enter");
   assert.equal(await path.textContent(), "");
   assert.equal(await page.evaluate(() => window.__fixture.calls.some(c => c.method === "workspace.writeText")), false);
+});
+
+test("project directory ignores stale releases across Host identity, visibility and trust changes", async t => {
+  const scope = { version: 1, environmentId: "same", projectId: "shared", rootId: "root" };
+  const page = await fixture(t, { scoped: true, lifecycle: true, hostContext: { sessionId: "same", projectScope: scope } });
+  await ready(page);
+  const toggle = page.locator("#project-directory > summary");
+  const path = page.locator("#project-directory-path");
+  const closed = async () => {
+    assert.equal(await page.locator("#project-directory").evaluate(node => node.open), false);
+    assert.equal(await path.textContent(), "");
+  };
+  await page.locator('.side-nav [data-view-target="materials"]').press("Enter");
+  await page.locator('[data-data-workspace="sync"]').press("Enter");
+  await page.locator('#project-details > summary').press("Enter");
+  const other = { ...scope, environmentId: "other" };
+  for (const projectScope of [other, { ...other, rootId: "other-root" }]) {
+    await toggle.focus();
+    await page.keyboard.down("Space");
+    await page.evaluate(projectScope => {
+      const host = window.__fixture;
+      Object.assign(host.projects.a.storage["job-hunt-state-v1"], { activeView: "materials", dataWorkspaceMode: "sync" });
+      host.switch("a", { projectScope });
+    }, projectScope);
+    await ready(page);
+    assert.ok(await toggle.isVisible());
+    await page.keyboard.up("Space");
+    await closed();
+  }
+  await toggle.press("Space");
+  await page.waitForFunction(() => document.querySelector("#project-directory-path").textContent, undefined, { timeout: 2000 });
+  assert.equal(await page.evaluate(() => {
+    window.__fixture.switch("a", { trusted: false });
+    return document.querySelector("#project-directory-path").textContent;
+  }), "", "trust loss must clear the path before the next task");
+  await page.evaluate(() => window.__fixture.switch("a", { trusted: true }));
+  await closed();
+  await toggle.hover();
+  await page.mouse.down();
+  await page.evaluate(() => {
+    window.__fixture.switch("a", { trusted: false });
+    window.__fixture.switch("a", { trusted: true });
+  });
+  await page.mouse.up();
+  await closed();
+  await toggle.focus();
+  await page.keyboard.down("Enter");
+  await page.evaluate(() => { window.__fixture.setVisible(false); window.__fixture.setVisible(true); });
+  await page.keyboard.down("Enter"); // OS key repeat
+  await page.keyboard.up("Enter");
+  await closed();
+  await toggle.click();
+  await page.waitForFunction(() => document.querySelector("#project-directory-path").textContent, undefined, { timeout: 2000 });
+  assert.equal(await path.textContent(), "/workspace");
+  assert.equal(await page.evaluate(() => window.__fixture.calls.some(c => c.method === "workspace.writeText")), false);
+});
+
+test("project directory and labels distinguish directional controls from literal CLI escapes", async t => {
+  const names = { a: "abc\u202efdp", b: "abc\\u202efdp" };
+  const paths = { a: "/PRIVATE_PARENT/甲\t组/" + names.a, b: "/PRIVATE_PARENT/乙\n组/" + names.b };
+  const page = await fixture(t, { scoped: true, projectPaths: paths });
+  await page.setViewportSize({ width: 320, height: 680 });
+  for (const id of ["a", "b"]) {
+    if (id === "b") await page.evaluate(() => window.__fixture.switch("b"));
+    await ready(page);
+    const title = await page.locator("#workspace-label").getAttribute("title");
+    assert.doesNotMatch(title, /PRIVATE_PARENT|\u202e/u);
+    assert.equal(JSON.parse(title), names[id]);
+    assert.equal(await page.locator("#project-context-name").textContent(), title);
+    assert.equal(await page.locator("#source-workspace-name").textContent(), title);
+    await page.locator('.side-nav [data-view-target="materials"]').press("Enter");
+    await page.locator('[data-data-workspace="sync"]').press("Enter");
+    if (!await page.locator("#project-details").evaluate(el => el.open)) await page.locator("#project-details > summary").press("Enter");
+    await page.locator("#project-directory > summary").press("Enter");
+    await page.waitForFunction(() => document.querySelector("#project-directory-path").textContent, undefined, { timeout: 2000 });
+    const shown = await page.locator("#project-directory-path").textContent();
+    assert.doesNotMatch(shown, /[\u202e\n\t]/u);
+    assert.equal(JSON.parse(shown), paths[id]);
+  }
 });
 
 test('same-path project switch reads its own draft and old unowned browser bytes remain exportable', async t => {
