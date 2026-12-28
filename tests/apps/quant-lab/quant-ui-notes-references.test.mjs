@@ -9,7 +9,7 @@ class Element {
   append(...nodes) { this.children.push(...nodes); }
   replaceChildren(...nodes) { this.children = nodes; }
   addEventListener(name, listener) { this.listeners.set(name, listener); }
-  setAttribute() {} focus() {}
+  setAttribute() {} focus() { globalThis.document.activeElement = this; }
 }
 const at = "2026-08-26T13:00:00.000Z";
 const subscriptions = parseNewsSubscriptions(JSON.stringify({ format: "codeshell.news-subscriptions", version: 1,
@@ -33,7 +33,7 @@ const journal = links => serializeNotes({ ...createEmptyNotes(at), updatedAt: at
   entries: [createNote({ title: "冷开笔记", body: "当前项目本地关联", tags: [], links }, { id: "local-note", now: at })] });
 const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
 
-function fixture({ noteLinks = links, feedSource = JSON.stringify(feed), feedKind = "file", block, initialContext } = {}) {
+function fixture({ noteLinks = links, feedSource = JSON.stringify(feed), feedKind = "file", block, initialContext, revisions = new Map() } = {}) {
   const elements = new Map(), calls = [], files = new Map([
     ["portfolio/journal.json", journal(noteLinks)], ["portfolio/transactions.json", JSON.stringify(ledger)], ["data/news/feed.json", feedSource],
   ]);
@@ -46,12 +46,19 @@ function fixture({ noteLinks = links, feedSource = JSON.stringify(feed), feedKin
     hostCall: async (method, params, intent) => {
       calls.push({ method, params, intent });
       if (block?.method === method && block?.path === params.path) { block.entered.resolve(); await block.release.promise; }
-      if (method === "workspace.list") return { entries: [...files.keys()].filter(path => path.slice(0, path.lastIndexOf("/")) === params.path).map(path => ({ kind: path === "data/news/feed.json" ? feedKind : "file", path })) };
-      if (method === "workspace.readText") return { content: files.get(params.path), modifiedAt: 1 };
+      if (method === "workspace.list") return { entries: [...files.keys()].filter(path => path.slice(0, path.lastIndexOf("/")) === params.path)
+        .map(path => ({ kind: path === "data/news/feed.json" ? feedKind : "file", path, revision: revisions.get(path) })) };
+      if (method === "workspace.readText") return { content: files.get(params.path), modifiedAt: 1, revision: revisions.get(params.path) };
       throw new Error(`unexpected side effect ${method}`);
     },
   });
-  return { controller, elements, calls, files, setContext(value) { liveContext = value; }, switchProject() { epoch++; controller.reset(); } };
+  const resume = async () => {
+    controller.setActive(true);
+    controller.setActive(true);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(controller.state.loading, false);
+  };
+  return { controller, elements, calls, files, resume, setContext(value) { liveContext = value; }, switchProject() { epoch++; controller.reset(); } };
 }
 const descendants = node => [node, ...node.children.flatMap(descendants)];
 const linkedRows = f => descendants(f.elements.get("notes-list")).filter(node => node.className === "notes-resolved-link");
@@ -86,6 +93,108 @@ test("Notes without links reads only its journal, and invalid referenced files n
   const rule = fixture({ noteLinks: [{ type: "rule", ruleId: "review-due", evidenceAsOf: at }] }); await rule.controller.load();
   assert.match(linkedRows(rule)[0].textContent, /^关联暂不可核对/u, "a hidden, uncomputed rule is not a deleted rule");
   assert.deepEqual(rule.calls.map(call => call.params.path), ["portfolio", "portfolio/journal.json"], "rule links do not trigger hidden history loading");
+}));
+
+test("resuming an unchanged journal sees moved and restored local links without losing the draft", () => withDom(async () => {
+  const f = fixture({ noteLinks: [links[0], links[2]] });
+  const { controller, elements, files, calls, resume } = f;
+  controller.setActive(true);
+  await controller.load();
+  const statuses = () => linkedRows(f).map(row => row.textContent.split(" · ")[0]);
+  const timeline = () => elements.get("notes-timeline").children.map(row => row.dataset.type).sort();
+  assert.deepEqual(statuses(), ["关联内容有更新", "关联有效"]);
+  assert.deepEqual(timeline(), ["news", "note", "transaction"]);
+  const original = new Map(files);
+  const originalJournal = controller.state.document;
+  const card = elements.get("notes-list").children[0];
+  descendants(card).find(node => node.dataset.noteAction === "edit").listeners.get("click")();
+  await Promise.resolve();
+  elements.get("notes-body").value = "未保存的草稿";
+  elements.get("notes-body").focus();
+  controller.setActive(false);
+  await resume();
+  assert.equal(elements.get("notes-list").children[0], card, "unchanged data keeps the existing selection");
+  controller.setActive(false);
+  files.delete("portfolio/transactions.json");
+  files.delete("data/news/feed.json");
+  await resume();
+  assert.deepEqual(statuses(), ["原关联已不存在", "原关联已不存在"]);
+  assert.deepEqual(timeline(), ["note"]);
+  assert.equal(controller.state.document, originalJournal, "identical journal content reuses the parsed notes");
+  assert.equal(controller.facts().linkedTransactions, 0);
+  controller.setActive(false);
+  for (const [key, value] of original) files.set(key, value);
+  await resume();
+  assert.deepEqual(statuses(), ["关联内容有更新", "关联有效"]);
+  assert.deepEqual(timeline(), ["news", "note", "transaction"]);
+  assert.equal(elements.get("notes-edit-id").value, "local-note");
+  assert.equal(elements.get("notes-body").value, "未保存的草稿");
+  assert.equal(document.activeElement, elements.get("notes-body"));
+  assert.equal(elements.get("notes-save").textContent, "确认保存");
+  assert.ok(calls.every(call => ["workspace.list", "workspace.readText"].includes(call.method)));
+}));
+
+test("visible checks reuse unchanged source revisions and clear stale timeline rows until repair", () => withDom(async () => {
+  const path = "data/news/feed.json", journalPath = "portfolio/journal.json";
+  const revisions = new Map([[path, "first"], [journalPath, "original"]]);
+  const f = fixture({ noteLinks: [links[0]], revisions, initialContext: { news: feed } });
+  f.controller.setActive(true);
+  await f.controller.load();
+  const reads = (target = path) => f.calls.filter(call => call.method === "workspace.readText" && call.params.path === target).length;
+  const { resume } = f;
+  f.controller.setActive(false);
+  await resume();
+  assert.equal(reads(), 1);
+  assert.equal(reads(journalPath), 1);
+  f.controller.setActive(false);
+  f.files.set(path, "{");
+  revisions.set(path, "damaged");
+  await resume();
+  assert.equal(reads(), 2);
+  assert.match(linkedRows(f)[0].textContent, /^关联暂不可核对/u);
+  assert.deepEqual(f.elements.get("notes-timeline").children.map(row => row.dataset.type), ["note"]);
+  f.controller.setActive(false);
+  f.files.set(path, JSON.stringify(feed));
+  revisions.set(path, "repaired");
+  await resume();
+  assert.equal(reads(), 3);
+  assert.match(linkedRows(f)[0].textContent, /^关联内容有更新/u);
+  assert.doesNotMatch(f.elements.get("notes-live").textContent, /暂不可核对/u);
+  assert.equal(f.calls.filter(call => call.method === "workspace.list" && call.params.path === "data/news").length, 4);
+  assert.equal(reads(journalPath), 1);
+  f.controller.setActive(false);
+  f.files.set(journalPath, journal([]));
+  revisions.set(journalPath, "replacement");
+  await resume();
+  assert.equal(reads(journalPath), 2);
+  assert.equal(reads(), 3);
+  assert.deepEqual(linkedRows(f), []);
+  await f.controller.load(undefined, { refresh: true });
+  assert.equal(reads(journalPath), 3, "explicit reload bypasses the visible-check cache");
+}));
+
+test("a delayed source check cannot publish after a later hide and resume", () => withDom(async () => {
+  const block = { path: "data/news/feed.json", entered: deferred(), release: deferred() };
+  const f = fixture({ noteLinks: [links[0]], block });
+  f.controller.setActive(true);
+  await f.controller.load();
+  f.controller.setActive(false);
+  block.method = "workspace.readText";
+  f.controller.setActive(true);
+  await block.entered.promise;
+  f.controller.setActive(false);
+  f.files.delete(block.path);
+  f.controller.setActive(true);
+  // The late read now fails. Only the follow-up confirming removal may render.
+  const list = f.elements.get("notes-list");
+  const rendered = [];
+  list.append = card => { rendered.push(card.dataset.linkState); list.children.push(card); };
+  block.release.resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(rendered, ["orphan"]);
+  assert.match(linkedRows(f)[0].textContent, /^原关联已不存在/u);
+  assert.equal(f.controller.state.loading, false);
+  assert.equal(f.calls.filter(call => call.method === "workspace.list" && call.params.path === "data/news").length, 3);
 }));
 
 test("failed refresh retains the previous list but cannot report it as current or permit saves", () => withDom(async () => {

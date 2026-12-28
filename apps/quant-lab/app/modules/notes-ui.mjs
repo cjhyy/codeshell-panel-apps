@@ -88,9 +88,10 @@ export function createNotesController({
   const composingDraft = () => composition?.control.form === elements.form;
   const compositionHint = "请先确认或取消输入法候选字，再保存笔记。";
   let referenceAbort = new AbortController();
-  let references = {}, referenceBase = {};
+  let referenceRead = null, referenceBase = {};
   const sourceContext = () => {
     const live = context?.() ?? {};
+    const references = referenceRead?.context ?? {};
     const result = { ...live, unavailableSources: { ...live.unavailableSources, ...references.unavailableSources } };
     for (const key of ["ledger", "news"]) {
       // A later loaded/edited module may supply a newer local value. Until
@@ -98,6 +99,7 @@ export function createNotesController({
       const available = live.unavailableSources?.[key] === false ||
         (live.unavailableSources?.[key] !== true && live[key] != null);
       if (live[key] !== referenceBase[key] && available) delete result.unavailableSources[key];
+      else if (references.unavailableSources?.[key]) result[key] = null;
       else if (Object.hasOwn(references, key)) { result[key] = references[key]; delete result.unavailableSources[key]; }
     }
     return result;
@@ -452,28 +454,18 @@ export function createNotesController({
     const base = context?.() ?? {};
     if (!resumed) setLive("正在读取本地笔记…");
     try {
-      const result = await loadNotes(hostCall, { expectedEpoch, currentEpoch });
+      const previous = resumed && !state.readError ? { file: state.file, document: state.document } : null;
+      const result = await loadNotes(hostCall, { expectedEpoch, currentEpoch, previous });
       if (stale()) return;
-      const unchanged = resumed && !state.readError && result.file.content === state.file?.content;
-      const retrySources = unchanged ? Object.keys(references.unavailableSources ?? {}) : null;
-      if (unchanged && !retrySources.length) {
-        state.file = result.file;
-        return true;
-      }
-      const linked = await readNoteReferences(result.document?.entries ?? [], { hostCall, expectedEpoch, currentEpoch, signal, retrySources });
+      const unchanged = previous && result.file.content === previous.file?.content;
+      const linked = await readNoteReferences(result.document?.entries ?? [], {
+        hostCall, expectedEpoch, currentEpoch, signal, previous: unchanged ? referenceRead : null,
+      });
       if (stale()) return;
       state.file = result.file;
-      if (unchanged) {
-        // Retry only previously unavailable local sources. Repeated failures
-        // must leave the unchanged cards and any selected text in place.
-        if (linked.errors.length === retrySources.length) return true;
-        referenceBase = { ...referenceBase };
-        for (const key of retrySources) referenceBase[key] = base[key];
-        references = { ...references, ...linked.context };
-      } else {
-        referenceBase = base;
-        references = linked.context;
-      }
+      referenceRead = linked;
+      if (unchanged && !linked.changed) return true;
+      referenceBase = base;
       state.document = result.document;
       state.readError = null;
       setError();
@@ -508,7 +500,7 @@ export function createNotesController({
     resumePending = false;
     composition = null;
     referenceAbort.abort(); referenceAbort = new AbortController();
-    references = {}; referenceBase = {};
+    referenceRead = null; referenceBase = {};
     state.file = null;
     state.document = null;
     state.draftLinks = [];
