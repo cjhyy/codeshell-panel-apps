@@ -224,6 +224,25 @@ function consoleCompleter(commands, choices, example) {
   };
 }
 
+// A docked terminal may be only 40 columns wide. Keep the whole project
+// path, then give the example a line to itself. :help has the full syntax.
+function welcome(name, project, help, picker) {
+  const title = name + " · " + displayJson(project);
+  const example = help.example.join(" ");
+  const width = process.stderr.columns;
+  if (width > 0 && width < 80) {
+    return [
+      title,
+      ":commands --read-only  查只读命令",
+      ":status 项目   :help 帮助   :quit 退出",
+      "Tab 补全   ↑↓ 历史" + (picker ? "   :switch 切换" : ""),
+      "示例 " + example,
+      "",
+    ].join("\n");
+  }
+  return title + "\n" + help.usage + "\n示例  " + example + "    Tab 补全，↑ ↓ 浏览本次输入。\n";
+}
+
 export async function runConsole(name, invoke, { extra = [], example = ["ops"] } = {}) {
   let terminal;
   let pretty = false;
@@ -275,17 +294,7 @@ export async function runConsole(name, invoke, { extra = [], example = ["ops"] }
       const choices = [...names, ":commands", ":status", ":help", ":quit"];
       if (picker) choices.push(":switch");
       if (tty) choices.push(":format pretty", ":format compact");
-      process.stderr.write(
-        name +
-          " · " +
-          displayJson(project) +
-          "\n" +
-          help.usage +
-          "\n" +
-          "示例  " +
-          example.join(" ") +
-          "    Tab 补全，↑ ↓ 浏览本次输入。\n",
-      );
+      process.stderr.write(welcome(name, project, help, picker));
       terminal = createInterface({
         input: process.stdin,
         output: process.stderr,

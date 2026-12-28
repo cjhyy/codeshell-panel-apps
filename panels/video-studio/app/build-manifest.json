@@ -42,7 +42,7 @@
     "app/tools/editor-sync.mjs": "509afc7ae778f30b489ce69d4617fbdede28684be2a7a0b70b9aaabe5b1fb0b1",
     "app/tools/folder-scan.mjs": "524b085b5cbb4c5750ba7345b22711fb314ea5338a67822752a95cc150613d25",
     "app/tools/media-runtime.mjs": "9e064e3acc5c02fe5360682090649b5b1b2bd45a03ffb13ed3c659dec529ad8d",
-    "app/tools/panel-console.mjs": "26cbb55eaf97cbb106e40d638be67dd07a44051f374ba8da7d2a657d6b4f83ee",
+    "app/tools/panel-console.mjs": "75cb5cbccf429c650a4ad943edb9c77cc8e7d686964e9b75e342b05a3151e17c",
     "app/tools/video-studio.mjs": "5690f484283ef61c240c03ca0193bb0c4ee67e2eafae6dd1f82bf71557ee623b",
     "app/tools/voice-runtime.mjs": "43229bc9c285484b3fed83866110f3bd121964ec27c9d954eae3e9392f4546d6",
     "README.md": "a232b7bc21ea2ebe4403d9398cd7fdd5688baa9a105f997d993c45cdccf8b9eb"

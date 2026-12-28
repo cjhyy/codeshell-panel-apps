@@ -12,9 +12,9 @@ export async function verifyPanelPicker({ host, entry, project, ids, status }) {
   assert.ok(ids.includes("starter-panel"));
   assert.equal(status().state, "off");
 
-  async function session(args, locale, interact, expectedExitCode = 0, cwd = project) {
+  async function session(args, locale, interact, expectedExitCode = 0, cwd = project, cols = 140) {
     const pty = spawn(process.execPath, [entry, ...args], {
-      cols: 140,
+      cols,
       rows: 32,
       cwd,
       env: { ...process.env, TERM: "xterm-256color", LC_ALL: locale, LANG: locale },
@@ -182,6 +182,17 @@ export async function verifyPanelPicker({ host, entry, project, ids, status }) {
   }, 0, process.env.HOME);
   assert.deepEqual(status(), saved);
   console.log("PASS cross-directory terminal commands retain the reviewed project");
+  await session(["panel", "console", "job-hunt-hq"], zh, async (send, expect) => {
+    const greeting = await expect("job-hunt-hq> ");
+    assert.ok(greeting.includes(JSON.stringify(project)));
+    assert.match(greeting, /示例 run get_job_search_context --counts\r?\n/u);
+    assert.ok(greeting.includes(":switch") && !greeting.includes(":format compact"));
+    send(":help\r");
+    await expect(":format compact");
+    await expect("job-hunt-hq> ");
+    send(":quit\r");
+  }, 0, project, 40);
+  console.log("PASS 40-column terminal keeps the full example on one line and help intact");
   const order = [saved.appId, ...ids.filter((id) => id !== saved.appId)];
   await session([], "en_US.UTF-8", async (send, expect) => {
     await expect("Panel startup active.");

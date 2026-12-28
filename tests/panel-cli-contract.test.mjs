@@ -674,6 +674,53 @@ test("only an interactive host picker can switch panels and it receives no argum
   }
 });
 
+test("a narrow welcome keeps the first command on its own line and help stays complete", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "narrow-console-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const script = join(root, "narrow.mjs");
+  const adapter = new URL("../shared/panel-console.mjs", import.meta.url).href;
+  const example = ["run", "get_job_search_context", "--counts"];
+  await writeFile(
+    script,
+    `
+    import { runConsole } from ${JSON.stringify(adapter)};
+    for (const stream of [process.stdin, process.stdout, process.stderr])
+      Object.defineProperty(stream, "isTTY", { value: true });
+    Object.defineProperty(process.stderr, "columns", { value: 40 });
+    process.stdin.setRawMode = () => {};
+    await runConsole("narrow", async argv => {
+      if (argv.join(" ") !== "ops") throw new Error("unexpected operation");
+      return { ok: true, result: [] };
+    }, { example: ${JSON.stringify(example)} });
+  `,
+  );
+  for (const picker of [false, true]) {
+    const session = execute(process.execPath, [script], {
+      cwd: root,
+      env: { HOME: root, PATH: "", ...(picker ? { CODESHELL_PANEL_PICKER: "fd3-v1" } : {}) },
+      timeout: 5000,
+    });
+    session.child.stdin.end(":help\n:quit\n");
+    const { stdout, stderr } = await session;
+    const help = JSON.parse(stdout).result;
+    assert.deepEqual(help.example, example);
+    assert.match(help.usage, /:format compact/);
+    assert.match(help.usage, /JSON/);
+    const [project, ...rows] = stderr.slice(0, stderr.indexOf("\x1b")).trimEnd().split(/\r?\n/u);
+    assert.equal(project, "narrow · " + JSON.stringify(root));
+    assert.equal(rows.at(-1), "示例 " + example.join(" "));
+    assert.ok(rows.length <= 5);
+    for (const row of rows) {
+      const width = Array.from(row).reduce((n, ch) => n + (ch.codePointAt(0) > 127 ? 2 : 1), 0);
+      assert.ok(width <= 40, row);
+    }
+    const hints = rows.join("\n");
+    for (const hint of [":commands", ":help", ":quit", ":status", "Tab"])
+      assert.ok(hints.includes(hint));
+    assert.equal(hints.includes(":switch"), picker);
+  }
+});
+
 test("terminal formatting is local, preserves controls and never changes piped JSON lines", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "console-format-"));
   t.after(() => rm(root, { recursive: true, force: true }));

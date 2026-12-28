@@ -193,6 +193,7 @@ node -- "<selected-package>/app/tools/console.mjs" --project .
 ```
 
 在启动前，可在安装包的 `app/tools` 目录运行 `node console.mjs --help` 查看用法和该面板的示例，命令会直接返回。
+终端宽度不足 80 列时，欢迎页显示简短操作提示，示例另起一行，完整说明可随时用 `:help` 查看。
 进入后输入 `:status` 确认项目，`:help` 或 `--help` 查看当前控制台用法。`:commands` 只列出命令名，`ops` 返回完整操作和输入结构。
 用 `:commands 关键词` 在命令名、别名、参数说明和示例里筛选。例如在投资工作台输入 `:commands hold`，
 再输入 `:help holdings` 查看对应的 `portfolio` 参数。查找不会读取持仓或执行命令。
