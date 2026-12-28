@@ -102,6 +102,12 @@ function words(text) {
 }
 
 function argumentsFor(text) {
+  // A copied request body can contain private fields. It is never a command
+  // name. Reject it before dispatch, without parsing or quoting its contents.
+  if (text.startsWith("{"))
+    throw invalid(
+      "请先输入命令名。JSON 对象不能单独执行。用 :help 命令名 查看用法。需要请求文件时，将对象保存为 request.json，再给命令加上 --input-file request.json。",
+    );
   let tokens;
   if (text.startsWith("[")) {
     try {

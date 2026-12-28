@@ -148,6 +148,8 @@ for (const [source, id, executable, skillId] of packages) {
         ":commands definitely-missing-operation",
         ":commands --read-only",
         ":commands --read-only " + helpQueries[id],
+        '{"inputExample":"PRIVATE_REQUEST"}',
+        ":status",
         ":quit",
         "ops",
       ].join("\n"),
@@ -158,7 +160,11 @@ for (const [source, id, executable, skillId] of packages) {
       .trim()
       .split("\n")
       .map((line) => JSON.parse(line));
-    assert.equal(receipts.length, 19);
+    assert.equal(receipts.length, 21);
+    assert.equal(receipts[19].error.code, "INVALID_ARGUMENT");
+    assert.match(receipts[19].error.message, /JSON 对象.*:help.*--input-file/u);
+    assert.doesNotMatch(receipts[19].error.message, /PRIVATE_REQUEST/);
+    assert.deepEqual(receipts[20], receipts[0], "bad paste must leave the current panel ready");
     assert.deepEqual(receipts[0], {
       ok: true,
       result: { panel: id, project: await realpath(project) },
@@ -504,6 +510,42 @@ test("console receipts and project labels escape terminal and direction controls
     assert.match(text, /测试/);
     assert.doesNotMatch(text, /[\u007f-\u009f\u2028-\u202e\u2066-\u2069]/u);
   }
+});
+
+test("pasting a request object never dispatches a command or echoes a field", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "console-object-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const entry = join(root, "echo.mjs");
+  const adapter = new URL("../shared/panel-console.mjs", import.meta.url).href;
+  await writeFile(
+    entry,
+    `import { runConsole } from ${JSON.stringify(adapter)};
+    let calls = 0;
+    await runConsole("echo", async (argv) => ({ ok: true, result: { argv, calls: ++calls } }));`,
+  );
+  const session = execute(process.execPath, [entry], {
+    cwd: root,
+    env: { HOME: root, PATH: "" },
+    timeout: 5000,
+  });
+  session.child.stdin.end([
+    '  {"PRIVATE_FIELD": "PRIVATE_VALUE"}',
+    '{"PRIVATE_FIELD":',
+    'echo \'{"limit":1}\'',
+    '["echo","{literal}"]',
+    ":quit",
+  ].join("\n"));
+  const { stdout, stderr } = await session;
+  assert.equal(stderr, "");
+  assert.doesNotMatch(stdout, /PRIVATE_/);
+  const rows = stdout.trim().split("\n").map(JSON.parse);
+  assert.equal(rows.length, 4);
+  for (const { error } of rows.slice(0, 2)) {
+    assert.equal(error.code, "INVALID_ARGUMENT");
+    assert.match(error.message, /JSON 对象.*:help.*--input-file/u);
+  }
+  assert.deepEqual(rows[2].result, { argv: ["echo", '{"limit":1}'], calls: 1 });
+  assert.deepEqual(rows[3].result, { argv: ["echo", "{literal}"], calls: 2 });
 });
 
 test("bad argument arrays and encoding never echo snippets or dispatch a partial command", async (t) => {

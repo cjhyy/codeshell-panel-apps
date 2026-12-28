@@ -314,6 +314,12 @@ node -- "<selected-package>/app/tools/console.mjs" --project .
 `["run","brief","--input-file","request files/brief.json"]`。每行至多 16 KiB，
 最多 64 个参数。CLI 按顺序处理，标准输出默认每条请求一行 JSON，提示和进度走标准错误。
 JSON 参数数组的每个值都要用双引号。语法或编码错误会跳过该行，后续命令仍可继续。
+
+帮助中的 `example` 是参数数组，可以整行粘贴。查看 `:help 命令名` 时，先读说明再用
+`inputExample`。有些示例列出多条可选命令，有些是请求文件的内容。例如 Starter 的
+`:help counter` 会给出 `{"value":5,"amount":4}`。把这个对象保存为项目下的 `request.json`，
+再输入 `counter --input-file request.json`。单独粘贴一行 JSON 对象会收到用法提示，
+不会传给面板执行。控制台逐行处理输入，请勿直接粘贴多行请求或私密数据。
 单条操作失败后可继续输入。收到错误或丢失回执时先读取现状，谨慎核对后再决定是否重试写入。
 
 启动时固定项目，不允许在后续命令传入 `--project`。这项检查不能代替操作系统沙箱。
