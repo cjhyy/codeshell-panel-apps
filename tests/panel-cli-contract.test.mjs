@@ -36,7 +36,7 @@ const workflows = {
     "run get_job_search_context --input-file scope.json",
   ],
   "quant-lab": ["presets"],
-  "video-download": ["jobs"],
+  "video-download": ["jobs --summary", "jobs"],
   "video-studio": ["overview", "init", "overview", "inspect"],
   "starter-panel": ["context"],
 };
@@ -243,6 +243,18 @@ for (const [source, id, executable, skillId] of packages) {
     }
     if (id === "job-hunt-hq")
       await writeFile(join(project, "scope.json"), '{"scope":"career_sources"}');
+    if (id === "video-download") {
+      const taskId = "12345678-1234-4567-8901-123456789abc";
+      const directory = join(project, ".mimi-download-cli", "jobs", taskId);
+      await mkdir(directory, { recursive: true, mode: 0o700 });
+      const task = {
+        id: taskId, schemaVersion: 1, status: "failed", source: "cli", attempt: 3,
+        createdAt: 1, updatedAt: 2, request: {}, outputDirectory: "/fixture/downloads",
+        url: "https://media.invalid/?token=PRIVATE_MARKER",
+        error: { code: "NETWORK_ERROR", message: "PRIVATE_DETAIL" },
+      };
+      await writeFile(join(directory, "task.json"), JSON.stringify(task), { mode: 0o600 });
+    }
     const run = execute(
       process.execPath,
       ["--require", guard, "--", consolePath, "--project", project],
@@ -275,7 +287,16 @@ for (const [source, id, executable, skillId] of packages) {
       assert.equal(last.revision, replies[1].result.revision);
     }
     if (id === "quant-lab") assert.ok(last.presets.length);
-    if (id === "video-download") assert.deepEqual(last.jobs, []);
+    if (id === "video-download") {
+      assert.deepEqual(initial.result.jobs, []);
+      const summary = replies[0].result;
+      assert.equal(summary.project, await realpath(project));
+      assert.equal(summary.jobs.length, 1);
+      assert.equal(summary.jobs[0].attempt, 3);
+      assert.deepEqual(summary.jobs[0].error, { code: "NETWORK_ERROR" });
+      assert.doesNotMatch(JSON.stringify(summary), /PRIVATE_MARKER|PRIVATE_DETAIL|media\.invalid/);
+      assert.match(last.jobs[0].url, /PRIVATE_MARKER/);
+    }
     if (id === "starter-panel") assert.equal(last.root, await realpath(project));
   });
 }

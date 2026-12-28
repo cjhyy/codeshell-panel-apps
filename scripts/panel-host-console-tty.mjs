@@ -218,6 +218,14 @@ export async function verifyPanelPicker({ host, entry, project, ids, status }) {
         const reply = await expect(id + "> ");
         assert.ok(reply.includes('"ok":true'));
       }
+      if (id === "video-download") {
+        send("jobs --s\t");
+        const input = await expect("jobs --summary");
+        assert.ok(!input.includes('"ok":'));
+        send("\r");
+        const reply = await expect(id + "> ");
+        assert.ok(reply.includes('"jobs":[]'));
+      }
       send(":swi\t");
       await expect(":switch");
       send("\r");

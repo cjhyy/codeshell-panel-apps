@@ -222,7 +222,7 @@ Tab 只补全输入，按回车才执行。
 | Design Studio | `run list` | 只读列出项目中的设计文件，可在桌面按路径打开 |
 | Job Hunt HQ | `run get_job_search_context --counts` | 仅读取初始化状态和记录数量，隐藏个人资料 |
 | Quant Lab | `presets` | 查看本地研究预设，结构化输入走文件 |
-| Video Download | `jobs` | 项目中的下载队列，列出任务不会主动启动下载 |
+| Video Download | `jobs --summary` | 项目路径和任务状态，省略完整链接和请求键，不会启动下载 |
 | Video Studio | `overview` | 检查独立 CLI 工程是否存在，已有工程显示素材数和时间线摘要 |
 | Starter | `context` | 当前项目路径，计数示例不会持久化 |
 
@@ -237,9 +237,12 @@ Tab 只补全输入，按回车才执行。
 | Design Studio | `run inspect --path "designs/首页.codesign.json"` | 直接查看设计版本和页面信息 |
 | Job Hunt HQ | `run get_job_search_context --summary --search "前端"` | 仅匹配岗位和简历索引，每类最多 5 项。摘要含公司名和标题，只看数量请用 `--counts` |
 | Quant Lab | `notes --summary` | 按更新时间列出 5 条笔记的 ID 和标题，翻页可加 `--page 2` |
+| Quant Lab | `notes --id "cli.1"` | 只查看指定笔记。请将示例 ID 替换为摘要里的完整 ID，大小写须一致 |
 | Video Download | `jobs --summary --status failed` | 查看失败任务的 ID、轮次和状态，省略完整链接和请求键 |
 | Video Download | `jobs --summary --id-suffix "#789abc"` | 按界面中的末六位查找任务，重名或后缀相同需核对完整 ID |
-| Video Studio | `overview`、`:help inspect` | 从 `activeSequencePath` 获取当前序列路径，照示例按路径读取一项。翻页时沿用同一版 `expectedRevision` |
+| Video Studio | `overview`、`:help inspect` | 将 `result.inspectInput` 单独保存为 `page.json`，用 `inspect --input-file page.json` 读取当前序列。翻页时沿用同一版 `expectedRevision` |
+
+下载面板的 `jobs` 会展示完整任务详情。分享 `jobs --summary` 的输出前，也请检查其中的项目路径。
 
 ### 回到桌面核对记录
 
