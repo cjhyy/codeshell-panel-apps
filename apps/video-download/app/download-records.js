@@ -37,6 +37,11 @@ function searchTerm(term) {
   return { text: term };
 }
 
+export function downloadLookupId(query) {
+  if (typeof query !== "string") return;
+  return searchTerm(query.trim().toLowerCase()).id?.replace(/^cli:/u, "");
+}
+
 // Query the display model only. Never index credentials, request keys or native handles.
 export function downloadSearch(query) {
   const terms = query.trim().toLowerCase().split(/\s+/u).filter(Boolean).map(searchTerm);

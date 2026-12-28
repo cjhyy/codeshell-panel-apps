@@ -2191,6 +2191,77 @@ test("quoted terminal IDs never offer actions on another task quoting them at 32
   assert.deepEqual(await page.evaluate(() => window.__serviceCalls.filter((c) => c.action !== "list")), []);
 });
 
+test("an unreadable task stays searchable without suggesting a fresh download at 320px", async (t) => {
+  const page = await openPanel(t, { width: 320, height: 644 });
+  await page.evaluate((id) => {
+    window.__listWarnings = [{ id, code: "INVALID_RECORD", message: "PRIVATE_MARKER" }];
+  }, chatId);
+  await page.locator("#tab-task").click();
+  await page.waitForFunction(() => document.querySelector("#shared-service-status").textContent.includes("无法读取"));
+  assert.equal(await page.locator("#task-overview-empty").isHidden(), true);
+  const search = page.locator("#task-search");
+  assert.equal(await search.isVisible(), true);
+  await search.fill(JSON.stringify(chatId));
+  const status = page.locator("#task-filter-status");
+  assert.match(await status.innerText(), /无法读取.*刷新/);
+  assert.equal(await page.locator("#task-card").isHidden(), true);
+  assert.equal(await page.locator("#shared-start-pending").isDisabled(), true);
+  await search.fill(hostId);
+  assert.match(await status.innerText(), /范围.*status --summary/);
+  await page.locator("#task-reset").press("Enter");
+  assert.equal(await page.locator("#task-search:focus").inputValue(), "");
+  assert.doesNotMatch(await page.locator("#page-task").innerText(), /PRIVATE_MARKER/);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  await page.evaluate(() => { window.__listWarnings = []; });
+  await page.locator("#shared-refresh").click();
+  await page.locator("#task-overview-empty").waitFor();
+  assert.deepEqual(await page.evaluate(() => window.__serviceCalls.filter((c) => c.action !== "list")), []);
+});
+
+test("a damaged ID still disambiguates its readable suffix peer across Tasks and History", async (t) => {
+  const page = await openPanel(t, { width: 320, height: 644 });
+  const other = "87654321-1234-4567-8901-123456789abc";
+  await page.evaluate(({ id, other }) => {
+    // The panel's bounded Chat context shows only the first 20 warnings.
+    window.__listWarnings = Array.from({ length: 20 }, (_, i) => ({
+      id: "12345678-1234-4567-8901-" + String(i).padStart(12, "0"), code: "INVALID_RECORD",
+    }));
+    window.__listWarnings.push({ id, code: "INVALID_RECORD" });
+    window.__jobs[other] = window.__chatJob({ id: other, source: "cli", title: "Same", status: "pending" });
+  }, { id: chatId, other });
+  await page.locator("#tab-task").click();
+  const source = page.locator(".task-overview-source");
+  await source.waitFor();
+  assert.ok((await source.innerText()).includes(other));
+  await page.locator("#task-search").fill(chatId);
+  assert.equal(await page.locator("#shared-start-pending").isDisabled(), true);
+  await page.evaluate((id) => Object.assign(window.__jobs[id], { status: "failed", finishedAt: 300 }), other);
+  await page.locator("#task-history-link").waitFor();
+  await page.locator("#task-search").fill(other);
+  assert.match(await page.locator("#task-filter-status").innerText(), /已在下载记录中找到/);
+  await page.locator("#task-search").fill(chatId);
+  assert.match(await page.locator("#task-filter-status").innerText(), /无法读取/);
+  await page.locator("#task-history-link").press("Enter");
+  assert.equal(await page.locator("#history-search:focus").inputValue(), chatId);
+  assert.match(await page.locator(".empty-history").innerText(), /无法读取/);
+  assert.equal(await page.locator("#clear-history").isDisabled(), true);
+  await page.locator("#history-search").fill("#789abc");
+  assert.ok((await page.locator(".history-source-label").innerText()).includes(other));
+  assert.match(await page.locator("#history-service-notice").innerText(), /无法读取.*完整/);
+  await page.locator(".history-row-heading").press("Enter");
+  assert.equal(await page.locator(".history-item .shared-identity code").innerText(), other);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  await page.locator("#history-reset").press("Enter");
+  await page.evaluate(() => {
+    window.__listWarnings = [];
+    window.__addChatJob({ source: "cli", title: "Same", status: "failed", finishedAt: 400 });
+  });
+  await page.locator(".history-item").nth(1).waitFor();
+  assert.equal(await page.locator("#history-service-notice").isHidden(), true);
+  assert.equal(await page.locator("#history-search:focus").inputValue(), "");
+  assert.deepEqual(await page.evaluate(() => window.__serviceCalls.filter((c) => c.action !== "list")), []);
+});
+
 test("same-name CLI tasks with the same suffix stay distinct after an external archive at 320px", async (t) => {
   const page = await openPanel(t, { width: 320, height: 660 });
   const second = "87654321-1234-4567-8901-123456789abc";

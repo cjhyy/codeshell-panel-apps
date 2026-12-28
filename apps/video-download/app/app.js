@@ -23,6 +23,7 @@ import {
   getHistoryRecords,
   normalizeCliRecord,
   downloadSourceLabel,
+  downloadLookupId,
   downloadSearch,
   FINISHED_DOWNLOAD_STATUSES,
 } from "./download-records.js";
@@ -366,6 +367,12 @@ let sharedObservationWarnings = [];
 let sharedQueue = null;
 let sharedListNotice = "";
 const sharedListIncomplete = () => sharedObservationTruncated || sharedObservationWarnings.length > 0;
+const unreadableTaskIds = new Set();
+function incompleteLookupMessage(query) {
+  return unreadableTaskIds.has(downloadLookupId(query))
+    ? "这条任务记录无法读取。请在「任务」页刷新核对，避免重复提交。"
+    : "当前列表范围内没有匹配项。可在终端用 status --summary --job <完整任务 ID> 核对。";
+}
 let previousSharedTaskId = null;
 let restoreSharedSelection = true;
 const pendingSubmissions = new Map();
@@ -435,6 +442,13 @@ const downloadService = panel
           sharedObservationUpdatedAt = Date.now();
           sharedObservationError = null;
           sharedObservationTruncated = result.truncated === true;
+          // Keep IDs from the whole bounded scan for disambiguation, independently
+          // of the smaller diagnostic sample sent to Chat.
+          unreadableTaskIds.clear();
+          for (const warning of (result.warnings || []).slice(0, 1000)) {
+            const id = downloadLookupId(warning.id);
+            if (id) unreadableTaskIds.add(id);
+          }
           sharedObservationWarnings = (result.warnings || []).slice(0, 20).map((warning) => ({
             id: typeof warning.id === "string" ? warning.id.slice(0, 160) : null,
             code: typeof warning.code === "string" ? warning.code.slice(0, 100) : "RECORD_UNREADABLE",
@@ -444,7 +458,7 @@ const downloadService = panel
           sharedListNotice = [
             result.truncated ? "任务较多，列表仅显示当前范围。" : "",
             result.warnings?.length
-              ? `${result.warnings.length} 条记录无法读取，原文件已保留。`
+              ? `${result.warnings.length} 条记录无法读取。`
               : "",
           ]
             .filter(Boolean)
@@ -3062,7 +3076,7 @@ function syncSharedIdentities(records, tasks) {
   const previous = sharedActionStates.get(id);
   sharedActionStates.clear();
   duplicateSuffixes.clear();
-  const seen = new Set();
+  const seen = new Set([...unreadableTaskIds].map((id) => id.slice(-6)));
   for (const record of records) {
     sharedActionStates.set(`cli:${record.id}`, {
       attempt: record.attempt,
@@ -3970,17 +3984,19 @@ function applyTaskFilter(tasks = allTasks()) {
   // terminal ID searchable even when the project has only history left.
   const historyLink = document.querySelector("#task-history-link");
   const status = document.querySelector("#task-filter-status");
-  const hasHistory = !matches.length && allHistory().length > 0;
+  const records = matches.length ? [] : allHistory();
+  const hasHistory = records.length > 0;
+  const partial = sharedListIncomplete();
   historyLink.hidden = !hasHistory;
   historyLink.textContent = taskSearch.value.trim() ? "在下载记录中查找" : "查看下载记录";
   // An empty snapshot can arrive between deleting the old query and typing its replacement.
   const tools = document.querySelector("#task-tools");
-  tools.hidden = !tasks.length && !filtering && !hasHistory && !tools.contains(document.activeElement);
+  tools.hidden = !tasks.length && !filtering && !hasHistory && !partial && !tools.contains(document.activeElement);
   document.querySelector("#task-reset").hidden = !filtering;
   info.hidden = !filtering && !hasHistory;
   document.querySelector("#queue-filter-note").hidden = !filtering;
   document.querySelector("#task-overview-empty").hidden =
-    tasks.length > 0 || filtering || hasHistory ||
+    tasks.length > 0 || filtering || hasHistory || partial ||
     Boolean(previousSharedTaskId || currentJob || downloadService?.stale);
   const count = document.querySelector("#task-overview-count");
   const details = document.querySelector("#task-card");
@@ -3991,8 +4007,8 @@ function applyTaskFilter(tasks = allTasks()) {
     }
     details.hidden = !currentJob;
     count.textContent = `${tasks.length} 项`;
-    if (hasHistory && status.textContent !== "当前没有进行中的任务。")
-      status.textContent = "当前没有进行中的任务。";
+    const message = partial ? "当前列表内没有进行中的任务。" : "当前没有进行中的任务。";
+    if (hasHistory && status.textContent !== message) status.textContent = message;
     return;
   }
   // Keep the underlying queue, admission settings and agent receipts unfiltered.
@@ -4000,10 +4016,14 @@ function applyTaskFilter(tasks = allTasks()) {
   for (const row of elements.taskOverviewList.children) row.hidden = !visible.has(row.dataset.taskId);
   for (const row of elements.queueList.children) row.hidden = !visible.has(row.dataset.queueId);
   details.hidden = !currentJob || !visible.has(currentJob.queueId);
-  count.textContent = `${visible.size} / ${tasks.length} 项`;
-  const message = visible.size
-    ? `已筛选出 ${visible.size} 项任务`
-    : "没有匹配的任务，可在下载记录中查找已结束的任务。";
+  count.textContent = tasks.length ? `${visible.size} / ${tasks.length} 项` : "0 项";
+  const lookupId = hasHistory && downloadLookupId(taskSearch.value);
+  let message;
+  if (visible.size) message = `已筛选出 ${visible.size} 项任务`;
+  else if (lookupId && records.some((item) => item.cliJobId?.toLowerCase() === lookupId))
+    message = "已在下载记录中找到这个任务 ID。";
+  else if (partial) message = incompleteLookupMessage(taskSearch.value);
+  else message = "没有匹配的任务，可在下载记录中查找已结束的任务。";
   if (status.textContent !== message) status.textContent = message;
 }
 
@@ -4055,7 +4075,9 @@ function renderTaskOverview() {
         .filter(([amount]) => amount)
         .map(([amount, label]) => `${amount} ${label}`)
         .join(" · ")
-    : "任务会自动同步，无需保持面板打开。";
+    : sharedListIncomplete()
+      ? "任务清单不完整，请先刷新任务或用完整 ID 核对。"
+      : "任务会自动同步，无需保持面板打开。";
   applyTaskFilter(tasks);
 }
 
@@ -4718,6 +4740,8 @@ function historyIcon(name) {
 
 let historyBulkAction = null;
 const historySearch = document.querySelector("#history-search");
+const historyNotice = document.querySelector("#history-service-notice");
+const staleHistoryNotice = historyNotice.textContent.trim();
 const reconcileHistoryClear = watchBatchAction(elements.clearHistory, filteredHistory, historySearch);
 const reconcileHistoryCheck = watchBatchAction(
   document.querySelector("#history-check"),
@@ -4770,9 +4794,12 @@ function renderHistory() {
     document.querySelector("#history-filter").value !== "all",
   );
   document.querySelector("#history-filter-info").hidden = !filtering;
-  document.querySelector("#history-service-notice").hidden =
-    !downloadService?.stale && !serviceConfirmationError;
   const partial = sharedListIncomplete();
+  const notice = downloadService?.stale || serviceConfirmationError
+    ? staleHistoryNotice
+    : partial && entries.length ? sharedListNotice + "操作前请核对完整任务 ID。" : "";
+  if (historyNotice.textContent !== notice) historyNotice.textContent = notice;
+  historyNotice.hidden = !notice;
   elements.clearHistory.textContent = filtering ? "清除结果" : partial ? "清除所列记录" : "清空记录";
   const unavailable = Boolean(
     historyBulkAction ||
@@ -4789,7 +4816,7 @@ function renderHistory() {
     const empty = document.createElement("p");
     empty.className = "empty-history";
     empty.textContent = partial
-      ? "当前列表范围内没有匹配的记录。可在终端使用 status 和完整任务 ID 核对。"
+      ? incompleteLookupMessage(historySearch.value)
       : filtering
         ? "没有找到相关记录，试试其他关键词或状态。"
         : "还没有下载记录，完成后会显示在这里。";
