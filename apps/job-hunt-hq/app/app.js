@@ -1610,6 +1610,7 @@ let panelAudioTimer = null;
 let panelAudioStartedAt = 0;
 let panelAudioState = "idle";
 let resumePrintCleanupTimer = null;
+let sessionJobDraftChanged = false;
 let sessionBridgeContext = {
   kind: "panel",
   title: "当前求职面板",
@@ -2341,7 +2342,7 @@ function updateContext(next) {
     Boolean(context.busy) || !isWorkflowEligibleStage(selectedJob()?.status);
   elements.refreshPreparationPlan.disabled = Boolean(context.busy);
   elements.startInterviewDebrief.disabled = Boolean(context.busy);
-  elements.sendSessionInstruction.disabled = Boolean(context.busy) || sessionSubmissionPending;
+  updateSessionSendButton();
   elements.submitJdIntake.disabled = Boolean(context.busy) || jdIntakeSubmissionPending;
   elements.sessionBridgeState.classList.toggle(
     "busy",
@@ -2909,6 +2910,15 @@ function sessionActionsFor(target) {
   return [...(byKind[target.kind] || []), ...common].slice(0, 4);
 }
 
+function sessionJobTarget(job) {
+  return {
+    kind: "job",
+    title: `${job.company} · ${job.title}`,
+    detail: `${job.source || "来源待确认"} · ${JD_COMPLETENESS_LABELS[normalizeJdCompleteness(job.jdCompleteness, job.description, true)]}`,
+    payload: { jobId: job.id },
+  };
+}
+
 function currentSessionTarget() {
   const job = selectedJob();
   const report = selectedResearch();
@@ -2957,14 +2967,7 @@ function currentSessionTarget() {
       payload: { jobIds: jobs.map((item) => item.id) },
     };
   }
-  if (job) {
-    return {
-      kind: "job",
-      title: `${job.company} · ${job.title}`,
-      detail: `${job.source || "来源待确认"} · ${JD_COMPLETENESS_LABELS[normalizeJdCompleteness(job.jdCompleteness, job.description, true)]}`,
-      payload: { jobId: job.id },
-    };
-  }
+  if (job) return sessionJobTarget(job);
   return {
     kind: "panel",
     title: "当前求职面板",
@@ -3003,7 +3006,18 @@ function inspectSessionTrace(traceId) {
   });
 }
 
-function renderSessionBridge() {
+function sessionDraftWarning() {
+  if (projectContext.snapshotConflict && (sessionJobDraftChanged || ["job", "jobs"].includes(sessionBridgeContext.kind)))
+    return "请先处理项目同步冲突，再核对岗位。";
+  if (sessionJobDraftChanged) return "原岗位已删除或变更。草稿仍保留，请核对并选择新目标。";
+  return "";
+}
+
+function updateSessionSendButton() {
+  elements.sendSessionInstruction.disabled = Boolean(context.busy || sessionSubmissionPending || sessionDraftWarning());
+}
+
+function renderSessionBridge(replacement = null) {
   const target = sessionBridgeContext;
   const kindLabels = {
     panel: "当前面板",
@@ -3023,19 +3037,36 @@ function renderSessionBridge() {
     gap: "能力缺口",
     debrief: "真实复盘",
   };
-  elements.sessionContextKind.textContent = kindLabels[target.kind] || "面板对象";
+  const warning = sessionDraftWarning();
+  elements.sessionBridge.toggleAttribute("data-target-warning", Boolean(warning));
+  elements.sessionContextKind.textContent = warning ? "请核对发送目标" : kindLabels[target.kind] || "面板对象";
   elements.sessionContextTitle.textContent = target.title;
-  elements.sessionContextDetail.textContent = target.detail;
-  const actions = sessionActionsFor(target);
-  elements.sessionQuickActions.replaceChildren(
-    ...actions.map((action, index) => {
-      const button = makeTextElement("button", "", action.label);
-      button.type = "button";
-      button.dataset.sessionQuickIndex = String(index);
-      return button;
-    }),
-  );
-  elements.sendSessionInstruction.disabled = Boolean(context.busy) || sessionSubmissionPending;
+  elements.sessionContextDetail.textContent = warning || target.detail;
+  if (sessionJobDraftChanged) {
+    // A past trace can point at a retired job. Only offer a live target.
+    const requested = replacement?.kind === "job" && state.jobs.find(job => job.id === replacement.payload?.jobId);
+    const next = requested ? sessionJobTarget(requested) : currentSessionTarget();
+    const id = next.kind === "job" ? next.payload.jobId : "";
+    const rebind = makeTextElement("button", "", `将草稿用于「${next.title}」${id ? `（${id}）` : ""}`);
+    rebind.type = "button";
+    rebind.disabled = projectContext.snapshotConflict;
+    rebind.addEventListener("click", () => {
+      if (!rebind.isConnected || !sessionJobDraftChanged || projectContext.snapshotConflict) return;
+      sessionJobDraftChanged = false;
+      openSessionBridge(next, elements.sessionInstruction.value);
+    });
+    elements.sessionQuickActions.replaceChildren(rebind);
+  } else {
+    elements.sessionQuickActions.replaceChildren(
+      ...sessionActionsFor(target).map((action, index) => {
+        const button = makeTextElement("button", "", action.label);
+        button.type = "button";
+        button.dataset.sessionQuickIndex = String(index);
+        return button;
+      }),
+    );
+  }
+  updateSessionSendButton();
   renderSessionInstructionPreview();
   renderSessionActivity();
 }
@@ -3045,6 +3076,12 @@ function openSessionBridge(
   suggestedPrompt = "",
   parentTraceId = "",
 ) {
+  if (sessionJobDraftChanged) {
+    renderSessionBridge(target);
+    elements.sessionBridge.hidden = false;
+    elements.sessionInstruction.focus();
+    return;
+  }
   focusedSessionTraceId = "";
   const previousTarget = JSON.stringify([sessionBridgeContext.kind, sessionBridgeContext.payload]);
   const nextTarget = JSON.stringify([target.kind, target.payload]);
@@ -3132,9 +3169,9 @@ function buildSessionBridgePrompt(instruction, target = sessionBridgeContext) {
 function renderSessionInstructionPreview() {
   const instruction = elements.sessionInstruction.value;
   elements.sessionInstructionCount.textContent = `${instruction.length} / 2000`;
-  elements.sessionPromptPreview.textContent = instruction.trim()
+  elements.sessionPromptPreview.textContent = sessionDraftWarning() || (instruction.trim()
     ? buildSessionBridgePrompt(instruction.trim())
-    : "填写上面的指令后，这里会显示完整上下文。";
+    : "填写上面的指令后，这里会显示完整上下文。");
 }
 
 function renderSessionActivity() {
@@ -3757,6 +3794,7 @@ function markProjectSnapshotConflict(
   projectContext.snapshotDirty = true;
   projectContext.snapshotError = message;
   renderMaterials();
+  renderSessionBridge();
   if (panelInterviewStage) renderPanelInterviewStage();
 }
 
@@ -4175,6 +4213,11 @@ async function syncProjectContext({
       if (!Array.isArray(parsed.interviewDebriefs)) migrated.interviewDebriefs = [];
       projectContext.detachedAnswer = detachChangedInterviewDraft(migrated);
       checkPendingJobRemoval(migrated);
+      if ((beforeAdopt || retry) && (!elements.sessionBridge.hidden || elements.sessionInstruction.value.trim())) {
+        const { kind, payload } = sessionBridgeContext;
+        const ids = kind === "job" ? [payload?.jobId] : kind === "jobs" && Array.isArray(payload?.jobIds) ? payload.jobIds : [];
+        sessionJobDraftChanged ||= ids.some(id => !sameJobRecord(state, migrated, id));
+      }
       state = migrated;
       // beforeAdopt already checked the live form. An untouched editor must
       // follow its new baseline or a later save would write the old profile.
@@ -7645,16 +7688,20 @@ async function saveCandidateProfileEdit() {
   notify("个人资料已保存到当前项目；相关简历的旧导出已标记为待更新", "success");
 }
 
+function sameJobRecord(previous, next, id) {
+  const original = previous.jobs.find(job => job.id === id);
+  const current = next.jobs.find(job => job.id === id);
+  return original && current && snapshotRestoreId(previous) === snapshotRestoreId(next) &&
+    jobDedupeKey(original) === jobDedupeKey(current) && jobMetadataKey(original) === jobMetadataKey(current);
+}
+
 function rememberRecordFocus(previous) {
   const active = document.activeElement;
   if (panelHidden() || !active) return;
   const reader = active.closest(".job-reader-panel");
   if (reader || elements.jobList.contains(active)) {
     const id = reader ? elements.jobDetailContent.dataset.readerJobId : active.dataset.jobId;
-    const original = previous.jobs.find(job => job.id === id);
-    const current = reader ? selectedJob() : state.jobs.find(job => job.id === id);
-    const sameJob = original && current?.id === id && snapshotRestoreId(previous) === snapshotRestoreId(state) &&
-      jobDedupeKey(original) === jobDedupeKey(current) && jobMetadataKey(original) === jobMetadataKey(current);
+    const sameJob = (!reader || selectedJob()?.id === id) && sameJobRecord(previous, state, id);
     // Reader controls are reused. Never leave Enter or the next keystroke
     // attached to the job that silently took the old one's place.
     if (reader && sameJob) return;
@@ -11832,7 +11879,8 @@ function renderAll() {
   document.querySelector("#career-nav-count").textContent = state.careerEpisodes?.length || 0;
   renderView();
   renderJobs();
-  if (elements.sessionBridge.hidden) sessionBridgeContext = currentSessionTarget();
+  if (elements.sessionBridge.hidden && !sessionJobDraftChanged && !elements.sessionInstruction.value.trim())
+    sessionBridgeContext = currentSessionTarget();
   renderToday();
   renderDataWorkspace();
   renderWorkflowBuilder();
@@ -15930,6 +15978,7 @@ function bindEvents() {
     openSessionBridge(activity.target, activity.instruction, activity.id);
   });
   elements.sendSessionInstruction.addEventListener("click", async () => {
+    if (sessionDraftWarning()) return;
     const instruction = elements.sessionInstruction.value.trim();
     if (!instruction) return notify("先写一句希望 Agent 做什么", "error");
     const submissionId = recordSessionSubmission(instruction);
@@ -15949,7 +15998,7 @@ function bindEvents() {
     } finally {
       sessionSubmissionPending = false;
       elements.sessionBridgeState.classList.toggle("busy", Boolean(context.busy));
-      elements.sendSessionInstruction.disabled = Boolean(context.busy);
+      updateSessionSendButton();
     }
   });
 
@@ -16093,12 +16142,7 @@ function bindEvents() {
       const job = state.jobs.find((item) => item.id === sessionButton.dataset.sessionJobId);
       if (!job) return;
       openSessionBridge(
-        {
-          kind: "job",
-          title: `${job.company} · ${job.title}`,
-          detail: `${job.source || "来源待确认"} · ${JD_COMPLETENESS_LABELS[normalizeJdCompleteness(job.jdCompleteness, job.description, true)]}`,
-          payload: { jobId: job.id },
-        },
+        sessionJobTarget(job),
         "拆解这个岗位最重要的要求，告诉我已有证据、真实缺口和最优先的准备动作。",
       );
       return;

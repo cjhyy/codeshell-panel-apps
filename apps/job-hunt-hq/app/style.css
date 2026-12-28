@@ -8475,6 +8475,17 @@ textarea::placeholder {
   margin-bottom: -7px;
 }
 
+.session-bridge[data-target-warning] #session-context-detail {
+  color: var(--danger);
+  font-size: 11px;
+}
+
+.session-bridge[data-target-warning] .session-quick-actions button {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  font-size: 11px;
+}
+
 .session-quick-actions button {
   min-height: 27px;
   border: 1px solid var(--line-strong);

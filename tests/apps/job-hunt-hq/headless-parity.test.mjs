@@ -475,6 +475,93 @@ async function filteredJobPanel(t) {
   return { project, data, page, host, go, search, checkResults };
 }
 
+test("CLI job replacement and deletion preserve the Session draft without silently reusing its target", async t => {
+  const { project, data, page, host } = await filteredJobPanel(t);
+  const open = page.locator("#open-session-bridge");
+  const input = page.locator("#session-instruction");
+  const preview = page.locator("#session-prompt-preview");
+  const send = page.locator("#send-session-instruction");
+  const rebind = page.locator("#session-quick-actions button");
+  const draft = "只用于原岗位的未发送草稿";
+  await page.evaluate(() => {
+    window.__headless.sendClicks = 0;
+    document.querySelector("#send-session-instruction").addEventListener("click", event => {
+      event.stopImmediatePropagation();
+      window.__headless.sendClicks++;
+    }, { capture: true });
+  });
+  const refresh = async name => {
+    await page.evaluate(() => window.__headless.setVisible(false));
+    data.profile = { name };
+    await writeFile(join(project, snapshotPath), JSON.stringify(data));
+    await page.evaluate(() => window.__headless.setVisible(true));
+    await page.waitForFunction(name => document.querySelector("#profile-name").value === name, name, { timeout: 2500 });
+  };
+  await open.press("Enter");
+  await input.fill(draft);
+  await input.evaluate(field => field.setSelectionRange(2, 6, "backward"));
+  data.jobs[1].title = "其他岗位";
+  await refresh("无关变更");
+  assert.equal(await send.isEnabled(), true);
+  assert.match(await preview.textContent(), /"job_id":"job-0"/);
+  data.jobs[0].company = "替换公司";
+  await refresh("原 ID 换岗");
+  assert.equal(await send.isDisabled(), true);
+  assert.deepEqual(await input.evaluate(field => [field.value, field.selectionStart, field.selectionEnd,
+    field.selectionDirection, document.activeElement === field]), [draft, 2, 6, "backward", true]);
+  assert.doesNotMatch(await preview.textContent(), /job-0/);
+  await page.keyboard.press("Control+Enter");
+  assert.match(await rebind.innerText(), /替换公司.*job-0/);
+  await rebind.press("Enter");
+  assert.equal(await send.isEnabled(), true);
+  assert.match(await preview.textContent(), /替换公司/);
+  assert.equal(await input.inputValue(), draft);
+  await input.press("Escape");
+  data.jobs.shift();
+  data.selectedJobId = "job-1";
+  await refresh("原岗位已删除");
+  await open.press("Enter");
+  assert.equal(await send.isDisabled(), true);
+  assert.equal(await input.inputValue(), draft);
+  assert.doesNotMatch(await preview.textContent(), /job-0|job-1/);
+  await page.keyboard.press("Meta+Enter");
+  assert.match(await rebind.innerText(), /其他岗位.*job-1/);
+  await rebind.press("Enter");
+  assert.match(await preview.textContent(), /"job_id":"job-1"/);
+  assert.equal(await input.inputValue(), draft);
+  assert.equal(await page.evaluate(() => window.__headless.sendClicks), 0);
+  assert.equal(host.calls.some(call => ["workspace.writeText", "agent.submitPrompt"].includes(call.method)), false);
+});
+
+test("a profile conflict holds the job instruction until the external target can be checked", async t => {
+  const { project, data, page } = await filteredJobPanel(t);
+  await page.locator("#open-session-bridge").press("Enter");
+  const input = page.locator("#session-instruction");
+  const send = page.locator("#send-session-instruction");
+  await input.fill("不应自动换岗的草稿");
+  await page.locator('.side-nav [data-view-target="materials"]').press("Enter");
+  await page.locator("#edit-candidate-profile").press("Enter");
+  await page.locator("#profile-name").fill("未保存的姓名");
+  await page.evaluate(() => window.__headless.setVisible(false));
+  data.jobs.shift();
+  data.selectedJobId = "job-1";
+  data.profile = { name: "外部姓名" };
+  await writeFile(join(project, snapshotPath), JSON.stringify(data));
+  await page.evaluate(() => window.__headless.setVisible(true));
+  const conflict = page.locator("#project-sync-conflict");
+  await conflict.waitFor({ timeout: 2500 });
+  assert.equal(await page.locator("#profile-name").inputValue(), "未保存的姓名");
+  assert.equal(await send.isDisabled(), true);
+  assert.match(await page.locator("#session-context-detail").textContent(), /同步冲突/);
+  page.once("dialog", dialog => dialog.accept());
+  await page.locator("#reload-project-conflict").press("Enter");
+  await conflict.waitFor({ state: "hidden", timeout: 2500 });
+  assert.equal(await page.locator("#profile-name").inputValue(), "外部姓名");
+  assert.equal(await input.inputValue(), "不应自动换岗的草稿");
+  assert.equal(await send.isDisabled(), true);
+  assert.match(await page.locator("#session-quick-actions").textContent(), /job-1/);
+});
+
 test("CLI keyword results still match the actionable job after off-page edits and removal", async t => {
   const { project, data, page, host, go, search, checkResults } = await filteredJobPanel(t);
   const query = "北岸 FRONTEND 0";
