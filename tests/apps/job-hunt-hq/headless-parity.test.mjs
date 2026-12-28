@@ -45,9 +45,9 @@ async function readSnapshot(project) {
   return hydrated;
 }
 
-async function panel(t, project) {
+async function panel(t, project, contextOptions = {}) {
   const scope = await createNodeWorkspaceScope(project);
-  const context = await browser.newContext();
+  const context = await browser.newContext(contextOptions);
   t.after(() => context.close());
   await context.route("**/*", route => route.request().url().startsWith(url + "/") ? route.continue() : route.abort());
   const page = await context.newPage(), errors = [];
@@ -188,6 +188,46 @@ test("the project CLI example selects the read-only help command at 320px withou
   await page.keyboard.press("Tab");
   assert.equal(await command.evaluate(field => field === document.activeElement), false);
   assert.equal(host.calls.some(({ method }) => method === "workspace.writeText"), false);
+  assert.deepEqual(await fileInventory(project), {});
+});
+
+test("the project CLI example stays selected after repeated clicks and taps but allows word and drag selection", async t => {
+  const project = await tempProject(t);
+  const { page } = await panel(t, project, { hasTouch: true });
+  await page.locator('.side-nav [data-view-target="materials"]').press("Enter");
+  await page.locator('[data-data-workspace="sync"]').press("Enter");
+  await page.locator("#project-details > summary").press("Enter");
+  const command = page.locator("#project-cli-counts");
+  const text = await command.inputValue();
+  const selection = () => command.evaluate(async field => {
+    await new Promise(requestAnimationFrame);
+    return field.value.slice(field.selectionStart, field.selectionEnd);
+  });
+  for (const width of [320, 390]) {
+    await page.setViewportSize({ width, height: 640 });
+    await command.evaluate(field => field.scrollIntoView({ block: "center", behavior: "instant" }));
+    for (const action of ["click", "tap"]) {
+      await page.locator("#project-directory > summary").focus();
+      for (const offset of [20, 30]) {
+        await command[action]({ position: { x: offset, y: 16 } });
+        assert.equal(await selection(), text, `${width}px ${action} at ${offset}`);
+      }
+    }
+    await page.keyboard.press("Shift+Tab");
+    await page.keyboard.press("Tab");
+    assert.equal(await selection(), text);
+    const { x, y } = await command.boundingBox();
+    await page.mouse.dblclick(x + 20, y + 16);
+    assert.equal(await selection(), "run");
+    await page.mouse.click(x + 20, y + 16);
+    assert.equal(await selection(), text);
+    await page.mouse.move(x + 20, y + 16);
+    await page.mouse.down();
+    await page.mouse.move(x + 98, y + 16, { steps: 8 });
+    await page.mouse.up();
+    const part = await selection();
+    assert.ok(part.includes("get") && part.length < text.length, "dragging keeps the selected substring");
+  }
   assert.deepEqual(await fileInventory(project), {});
 });
 

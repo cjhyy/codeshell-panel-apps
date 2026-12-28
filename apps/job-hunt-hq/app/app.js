@@ -16381,6 +16381,16 @@ function bindEvents() {
   projectDetailsPanel.addEventListener("toggle", renderProjectDirectory);
   projectDirectory.addEventListener("toggle", renderProjectDirectory);
   projectCliCounts.addEventListener("focus", () => projectCliCounts.select());
+  // Chromium can collapse a previously selected command after mouseup. Let
+  // the browser start a fresh selection, then expand only a plain caret.
+  projectCliCounts.addEventListener("mousedown", event => {
+    if (event.button !== 0 || event.shiftKey || event.ctrlKey || event.metaKey) return;
+    event.currentTarget.focus({ preventScroll: true });
+    event.currentTarget.setSelectionRange(0, 0);
+  });
+  projectCliCounts.addEventListener("click", ({ currentTarget: field, shiftKey }) => {
+    if (!shiftKey && field.selectionStart === field.selectionEnd) field.select();
+  });
   // A summary can keep focus across a Host context switch. Its native Space
   // and pointer activations complete on release, after the old grant expired.
   projectDirectoryToggle.addEventListener("keydown", event => {
