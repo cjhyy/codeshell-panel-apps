@@ -186,7 +186,11 @@ test("CPU browser matches independent CSS and native-derived SVG/frontend at640 
       try {
         const child = (stroke, color) => `<section style="flex:1 1 0;min-width:0;min-height:0;${horizontal ? "height:100px" : "width:100px"};border:${stroke}px solid #dc2626;background:${color}"></section>`;
         const reference = `<style>*{box-sizing:border-box}html,body{margin:0;background:#fff}main{display:flex;flex-direction:${horizontal ? "row" : "column"};width:${parent.width}px;height:${parent.height}px;padding:8px;gap:12px;align-items:flex-start;background:#f1f5f9}</style><main>${child(4, "#2563eb")}${child(8, "#f97316")}</main>`;
-        await page.setContent(reference); const referencePng = await page.screenshot(), expected = PNG.sync.read(referencePng);
+        await page.setContent(reference);
+        // Chromium may finish loading this CSS-only page before the new
+        // viewport has painted a surface for its first capture.
+        await page.waitForFunction(() => performance.getEntriesByName("first-paint", "paint").length > 0);
+        const referencePng = await page.screenshot(), expected = PNG.sync.read(referencePng);
         if (evidence) await writeFile(join(evidence, `${entry.direction}-${extent}-reference.png`), referencePng);
         for (const [mode, markup] of [["SVG", `<style>body{margin:0}svg{display:block}</style>${exportDesignSvg(document)}`], ["frontend", exportDesignFrontend(save(document))]]) {
           await page.setContent(markup);
