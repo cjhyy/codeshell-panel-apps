@@ -131,7 +131,7 @@ export function createQuoteCasStore({ hostCall, instanceId = id(), now = Date.no
   };
 }
 
-export function createSharedMarketController({ hostCall, getContext, onHostEvent, request, symbols, subscriptionsReady = () => true, onUpdate,
+export function createSharedMarketController({ hostCall, getContext, overviewClient, onHostEvent, request, symbols, subscriptionsReady = () => true, onUpdate,
   now = () => new Date(), schedule = setTimeout, unschedule = clearTimeout }) {
   let active = false, connected = false, activity = 0, timer = null, flight = null, token = 0, attachId = null, seq = -1;
   let serviceState = null, configSignature = null, fingerprint = null;
@@ -191,6 +191,8 @@ export function createSharedMarketController({ hostCall, getContext, onHostEvent
       desired: serviceState?.desired,
       phase: serviceState?.phase,
       subscriptionsPending: !subscriptionsReady(),
+      overviewConfirmed: confirmedSubscriptions && confirmedSubscriptions.revision === serviceState?.configRevision
+        ? confirmedSubscriptions.overview : undefined,
       subscriptionCount: confirmedSubscriptions?.revision === serviceState?.configRevision
         ? confirmedSubscriptions?.count : undefined,
     };
@@ -286,7 +288,8 @@ export function createSharedMarketController({ hostCall, getContext, onHostEvent
   async function configure(generation) {
     const subscriptions = [...new Map(symbols().map(item => [`${item.market}:${item.symbol}`, item])).values()]
       .sort((a, b) => `${a.market}:${a.symbol}`.localeCompare(`${b.market}:${b.symbol}`));
-    const config = { format: "quant.market-feed.config/1", subscriptions,
+    const overview = overviewClient?.enabled === true;
+    const config = { format: "quant.market-feed.config/1", subscriptions, ...(overview ? { overview } : {}),
       cadence: { open: 15000, closed: 300000 }, budgets: { batch: 4, batchDeadlineMs: 8000, perSourceMs: 6000, roundBudgetMs: 30000 } };
     const signature = JSON.stringify(config);
     if (signature === configSignature) return false;
@@ -316,7 +319,7 @@ export function createSharedMarketController({ hostCall, getContext, onHostEvent
     await readState(generation);
     check(generation);
     configSignature = signature;
-    confirmedSubscriptions = Number.isSafeInteger(revision) ? { revision, count: subscriptions.length } : null;
+    confirmedSubscriptions = Number.isSafeInteger(revision) ? { revision, count: subscriptions.length, overview } : null;
     conflictingConfig = null;
     return true;
   }
@@ -343,7 +346,7 @@ export function createSharedMarketController({ hostCall, getContext, onHostEvent
     // Holdings and Watch are restored independently. While either source is
     // incomplete the durable Host subscription list remains authoritative.
     syncQueued = false;
-    if (!subscriptionsReady()) {
+    if (!subscriptionsReady() || (overviewClient && overviewClient.enabled === undefined)) {
       publishStatus();
       return;
     }

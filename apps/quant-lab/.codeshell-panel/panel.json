@@ -189,14 +189,7 @@
       "channels": {
         "quotes": {
           "maxBytes": 262144
-        }
-      },
-      "maxLifetimeMs": 21600000,
-      "idleGraceMs": 60000
-    },
-    "market-overview": {
-      "entry": "quant-market-overview",
-      "channels": {
+        },
         "overview": {
           "maxBytes": 768000
         }
@@ -236,11 +229,7 @@
     },
     "quant-market-service": {
       "entry": "app/tools/market-service.mjs",
-      "sha256": "44bab3c64aa6c575fae6467a9b115dd9b2556bb3c9efed175371d3327c01911a"
-    },
-    "quant-market-overview": {
-      "entry": "app/tools/market-overview-service.mjs",
-      "sha256": "8b76bb044752cf3768288ee8bd961bd4edefda172cc7571b10df7c0e4da342eb"
+      "sha256": "c720e5e81b6c8a66b6f0cf41ea69050affa2a123cd00328b28199ec795fd67a6"
     },
     "quant-history-batch": {
       "entry": "app/tools/history-batch.mjs",

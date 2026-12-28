@@ -595,7 +595,7 @@ function positionByKey(snapshot, accountId, instrumentId) {
 }
 
 export function createHoldingsController({
-  hostCall,
+  hostCall, overviewClient,
   getContext = () => ({}),
   additionalQuoteSymbols = () => [],
   watchlistReady = () => true,
@@ -657,13 +657,14 @@ export function createHoldingsController({
       .map(({ symbol, market }) => ({ symbol, market }));
   };
   const quoteController = createHoldingQuoteController({
-    hostCall, getContext, onHostEvent,
+    hostCall, getContext, onHostEvent, overviewClient,
     request: createHoldingQuoteRequest({ hostCall, onHostEvent }),
     subscriptionsReady: () => baseEpoch === currentEpoch() && watchlistReady(),
     symbols: () => [...new Map([...heldSymbols(), ...additionalQuoteSymbols()].map(quoteSubscription).filter(Boolean).map(item => [`${item.market}:${item.symbol}`, item])).values()].slice(0, 200),
     now,
     onUpdate(quotes, state) {
       serviceControls.update(state);
+      overviewClient?.update(state);
       const wasAllowed = automaticHistoryAllowed;
       automaticHistoryAllowed = allowsAutomaticHistory(state);
       if (!automaticHistoryAllowed) stopAutomaticHistory();

@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { once } from "node:events";
 import { fetchHoldingQuotes } from "./fetch-holding-quotes.mjs";
+import { createOverviewPublisher } from "./market-overview-publisher.mjs";
 import { isQuoteV2 } from "../quote-contract.mjs";
 import { normalizeQuoteSubscriptions } from "../quote-round-core.mjs";
 
@@ -10,7 +11,7 @@ export function marketServiceConfig(input) {
   if (input?.format !== "quant.market-feed.config/1" || !Array.isArray(input.subscriptions) || input.subscriptions.length > 200) throw new Error("MARKET_CONFIG_INVALID");
   // The same public-only identity rules apply to the service and fallback rounds.
   const { subscriptions, errors } = normalizeQuoteSubscriptions(input.subscriptions);
-  return { format: input.format, subscriptions, ignoredSubscriptions: errors.length, cadenceMs: Math.min(300000, Math.max(15000, Number(input.cadence?.open) || 15000)), closedCadenceMs: Math.min(900000, Math.max(300000, Number(input.cadence?.closed) || 300000)) };
+  return { format: input.format, overview: input.overview === true, subscriptions, ignoredSubscriptions: errors.length, cadenceMs: Math.min(300000, Math.max(15000, Number(input.cadence?.open) || 15000)), closedCadenceMs: Math.min(900000, Math.max(300000, Number(input.cadence?.closed) || 300000)) };
 }
 export function serviceCadence(config, now) {
   const isOpen = (market) => {
@@ -21,8 +22,26 @@ export function serviceCadence(config, now) {
   };
   return config.subscriptions.some((item) => isOpen(item.market)) ? config.cadenceMs : config.closedCadenceMs;
 }
-export function createMarketService({ send, collect = fetchHoldingQuotes, schedule = setTimeout, unschedule = clearTimeout, now = () => new Date() } = {}) {
+export function createMarketService({ send, collect = fetchHoldingQuotes, collectOverview, schedule = setTimeout, unschedule = clearTimeout, now = () => new Date() } = {}) {
   let config, items = {}, cursor = 0, roundId = 0, timer, active = null, controller, closed = false, hello = false, pending = false;
+  // The Host owns a single process per project and app. Both publications
+  // have their own cadence. A slow public market round never stalls quotes.
+  let overview = null, lastOverview;
+  async function syncOverview() {
+    if (!config.overview) {
+      await overview?.close();
+      overview = null;
+    } else if (!overview && !closed) {
+      overview = createOverviewPublisher({
+        collect: collectOverview, schedule, unschedule, now,
+        send: async message => {
+          await send(message);
+          if (message.t === "publish") lastOverview = message.value;
+        },
+      });
+      overview.start(lastOverview);
+    }
+  }
   async function run() {
     if (closed || !config) return;
     if (active) { pending = true; return active; }
@@ -55,7 +74,7 @@ export function createMarketService({ send, collect = fetchHoldingQuotes, schedu
   async function close() {
     if (closed) return;
     closed = true; unschedule(timer); controller?.abort();
-    await active?.catch(() => undefined);
+    await Promise.all([active?.catch(() => undefined), overview?.close()]);
     await send({ t: "drained" });
   }
   return {
@@ -72,18 +91,20 @@ export function createMarketService({ send, collect = fetchHoldingQuotes, schedu
           roundId = Number.isSafeInteger(last.round?.roundId) ? last.round.roundId : 0;
         }
         await send({ t: "ready" });
+        lastOverview = message.last?.overview;
+        await syncOverview();
         if (config.ignoredSubscriptions) await send({ t: "progress", message: `已忽略 ${config.ignoredSubscriptions} 个无效订阅；有效订阅继续更新。` });
         void run().catch(fail);
       } else if (!hello) throw new Error("MARKET_HELLO_REQUIRED");
-      else if (message.t === "config") { config = marketServiceConfig(message.config); if (config.ignoredSubscriptions) await send({ t: "progress", message: `已忽略 ${config.ignoredSubscriptions} 个无效订阅；有效订阅继续更新。` }); unschedule(timer); void run().catch(fail); }
+      else if (message.t === "config") { config = marketServiceConfig(message.config); await syncOverview(); if (config.ignoredSubscriptions) await send({ t: "progress", message: `已忽略 ${config.ignoredSubscriptions} 个无效订阅；有效订阅继续更新。` }); unschedule(timer); void run().catch(fail); }
       else if (message.t === "poke") { unschedule(timer); void run().catch(fail); }
       else if (message.t === "drain") await close();
       else throw new Error("MARKET_MESSAGE_INVALID");
     }, close,
   };
 }
-export async function runService(input = process.stdin, output = process.stdout, create = createMarketService) {
-  const service = create({ send: async (value) => {
+export async function runService(input = process.stdin, output = process.stdout) {
+  const service = createMarketService({ send: async (value) => {
     if (!output.write(`${JSON.stringify(value)}\n`)) await once(output, "drain");
   } });
   let buffer = "";

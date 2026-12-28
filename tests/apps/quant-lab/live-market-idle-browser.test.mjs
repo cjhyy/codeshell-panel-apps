@@ -31,7 +31,7 @@ async function withOfflinePanel(check, { automatic = false, cache = null, readOn
         for (const method of ["read", "get", "attach", "detach", "configure", "setDesired", "control"])
           host.availableMethods.push("services." + method);
       }
-      let mode = "always", revision = 1, sequence = 1;
+      let background = true, sequence = 1;
       const calls = [], intents = [], listeners = new Set(), intervals = new Map(), denied = [], subscriptions = [];
       const events = new EventTarget();
       let id = 0;
@@ -54,19 +54,22 @@ async function withOfflinePanel(check, { automatic = false, cache = null, readOn
           return () => { listeners.delete(handler); events.removeEventListener(name, receive); };
         },
         async call(method, params) {
-          if (overview && params.name === "market-overview") {
-            if (method === "services.read") {
+          if (overview && params.name === "market-feed") {
+            if (method === "services.read" && params.channel === "overview") {
               calls.push("overview-read");
               return { seq: sequence, value: overview };
             }
-            if (method === "services.setDesired") {
-              if (params.expectedRevision !== revision) throw Error("stale");
-              mode = params.desired;
-              revision++;
-              calls.push("overview-" + mode);
+            if (method === "services.read") return { unchanged: true };
+            if (method === "services.get") return { desired: "always", desiredRevision: 1, phase: "running", configRevision: 1 };
+            if (method === "services.attach") return { attachId: "one" };
+            if (method === "services.configure") {
+              calls.push(params.config.overview === true ? "combined" : "quotes-only");
+              return { configRevision: 2 };
             }
-            if (method === "services.get" || method === "services.setDesired")
-              return { desired: mode, desiredRevision: revision, phase: mode === "off" ? "stopped" : "running" };
+          }
+          if (overview && params.key?.startsWith("marketOverview.")) {
+            if (method === "storage.get") return { format: "quant.background-overview/1", enabled: background };
+            if (method === "storage.set") { background = params.value.enabled; return {}; }
           }
           // Only simulate the read-local protocol, entirely in memory.
           if (cache && method === "process.spawn" && params.entryHandle === "fixture-cache" &&
@@ -113,7 +116,7 @@ async function withOfflinePanel(check, { automatic = false, cache = null, readOn
         changeOverview(next) {
           overview = next;
           sequence++;
-          events.dispatchEvent(new CustomEvent("services.changed", { detail: { name: "market-overview", channel: "overview" } }));
+          events.dispatchEvent(new CustomEvent("services.changed", { detail: { name: "market-feed", channel: "overview" } }));
         },
         switchProject(cwd, nextCache) {
           overview = null;
@@ -519,17 +522,19 @@ test("a Host-prepared market appears on first view, with no CLI and no foregroun
   withOfflinePanel(async page => {
     const market = page.locator("#market-home-session");
     const control = page.locator("#market-overview-mode");
-    assert.equal(await control.inputValue(), "always");
+    assert.equal(await control.isChecked(), true);
     assert.match(await market.textContent(), /2026-10-28 10:00:00/u);
     assert.equal(await page.evaluate(() => window.idle.calls.includes("fixture-cache")), false);
-    assert.equal(await page.evaluate(() => window.idle.calls.includes("overview-always")), false);
+    assert.equal(await page.evaluate(() => window.idle.calls.includes("services.setDesired")), false);
     await page.evaluate(cache => window.idle.changeOverview(cache), intradayCache("2026-10-27"));
     await page.waitForFunction(() => window.idle.calls.filter(c => c === "overview-read").length === 2);
     assert.match(await market.textContent(), /2026-10-28/u);
-    await control.selectOption("off");
+    await page.waitForFunction(() => window.idle.calls.includes("combined"), null, { timeout: 6000 });
+    await control.uncheck();
     await page.waitForFunction(() => !document.querySelector("#market-overview-mode").disabled);
-    assert.equal(await control.inputValue(), "off");
-    assert.equal(await page.evaluate(() => window.idle.calls.filter(c => c === "overview-off").length), 1);
+    assert.equal(await control.isChecked(), false);
+    await page.waitForFunction(() => window.idle.calls.includes("quotes-only"), null, { timeout: 6000 });
+    assert.equal(await page.evaluate(() => window.idle.calls.filter(c => c === "quotes-only").length), 1);
     await page.evaluate(() => window.idle.switchProject("/fixture/other", null));
     await page.waitForFunction(() => !document.querySelector("#market-home-session").textContent.includes("2026-10-28"));
   }, { overview: intradayCache("2026-10-28") }));

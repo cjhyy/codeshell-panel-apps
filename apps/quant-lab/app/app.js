@@ -2212,6 +2212,8 @@ function renderMarketInsightOverview(insights) {
 overviewClient = createOverviewClient({
   hostCall, getContext: () => context, currentEpoch: () => workspaceEpoch,
   subscribe: (event, listener) => window.codeshellPanel?.on?.(event, listener),
+  storageKey: () => scopedStorageKey("marketOverview", projectIdentity(context.projectScope) ?? context.cwd ?? "preview"),
+  syncSubscriptions: () => holdingsController?.syncQuoteSubscriptions(),
   show: value => liveMarketController?.showOverview(value),
   elements: {
     root: document.querySelector("#market-overview-control"),
@@ -2763,7 +2765,7 @@ historyDataController = createHistoryDataController({
 });
 
 holdingsController = createHoldingsController({
-  hostCall,
+  hostCall, overviewClient,
   getContext: () => context,
   additionalQuoteSymbols: () => watchlist.map(item => ({ symbol: item.symbol, market: /^(?:SH|SZ)\d{6}$/u.test(item.symbol) ? "cn" : "us" })),
   watchlistReady: () => watchStorageReady && !watchLoading && !watchSaving && !watchStorageError &&
