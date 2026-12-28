@@ -5311,6 +5311,7 @@ for (const versionedStorage of [true, false]) {
   assert.equal((await scenarioPage.locator("#live-market-title").textContent()).trim(), "A 股收盘结算中");
   assert.equal((await scenarioPage.locator("#live-market-badge").textContent()).trim(), "收盘结算中");
   assert.match(await scenarioPage.locator("#market-home-session").textContent(), /收盘结算中/u);
+  assert.match(await scenarioPage.locator("#market-home-session").textContent(), /盘中快照 · 2026-08-26 10:30:00/u);
   assert.match(await scenarioPage.locator("#live-market-time").textContent(), /结算期每 3 分钟/u);
   assert.match(
     await scenarioPage.locator("#live-market-status").textContent(),
