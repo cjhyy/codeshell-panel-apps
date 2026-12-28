@@ -292,7 +292,7 @@ async function openPanel(
           return {
             apiVersion: 14,
             ...(initiallyHidden ? { visible: false } : {}),
-            cwd: "/fixture/project",
+            cwd: projectCase?.cwd || "/fixture/project",
             host: "fixture",
             appId: "video-download",
             sessionId: "fixture-session",
@@ -339,7 +339,7 @@ async function openPanel(
             return {
               handle: "project-grant",
               name: "Project",
-              path: "/fixture/project",
+              path: projectCase?.cwd || "/fixture/project",
               bookmark: "11111111-1111-4111-8111-111111111111",
             };
           }
@@ -1597,6 +1597,95 @@ test("closing the view leaves an observed shared worker running without cancella
   assert.equal((await hostCalls(page, "tasks.cancel")).length, 0);
   assert.equal((await hostCalls(page, "process.cancel")).length, 0);
   assert.equal(await page.evaluate(() => window.__serviceCalls.length), before);
+});
+
+test("same-name projects and repeated CLI IDs can be verified before download or retry at 320px", async (t) => {
+  const projectCases = {
+    "?one": { cwd: "/fixture/PRIVATE_A/demo", scope: { rootId: "first-root" } },
+    "?two": { cwd: "/fixture/PRIVATE_B/demo", scope: { rootId: "second-root" } },
+    "?remote": {
+      cwd: "/fixture/PRIVATE_B/demo",
+      scope: { environmentId: "other-environment", rootId: "other-root", projectId: "other-project" },
+    },
+  };
+  const page = await openPanel(t, { width: 320, height: 644, projectCases });
+  await page.evaluate(() => window.__addChatJob({
+    source: "cli", title: "Same", status: "failed", attempt: 3, finishedAt: 300,
+    outputDirectory: "/untrusted/other-output",
+  }));
+  const details = page.locator("#project-details");
+  const summary = details.locator("summary");
+  for (const [query, { cwd }] of Object.entries(projectCases)) {
+    await page.goto(baseUrl + query);
+    await ready(page);
+    await page.locator("#tab-download").click();
+    await page.locator("#url-input").fill(videoUrl);
+    assert.equal(await page.locator("#download-button").isEnabled(), true);
+    assert.equal(await details.isVisible(), true);
+    assert.equal(await summary.locator("bdi").innerText(), "demo");
+    assert.doesNotMatch(await page.locator("body").innerText(), /PRIVATE_|first-root|other-environment/);
+    await page.locator("#tab-history").click();
+    await page.locator("#history-search").fill(chatId);
+    const row = page.locator(".history-item");
+    assert.equal(await row.locator('[data-history-shortcut="retry"]').isEnabled(), true);
+    await summary.press("Enter");
+    await details.locator("dd").last().waitFor();
+    const { projectScope } = await page.evaluate(() => window.codeshellPanel.getContext());
+    assert.deepEqual(await details.locator("dd").allInnerTexts(), [
+      cwd, projectScope.environmentId, projectScope.projectId, projectScope.rootId,
+    ]);
+    await row.locator(".history-row-heading").press("Enter");
+    assert.equal(await row.locator(".shared-identity code").innerText(), chatId);
+    assert.match(await row.locator(".shared-identity").innerText(), /第 3 次/);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    await page.evaluate(() => {
+      window.__emit("context.changed", { visible: false });
+      window.__emit("context.changed", { visible: true });
+    });
+    assert.equal(await details.evaluate((node) => node.open), false);
+    assert.equal(await page.locator("#history-search").inputValue(), chatId);
+    assert.deepEqual(await page.evaluate(() => window.__serviceCalls.filter((c) => c.action !== "list")), []);
+  }
+});
+
+test("a long project path on an older Host stays private and never invents project IDs", async (t) => {
+  const cwd = "C:\\PRIVATE_ROOT\\" + "long-project-name".repeat(12);
+  const page = await openPanel(t, {
+    width: 320, height: 644, projectCases: { "": { cwd, legacy: true } },
+  });
+  const details = page.locator("#project-details");
+  assert.doesNotMatch(await page.locator("body").innerText(), /PRIVATE_ROOT/);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  await details.locator("summary").click();
+  await details.locator("dd").first().waitFor();
+  assert.equal(await details.locator("dd").first().innerText(), cwd);
+  assert.match(await details.innerText(), /未提供/);
+  assert.doesNotMatch(await details.innerText(), /fixture-session|fixture-root/);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+});
+
+test("project changes retire the identity check and a held retry even after returning", async (t) => {
+  const page = await openPanel(t, { width: 320, height: 644 });
+  await page.evaluate(() => window.__addChatJob({ source: "cli", status: "failed", finishedAt: 300 }));
+  await page.locator("#tab-history").click();
+  const retry = page.locator('[data-history-shortcut="retry"]');
+  await retry.waitFor();
+  const details = page.locator("#project-details");
+  assert.equal(await details.isVisible(), true);
+  await details.locator("summary").press("Space");
+  await details.locator("dd").first().waitFor();
+  await retry.focus();
+  await page.keyboard.down("Space");
+  await page.evaluate(async () => {
+    const { projectScope } = await window.codeshellPanel.getContext();
+    window.__emit("context.changed", { projectScope: { ...projectScope, rootId: "other" } });
+    window.__emit("context.changed", { projectScope });
+  });
+  await page.keyboard.up("Space");
+  assert.equal(await details.isVisible(), false);
+  assert.equal(await page.locator("#project-binding-notice").isVisible(), true);
+  assert.equal(await retry.isDisabled(), true);
+  assert.deepEqual(await page.evaluate(() => window.__serviceCalls.filter((c) => c.action !== "list")), []);
 });
 
 test("same-path browser recovery keeps queue, history and AI queries within one project identity", async (t) => {

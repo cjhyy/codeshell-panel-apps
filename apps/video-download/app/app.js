@@ -50,6 +50,7 @@ const panel = projectBinding?.panel;
 const previewMode = !panel;
 
 const elements = {
+  projectDetails: document.querySelector("#project-details"),
   tabs: [...document.querySelectorAll(".panel-tab")],
   tabPages: [...document.querySelectorAll("[data-tab-page]")],
   taskTabIndicator: document.querySelector("#task-tab-indicator"),
@@ -2510,7 +2511,36 @@ function currentConfiguration() {
   };
 }
 
+function bindProjectDetails({ cwd, projectScope }) {
+  // A task's output directory and a user-selected destination can both differ
+  // from the Host project. Only identify the project from its bound context.
+  if (projectBinding.invalidated || typeof cwd !== "string" || !cwd.trim()) return;
+  const details = elements.projectDetails;
+  details.querySelector("bdi").textContent = cwd.split(/[\\/]/).filter(Boolean).at(-1) || "根目录";
+  details.hidden = false;
+  details.ontoggle = () => {
+    const list = details.querySelector("dl");
+    list.replaceChildren();
+    if (!details.open || projectBinding.invalidated) return;
+    function field(label, value) {
+      const key = document.createElement("dt");
+      const text = document.createElement("dd");
+      key.textContent = label;
+      text.textContent = value;
+      list.append(key, text);
+    }
+    field("项目目录", cwd);
+    if (projectIdentity(projectScope)) {
+      field("执行环境", projectScope.environmentId);
+      field("项目 ID", projectScope.projectId);
+      field("根目录 ID", projectScope.rootId);
+    } else field("项目标识", "未提供，请另行核对执行环境。");
+  };
+}
+
 function closeProjectRuntime() {
+  elements.projectDetails.open = false;
+  elements.projectDetails.hidden = true;
   panelComposition = null;
   requestFirstUse();
   downloadService?.destroy();
@@ -2595,7 +2625,10 @@ function updateSessionContext(next) {
   const wasVisible = context.visible !== false;
   context = { ...context, ...(next || {}) };
   const visible = context.visible !== false;
-  if (wasVisible && !visible) interruptPanelInput();
+  if (wasVisible && !visible) {
+    elements.projectDetails.open = false;
+    interruptPanelInput();
+  }
   if (next?.visible === true) requestFirstUse();
   downloadService?.setVisible(visible);
   if (visible !== wasVisible) updateDurableTimer(visible);
@@ -7248,6 +7281,7 @@ async function initializeRuntimeOnce() {
     setEnvironmentProgress("host", "正在连接宿主…");
     const initialContext = await getInitialPanelContext();
     updateSessionContext(initialContext);
+    bindProjectDetails(initialContext);
     if (Number(initialContext.apiVersion) < 8) {
       throw new Error("Mimi Download requires CodeShell Panel API v8 or newer.");
     }
@@ -7944,7 +7978,10 @@ if (panel) {
   });
   window.addEventListener("focus", () => { blurred = false; });
   document.addEventListener("visibilitychange", () => {
-    if (document.hidden) interruptPanelInput();
+    if (document.hidden) {
+      elements.projectDetails.open = false;
+      interruptPanelInput();
+    }
   });
   document.addEventListener("compositionstart", ({ target: field }) => {
     if (background() || projectBinding.invalidated) return;

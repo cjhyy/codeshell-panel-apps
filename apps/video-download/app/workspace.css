@@ -480,6 +480,44 @@ button {
   grid-area: 1 / 1;
   z-index: 1;
 }
+#project-details {
+  grid-column: 1 / -1;
+  min-width: 0;
+  margin-top: 5px;
+  font-size: 11px;
+  color: var(--muted);
+}
+#project-details > summary {
+  display: flex;
+  align-items: center;
+  min-height: 30px;
+  gap: 6px;
+  cursor: pointer;
+  list-style: none;
+}
+#project-details bdi {
+  flex: 1;
+  color: var(--ink);
+  font-weight: 600;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+#project-details dl {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 6px 12px;
+  padding: 10px;
+  margin: 0;
+  border-radius: 8px;
+  background: var(--surface);
+}
+#project-details dd {
+  margin: 0;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
 .environment-details {
   grid-area: 1 / 1 / auto / -1;
   min-width: 0;
@@ -496,6 +534,7 @@ button {
   cursor: pointer;
   font-size: 11px;
 }
+#project-details > summary::-webkit-details-marker,
 .environment-details > summary::-webkit-details-marker {
   display: none;
 }
@@ -527,6 +566,7 @@ button {
   color: var(--muted);
   transition: transform 150ms;
 }
+#project-details[open] .disclosure-arrow,
 .environment-details[open] .disclosure-arrow {
   transform: rotate(180deg);
 }

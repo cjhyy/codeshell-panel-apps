@@ -160,9 +160,14 @@ All commands except `ops`/`help` require an explicit absolute `--project`.
 
 ### Continue a panel task from the terminal
 
-Use the same project directory and execution host as the panel. For duplicate
-titles, use the six-character suffix beside the source label to filter the
-list (for example, `#789abc`). Copy the **full UUID** from Task details or an
+Use the same project directory and execution host as the panel. Expand
+**当前项目 → 核对目录与标识** in the header to compare the directory with
+the console's `:status` or `jobs --summary` result. If the same path exists
+on multiple hosts, check the execution environment and project identifiers
+when provided. The save location can differ from the project directory.
+
+For duplicate titles, use the six-character suffix beside the source label to
+filter the list (for example, `#789abc`). Copy the **full UUID** from Task details or an
 expanded History row into `--job`. The internal
 `cli:` prefix belongs only to the panel. The following checks are read-only.
 
