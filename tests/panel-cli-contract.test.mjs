@@ -52,6 +52,17 @@ const helpQueries = {
   "starter-panel": "counter",
 };
 
+// Phrases an operator can take from the Chinese panel. Verify the actual
+// installed entry points, including the built Video Studio catalog.
+const panelSearches = {
+  "design-studio": ["需求文档", "run brief"],
+  "job-hunt-hq": ["简历 摘要", "run get_job_search_context"],
+  "quant-lab": ["持仓 现金", "portfolio"],
+  "video-download": ["任务列表", "jobs"],
+  "video-studio": ["面板 JSON", "validate"],
+  "starter-panel": ["本页计数", "counter"],
+};
+
 for (const [source, id, executable, skillId] of packages) {
   test(`${id}: installed package discovers its CLI without a webview or development dependencies`, async (t) => {
     const root = await mkdtemp(join(tmpdir(), "panel-cli-contract-"));
@@ -150,6 +161,7 @@ for (const [source, id, executable, skillId] of packages) {
         ":commands --read-only " + helpQueries[id],
         '{"inputExample":"PRIVATE_REQUEST"}',
         ":status",
+        ":commands --read-only " + panelSearches[id][0],
         ":quit",
         "ops",
       ].join("\n"),
@@ -160,7 +172,7 @@ for (const [source, id, executable, skillId] of packages) {
       .trim()
       .split("\n")
       .map((line) => JSON.parse(line));
-    assert.equal(receipts.length, 21);
+    assert.equal(receipts.length, 22);
     assert.equal(receipts[19].error.code, "INVALID_ARGUMENT");
     assert.match(receipts[19].error.message, /JSON 对象.*:help.*--input-file/u);
     assert.doesNotMatch(receipts[19].error.message, /PRIVATE_REQUEST/);
@@ -215,6 +227,9 @@ for (const [source, id, executable, skillId] of packages) {
     assert.ok(receipts[15].result.commands.includes(helpQueries[id]));
     assert.deepEqual(receipts[16], { ok: true, result: { commands: [] } });
     const reads = receipts[17].result.commands;
+    const matches = receipts[21].result.commands;
+    assert.ok(matches.includes(panelSearches[id][1]), panelSearches[id][0]);
+    assert.ok(matches.every((command) => reads.includes(command)));
     assert.ok(reads.includes(example[0] === "run" ? example.slice(0, 2).join(" ") : example[0]));
     assert.equal(receipts[18].result.commands.includes(helpQueries[id]), details.readOnly === true);
     for (const command of reads) {
