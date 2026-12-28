@@ -196,12 +196,24 @@ async function verifyPanelTerminals(win, cwd, ids) {
       assert.equal(await cards.count(), ids.length);
       assert.equal(await cards.getByText(/^(运行中|Running)$/).count(), ids.length);
       assert.equal(await search.evaluate((node) => document.activeElement === node), true);
+      await search.press("ArrowUp");
+      assert.equal(await cards.last().evaluate((node) => document.activeElement === node), true);
+      await win.keyboard.press("Home");
+      assert.equal(await cards.first().evaluate((node) => document.activeElement === node), true);
+      await win.keyboard.press("Escape");
+      assert.equal(await search.evaluate((node) => document.activeElement === node), true);
+      assert.equal(await search.inputValue(), "CLI ");
     }
     await search.fill("CLI " + id + " #" + (index + 2));
     await cards.filter({ hasText: id }).waitFor({ timeout: 5000 });
     assert.equal(await cards.count(), 1);
-    if (index % 2 === 0) await search.press("Enter");
-    else await cards.click();
+    if (index % 3 === 0) await search.press("Enter");
+    else if (index % 3 === 1) await cards.click();
+    else {
+      await search.press("ArrowDown");
+      assert.equal(await cards.evaluate((node) => document.activeElement === node), true);
+      await win.keyboard.press("Enter");
+    }
     await readOutput(id + ">");
     assert.equal(await tabs.nth(index + 1).getAttribute("aria-selected"), "true");
     await enter(":commands --read-only");
