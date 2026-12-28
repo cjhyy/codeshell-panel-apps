@@ -5,6 +5,7 @@ import { extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
 import { createSharedMarketController } from "../../../apps/quant-lab/app/modules/market-service-client.mjs";
+import { normalizeQuoteV2 } from "../../../apps/quant-lab/app/quote-contract.mjs";
 import { createPanelHostCallScheduler } from "../../../apps/quant-lab/app/modules/panel-host-call-scheduler.mjs";
 
 const root = fileURLToPath(new URL("../../../apps/quant-lab/app/", import.meta.url));
@@ -591,13 +592,16 @@ test("legacy page-only mode reflects persisted stop without launching or enablin
   controller.dispose();
 });
 
-function serviceHarness({ initial, respond, getContext = () => context, symbols = () => [] }) {
+function serviceHarness({ initial, respond, getContext = () => context, symbols = () => [], onQuotes }) {
   let listener, timer;
   const calls = [], updates = [];
   const state = { desired: "always", desiredRevision: 1, phase: "running", configRevision: 1, generation: 1, ...initial };
   const controller = createSharedMarketController({
     getContext, request: { cancel() {} }, symbols,
-    onUpdate: (_, status) => updates.push(status),
+    onUpdate: (quotes, status) => {
+      updates.push(status);
+      if (!status.preserve) onQuotes?.(quotes);
+    },
     schedule: fn => { timer = fn; return 1; },
     unschedule: () => { timer = null; },
     onHostEvent: (_, callback) => { listener = callback; return () => { listener = null; }; },
@@ -615,13 +619,138 @@ function serviceHarness({ initial, respond, getContext = () => context, symbols 
   });
   return {
     controller, state, calls, updates,
-    notify: () => listener({ name: "market-feed", state: structuredClone(state) }),
+    listener: () => listener,
+    notify: channel => listener({ name: "market-feed", state: structuredClone(state), channel }),
     async poll() {
       timer?.();
       await new Promise(resolve => setImmediate(resolve));
     },
   };
 }
+
+function delayedQuoteHarness() {
+  const symbol = { market: "us", symbol: "DEMO" };
+  const now = new Date("2026-10-28T14:00:00Z");
+  const snapshot = seq => {
+    const quote = normalizeQuoteV2({ symbol: symbol.symbol, price: seq, asOf: now.toISOString(), source: "fixture" }, { ...symbol, now });
+    return { seq, value: { format: "quant.quotes/2", items: { "us:DEMO": quote } } };
+  };
+  const prices = [];
+  let nextRead, latest = 1;
+  const f = serviceHarness({
+    symbols: () => [symbol],
+    initial: { phase: "paused" },
+    onQuotes: quotes => prices.push(quotes.get("DEMO").price),
+    respond(method, params) {
+      if (method !== "services.read") return;
+      const response = params.afterSeq === latest ? { unchanged: true } : snapshot(latest);
+      const delayed = nextRead;
+      nextRead = null;
+      return delayed ? delayed.then(() => response) : response;
+    },
+  });
+  return {
+    ...f, prices,
+    hold() {
+      let finish;
+      nextRead = new Promise((resolve, reject) => {
+        finish = error => error ? reject(error) : resolve();
+      });
+      return finish;
+    },
+    publish(seq) { latest = seq; f.notify("quotes"); },
+    reads: () => f.calls.filter(c => c.method === "services.read").map(c => c.params.afterSeq),
+    settle: () => new Promise(resolve => setImmediate(resolve)),
+  };
+}
+
+test("restoring a connected view reads once and checks changes during a failed read exactly once", async () => {
+  const f = delayedQuoteHarness();
+  f.controller.setActive(true);
+  await f.settle();
+  assert.deepEqual(f.reads(), [undefined, 1], "hydrate before attach and verify after configuration");
+  f.controller.setActive(false);
+  f.publish(2);
+  const start = f.calls.length;
+  f.controller.setActive(true);
+  await f.settle();
+  assert.deepEqual(f.calls.slice(start).map(c => c.method), ["services.get", "services.read"]);
+  assert.deepEqual(f.prices, ["1", "2"]);
+  const beforeBurst = f.reads().length;
+  const fail = f.hold();
+  f.publish(3);
+  for (let i = 4; i <= 14; i++) f.publish(i);
+  assert.deepEqual(f.reads().slice(beforeBurst), [2]);
+  fail(Error("OFFLINE"));
+  await f.settle();
+  assert.deepEqual(f.reads().slice(beforeBurst), [2, 2]);
+  assert.deepEqual(f.prices, ["1", "2", "14"]);
+  f.controller.dispose();
+});
+
+test("restoring while a previous snapshot is pending catches up with changes received while hidden", async () => {
+  const f = delayedQuoteHarness();
+  f.controller.setActive(true);
+  await f.settle();
+  f.controller.setActive(false);
+  const finish = f.hold();
+  f.controller.setActive(true);
+  await f.settle();
+  f.controller.setActive(false);
+  f.publish(2);
+  f.controller.setActive(true);
+  f.controller.setActive(true);
+  finish();
+  await f.settle();
+  assert.deepEqual(f.prices, ["1", "2"]);
+  assert.deepEqual(f.reads(), [undefined, 1, 1, 1]);
+  assert.equal(f.calls.filter(c => c.method === "services.attach").length, 1);
+  f.controller.dispose();
+});
+
+test("hidden and replaced guests never replay pending quote notifications into a restored view", async () => {
+  const f = delayedQuoteHarness();
+  f.controller.setActive(true);
+  await f.settle();
+  const finish = f.hold();
+  f.publish(2);
+  f.publish(3);
+  f.controller.setActive(false);
+  f.publish(4);
+  finish();
+  await f.settle();
+  assert.deepEqual(f.reads(), [undefined, 1, 1]);
+  f.controller.setActive(true);
+  await f.settle();
+  assert.equal(f.prices.at(-1), "4");
+  const stale = f.listener();
+  const release = f.hold();
+  f.publish(5);
+  f.publish(6);
+  f.controller.dispose();
+  assert.equal(f.listener(), null);
+  f.controller.restoreFromCache();
+  f.controller.setActive(true);
+  await f.settle();
+  assert.equal(f.prices.at(-1), "6");
+  const beforeBurst = f.reads().length;
+  const complete = f.hold();
+  f.publish(7);
+  f.publish(8);
+  stale({ name: "market-feed", channel: "quotes" });
+  release();
+  await f.settle();
+  f.publish(9);
+  assert.deepEqual(f.reads().slice(beforeBurst), [6]);
+  assert.equal(f.prices.at(-1), "6");
+  complete();
+  await f.settle();
+  assert.deepEqual(f.reads().slice(beforeBurst), [6, 7]);
+  assert.deepEqual(f.prices.slice(-3), ["6", "7", "9"]);
+  assert.equal(f.calls.filter(c => c.method === "services.attach").length, 2);
+  assert.equal(f.calls.filter(c => c.method === "services.control").length, 0);
+  f.controller.dispose();
+});
 
 test("watch edits during subscription sync coalesce and a newer window invalidates the displayed count", async () => {
   let release, start;

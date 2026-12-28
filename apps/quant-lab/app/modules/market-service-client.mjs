@@ -135,6 +135,7 @@ export function createSharedMarketController({ hostCall, getContext, onHostEvent
   now = () => new Date(), schedule = setTimeout, unschedule = clearTimeout }) {
   let active = false, connected = false, activity = 0, timer = null, flight = null, token = 0, attachId = null, seq = -1;
   let serviceState = null, configSignature = null, fingerprint = null;
+  let pendingRead = null;
   let confirmedSubscriptions = null, syncQueued = false;
   let requests = new AbortController(), unsubscribe = null, disposed = false;
   let access = null, usedService = false, startupAttempted = false, conflictingConfig = null;
@@ -263,10 +264,24 @@ export function createSharedMarketController({ hostCall, getContext, onHostEvent
     fingerprint = next;
     onUpdate(quotes, { ...status(), ...state });
   }
-  async function readService(generation = token) {
-    const snapshot = await call(generation,"services.read", { name: NAME, channel: "quotes", ...(seq >= 0 ? { afterSeq: seq } : {}) });
+  async function readService(generation) {
     check(generation);
-    if (!snapshot?.unchanged && snapshot?.value) { if (snapshot.seq < seq) return; seq = snapshot.seq; update(snapshot.value); }
+    // An explicit restore may supersede a slow read. Only the current read
+    // can drain notifications, including when its own bridge reply failed.
+    const pending = { changed: false };
+    pendingRead = pending;
+    try {
+      const snapshot = await call(generation, "services.read", { name: NAME, channel: "quotes", ...(seq >= 0 ? { afterSeq: seq } : {}) });
+      check(generation);
+      if (snapshot?.unchanged || !snapshot?.value || snapshot.seq < seq) return;
+      seq = snapshot.seq;
+      update(snapshot.value);
+    } finally {
+      if (pendingRead === pending) {
+        pendingRead = null;
+        if (pending.changed && active && generation === token && service()) void readService(generation).catch(() => {});
+      }
+    }
   }
   async function configure(generation) {
     const subscriptions = [...new Map(symbols().map(item => [`${item.market}:${item.symbol}`, item])).values()]
@@ -274,7 +289,7 @@ export function createSharedMarketController({ hostCall, getContext, onHostEvent
     const config = { format: "quant.market-feed.config/1", subscriptions,
       cadence: { open: 15000, closed: 300000 }, budgets: { batch: 4, batchDeadlineMs: 8000, perSourceMs: 6000, roundBudgetMs: 30000 } };
     const signature = JSON.stringify(config);
-    if (signature === configSignature) return;
+    if (signature === configSignature) return false;
     if (signature === conflictingConfig) throw new Error("SERVICE_CONFIG_CONFLICT");
     const requestKey = `config:${id()}`;
     const expectedConfigRevision = serviceState.configRevision;
@@ -303,6 +318,7 @@ export function createSharedMarketController({ hostCall, getContext, onHostEvent
     configSignature = signature;
     confirmedSubscriptions = Number.isSafeInteger(revision) ? { revision, count: subscriptions.length } : null;
     conflictingConfig = null;
+    return true;
   }
   function detach(handle) {
     if (service() && handle) void hostCall("services.detach", { attachId: handle }).catch(() => {});
@@ -310,7 +326,8 @@ export function createSharedMarketController({ hostCall, getContext, onHostEvent
   async function connect(generation) {
     await readState(generation);
     await readService(generation); // hydrate committed data before attach can start work
-    if (!attachId) {
+    const attaching = !attachId;
+    if (attaching) {
       const previous = serviceState;
       // pagehide may precede the Host reply. A restored guest can reuse the
       // same ID, so the old request may only clean up its own closed lifetime.
@@ -330,13 +347,14 @@ export function createSharedMarketController({ hostCall, getContext, onHostEvent
       publishStatus();
       return;
     }
-    await configure(generation);
+    const configured = await configure(generation);
     check(generation);
-    if (!startupAttempted && serviceState.desired === "off" && serviceState.desiredRevision === 0 && serviceState.phase === "stopped") {
+    const starting = !startupAttempted && serviceState.desired === "off" && serviceState.desiredRevision === 0 && serviceState.phase === "stopped";
+    if (starting) {
       startupAttempted = true;
       await controlService(generation, "services.setDesired", { desired: "on-demand", expectedRevision: 0 });
     }
-    await readService(generation);
+    if (attaching || configured || starting) await readService(generation);
     check(generation);
     publishStatus();
   }
@@ -399,11 +417,15 @@ export function createSharedMarketController({ hostCall, getContext, onHostEvent
         const next = typeof event.state === "object" ? event.state : { ...serviceState, phase: event.state };
         if (acceptState(next)) publishStatus();
       }
-      if (active && (!event.channel || event.channel === "quotes")) void readService(generation).catch(() => {});
+      if (active && (!event.channel || event.channel === "quotes")) {
+        if (pendingRead) pendingRead.changed = true;
+        else void readService(generation).catch(() => {});
+      }
     }) ?? (() => {});
   }
   function reset({ accessChanged = false } = {}) {
     token++; activity++; connected = false; clear(); flight = null; request.cancel();
+    pendingRead = null;
     requests.abort();
     requests = new AbortController();
     unsubscribe?.();
@@ -456,7 +478,13 @@ export function createSharedMarketController({ hostCall, getContext, onHostEvent
           if (!service()) await prior.release();
           if (generation === token && connected && !active) schedulePoll(60_000);
         }).catch(() => {});
-      } else if (!flight) void refresh();
+      } else if (!flight) {
+        void refresh();
+      } else if (pendingRead) {
+        // A fast hide/show can reuse a refresh whose snapshot predates the
+        // hidden interval. Recheck once after that snapshot settles.
+        pendingRead.changed = true;
+      }
     },
     async pause(paused) {
       const generation = token;
