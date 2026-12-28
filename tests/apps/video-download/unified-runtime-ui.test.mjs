@@ -568,6 +568,47 @@ test("a panel opened hidden defers native work until its first visible event", a
   assert.deepEqual(await hostCalls(page, "tasks.start"), []);
 });
 
+test("repeated Host snapshots leave a preloaded queue and selected warning untouched", async (t) => {
+  const page = await openHiddenPanel(t, {
+    width: 320, height: 644, projectCases: { "": { hasConsole: false } },
+  });
+  const repeat = (visible) => page.evaluate(async (visible) => {
+    const next = { ...await window.codeshellPanel.getContext(), visible };
+    const observer = new MutationObserver(() => {});
+    observer.observe(document.body, { childList: true, subtree: true, attributes: true });
+    const before = window.__calls.length;
+    for (let i = 0; i < 12; i++) window.__emit("context.changed", next);
+    const writes = observer.takeRecords().length;
+    observer.disconnect();
+    return { writes, calls: window.__calls.length - before, text: window.getSelection().toString() };
+  }, visible);
+  const idle = { writes: 0, calls: 0, text: "" };
+  const preload = await repeat(false);
+  await page.evaluate(() => {
+    window.__queue.stalled = 1;
+    window.__addChatJob({ status: "pending" });
+    window.__emit("context.changed", { visible: true });
+  });
+  await ready(page);
+  await page.locator("#tab-task").click();
+  const state = page.locator("#shared-queue-state");
+  const selected = await state.evaluate((node) => {
+    const text = node.firstChild;
+    const start = text.textContent.indexOf("stalled");
+    window.getSelection().setBaseAndExtent(text, start, text, start + 7);
+    return window.getSelection().toString();
+  });
+  assert.equal(selected, "stalled");
+  assert.deepEqual(await repeat(true), { ...idle, text: selected });
+  assert.deepEqual(preload, idle);
+  // The same warning must also survive the next scheduled read.
+  const reads = await page.evaluate(() => window.__serviceCalls.length);
+  await page.waitForFunction((count) => window.__serviceCalls.length > count, reads);
+  assert.equal(await page.evaluate(() => window.getSelection().toString()), selected);
+  assert.deepEqual(await page.evaluate(() => window.__serviceCalls.filter(({ action }) => action !== "list")), []);
+  assert.deepEqual(await hostCalls(page, "tasks.start"), []);
+});
+
 test("concurrent hidden Chat reads share the first list without waiting for tool probes", async (t) => {
   const page = await openHiddenPanel(t, {
     startupFault: { method: "process.get", entry: "entry-download-environment" },
@@ -1909,6 +1950,38 @@ test("a console capability change preserves the UUID and updates partial lookup 
     assert.equal(await page.locator(".shared-identity code:focus").count(), 1);
   }
   assert.deepEqual(await page.evaluate(() => window.__serviceCalls.filter((c) => c.action !== "list")), []);
+});
+
+test("a package without a console identifies standalone queue diagnostics and their project argument", async (t) => {
+  const page = await openIdlePanel(t, {
+    width: 320, height: 644, projectCases: { "": { hasConsole: false } },
+  });
+  const state = page.locator("#shared-queue-state");
+  await page.locator("#tab-task").click();
+  await page.evaluate(async () => {
+    window.__queue.warnings = [
+      { code: "OUTPUT_AUTHORIZATION_REQUIRED", message: "请在 CLI 核查后运行 pump --allow-outside-project 明确继续。" },
+      { code: "INVALID_SLOT", message: "损坏槽位已隔离；请运行 doctor --slots 核查。" },
+      { code: "QUEUE_BUSY", message: "其他进程正在推进队列。" },
+    ];
+    await window.__tickList(1);
+  });
+  const notice = await state.innerText();
+  assert.doesNotMatch(notice, /在 CLI/);
+  assert.match(notice, /项目外.*授权.*独立工具.*--project/);
+  assert.match(notice, /损坏槽位.*doctor --slots/);
+  assert.match(notice, /其他进程正在推进队列/);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  await setConsoleCapability(page, true);
+  assert.match(await state.innerText(), /在 CLI 核查后运行 pump/);
+  await page.evaluate(async () => {
+    window.__queue.warnings = [];
+    window.__queue.stalled = 1;
+    await window.__tickList(1);
+  });
+  await setConsoleCapability(page, false);
+  assert.match(await state.innerText(), /stalled.*独立工具.*doctor --slots.*--project/);
+  assert.deepEqual(await page.evaluate(() => window.__serviceCalls.filter(({ action }) => action !== "list")), []);
 });
 
 test("a destination grant alone cannot advertise a project CLI example", async (t) => {

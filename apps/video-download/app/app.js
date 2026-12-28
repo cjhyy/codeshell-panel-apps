@@ -581,6 +581,18 @@ function showSharedQueueFeedback(message) {
   feedback.textContent = message;
   feedback.hidden = !message;
 }
+const slotCheckHint = () => hasResidentConsole()
+  ? "运行 doctor --slots"
+  : "用独立工具 video-download.mjs 运行 doctor --slots（用 --project 指定项目）";
+function sharedQueueWarning(warning) {
+  if (!hasResidentConsole()) {
+    if (warning.code === "OUTPUT_AUTHORIZATION_REQUIRED")
+      return "项目外保存任务仍在等待授权。请先核对保存位置，如确认允许写入，可用独立工具 video-download.mjs 执行 pump --allow-outside-project，并用 --project 指定项目。";
+    if (warning.code === "INVALID_SLOT")
+      return "损坏槽位已隔离并继续占用容量，原记录未删除。请" + slotCheckHint() + " 核查。";
+  }
+  return warning.message || warning.code;
+}
 function renderSharedQueue() {
   if (projectBinding?.invalidated) return;
   const controls = document.querySelector("#shared-queue-controls");
@@ -602,15 +614,18 @@ function renderSharedQueue() {
     document.querySelector("#shared-concurrency").value = String(queue.maxConcurrent);
     toggle.textContent = queue.paused ? "恢复队列" : "暂停队列";
     document.querySelector("#shared-queue-pump").disabled = unavailable || queue.paused;
-    document.querySelector("#shared-queue-state").textContent = !sharedServiceUsable()
+    const state = document.querySelector("#shared-queue-state");
+    const message = !sharedServiceUsable()
       ? "上次同步的队列 · 刷新成功后可继续操作"
       : queue.warnings?.length
-      ? queue.warnings.map(warning => warning.message || warning.code).join(" · ")
+      ? queue.warnings.map(sharedQueueWarning).join(" · ")
       : queue.stalled
-      ? `${queue.stalled} 个执行槽位停滞（stalled）；请运行 doctor --slots 核查并按精确 token 恢复，继续队列不会自动释放未知进程。`
+      ? `${queue.stalled} 个执行槽位停滞（stalled）。请${slotCheckHint()} 核查并按精确 token 恢复，继续队列不会自动释放未知进程。`
       : queue.paused
       ? "队列已暂停 · 当前下载继续，新任务等待"
       : "聊天、终端和面板的任务自动同步";
+    // Polls must not clear a selected diagnostic or repeat an unchanged live announcement.
+    if (state.textContent !== message) state.textContent = message;
     document.querySelector("#queue-settings-summary").textContent =
       `同时下载 ${queue.maxConcurrent} 项${queue.paused ? " · 已暂停" : ""}`;
     document.querySelector("#shared-queue-actions").hidden =
@@ -2576,6 +2591,7 @@ function bindProjectDetails({ cwd, projectScope }) {
     // without waiting for the browser's asynchronous, coalesced toggle event.
     const hide = projectBinding.invalidated || context.trusted === false ||
       context.visible === false || document.hidden;
+    if (hide && details.hidden && !details.open) return;
     if (hide) {
       releaseChangedAction(summary);
       if (details.contains(document.activeElement)) {
@@ -2712,6 +2728,7 @@ function watchBatchAction(button, entries, fallback) {
 
 function updateSessionContext(next) {
   if (projectBinding?.invalidated) return;
+  const previous = context;
   const wasVisible = context.visible !== false;
   const hadConsole = hasResidentConsole();
   context = { ...context, ...(next || {}) };
@@ -2726,7 +2743,15 @@ function updateSessionContext(next) {
   if (next?.visible === true) requestFirstUse();
   downloadService?.setVisible(visible);
   if (visible !== wasVisible) updateDurableTimer(visible);
-  updateActionAvailability();
+  // The Host can send freshly cloned snapshots of the same context. Only
+  // changes affecting the controls warrant rewriting the task list.
+  if (
+    visible !== wasVisible || hadConsole !== hasResidentConsole() ||
+    previous.trusted !== context.trusted || previous.apiVersion !== context.apiVersion ||
+    previous.cwd !== context.cwd ||
+    previous.availableMethods?.includes("process.resolveEntry") !==
+      context.availableMethods?.includes("process.resolveEntry")
+  ) updateActionAvailability();
 }
 
 function panelScopeIsBinding(error) {
