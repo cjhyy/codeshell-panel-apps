@@ -5,7 +5,7 @@ import { chromium } from "playwright";
 
 const root = new URL("../../../apps/quant-lab/app/", import.meta.url);
 
-async function withOfflinePanel(check, { automatic = false, cache = null, readOnly = false } = {}) {
+async function withOfflinePanel(check, { automatic = false, cache = null, readOnly = false, preload = false, denyEntries = false } = {}) {
   const browser = await chromium.launch({ headless: true });
   try {
     const context = await browser.newContext({ offline: true, serviceWorkers: "block" });
@@ -22,10 +22,10 @@ async function withOfflinePanel(check, { automatic = false, cache = null, readOn
         path.endsWith(".css") ? "text/css" : "text/javascript";
       return route.fulfill({ body: await readFile(new URL(path, root)), contentType });
     });
-    await context.addInitScript(({ automatic, cache, readOnly }) => {
-      const host = { cwd: "/fixture/idle", trusted: true, visible: true,
+    await context.addInitScript(({ automatic, cache, readOnly, preload, denyEntries }) => {
+      const host = { cwd: "/fixture/idle", trusted: true, visible: !preload,
         availableMethods: ["storage.get", "workspace.list"] };
-      const calls = [], intents = [], listeners = new Set(), intervals = new Map();
+      const calls = [], intents = [], listeners = new Set(), intervals = new Map(), denied = [], subscriptions = [];
       const events = new EventTarget();
       let id = 0;
       window.__quantLabNow = "2026-10-28T02:00:00.000Z";
@@ -40,6 +40,7 @@ async function withOfflinePanel(check, { automatic = false, cache = null, readOn
         registerTool() {},
         getContext: async () => ({ ...host }),
         on(name, handler) {
+          subscriptions.push(name);
           if (name === "context.changed") listeners.add(handler);
           const receive = event => handler(event.detail);
           if (cache) events.addEventListener(name, receive);
@@ -65,15 +66,19 @@ async function withOfflinePanel(check, { automatic = false, cache = null, readOn
           // Count attempted saves without persisting a value, even in memory.
           if (!readOnly && method === "storage.set") { intents.push(params.key.split(".")[0]); return null; }
           if (method === "workspace.list") return { entries: [] };
-          if (method === "process.find") return cache ? { available: true, handle: "fake" } : { available: false };
-          if (cache && method === "filesystem.getKnownDirectory") return { handle: "fake" };
+          if (method === "process.find") return cache || denyEntries ? { available: true, handle: "fake" } : { available: false };
+          if ((cache || denyEntries) && method === "filesystem.getKnownDirectory") return { handle: "fake" };
+          if (denyEntries && method === "process.resolveEntry") {
+            denied.push(params.name);
+            throw Error("Mock entry denied");
+          }
           if (cache && method === "process.resolveEntry" && params.name === "build-market-pulse")
             return { handle: "fixture-cache" };
           throw Error(`Blocked fixture method: ${method}`);
         },
       };
       window.idle = {
-        calls, intents, intervals,
+        calls, intents, intervals, denied, subscriptions,
         tick(seconds) {
           for (let i = 0; i < seconds; i++) {
             window.__quantLabNow = new Date(Date.parse(window.__quantLabNow) + 1000).toISOString();
@@ -99,7 +104,7 @@ async function withOfflinePanel(check, { automatic = false, cache = null, readOn
         });
         observer.observe(document, { subtree: true, attributes: true, attributeFilter: ["aria-busy"] });
       }
-    }, { automatic, cache, readOnly });
+    }, { automatic, cache, readOnly, preload, denyEntries });
     const page = await context.newPage();
     page.on("pageerror", error => unexpected.push(error.message));
     await page.goto("https://quant-idle.test/index.html");
@@ -109,7 +114,8 @@ async function withOfflinePanel(check, { automatic = false, cache = null, readOn
       !document.querySelector("#selection-auto-refresh").disabled &&
       document.querySelector("#live-market-board").getAttribute("aria-busy") === "false",
       automatic, { timeout: 6000 });
-    await ready();
+    if (preload) await page.waitForFunction(() => !document.querySelector("#selection-auto-refresh").disabled);
+    else await ready();
     await check(page, ready);
     if (readOnly) {
       const allowed = new Set(["storage.get", "workspace.list", "process.find",
@@ -124,6 +130,56 @@ async function withOfflinePanel(check, { automatic = false, cache = null, readOn
     await browser.close();
   }
 }
+
+test("preloaded offline market keeps one retry deadline across duplicate visibility events and rapid restores", () =>
+  withOfflinePanel(async (page, ready) => {
+    const settle = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    const attempts = () => page.evaluate(() => window.idle.denied.filter(name => name === "build-market-pulse").length);
+    const intervals = () => page.evaluate(() => window.idle.intervals.size);
+    const subscriptions = () => page.evaluate(() => window.idle.subscriptions);
+    const show = async (visible, seconds = 0) => {
+      await page.evaluate(({ visible, seconds }) => {
+        window.idle.tick(seconds);
+        window.idle.showHost(visible);
+      }, { visible, seconds });
+      await settle();
+    };
+    await settle();
+    assert.equal(await page.evaluate(() => document.visibilityState), "visible");
+    assert.deepEqual(await page.evaluate(() => window.idle.denied), []);
+    assert.equal(await intervals(), 0);
+    const listeners = await subscriptions();
+    assert.equal(listeners.filter(name => name === "context.changed").length, 1);
+    await show(true);
+    await ready();
+    assert.equal(await attempts(), 2, "one local lookup and one refresh, both denied before launch");
+    await page.click('button[data-home-section="market"]');
+    const refresh = page.locator("#live-market-refresh");
+    await refresh.focus();
+    for (let i = 0; i < 3; i++) {
+      await show(true, 15);
+      await show(false);
+      assert.equal(await intervals(), 0);
+      await show(true, 30);
+      assert.equal(await attempts(), 2);
+      assert.equal(await intervals(), 1);
+      assert.ok(await refresh.evaluate(el => document.activeElement === el));
+      assert.deepEqual(await subscriptions(), listeners);
+    }
+    // The intraday retry is due three minutes after the failure, even though
+    // less than a minute has passed since the last visibility transition.
+    await show(false);
+    await show(true, 46);
+    await ready();
+    assert.equal(await attempts(), 4);
+    await refresh.click();
+    await ready();
+    assert.equal(await attempts(), 6, "explicit retry remains available during backoff");
+    await page.evaluate(() => window.idle.switchProject("/fixture/other", null));
+    await settle();
+    await ready();
+    assert.equal(await attempts(), 8, "a new project does not inherit the previous failure");
+  }, { automatic: true, readOnly: true, preload: true, denyEntries: true }));
 
 test("offline launch distinguishes a failed refresh from a pending or existing snapshot", () =>
   withOfflinePanel(async (page, ready) => {

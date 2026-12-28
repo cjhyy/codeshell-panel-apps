@@ -548,6 +548,7 @@ export function createLiveMarketController({
   let generation = 0;
   let selectedRanking = "gainers";
   let retryDelayMs = 0;
+  let emptyRetryAt = null;
   let selectedIndexSymbol = null;
   let selectedSectorId = null;
   const indexLists = [[elements.overviewIndexes, "liveIndexSymbol"], [elements.indexes, "liveIndexSymbol"]];
@@ -607,6 +608,12 @@ export function createLiveMarketController({
     uiTimer = null;
   }
 
+  function refreshInterval(instant) {
+    const clock = chinaMarketClock(instant);
+    const displayPhase = displayedAShareSessionPhase(snapshot, instant);
+    return Math.max(retryDelayMs, clock.open || displayPhase === "settling" ? OPEN_REFRESH_MS : CLOSED_REFRESH_MS);
+  }
+
   function scheduleRefresh() {
     clearRefreshTimer();
     if (!active || !autoRefresh || !automaticAllowed()) {
@@ -614,12 +621,10 @@ export function createLiveMarketController({
       return;
     }
     const instant = now();
-    const clock = chinaMarketClock(instant);
-    const displayPhase = displayedAShareSessionPhase(snapshot, instant);
-    const delay = Math.max(retryDelayMs, clock.open || displayPhase === "settling" ? OPEN_REFRESH_MS : CLOSED_REFRESH_MS);
+    const delay = emptyRetryAt == null ? refreshInterval(instant) : Math.max(0, emptyRetryAt - instant.getTime());
     refreshDelayMs = delay;
-    nextRefreshAt = now().getTime() + delay;
-    timer = window.setTimeout(() => void load(), delay);
+    nextRefreshAt = instant.getTime() + delay;
+    timer = window.setTimeout(() => { timer = null; void load(); }, delay);
     renderRealtime();
   }
 
@@ -1336,6 +1341,7 @@ export function createLiveMarketController({
     if (loading || (!manual && (!autoRefresh || !automaticAllowed()) && localRead)) return snapshot;
     const loadGeneration = generation;
     clearRefreshTimer();
+    emptyRetryAt = null;
     loading = true;
     manualRefresh = manual;
     networkLoading = Boolean(snapshot);
@@ -1401,6 +1407,12 @@ export function createLiveMarketController({
       const message = friendlyMarketFailure(error instanceof Error ? error.message : "公开行情刷新失败");
       lastRefreshFailed = true;
       retryDelayMs = /频率限制/u.test(message) ? CLOSED_REFRESH_MS : Math.min(CLOSED_REFRESH_MS, Math.max(OPEN_REFRESH_MS, retryDelayMs * 2));
+      // Hiding the panel clears its timer, but must not turn a failed first
+      // read into a new cold start each time the Host shows the same project.
+      if (!snapshot) {
+        const instant = now();
+        emptyRetryAt = instant.getTime() + refreshInterval(instant);
+      }
       elements.status.dataset.tone = snapshot ? "warning" : "error";
       elements.status.textContent = snapshot
         ? `本次刷新失败：${message}。已保留上一次通过校验的行情。`
@@ -1547,8 +1559,9 @@ export function createLiveMarketController({
       } else {
         if (snapshot && elements.badge.dataset.phase !== marketDisplayPhase(snapshot, now())) render();
         startUiTimer();
-        if (!loading && !snapshot) void load();
-        else if (!loading) scheduleRefresh();
+        if (loading || timer != null) return;
+        if (!snapshot && (emptyRetryAt == null || now().getTime() >= emptyRetryAt)) void load();
+        else scheduleRefresh();
       }
     },
     reset() {
@@ -1556,6 +1569,7 @@ export function createLiveMarketController({
       active = false;
       localRead = false;
       retryDelayMs = 0;
+      emptyRetryAt = null;
       cancelLoad();
       clearRefreshTimer();
       clearUiTimer();

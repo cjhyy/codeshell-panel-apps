@@ -15,7 +15,7 @@ const journal = (title = "同名", revision = 1) => {
   return serializeNotes(doc);
 };
 
-async function withResidentNotes(check, { hasConsole } = {}) {
+async function withResidentNotes(check, { hasConsole, visible = true } = {}) {
   const browser = await chromium.launch({ headless: true });
   try {
     const context = await browser.newContext({ offline: true, serviceWorkers: "block", viewport: { width: 320, height: 640 } });
@@ -32,9 +32,9 @@ async function withResidentNotes(check, { hasConsole } = {}) {
         name.endsWith(".css") ? "text/css" : "text/javascript";
       return route.fulfill({ body: await readFile(new URL(name, root)), contentType });
     });
-    await context.addInitScript(({ path, content, hasConsole }) => {
+    await context.addInitScript(({ path, content, hasConsole, visible }) => {
       let changed;
-      const host = { cwd: "/fixture/notes", trusted: true, visible: true,
+      const host = { cwd: "/fixture/notes", trusted: true, visible,
         availableMethods: ["storage.get", "workspace.list", "workspace.readText"] };
       if (hasConsole !== undefined) host.capabilities = { packageAssets: { hasConsole } };
       window.fixture = {
@@ -81,7 +81,7 @@ async function withResidentNotes(check, { hasConsole } = {}) {
           throw Error("Blocked fixture method");
         },
       };
-    }, { path: NOTES_PATH, content: journal(), hasConsole });
+    }, { path: NOTES_PATH, content: journal(), hasConsole, visible });
     const page = await context.newPage();
     page.setDefaultTimeout(2500);
     page.on("pageerror", error => errors.push(error.message));
@@ -144,6 +144,37 @@ test("notes offers a selectable read-only panel CLI command without revealing th
     await page.keyboard.press("Escape");
     assert.equal(await selection(), "");
   }));
+
+test("hidden notes preload without a CLI checks once per combined visible edge and preserves search focus", () =>
+  withResidentNotes(async (page, _resume, settle) => {
+    const update = async (...events) => {
+      await page.evaluate(events => {
+        for (const event of events) {
+          if (typeof event === "boolean") window.fixture.show(event);
+          else window.fixture.visibility(event);
+        }
+      }, events);
+      await settle();
+    };
+    const reads = () => page.evaluate(() => window.fixture.reads);
+    assert.equal(await page.isVisible("#notes-project-hint"), false);
+    await update(true, true);
+    assert.equal(await reads(), 2, "one preload and one visible check");
+    await page.fill("#notes-filter-id", "beta");
+    for (const [hidden, visible] of [[[false, "hidden", true], "visible"], [["hidden", false, "visible"], true]]) {
+      const previous = await reads();
+      await update(...hidden);
+      assert.equal(await reads(), previous);
+      await update(visible, true);
+      assert.equal(await reads(), previous + 1);
+      assert.equal(await page.evaluate(() => document.activeElement.id), "notes-filter-id");
+      assert.equal(await page.inputValue("#notes-filter-id"), "beta");
+      assert.doesNotMatch(await page.innerText("#notes-project-hint"), /CLI/u);
+    }
+    await page.click("#data-sources-open");
+    assert.equal(await page.isVisible("#sources-notes-command"), false);
+    assert.equal(await page.isVisible("#sources-project-check"), true);
+  }, { hasConsole: false, visible: false }));
 
 test("notes without a resident CLI keep project verification and local editing without console hints", () =>
   withResidentNotes(async (page, _resume, settle) => {
