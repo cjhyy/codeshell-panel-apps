@@ -4304,14 +4304,36 @@ async function action(name: string, id?: string): Promise<void> {
             ${button("open-project", "打开工程 JSON", "folder", "primary")}
           </div>
           <details>
-            <summary>与 CLI 交换工程</summary>
-            <p>CLI 工程保存在 <code>video-studio-cli.json</code>。用 <code>overview</code> 核对目录和版本。没有 CLI 工程时可用 <code>init</code> 新建。</p>
+            <summary>常驻 CLI 只读命令与工程交换</summary>
+            <p id="project-cli-scope">只读 CLI 工程 <code>video-studio-cli.json</code>，不会读取面板自动保存的内容。</p>
+            <div class="project-cli-example">
+              <input type="text" readonly inputmode="none" spellcheck="false" value="overview"
+                aria-label="常驻 CLI 只读命令" aria-describedby="project-cli-scope project-cli-hint" />
+              <span id="project-cli-hint">点按或用 Tab 全选，复制到 CLI 运行。</span>
+            </div>
+            <p>用结果核对目录和版本。没有 CLI 工程时可用 <code>init</code> 新建。</p>
             <p><strong>从 CLI 到面板</strong>　用 <code>export</code> 导出，再点“打开工程 JSON”。</p>
             <p><strong>从面板到 CLI</strong>　点“下载当前工程 JSON”。<code>import</code> 会替换 CLI 工程。<code>documentFile</code> 填下载文件的路径，<code>expectedRevision</code> 填 CLI 返回的 <code>result.revision</code>。</p>
           </details>
         </section>`;
       refreshEditorSaveStatus();
       const help = dialog.querySelector("details")!;
+      const row = help.querySelector(".project-cli-example")!;
+      const example = row.querySelector("input")!;
+      example.addEventListener("focus", () => {
+        example.select();
+        if (!example.matches(":active")) row.scrollIntoView({ block: "nearest", inline: "nearest" });
+      });
+      // Start a fresh pointer selection. Chromium can collapse an old highlight
+      // after click. Keep any range the user selected by dragging.
+      example.addEventListener("mousedown", (event) => {
+        if (event.button !== 0 || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return;
+        example.focus({ preventScroll: true });
+        example.setSelectionRange(0, 0);
+      });
+      example.addEventListener("click", (event) => {
+        if (!event.shiftKey && example.selectionStart === example.selectionEnd) example.select();
+      });
       help.addEventListener("toggle", () => {
         if (help.open && dialog.open && help.isConnected)
           help.scrollIntoView({ block: "nearest", inline: "nearest" });

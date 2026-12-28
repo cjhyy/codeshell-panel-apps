@@ -1921,6 +1921,7 @@ dialog .range-inputs {
   color: #d9e7de;
 }
 .project-json details,
+.project-cli-example,
 [data-project-open-error] {
   scroll-margin-block: 8px;
 }
@@ -1934,6 +1935,26 @@ dialog .range-inputs {
 }
 .project-json details p {
   margin-top: 6px;
+}
+.project-cli-example {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  margin-top: 8px;
+}
+.project-cli-example input {
+  width: calc(9ch + 24px);
+  max-width: 100%;
+  min-height: 38px;
+  padding: 6px 10px;
+  font: 600 14px/1.4 ui-monospace, monospace;
+  text-align: center;
+  color: var(--accent);
+}
+.project-cli-example span {
+  flex: 1 1 10em;
+  color: #c2d1c7;
 }
 .recent-projects + [data-project-open-error] {
   margin: 10px 0 0;

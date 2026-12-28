@@ -184,7 +184,7 @@ export function createViews(state: ViewState) {
       type="button"
       class="icon-button open-projects"
       data-action="projects"
-      title="最近工程 / 打开或下载工程 JSON / 与 CLI 交换工程"
+      title="最近工程 / 打开或下载工程 JSON / 常驻 CLI 只读命令与工程交换"
       aria-label="最近工程 / 打开工程"
       aria-haspopup="dialog"
     >${icon("folder", 15)}<span>打开工程</span></button>`;

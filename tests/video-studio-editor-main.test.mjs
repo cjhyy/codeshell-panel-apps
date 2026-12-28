@@ -76,6 +76,7 @@ after(async () => {
 async function openPage(t, options = {}) {
   const context = await browser.newContext({
     viewport: options.viewport ?? { width: 1280, height: 960 },
+    hasTouch: options.hasTouch ?? false,
   });
   const page = await context.newPage(),
     errors = [];
@@ -1695,7 +1696,9 @@ test("CLI exchange distinguishes panel autosave from the CLI file before and aft
   assert.match(await section.getByRole("status").innerText(), /面板工程.*仅在面板里编辑.*已自动保存/);
   await section.locator("summary").press("Enter");
   const help = await section.innerText();
-  assert.match(help, /video-studio-cli\.json.*overview.*init/);
+  assert.match(help, /只读 CLI 工程.*video-studio-cli\.json.*不会读取面板自动保存/);
+  assert.equal(await section.getByRole("textbox", { name: "常驻 CLI 只读命令" }).inputValue(), "overview");
+  assert.match(help, /核对目录和版本.*init/);
   assert.match(help, /export.*打开工程 JSON/);
   assert.match(help, /下载当前工程 JSON.*import.*替换 CLI 工程.*documentFile.*expectedRevision.*result\.revision/);
   assert.equal(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth), true);
@@ -1704,6 +1707,90 @@ test("CLI exchange distinguishes panel autosave from the CLI file before and aft
   assert.equal(cli.name, initial.name);
   assert.equal(cli.revision, initial.revision);
   assert.deepEqual(await readFile(slot), original);
+});
+
+test("resident CLI overview is selectable at 320px without executing or copying anything", async (t) => {
+  const page = await openPage(t, {
+    viewport: { width: 320, height: 480 },
+    hasTouch: true,
+    projectContext: { cwd: "/isolated/PRIVATE_PATH" },
+  });
+  const original = await saved(page);
+  const open = oldAction(page, "projects");
+  const dialog = page.locator("#plan-dialog[open]");
+  const help = dialog.locator(".project-json details");
+  const command = help.getByRole("textbox", { name: "常驻 CLI 只读命令" });
+  const selected = () => command.evaluate((el) => [
+    el === document.activeElement, el.readOnly, el.value, el.selectionStart, el.selectionEnd,
+  ]);
+  const full = [true, true, "overview", 0, 8];
+  const pickers = [];
+  page.on("filechooser", () => pickers.push("picker"));
+  page.on("download", () => pickers.push("download"));
+  await open.press("Enter");
+  await dialog.waitFor();
+  const actions = () => page.evaluate(() => ({
+    calls: __mainHost.calls.length, writes: __mainHost.attempted.length,
+    contexts: window.__cliProbe.contexts, clipboard: window.__cliProbe.clipboard,
+  }));
+  await page.evaluate(() => {
+    const probe = window.__cliProbe = { contexts: 0, clipboard: 0 };
+    const get = codeshellPanel.getContext;
+    codeshellPanel.getContext = () => { probe.contexts++; return get(); };
+    const unexpected = async () => { probe.clipboard++; };
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText: unexpected, readText: unexpected, write: unexpected, read: unexpected },
+    });
+    document.execCommand = () => { probe.clipboard++; return false; };
+  });
+  const initial = await actions();
+  await help.locator("summary").press("Enter");
+  await settle(page);
+  assert.equal(await command.count(), 1, "A selectable command must be reachable without a file picker");
+  assert.match(await help.locator("summary").innerText(), /常驻 CLI.*只读/);
+  assert.doesNotMatch(await help.innerText(), /PRIVATE_PATH/);
+  await page.keyboard.press("Tab");
+  assert.deepEqual(await selected(), full);
+  // Synthetic copy shortcuts have no browser clipboard action.
+  assert.equal(await command.evaluate((el) => ["ctrlKey", "metaKey"].every((modifier) =>
+    el.dispatchEvent(new KeyboardEvent("keydown", {
+      key: "c", code: "KeyC", [modifier]: true, bubbles: true, cancelable: true,
+    })))), true);
+  for (const key of ["Enter", "Space", "Delete", "Backspace", "/", "?"]) await page.keyboard.press(key);
+  assert.deepEqual(await selected(), full);
+  for (const gesture of ["click", "tap"]) {
+    for (const x of [34, 66]) {
+      await command[gesture]({ position: { x, y: 16 } });
+      await settle(page);
+      assert.deepEqual(await selected(), full, gesture + " selects exactly the one-line command");
+    }
+  }
+  const box = await command.boundingBox();
+  await page.mouse.move(box.x + box.width * 0.3, box.y + box.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(box.x + box.width * 0.7, box.y + box.height / 2, { steps: 8 });
+  await page.mouse.up();
+  const [, , , start, end] = await selected();
+  assert.ok(start > 0 && start < end && end < 8, "Dragging selects just the requested text");
+  await command.click();
+  await settle(page);
+  assert.deepEqual(await selected(), full);
+  assert.deepEqual(await actions(), initial);
+  assert.deepEqual(pickers, []);
+  assert.deepEqual(await saved(page), original);
+  assert.equal(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth), true);
+  await cyclePanelVisibility(page, 2);
+  assert.deepEqual(await selected(), full);
+  await page.keyboard.press("Escape");
+  assert.equal(await open.evaluate((el) => el === document.activeElement), true);
+  await oldAction(page, "new").click();
+  await page.waitForFunction((id) => __mainHost.current().id !== id, original.id);
+  await waitSaved(page);
+  await open.click();
+  await help.locator("summary").tap();
+  await command.tap();
+  assert.deepEqual(await selected(), full);
+  assert.deepEqual(pickers, []);
 });
 
 for (const [width, height, font] of [[320, 480, 12], [320, 480, 24], [390, 640, 24]]) {
@@ -1747,6 +1834,15 @@ for (const [width, height, font] of [[320, 480, 12], [320, 480, 24], [390, 640, 
     await settle(page);
     assert.ok(await visible(dialog.locator("details p").first()), "Opening help reveals the first paragraph");
     assert.equal(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth), true);
+    const example = dialog.getByRole("textbox", { name: "常驻 CLI 只读命令" });
+    await page.keyboard.press("Tab");
+    assert.ok(await focused(example));
+    assert.ok(await visible(example));
+    assert.ok(await visible(dialog.locator("#project-cli-hint")), "The selection hint stays with the command");
+    assert.equal(await example.evaluate((el) =>
+      el.scrollWidth <= el.clientWidth && el.value.slice(el.selectionStart, el.selectionEnd) === "overview"), true);
+    await page.keyboard.press("Shift+Tab");
+    assert.ok(await focused(summary));
     await page.keyboard.press("End");
     await page.waitForFunction(() => {
       const el = document.querySelector("#plan-dialog");
@@ -1755,9 +1851,10 @@ for (const [width, height, font] of [[320, 480, 12], [320, 480, 24], [390, 640, 
     await cyclePanelVisibility(page, 2);
     assert.ok(await focused(summary));
     assert.ok(await visible(dialog.locator("details p").last()));
+    // Let Chromium install file chooser interception before the trusted keypress.
+    const choosing = page.waitForEvent("filechooser");
     await page.keyboard.press("Shift+Tab");
     assert.ok(await focused(file));
-    const choosing = page.waitForEvent("filechooser");
     await page.keyboard.press("Enter");
     await (await choosing).setFiles({
       name: "bad.json", mimeType: "application/json", buffer: Buffer.from("{"),
