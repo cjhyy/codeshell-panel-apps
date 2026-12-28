@@ -1,5 +1,6 @@
 import { observe, observationInputSchema } from "./observation-runner.mjs";
 import { validatePanelToolInput } from "../tool-input-validation.mjs";
+import { isUtf8 } from "node:buffer";
 import { readFile, realpath } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
@@ -45,13 +46,27 @@ export function validateToolInput(value, schema, path = "arguments") {
 async function readRequest(cwd, options, command) {
   let raw;
   try {
-    raw = await readFile(resolve(cwd, options["input-file"]), "utf8");
+    raw = await readFile(resolve(cwd, options["input-file"]));
   } catch (error) {
     throw Object.assign(new Error("无法读取 --input-file，请检查文件路径和权限"), { code: error.code });
   }
-  if (command === "observe" && Buffer.byteLength(raw) > 65536) throw invalid("观察输入超过64KiB");
-  try { return JSON.parse(raw); }
+  if (command === "observe" && raw.length > 65536) throw invalid("观察输入超过64KiB");
+  // Lossy decoding could make a damaged ID select a real record containing U+FFFD.
+  if (!isUtf8(raw)) throw invalid("input-file 不是有效 UTF-8，请检查编码");
+  try { return JSON.parse(raw.toString("utf8")); }
   catch { throw invalid("input-file 不是有效 JSON"); }
+}
+
+async function readManifest(packageRoot) {
+  // Both filesystem and JSON parser errors can contain private input.
+  let bytes;
+  try { bytes = await readFile(join(packageRoot, ".codeshell-panel/panel.json")); }
+  catch (error) {
+    throw Object.assign(new Error("无法读取安装包清单 panel.json，请检查安装包和权限"), { code: error.code });
+  }
+  if (!isUtf8(bytes)) throw new Error("安装包清单 panel.json 不是有效 UTF-8");
+  try { return JSON.parse(bytes.toString("utf8")); }
+  catch { throw new Error("安装包清单 panel.json 不是有效 JSON"); }
 }
 
 function parse(argv) {
@@ -188,9 +203,7 @@ export async function main(argv, { cwd = process.cwd() } = {}) {
     return { ok: true, result: { usage, example: countsCommand.split(" "), description: contextDescription } };
   const { command, operation, options } = parse(argv);
   const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
-  const manifest = JSON.parse(
-    await readFile(join(packageRoot, ".codeshell-panel/panel.json"), "utf8"),
-  );
+  const manifest = await readManifest(packageRoot);
   if (manifest.id !== "job-hunt-hq") throw new Error("bundled-job-hunt-cli-not-found");
   const tools = manifest.agent.tools.filter((tool) => Object.hasOwn(jobHuntOperations, tool.name));
   for (const [name, op] of Object.entries(jobHuntOperations))

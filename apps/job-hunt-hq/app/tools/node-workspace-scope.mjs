@@ -17,24 +17,32 @@ import {
   writeFileSync,
 } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
+import { isUtf8 } from "node:buffer";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 
 const failure = (code, message) => Object.assign(new Error(message), { code });
 const revision = (content) => createHash("sha256").update(content).digest("hex");
 
+function inspectProjectDirectory(path, inspect) {
+  try { return inspect(path); }
+  catch (error) {
+    throw failure(error.code, "无法访问项目目录，请检查目录和权限");
+  }
+}
+
 export async function createNodeWorkspaceScope(projectRoot) {
   const suppliedRoot = resolve(projectRoot);
-  if (lstatSync(suppliedRoot).isSymbolicLink())
+  if (inspectProjectDirectory(suppliedRoot, lstatSync).isSymbolicLink())
     throw failure("UNSAFE_PATH", "项目目录不能是符号链接");
-  const root = realpathSync(suppliedRoot);
-  const rootIdentity = lstatSync(root);
+  const root = inspectProjectDirectory(suppliedRoot, realpathSync);
+  const rootIdentity = inspectProjectDirectory(root, lstatSync);
   if (!rootIdentity.isDirectory()) throw failure("UNSAFE_PATH", "项目路径必须是目录");
 
   const check = () => {
-    const current = lstatSync(root);
+    const current = inspectProjectDirectory(root, lstatSync);
     if (
       current.isSymbolicLink() ||
-      realpathSync(root) !== root ||
+      inspectProjectDirectory(root, realpathSync) !== root ||
       current.dev !== rootIdentity.dev ||
       current.ino !== rootIdentity.ino
     ) {
@@ -82,13 +90,14 @@ export async function createNodeWorkspaceScope(projectRoot) {
       const info = fstatSync(fd);
       if (!info.isFile() || info.size > 16 * 1024 * 1024)
         throw failure("INVALID_FILE", "文件过大或不是普通文件");
-      const content = readFileSync(fd, "utf8");
+      const bytes = readFileSync(fd);
+      if (!isUtf8(bytes)) throw failure("INVALID_UTF8", "文件不是有效 UTF-8 文本");
       return {
         path,
-        content,
+        content: bytes.toString("utf8"),
         modifiedAt: info.mtimeMs,
-        revision: revision(content),
-        size: Buffer.byteLength(content),
+        revision: revision(bytes),
+        size: bytes.length,
       };
     } finally {
       closeSync(fd);

@@ -237,6 +237,9 @@ async function readSnapshotFile(scope, path) {
     return await scope.call("workspace.readText", { path });
   } catch (error) {
     // Only ROOT and validated shard paths reach this point. Node's raw error includes the absolute project path.
+    if (error.code === "INVALID_UTF8") {
+      throw Object.assign(new Error(`${path} 不是有效 UTF-8，请检查文件编码`), { code: "INVALID_SNAPSHOT" });
+    }
     if (!error.path) throw error;
     throw Object.assign(new Error(`无法读取 ${path}，请检查文件和权限`), { code: error.code });
   }

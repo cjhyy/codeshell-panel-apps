@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { access, lstat, mkdir, readFile, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { access, cp, lstat, mkdir, readFile, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
@@ -336,6 +336,90 @@ test("CLI never echoes broken snapshot text and the next counts request rereads 
   const result = (await cli(countsCommand, { cwd: project })).json.result;
   assert.equal(result.initialized, true);
   assert.equal(result.counts.jobs, 0);
+});
+
+test("reused CLI rejects damaged UTF-8 instead of matching a private record with a replacement character", async t => {
+  const project = await tempProject(t);
+  const file = join(project, "PRIVATE_INPUT.json");
+  const root = join(project, snapshotPath);
+  const read = ["run", "get_job_search_context", "--input-file", file];
+  const invoke = args => invokeCli([...args, "--project", project], { cwd: project });
+  const id = "编号-\uFFFD";
+  const data = {
+    schemaVersion: 2, careerLibraryMigrationVersion: 1,
+    jobs: [{ id, description: "PRIVATE_FORM" }],
+    versions: [{ versionId: id, kind: "base", markdown: "PRIVATE_RESUME" }],
+  };
+  const damage = value => Buffer.concat(JSON.stringify(value).split("\uFFFD")
+    .flatMap((part, index) => index ? [Buffer.from([0xff]), Buffer.from(part)] : [Buffer.from(part)]));
+  for (const scope of ["job", "resume"]) {
+    const request = { scope, [scope + "_id"]: id };
+    await writeFile(root, JSON.stringify(data));
+    await writeFile(file, damage(request));
+    await assert.rejects(invoke(read), { code: "INVALID_ARGUMENT", message: /input-file.*UTF-8/ });
+    assert.deepEqual(await readFile(file), damage(request));
+    await writeFile(file, JSON.stringify(request));
+    const broken = damage(data);
+    await writeFile(root, broken);
+    for (const args of [countsCommand, summaryCommand, read]) {
+      await assert.rejects(invoke(args), error => {
+        assert.equal(error.code, "INVALID_SNAPSHOT");
+        assert.match(error.message, /job-hunt-panel\.json.*UTF-8/);
+        assert.doesNotMatch(error.message, /PRIVATE_|job-hunt-headless-test/);
+        return true;
+      });
+    }
+    assert.deepEqual(await readFile(root), broken);
+    await writeFile(root, JSON.stringify(data));
+    assert.equal((await invoke(countsCommand)).result.counts.jobs, 1);
+    assert.equal((await invoke(summaryCommand)).result.resumes.items[0].id, id);
+    const record = (await invoke(read)).result[scope];
+    assert.equal(record.id || record.versionId, id);
+  }
+});
+
+test("reused CLI keeps an inaccessible project directory private and reads it after recovery", async t => {
+  const cwd = await tempProject(t);
+  const project = join(cwd, "PRIVATE_FOLDER");
+  await writeFile(join(cwd, "read.json"), JSON.stringify({ scope: "job", job_id: "one" }));
+  const detail = ["run", "get_job_search_context", "--input-file", "read.json"];
+  const invoke = args => invokeCli([...args, "--project", project], { cwd });
+  for (const args of [countsCommand, summaryCommand, detail]) {
+    await assert.rejects(invoke(args), error => {
+      assert.equal(error.code, "ENOENT");
+      assert.match(error.message, /项目目录/);
+      assert.doesNotMatch(error.message, /PRIVATE_|job-hunt-headless-test/);
+      return true;
+    });
+  }
+  await mkdir(project);
+  assert.equal((await invoke(countsCommand)).result.initialized, false);
+  assert.deepEqual(await readdir(project), []);
+  await writeFile(join(project, snapshotPath), JSON.stringify({ schemaVersion: 2, jobs: [{ id: "one" }] }));
+  assert.equal((await invoke(detail)).result.job.id, "one");
+});
+
+test("reused CLI reports package manifest failures without paths or JSON snippets and recovers", async t => {
+  const project = await tempProject(t);
+  const installed = join(project, "PRIVATE_INSTALL");
+  await cp(dirname(dirname(dirname(cliPath))), installed, { recursive: true });
+  const { main } = await import(pathToFileURL(join(installed, "app/tools/job-hunt.mjs")));
+  const manifest = join(installed, ".codeshell-panel/panel.json");
+  const original = await readFile(manifest);
+  const read = () => main(countsCommand, { cwd: project });
+  await rm(manifest);
+  for (const code of ["ENOENT", "OPERATION_FAILED"]) {
+    if (code === "OPERATION_FAILED") await writeFile(manifest, "PRIVATE_MARKER");
+    await assert.rejects(read(), error => {
+      assert.equal(error.code || "OPERATION_FAILED", code);
+      assert.match(error.message, /panel\.json/);
+      assert.doesNotMatch(error.message, /PRIVATE_|job-hunt-headless-test/);
+      return true;
+    });
+  }
+  await writeFile(manifest, original);
+  assert.equal((await read()).result.initialized, false);
+  assert.deepEqual(await readdir(project), ["PRIVATE_INSTALL"]);
 });
 
 test("reused CLI reports only schema locations for bad requests, flags and stale record IDs", async t => {
