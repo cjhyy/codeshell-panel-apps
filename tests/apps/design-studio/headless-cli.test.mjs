@@ -296,6 +296,26 @@ test("malformed local JSON never exposes excerpts and the same CLI instance can 
   assert.equal((await run("brief", "--input-file", request)).result.title, "Repaired brief");
 });
 
+test("resident inspect never redirects unpaired JSON surrogates to a real U+FFFD filename", async t => {
+  const f = await fixture(t);
+  const { main } = await import(pathToFileURL(join(f.installed, "app/tools/design-studio.mjs")));
+  const inspect = (...args) => main(["run", "inspect", ...args], { cwd: f.project });
+  const literal = "designs/同名\ufffd.codesign.json";
+  await f.put(literal, JSON.stringify(document("Literal")));
+  await f.put("request\ufffd.json", JSON.stringify({ path: literal }));
+  for (const lone of ["\ud800", "\udfff"]) {
+    const malformed = literal.replace("\ufffd", lone);
+    await f.put("request.json", JSON.stringify({ path: malformed }));
+    await assert.rejects(inspect("--path", malformed), { code: "UNSAFE_PATH" });
+    await assert.rejects(inspect("--input-file", "request.json"), { code: "UNSAFE_PATH" });
+    await assert.rejects(inspect("--input-file", "request" + lone + ".json"), { code: "UNSAFE_PATH" });
+  }
+  assert.equal((await inspect("--input-file", "request\ufffd.json")).result.name, "Literal");
+  const paired = "designs/同名🏠.codesign.json";
+  await f.put(paired, JSON.stringify(document("Paired")));
+  assert.equal((await inspect("--path", paired)).result.name, "Paired");
+});
+
 test("read-only CLI shortcuts reject ambiguous or unsupported arguments before opening files", async t => {
   const f = await fixture(t);
   for (const args of [

@@ -28,6 +28,13 @@ export const MAX_PROJECT_READ_BYTES = 64 * 1024 * 1024;
 // before the shared picker filters out everything except saved designs.
 const workspaceText = /\.(?:css|csv|html|json|md|svg|tsv|txt|yaml|yml)$/iu;
 
+// JSON escapes can produce lone UTF-16 surrogates even in valid UTF-8 input.
+// Node would encode them as U+FFFD and could open a different existing file.
+const unpairedSurrogate = /[\ud800-\udfff]/u;
+function checkPathEncoding(path) {
+  if (unpairedSurrogate.test(path)) throw fail("UNSAFE_PATH", "Path contains an unpaired Unicode surrogate.");
+}
+
 export function parseLocalJson(source, label) {
   try {
     return JSON.parse(source);
@@ -41,6 +48,7 @@ export function parseLocalJson(source, label) {
 }
 
 export function readTextFile(path, limit = MAX_INPUT_BYTES) {
+  checkPathEncoding(path);
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const info = fstatSync(fd);
@@ -74,6 +82,7 @@ export function isPortableProjectPath(path) {
     typeof path === "string" &&
     path.length > 0 &&
     path.length <= 512 &&
+    !unpairedSurrogate.test(path) &&
     !isAbsolute(path) &&
     !/[\\:\u0000-\u001f\u007f]/u.test(path) &&
     path
@@ -90,6 +99,7 @@ export function isPortableProjectPath(path) {
 }
 
 export function createNodeProject(projectRoot) {
+  checkPathEncoding(projectRoot);
   const supplied = resolve(projectRoot);
   if (lstatSync(supplied).isSymbolicLink())
     throw fail("UNSAFE_PATH", "Project cannot be a symlink.");
