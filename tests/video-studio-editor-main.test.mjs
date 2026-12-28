@@ -271,6 +271,7 @@ async function openPage(t, options = {}) {
             theme: "dark",
             visible: window.__projectContext.visible ?? true,
             capabilities: {
+              ...structuredClone(window.__projectContext.capabilities),
               tasks: { executionRevision: nativeScope().revision },
               bridge: {
                 maxCallsPerWindow: 10000,
@@ -1708,16 +1709,67 @@ test("CLI exchange distinguishes panel autosave from the CLI file before and aft
   assert.deepEqual(await readFile(slot), original);
 });
 
+test("Desktop without a console keeps independent JSON exchange and omits resident CLI prompts", async (t) => {
+  const page = await openPage(t, {
+    viewport: { width: 320, height: 480 },
+    projectContext: { host: "desktop", trusted: true, capabilities: { packageAssets: { hasConsole: false } } },
+  });
+  const original = await waitSaved(page);
+  const opener = oldAction(page, "projects");
+  const dialog = page.locator("#plan-dialog[open]");
+  await cyclePanelVisibility(page);
+  assert.doesNotMatch(await opener.getAttribute("title"), /常驻|CLI/);
+  await page.addStyleTag({ content: "#plan-dialog, #plan-dialog * { font-size: 24px !important }" });
+  await opener.press("Enter");
+  const help = dialog.locator(".project-json details");
+  const summary = help.locator("summary");
+  await summary.press("Enter");
+  await settle(page);
+  assert.match(await summary.innerText(), /独立/);
+  assert.doesNotMatch(await dialog.innerText(), /常驻|复制到 CLI|panel console/);
+  assert.equal(await help.locator("input").count(), 0);
+  const text = await help.innerText();
+  assert.match(text, /video-studio\.mjs.*video-studio-cli\.json.*面板自动保存/);
+  assert.match(text, /overview.*核对目录和版本/);
+  assert.ok(text.includes(original.id));
+  assert.match(text, /result\.id[\s\S]*export[\s\S]*import.*expectedRevision.*result\.revision/);
+  assert.equal(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth), true);
+  await page.keyboard.press("Shift+Tab");
+  assert.equal(await oldAction(page, "open-project").evaluate((el) => el === document.activeElement), true);
+
+  const writes = await page.evaluate(() => __mainHost.attempted.length);
+  const other = { ...original, id: "other-standalone-project" };
+  await (await chooseProjectJSON(page)).setFiles({
+    name: "其他工程.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify(other)),
+  });
+  const confirm = page.locator("#project-switch-dialog[open]");
+  await confirm.waitFor();
+  const message = await confirm.innerText();
+  assert.ok(message.includes(original.id) && message.includes(other.id));
+  assert.doesNotMatch(message, /CLI|常驻|panel console/);
+  assert.equal(await page.locator(":focus").innerText(), "取消");
+  await page.keyboard.press("Enter");
+  await confirm.waitFor({ state: "detached" });
+  assert.equal(await oldAction(page, "open-project").evaluate((el) => el === document.activeElement), true);
+  const downloading = page.waitForEvent("download");
+  await oldAction(page, "download-current-project").click();
+  assert.deepEqual(JSON.parse(await readFile(await (await downloading).path(), "utf8")), original);
+  assert.equal(await page.evaluate(() => __mainHost.attempted.length), writes);
+  await page.keyboard.press("Escape");
+  assert.equal(await opener.evaluate((el) => el === document.activeElement), true);
+});
+
 test("resident CLI overview is selectable at 320px without executing or copying anything", async (t) => {
   const page = await openPage(t, {
     viewport: { width: 320, height: 480 },
     hasTouch: true,
-    projectContext: { cwd: "/isolated/PRIVATE_PATH" },
+    projectContext: { cwd: "/isolated/PRIVATE_PATH", capabilities: { packageAssets: { hasConsole: true } } },
   });
   const original = await saved(page);
   const open = oldAction(page, "projects");
   const dialog = page.locator("#plan-dialog[open]");
   const help = dialog.locator(".project-json details");
+  assert.match(await open.getAttribute("title"), /常驻 CLI/);
   const command = help.getByRole("textbox", { name: "常驻 CLI 只读命令" });
   const selected = () => command.evaluate((el) => [
     el === document.activeElement, el.readOnly, el.value, el.selectionStart, el.selectionEnd,
@@ -1755,8 +1807,6 @@ test("resident CLI overview is selectable at 320px without executing or copying 
     el.dispatchEvent(new KeyboardEvent("keydown", {
       key: "c", code: "KeyC", [modifier]: true, bubbles: true, cancelable: true,
     })))), true);
-  for (const key of ["Enter", "Space", "Delete", "Backspace", "/", "?"]) await page.keyboard.press(key);
-  assert.deepEqual(await selected(), full);
   for (const gesture of ["click", "tap"]) {
     for (const x of [34, 66]) {
       await command[gesture]({ position: { x, y: 16 } });
@@ -1773,6 +1823,9 @@ test("resident CLI overview is selectable at 320px without executing or copying 
   assert.ok(start > 0 && start < end && end < 8, "Dragging selects just the requested text");
   await command.click();
   await settle(page);
+  assert.deepEqual(await selected(), full);
+  // Space can start a native dialog scroll. Finish the coordinate-based drag first.
+  for (const key of ["Enter", "Space", "Delete", "Backspace", "/", "?"]) await page.keyboard.press(key);
   assert.deepEqual(await selected(), full);
   assert.deepEqual(await actions(), initial);
   assert.deepEqual(pickers, []);

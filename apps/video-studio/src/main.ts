@@ -335,6 +335,7 @@ const previewQualityPreference = {
 const library = new MediaLibrary({ resolveManagedUrl: (id) => resourcePreviewUrl(panel, id) });
 let panelVisible = true;
 let hostVisibilityReceived = false;
+let hasConsole = true;
 let thumbnailObserver: IntersectionObserver | undefined;
 const visibleThumbnailCards = new Set<HTMLElement>();
 let sharedVoiceLibraryAvailable = false;
@@ -1540,6 +1541,7 @@ function views() {
     tab,
     libraryTab: showingMediaLibrary() ? "media" : tab,
     unifiedWorkspace: !legacyWorkspacePreview,
+    hasConsole,
     narrowPanel,
     zoom,
     snapping,
@@ -2049,7 +2051,9 @@ async function confirmProjectOpen(
         ${compare ? html`<p>当前面板 ID · 文档修订 ${project.revision}<code dir="ltr">${esc(project.id)}</code></p>
           <p>${target.id === project.id
             ? "所选文件的修订号较小，可能缺少最近的编辑。"
-            : "两个工程同名。请对照 CLI 命令 overview 返回的 result.id 核对工程。"}切换只更新面板副本。</p>` : ""}
+            : hasConsole
+              ? "两个工程同名。请对照 CLI 命令 overview 返回的 result.id 核对工程。"
+              : "两个工程同名，请核对文件和面板的工程 ID。"}切换只更新面板副本。</p>` : ""}
       `}
       ${warnings.length ? html`<ul class="new-project-risks">
         ${warnings.map((warning) => `<li>${esc(warning)}</li>`).join("")}
@@ -4306,6 +4310,7 @@ async function action(name: string, id?: string): Promise<void> {
       const items = await editorStorage.listArchived().catch(read.onError);
       if (!items || !read.current()) break;
       const dialog = claimPlanDialog();
+      const projectTool = hasConsole ? "CLI" : "独立工具";
       dialog.innerHTML = html`<div class="dialog-heading">
           <h2>最近工程 ${items.length ? `<span class="count-badge" aria-hidden="true">${items.length}</span>` : ""}</h2>
           ${tool("close-dialog", "关闭", "close")}
@@ -4323,44 +4328,50 @@ async function action(name: string, id?: string): Promise<void> {
         </div>
         <p data-project-open-error role="alert"></p>
         <section class="project-json" aria-label="工程 JSON">
-          <p>面板和 CLI 分开保存。JSON 不含原素材，打开后可能需要重新连接。</p>
+          <p>面板和 ${projectTool} 分开保存。JSON 不含原素材，打开后可能需要重新连接。</p>
           <p data-project-json-status role="status">${esc(saveText)}</p>
           <div class="dialog-actions">
             ${editorSession ? button("download-current-project", "下载当前工程 JSON", "download") : ""}
             ${button("open-project", "打开工程 JSON", "folder", "primary")}
           </div>
           <details>
-            <summary>常驻 CLI 只读命令与工程交换</summary>
-            <p id="project-cli-scope">只读 CLI 工程 <code>video-studio-cli.json</code>，不会读取面板自动保存的内容。</p>
-            <div class="project-cli-example">
-              <input type="text" readonly inputmode="none" spellcheck="false" value="overview"
-                aria-label="常驻 CLI 只读命令" aria-describedby="project-cli-scope project-cli-hint" />
-              <span id="project-cli-hint">点按或用 Tab 全选，复制到 CLI 运行。</span>
-            </div>
-            <p>用结果核对目录和版本。没有 CLI 工程时可用 <code>init</code> 新建。</p>
-            <p>面板工程 ID　<code dir="ltr">${esc(project.id)}</code>。同名时请对照 CLI 的 <code>result.id</code>。面板修订号不能用作 CLI 版本。</p>
-            <p><strong>从 CLI 到面板</strong>　用 <code>export</code> 导出，再点“打开工程 JSON”。</p>
-            <p><strong>从面板到 CLI</strong>　点“下载当前工程 JSON”。<code>import</code> 会替换 CLI 工程。<code>documentFile</code> 填文件路径，<code>expectedRevision</code> 填目标 CLI 的 <code>result.revision</code> 字符串。</p>
+            <summary>${hasConsole ? "常驻 CLI 只读命令与工程交换" : "与独立命令行工具交换工程"}</summary>
+            ${hasConsole ? html`
+              <p id="project-cli-scope">只读 CLI 工程 <code>video-studio-cli.json</code>，不会读取面板自动保存的内容。</p>
+              <div class="project-cli-example">
+                <input type="text" readonly inputmode="none" spellcheck="false" value="overview"
+                  aria-label="常驻 CLI 只读命令" aria-describedby="project-cli-scope project-cli-hint" />
+                <span id="project-cli-hint">点按或用 Tab 全选，复制到 CLI 运行。</span>
+              </div>
+              <p>用结果核对目录和版本。没有 CLI 工程时可用 <code>init</code> 新建。</p>`
+            : html`
+              <p>独立工具 <code>video-studio.mjs</code> 使用 <code>video-studio-cli.json</code>，不会读取面板自动保存的内容。</p>
+              <p>用工具的 <code>overview</code> 命令核对目录和版本。没有工程时可用 <code>init</code> 新建。</p>`}
+            <p>面板工程 ID　<code dir="ltr">${esc(project.id)}</code>。同名时请对照 ${projectTool} 的 <code>result.id</code>。面板修订号不能用作 ${projectTool} 版本。</p>
+            <p><strong>从 ${projectTool} 到面板</strong>　用 <code>export</code> 导出，再点“打开工程 JSON”。</p>
+            <p><strong>从面板到 ${projectTool}</strong>　点“下载当前工程 JSON”。<code>import</code> 会替换 ${projectTool} 工程。<code>documentFile</code> 填文件路径，<code>expectedRevision</code> 填目标 ${projectTool} 的 <code>result.revision</code> 字符串。</p>
           </details>
         </section>`;
       refreshEditorSaveStatus();
       const help = dialog.querySelector("details")!;
-      const row = help.querySelector(".project-cli-example")!;
-      const example = row.querySelector("input")!;
-      example.addEventListener("focus", () => {
-        example.select();
-        if (!example.matches(":active")) row.scrollIntoView({ block: "nearest", inline: "nearest" });
-      });
-      // Start a fresh pointer selection. Chromium can collapse an old highlight
-      // after click. Keep any range the user selected by dragging.
-      example.addEventListener("mousedown", (event) => {
-        if (event.button !== 0 || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return;
-        example.focus({ preventScroll: true });
-        example.setSelectionRange(0, 0);
-      });
-      example.addEventListener("click", (event) => {
-        if (!event.shiftKey && example.selectionStart === example.selectionEnd) example.select();
-      });
+      const row = help.querySelector(".project-cli-example");
+      if (row) {
+        const example = row.querySelector("input")!;
+        example.addEventListener("focus", () => {
+          example.select();
+          if (!example.matches(":active")) row.scrollIntoView({ block: "nearest", inline: "nearest" });
+        });
+        // Start a fresh pointer selection. Chromium can collapse an old highlight
+        // after click. Keep any range the user selected by dragging.
+        example.addEventListener("mousedown", (event) => {
+          if (event.button !== 0 || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return;
+          example.focus({ preventScroll: true });
+          example.setSelectionRange(0, 0);
+        });
+        example.addEventListener("click", (event) => {
+          if (!event.shiftKey && example.selectionStart === example.selectionEnd) example.select();
+        });
+      }
       help.addEventListener("toggle", () => {
         if (help.open && dialog.open && help.isConnected)
           help.scrollIntoView({ block: "nearest", inline: "nearest" });
@@ -7009,6 +7020,8 @@ async function boot(): Promise<void> {
   let storageDiscovered = !panel;
   try {
     const initialContext = await panel?.getContext();
+    // This is a property of the loaded package. Older Hosts omit the flag.
+    hasConsole = initialContext?.capabilities?.packageAssets?.hasConsole !== false;
     // A show/hide event may have arrived while the initial Host snapshot was in flight.
     if (!hostVisibilityReceived) panelVisible = initialContext?.visible !== false;
     hostAudioRecordingAvailable = [

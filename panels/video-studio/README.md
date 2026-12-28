@@ -587,9 +587,11 @@ node "<package>/app/tools/video-studio.mjs" inspect --project "<project>"
 node "<package>/app/tools/video-studio.mjs" edit --project "<project>" --input-file "<request.json>"
 ```
 
-在面板顶部点“打开工程”，展开“常驻 CLI 只读命令与工程交换”。点按命令框或按
+安装常驻 CLI 后，在面板顶部点“打开工程”，展开“常驻 CLI 只读命令与工程交换”。点按命令框或按
 Tab 聚焦可选中 `overview`，再自行复制到视频工作台的常驻 CLI 运行。
 选中命令不会自动复制或执行，也不会打开文件选择器。
+桌面端确认未安装常驻 CLI 时，这里只显示“与独立命令行工具交换工程”，可按上面的
+`node` 示例核对工程并手动交换 JSON。旧宿主未提供安装信息时保留原有命令提示。
 
 在空目录里也可以直接执行 `overview`。它只读指定目录的 CLI 工程，无需请求文件、
 素材或模型。`result.exists` 为 `false` 时，可按需执行 `init` 新建工程。已有工程时，

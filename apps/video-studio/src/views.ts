@@ -45,6 +45,7 @@ export interface ViewState {
   readonly aiMessage: string;
   readonly workspace: string;
   readonly connected: boolean;
+  readonly hasConsole?: boolean;
   readonly persistentStorage?: boolean;
   readonly editorClipCount?: number;
   /** Status bar clips of the active editor sequence, without the subtitles counted beside them. */
@@ -184,7 +185,7 @@ export function createViews(state: ViewState) {
       type="button"
       class="icon-button open-projects"
       data-action="projects"
-      title="最近工程 / 打开或下载工程 JSON / 常驻 CLI 只读命令与工程交换"
+      title="最近工程 / 打开或下载工程 JSON${state.hasConsole === false ? "" : " / 常驻 CLI 只读命令与工程交换"}"
       aria-label="最近工程 / 打开工程"
       aria-haspopup="dialog"
     >${icon("folder", 15)}<span>打开工程</span></button>`;
