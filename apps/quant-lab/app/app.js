@@ -2,6 +2,7 @@ import { createPortfolioBaseReady } from "./modules/portfolio-tool-ready.mjs";
 import { createCollectorScopeBridge } from "./modules/reviewed-entry.mjs";
 import { selectionActivity, canApplySelectionSource } from "./modules/selection-activation.mjs";
 import { createPanelBootstrap } from "./modules/panel-bootstrap.mjs";
+import { createOverviewClient } from "./modules/market-overview-client.mjs";
 import { createSelectionRefreshSetting } from "./modules/selection-refresh-setting.mjs";
 import { buildResearchReport, parseResearchMetadata, RESEARCH_PRESETS, researchPreset } from "./research-report.mjs";
 import { createProjectSetting } from "./modules/project-setting.mjs";
@@ -669,6 +670,7 @@ let holdingsController = null;
 let dataSourcesController = null;
 let historyDataController = null;
 let liveMarketController = null;
+let overviewClient = null;
 let liveMarketSnapshot = null;
 let marketReadState = "idle";
 let liveMarketFromCache = false;
@@ -764,6 +766,7 @@ function automaticSelectionAllowed() {
 }
 function syncSelectionActivity() {
   const current = selectionState();
+  overviewClient?.sync(current.visible);
   const resumed = current.visible && !selectionVisible;
   historyDataController?.syncActivity();
   if (current.visible !== selectionVisible) cancelPanelPress();
@@ -2196,6 +2199,16 @@ function renderMarketInsightOverview(insights) {
   }
 }
 
+overviewClient = createOverviewClient({
+  hostCall, getContext: () => context, currentEpoch: () => workspaceEpoch,
+  subscribe: (event, listener) => window.codeshellPanel?.on?.(event, listener),
+  show: value => liveMarketController?.showOverview(value),
+  elements: {
+    root: document.querySelector("#market-overview-control"),
+    mode: document.querySelector("#market-overview-mode"),
+    status: document.querySelector("#market-overview-status"),
+  },
+});
 liveMarketController = createLiveMarketController({
   autoRefresh: false,
   realtimeVisible: elements.todayPanel.dataset.homeSection === "market",
@@ -2228,7 +2241,7 @@ liveMarketController = createLiveMarketController({
   },
   onUpdate(next, meta = {}) {
     liveMarketSnapshot = next;
-    liveMarketFromCache = meta.source === "cache";
+    liveMarketFromCache = meta.source === "cache" || meta.source === "background";
     if (next && meta.source === "network") {
       marketNetworkProbeGeneration += 1;
       const instant = currentInstant();
@@ -2243,7 +2256,7 @@ liveMarketController = createLiveMarketController({
     renderSelectionCockpit();
     renderDataCapabilityMatrix();
     if (
-      automaticSelectionAllowed() &&
+      meta.source !== "background" && automaticSelectionAllowed() &&
       ["close", "previous-close"].includes(next?.session?.phase) &&
       next.session.provisional === false
     ) void (async () => {
@@ -4775,7 +4788,10 @@ function updateContext(next) {
     dataSourcesController?.syncConsoleHints();
   if (!workspaceChanged && hadInitializedContext && context.trusted !== wasTrusted) {
     if (context.trusted) void selectionRefresh.restore();
-    else selectionRefresh.reset();
+    else {
+      selectionRefresh.reset();
+      liveMarketController.reset();
+    }
   }
   syncHoldingsActivity();
   syncSelectionActivity();

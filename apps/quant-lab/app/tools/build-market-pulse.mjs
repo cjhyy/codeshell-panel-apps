@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { marketFetch } from "./market-fetch.mjs";
 import { nativeDataRoot } from "./native-data-context.mjs";
 import { runCollector } from "./collector-lock.mjs";
 import { liveQuoteNumber } from "../live-quote-contract.mjs";
@@ -130,7 +131,7 @@ async function fetchBytes(url, headers = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
   try {
-    const response = await fetch(parsed, {
+    const response = await marketFetch(parsed, {
       headers: { "User-Agent": USER_AGENT, Accept: "application/json,text/plain,*/*", ...headers },
       redirect: "error",
       signal: controller.signal,
@@ -636,7 +637,13 @@ export async function writeReportCreateOnly(path, content) {
   await unlink(temporary).catch(() => undefined);
 }
 
-async function runCliUnlocked(argv = process.argv.slice(2), nowInput = new Date()) {
+// The background service publishes only the public overview. It has no
+// workspace output, portfolio, project data source or historical database.
+export function collectMarketOverview(now) {
+  return runCliUnlocked(["--stdout"], now, false);
+}
+
+async function runCliUnlocked(argv = process.argv.slice(2), nowInput = new Date(), writeOutput = true) {
   const options = parseArgs(argv);
   if (options.help) {
     process.stdout.write([
@@ -831,7 +838,7 @@ async function runCliUnlocked(argv = process.argv.slice(2), nowInput = new Date(
       dailyArchiveSaved = archiveReceipt.archivePublished;
     }
     if (options.stdout) {
-      process.stdout.write(`${JSON.stringify(snapshot)}\n`);
+      if (writeOutput) process.stdout.write(`${JSON.stringify(snapshot)}\n`);
       return snapshot;
     }
   }

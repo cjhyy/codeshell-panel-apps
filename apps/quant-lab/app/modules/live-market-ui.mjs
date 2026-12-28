@@ -531,6 +531,7 @@ export function createLiveMarketController({
   onSector = () => undefined,
 }) {
   let snapshot = null;
+  let overviewSnapshot = null;
   let loading = false;
   let localRead = false;
   let networkLoading = false;
@@ -1341,8 +1342,43 @@ export function createLiveMarketController({
     networkLoading = false;
   }
 
+  function newer(next) {
+    return !snapshot || Date.parse(next.asOf) > Date.parse(snapshot.asOf) ||
+      (Date.parse(next.asOf) === Date.parse(snapshot.asOf) &&
+        Date.parse(next.generatedAt) > Date.parse(snapshot.generatedAt));
+  }
+
+  function recentOverview() {
+    if (!snapshot || snapshot !== overviewSnapshot) return false;
+    const instant = now();
+    const age = instant.getTime() - Date.parse(snapshot.generatedAt);
+    return age >= -60_000 && age < refreshInterval(instant);
+  }
+
+  function showOverview(value) {
+    const next = parseLiveMarketSnapshot(JSON.stringify(value));
+    if (Math.max(Date.parse(next.asOf), Date.parse(next.generatedAt)) > now().getTime() + 60_000) return;
+    if (!newer(next)) return;
+    lastDelta = snapshotDelta(snapshot, next);
+    snapshot = overviewSnapshot = next;
+    lastRefreshFailed = false;
+    emptyRetryAt = null;
+    retryDelayMs = 0;
+    const time = next.marketDate + " " + formatClock(next.asOf);
+    elements.status.dataset.tone = "warning";
+    elements.status.textContent = "已读取后台盘面，行情时点 " + time + "。";
+    onUpdate(next, { source: "background" });
+    render();
+    if (active && !loading && recentOverview()) scheduleRefresh();
+    return time;
+  }
+
   async function load({ manual = false } = {}) {
     if (loading || (!manual && (!autoRefresh || !automaticAllowed()) && localRead)) return snapshot;
+    if (!manual && recentOverview()) {
+      scheduleRefresh();
+      return snapshot;
+    }
     const loadGeneration = generation;
     clearRefreshTimer();
     emptyRetryAt = null;
@@ -1359,7 +1395,7 @@ export function createLiveMarketController({
         const cached = await fetchSnapshot("read-local").catch(() => null);
         if (loadGeneration !== generation) return snapshot;
         localRead = true;
-        if (cached) {
+        if (cached && newer(cached)) {
           lastDelta = snapshotDelta(snapshot, cached);
           snapshot = cached;
           lastRefreshFailed = false;
@@ -1368,6 +1404,7 @@ export function createLiveMarketController({
         }
       }
       if (loadGeneration !== generation) return snapshot;
+      if (!manual && recentOverview()) return snapshot;
       if (!manual && (!autoRefresh || !automaticAllowed())) {
         showLocalStatus();
         return snapshot;
@@ -1377,6 +1414,7 @@ export function createLiveMarketController({
       render();
       const next = await fetchSnapshot();
       if (loadGeneration !== generation) return snapshot;
+      if (overviewSnapshot && snapshot === overviewSnapshot && !newer(next)) return snapshot;
       const futureMs = Date.parse(next.asOf) - now().getTime();
       if (futureMs > 60 * 60 * 1_000) throw new Error("行情时点晚于当前时间，已拒绝显示");
       lastDelta = snapshotDelta(snapshot, next);
@@ -1517,6 +1555,7 @@ export function createLiveMarketController({
   return {
     selectIndex,
     load,
+    showOverview,
     start() {
       active = true;
       startUiTimer();
@@ -1564,7 +1603,7 @@ export function createLiveMarketController({
         if (snapshot && elements.badge.dataset.phase !== marketDisplayPhase(snapshot, now())) render();
         startUiTimer();
         if (loading || timer != null) return;
-        if (!snapshot && (emptyRetryAt == null || now().getTime() >= emptyRetryAt)) void load();
+        if ((!snapshot || (snapshot === overviewSnapshot && !recentOverview())) && (emptyRetryAt == null || now().getTime() >= emptyRetryAt)) void load();
         else scheduleRefresh();
       }
     },
@@ -1577,7 +1616,7 @@ export function createLiveMarketController({
       cancelLoad();
       clearRefreshTimer();
       clearUiTimer();
-      snapshot = null;
+      snapshot = overviewSnapshot = null;
       onUpdate(null, { source: "reset" });
       for (const [node, text] of initialLabels) setLabel(node, text);
       lastDelta = null;

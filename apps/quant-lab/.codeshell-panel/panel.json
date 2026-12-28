@@ -193,6 +193,16 @@
       },
       "maxLifetimeMs": 21600000,
       "idleGraceMs": 60000
+    },
+    "market-overview": {
+      "entry": "quant-market-overview",
+      "channels": {
+        "overview": {
+          "maxBytes": 768000
+        }
+      },
+      "maxLifetimeMs": 21600000,
+      "idleGraceMs": 60000
     }
   },
   "nativeEntries": {
@@ -202,7 +212,7 @@
     },
     "build-market-pulse": {
       "entry": "app/tools/build-market-pulse.mjs",
-      "sha256": "7790403b1a5b864009cc1520187c8947d21ad993e3c9a278fc299c10808630ba"
+      "sha256": "8860b32d4b28f753a70026befe9eeb511a5a4c082edba7ad3c96c03d114ecd03"
     },
     "build-a-share-selection": {
       "entry": "app/tools/build-a-share-selection.mjs",
@@ -226,7 +236,11 @@
     },
     "quant-market-service": {
       "entry": "app/tools/market-service.mjs",
-      "sha256": "21df5348247a65640e26d816548fe50b51189021013105e52ee1f1a776753a47"
+      "sha256": "44bab3c64aa6c575fae6467a9b115dd9b2556bb3c9efed175371d3327c01911a"
+    },
+    "quant-market-overview": {
+      "entry": "app/tools/market-overview-service.mjs",
+      "sha256": "8b76bb044752cf3768288ee8bd961bd4edefda172cc7571b10df7c0e4da342eb"
     },
     "quant-history-batch": {
       "entry": "app/tools/history-batch.mjs",

@@ -1,3 +1,4 @@
+import { intradayCache } from "./market-overview-fixture.mjs";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
@@ -5,7 +6,7 @@ import { chromium } from "playwright";
 
 const root = new URL("../../../apps/quant-lab/app/", import.meta.url);
 
-async function withOfflinePanel(check, { automatic = false, cache = null, readOnly = false, preload = false, denyEntries = false } = {}) {
+async function withOfflinePanel(check, { automatic = false, cache = null, readOnly = false, preload = false, denyEntries = false, overview = null } = {}) {
   const browser = await chromium.launch({ headless: true });
   try {
     const context = await browser.newContext({ offline: true, serviceWorkers: "block" });
@@ -22,9 +23,15 @@ async function withOfflinePanel(check, { automatic = false, cache = null, readOn
         path.endsWith(".css") ? "text/css" : "text/javascript";
       return route.fulfill({ body: await readFile(new URL(path, root)), contentType });
     });
-    await context.addInitScript(({ automatic, cache, readOnly, preload, denyEntries }) => {
+    await context.addInitScript(({ automatic, cache, readOnly, preload, denyEntries, overview }) => {
       const host = { cwd: "/fixture/idle", trusted: true, visible: !preload,
         availableMethods: ["storage.get", "workspace.list"] };
+      if (overview) {
+        host.capabilities = { services: { version: 1 } };
+        for (const method of ["read", "get", "attach", "detach", "configure", "setDesired", "control"])
+          host.availableMethods.push("services." + method);
+      }
+      let mode = "always", revision = 1, sequence = 1;
       const calls = [], intents = [], listeners = new Set(), intervals = new Map(), denied = [], subscriptions = [];
       const events = new EventTarget();
       let id = 0;
@@ -43,10 +50,24 @@ async function withOfflinePanel(check, { automatic = false, cache = null, readOn
           subscriptions.push(name);
           if (name === "context.changed") listeners.add(handler);
           const receive = event => handler(event.detail);
-          if (cache) events.addEventListener(name, receive);
+          if (cache || overview) events.addEventListener(name, receive);
           return () => { listeners.delete(handler); events.removeEventListener(name, receive); };
         },
         async call(method, params) {
+          if (overview && params.name === "market-overview") {
+            if (method === "services.read") {
+              calls.push("overview-read");
+              return { seq: sequence, value: overview };
+            }
+            if (method === "services.setDesired") {
+              if (params.expectedRevision !== revision) throw Error("stale");
+              mode = params.desired;
+              revision++;
+              calls.push("overview-" + mode);
+            }
+            if (method === "services.get" || method === "services.setDesired")
+              return { desired: mode, desiredRevision: revision, phase: mode === "off" ? "stopped" : "running" };
+          }
           // Only simulate the read-local protocol, entirely in memory.
           if (cache && method === "process.spawn" && params.entryHandle === "fixture-cache" &&
               params.args.length === 5 && params.args[0] === "--stdout" && params.args[1] === "--read-local" &&
@@ -89,7 +110,13 @@ async function withOfflinePanel(check, { automatic = false, cache = null, readOn
           host.visible = visible;
           for (const handler of listeners) handler({ ...host });
         },
+        changeOverview(next) {
+          overview = next;
+          sequence++;
+          events.dispatchEvent(new CustomEvent("services.changed", { detail: { name: "market-overview", channel: "overview" } }));
+        },
         switchProject(cwd, nextCache) {
+          overview = null;
           host.cwd = cwd;
           cache = nextCache;
           this.tick(60);
@@ -104,7 +131,7 @@ async function withOfflinePanel(check, { automatic = false, cache = null, readOn
         });
         observer.observe(document, { subtree: true, attributes: true, attributeFilter: ["aria-busy"] });
       }
-    }, { automatic, cache, readOnly, preload, denyEntries });
+    }, { automatic, cache, readOnly, preload, denyEntries, overview });
     const page = await context.newPage();
     page.on("pageerror", error => unexpected.push(error.message));
     await page.goto("https://quant-idle.test/index.html");
@@ -198,19 +225,6 @@ test("offline launch distinguishes a failed refresh from a pending or existing s
     await ready();
     await failed();
   }, { automatic: true }));
-
-function intradayCache(marketDate) {
-  const times = { marketDate, asOf: marketDate + "T10:00:00+08:00", generatedAt: marketDate + "T10:01:00+08:00" };
-  return {
-    schemaVersion: 1, kind: "live-market-snapshot", ...times,
-    session: { phase: "intraday", provisional: true },
-    report: { schemaVersion: 1, kind: "market-overview", ...times, title: "模拟盘中", summary: "合成数据。" },
-    breadth: { total: 100, up: 40, down: 40, flat: 20, limitUp: 0, limitDown: 0, aboveFive: 0, belowFive: 0,
-      amount: 10, medianChange: 0, netBreadth: 0 },
-    indexes: [], sectors: [], rankings: { gainers: [], losers: [], active: [] }, attention: [],
-    dragonTiger: { entries: [] }, headlines: [], elapsedMs: 1,
-  };
-}
 
 test("offline launch preserves an older intraday cache without calling it the last close", async () => {
   for (const date of ["2026-10-27", "2026-10-28"]) {
@@ -500,3 +514,22 @@ test("late research input and global Enter outside the active view never submit 
     await page.keyboard.press("Enter");
     assert.deepEqual(await saves(), []);
   }));
+
+test("a Host-prepared market appears on first view, with no CLI and no foreground collector", () =>
+  withOfflinePanel(async page => {
+    const market = page.locator("#market-home-session");
+    const control = page.locator("#market-overview-mode");
+    assert.equal(await control.inputValue(), "always");
+    assert.match(await market.textContent(), /2026-10-28 10:00:00/u);
+    assert.equal(await page.evaluate(() => window.idle.calls.includes("fixture-cache")), false);
+    assert.equal(await page.evaluate(() => window.idle.calls.includes("overview-always")), false);
+    await page.evaluate(cache => window.idle.changeOverview(cache), intradayCache("2026-10-27"));
+    await page.waitForFunction(() => window.idle.calls.filter(c => c === "overview-read").length === 2);
+    assert.match(await market.textContent(), /2026-10-28/u);
+    await control.selectOption("off");
+    await page.waitForFunction(() => !document.querySelector("#market-overview-mode").disabled);
+    assert.equal(await control.inputValue(), "off");
+    assert.equal(await page.evaluate(() => window.idle.calls.filter(c => c === "overview-off").length), 1);
+    await page.evaluate(() => window.idle.switchProject("/fixture/other", null));
+    await page.waitForFunction(() => !document.querySelector("#market-home-session").textContent.includes("2026-10-28"));
+  }, { overview: intradayCache("2026-10-28") }));

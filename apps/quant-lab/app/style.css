@@ -5550,6 +5550,16 @@ summary:focus-visible,
   font-weight: 600;
 }
 
+#market-overview-control:not([hidden]) {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  max-width: 100%;
+}
+#market-overview-mode { width: auto; max-width: 100%; font: inherit; min-height: 32px; }
+#market-overview-status { color: var(--muted); overflow-wrap: anywhere; }
+
 #selection-auto-refresh {
   width: 17px;
   height: 17px;

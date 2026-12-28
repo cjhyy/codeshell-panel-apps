@@ -82,8 +82,8 @@ export function createMarketService({ send, collect = fetchHoldingQuotes, schedu
     }, close,
   };
 }
-export async function runService(input = process.stdin, output = process.stdout) {
-  const service = createMarketService({ send: async (value) => {
+export async function runService(input = process.stdin, output = process.stdout, create = createMarketService) {
+  const service = create({ send: async (value) => {
     if (!output.write(`${JSON.stringify(value)}\n`)) await once(output, "drain");
   } });
   let buffer = "";

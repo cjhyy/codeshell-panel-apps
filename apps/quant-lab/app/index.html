@@ -119,6 +119,16 @@
                 <label><input id="selection-auto-refresh" type="checkbox" disabled aria-describedby="selection-refresh-status">自动联网刷新</label>
                 <button id="selection-refresh-once" type="button" class="ghost-button" disabled>联网刷新一次</button>
                 <button id="selection-refresh-reload" type="button" class="ghost-button" hidden>重读设置</button>
+                <span id="market-overview-control" hidden>
+                  <label>后台盘面
+                    <select id="market-overview-mode" disabled aria-describedby="market-overview-status">
+                      <option value="off">关闭</option>
+                      <option value="on-demand">打开面板时更新</option>
+                      <option value="always">随 CodeShell 启动</option>
+                    </select>
+                  </label>
+                  <span id="market-overview-status" role="status"></span>
+                </span>
                 <span id="selection-refresh-status" role="status">正在读取本项目设置…</span>
               </div>
             </div>

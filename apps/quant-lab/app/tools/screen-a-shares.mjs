@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { marketFetch } from "./market-fetch.mjs";
 import { nativeDataRoot, resolveLibraryRoot } from "./native-data-context.mjs";
 // Deterministic A-share candidate scan. Zero dependencies.
 //
@@ -80,7 +81,7 @@ async function fetchText(url, expectedOrigin, headers = {}, encoding = "utf-8") 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
   try {
-    const response = await fetch(parsed, {
+    const response = await marketFetch(parsed, {
       headers: { "User-Agent": USER_AGENT, Accept: "application/json,text/plain,*/*", ...headers },
       redirect: "error",
       signal: controller.signal,
