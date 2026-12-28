@@ -509,7 +509,7 @@ button {
   gap: 6px 12px;
   padding: 10px;
   margin: 0;
-  border-radius: 8px;
+  border-radius: 8px 8px 0 0;
   background: var(--surface);
 }
 #project-details dd {
@@ -517,6 +517,28 @@ button {
   color: var(--ink);
   overflow-wrap: anywhere;
   white-space: pre-wrap;
+}
+.project-cli {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  padding: 9px 10px;
+  border-top: 1px solid var(--line);
+  background: var(--surface);
+  border-radius: 0 0 8px 8px;
+}
+#project-cli-usage {
+  flex-basis: 100%;
+}
+#project-cli-example {
+  padding: 5px 8px;
+  border-radius: 5px;
+  background: var(--surface-muted);
+  color: var(--ink);
+  font-size: 12px;
+  user-select: all;
+  cursor: text;
 }
 .environment-details {
   grid-area: 1 / 1 / auto / -1;

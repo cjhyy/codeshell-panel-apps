@@ -293,7 +293,7 @@ async function openPanel(
             apiVersion: 14,
             ...(initiallyHidden ? { visible: false } : {}),
             ...(projectCase?.trusted !== undefined ? { trusted: projectCase.trusted } : {}),
-            cwd: projectCase?.cwd || "/fixture/project",
+            cwd: projectCase?.cwd ?? "/fixture/project",
             host: "fixture",
             appId: "video-download",
             sessionId: "fixture-session",
@@ -1662,6 +1662,8 @@ test("project path controls copy as the console status JSON string without chang
   const directory = details.locator("dd").first();
   await directory.waitFor();
   assert.match(await details.locator("dt").first().innerText(), /JSON/);
+  assert.equal(await details.locator("#project-cli-example").innerText(), ":status");
+  assert.match(await details.locator("#project-cli-usage").innerText(), /控制字符/);
   assert.equal(await details.locator("dd").last().innerText(), '"root\\u200fA"');
   const selected = await directory.evaluate((node) => {
     const selection = window.getSelection();
@@ -1705,6 +1707,58 @@ test("a long project path on an older Host stays private and never invents proje
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
 });
 
+test("the resident CLI example selects one read-only command without waking the queue at 320px", async (t) => {
+  const page = await openIdlePanel(t, { width: 320, height: 644 });
+  const details = page.locator("#project-details");
+  const summary = details.locator("summary");
+  const command = details.locator("#project-cli-example");
+  const selection = () => page.evaluate(() => window.getSelection().toString());
+  await page.evaluate(() => window.__tickList(12));
+  const before = await page.evaluate(() => window.__calls.length);
+  assert.equal(await command.isVisible(), false);
+  await summary.press("Enter");
+  await details.locator("dd").first().waitFor();
+  assert.match(await details.innerText(), /常驻 CLI.*只读/);
+  await page.keyboard.press("Tab");
+  assert.equal(await command.evaluate((node) => node === document.activeElement), true);
+  assert.equal(await selection(), "jobs --summary");
+  await page.keyboard.press("Shift+Tab");
+  assert.equal(await selection(), "");
+  await command.click();
+  assert.equal(await selection(), "jobs --summary");
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  assert.deepEqual(await page.evaluate((n) => window.__calls.slice(n), before), []);
+  await page.locator("#url-input").fill(videoUrl);
+  assert.equal(await page.locator("#download-button").isEnabled(), true);
+  await command.click();
+  for (const key of ["Enter", "Control+Enter", "Meta+Enter"]) await page.keyboard.press(key);
+  await summary.click();
+  assert.equal(await selection(), "");
+  assert.equal(await command.isVisible(), false);
+  await summary.click();
+  await command.click();
+  await page.keyboard.down("Control");
+  await page.keyboard.down("Enter");
+  await page.evaluate(() => {
+    window.__emit("context.changed", { trusted: false });
+    window.__emit("context.changed", { trusted: true });
+  });
+  await page.keyboard.down("Enter"); // A repeated key now targets the page body.
+  await page.keyboard.up("Enter");
+  await page.keyboard.up("Control");
+  await page.evaluate(() => new Promise(requestAnimationFrame));
+  assert.equal(await command.isVisible(), false);
+  assert.equal(await page.locator("#url-input").inputValue(), videoUrl);
+  assert.deepEqual(await page.evaluate(() => window.__serviceCalls.filter((c) => c.action !== "list")), []);
+  assert.deepEqual(await hostCalls(page, "tasks.start"), []);
+});
+
+test("a destination grant alone cannot advertise a project CLI example", async (t) => {
+  const page = await openPanel(t, { projectCases: { "": { cwd: "" } } });
+  assert.equal(await page.locator("#project-details").isVisible(), false);
+  assert.equal(await page.locator("#project-cli-example").isVisible(), false);
+});
+
 test("project details clear synchronously on trust loss, hiding and invalidation", async (t) => {
   const page = await openPanel(t, {
     width: 320, height: 644, projectCases: { "": { trusted: false } },
@@ -1716,10 +1770,14 @@ test("project details clear synchronously on trust loss, hiding and invalidation
       Object.defineProperty(document, "hidden", { value: change.hidden, configurable: true });
       document.dispatchEvent(new Event("visibilitychange"));
     } else if (change) window.__emit("context.changed", change);
-    return [node.hidden, node.open, node.querySelector("bdi").textContent, node.querySelector("dl").textContent];
+    return [
+      node.hidden, node.open, node.querySelector("bdi").textContent,
+      node.querySelector("dl").textContent, node.querySelector("#project-cli-example").textContent,
+      window.getSelection().toString(),
+    ];
   }, change);
-  const cleared = [true, false, "", ""];
-  const collapsed = [false, false, "project", ""];
+  const cleared = [true, false, "", "", "", ""];
+  const collapsed = [false, false, "project", "", "jobs --summary", ""];
   assert.deepEqual(await state(), cleared);
   assert.deepEqual(await state({ trusted: true }), collapsed);
   await details.evaluate((node) => {
@@ -1736,6 +1794,8 @@ test("project details clear synchronously on trust loss, hiding and invalidation
   ]) {
     await details.locator("summary").press("Enter");
     await details.locator("dd").first().waitFor();
+    await details.locator("#project-cli-example").click();
+    assert.equal(await page.evaluate(() => window.getSelection().toString()), "jobs --summary");
     assert.deepEqual(await state(block), cleared);
     await details.evaluate((node) => new Promise((resolve) => {
       node.addEventListener("toggle", () => resolve(), { once: true });
@@ -3091,8 +3151,9 @@ test("history bulk check and archive operate on matches only, with a keyboard-ac
   assert.match(await page.locator(".history-item").innerText(), /Terminal/);
 });
 
-test("idle panel observations slow down and a keyboard interaction immediately discovers a CLI job", async (t) => {
+async function openIdlePanel(t, options) {
   const page = await openPanel(t, {
+    ...options,
     startupFault: { method: "tasks.queue.get" },
     waitForReady: false,
   });
@@ -3120,6 +3181,11 @@ test("idle panel observations slow down and a keyboard interaction immediately d
   });
   await ready(page);
   await page.waitForFunction(() => window.__environmentCalls.some((input) => input.includeLatest));
+  return page;
+}
+
+test("idle panel observations slow down and a keyboard interaction immediately discovers a CLI job", async (t) => {
+  const page = await openIdlePanel(t);
   assert.deepEqual(await page.evaluate(() => window.__tickList(12)), { spawns: 5, writes: 5, ends: 5 });
   assert.deepEqual(await page.evaluate(() => window.__tickList(12)), { spawns: 3, writes: 3, ends: 3 });
   assert.equal((await sharedCalls(page, "list")).length, 9);

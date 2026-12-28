@@ -2531,6 +2531,24 @@ function bindProjectDetails({ cwd, projectScope }) {
   const summary = details.querySelector("summary");
   const name = summary.querySelector("bdi");
   const list = details.querySelector("dl");
+  const example = details.querySelector("#project-cli-example");
+  const usage = details.querySelector("#project-cli-usage");
+  // cli-store's checkedDirectory rejects C0 controls. :status can still
+  // confirm the directory without opening a job store.
+  const verifyOnly = /[\u0000-\u001f]/u.test(cwd);
+  const hint = verifyOnly
+    ? "目录含控制字符，无法查询任务。可在常驻 CLI 中核对项目。"
+    : "在本项目的下载面板常驻 CLI 中只读查询任务";
+  example.onfocus = example.onclick = () => {
+    if (details.open && !details.hidden && document.activeElement === example)
+      window.getSelection()?.selectAllChildren(example);
+  };
+  function clearExampleSelection() {
+    const selection = window.getSelection();
+    if (selection && example.contains(selection.anchorNode) && example.contains(selection.focusNode))
+      selection.removeAllRanges();
+  }
+  example.onblur = clearExampleSelection;
   // Backslashes are ordinary filename characters on a POSIX project root.
   const parts = cwd.startsWith("/") ? cwd.split("/") : cwd.split(/[\\/]/);
   const projectName = projectDisplayText(parts.filter(Boolean).at(-1) || "根目录");
@@ -2542,11 +2560,18 @@ function bindProjectDetails({ cwd, projectScope }) {
     if (!hide && !details.hidden) return;
     if (hide) {
       releaseChangedAction(summary);
-      if (document.activeElement === summary) summary.blur();
+      if (details.contains(document.activeElement)) {
+        // Repeated Ctrl+Enter would otherwise move to the page after blur.
+        interruptPanelInput();
+        document.activeElement.blur();
+      }
+      clearExampleSelection();
     }
     details.open = false;
     list.replaceChildren();
     name.textContent = hide ? "" : projectName;
+    usage.textContent = hide ? "" : hint;
+    example.textContent = hide ? "" : verifyOnly ? ":status" : "jobs --summary";
     details.hidden = hide;
   };
   syncProjectDetails();
@@ -2554,7 +2579,7 @@ function bindProjectDetails({ cwd, projectScope }) {
     syncProjectDetails();
     if (details.hidden) return;
     list.replaceChildren();
-    if (!details.open) return;
+    if (!details.open) return clearExampleSelection();
     function field(label, value) {
       const key = document.createElement("dt");
       const text = document.createElement("dd");
@@ -7844,6 +7869,7 @@ elements.qualitySelect.addEventListener("change", () => {
 document.addEventListener("keydown", (event) => {
   if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
     event.preventDefault();
+    if (elements.projectDetails.contains(event.target)) return;
     if (
       document.querySelector('[data-tab="download"]').getAttribute("aria-selected") === "true" &&
       !elements.downloadButton.disabled
@@ -8084,7 +8110,8 @@ if (panel) {
       discard(event);
   }, true);
   const wakeTaskPolling = (event) => {
-    if (event.isTrusted) {
+    // Selecting the terminal example is local, even after a long idle period.
+    if (event.isTrusted && !elements.projectDetails.contains(event.target)) {
       requestFirstUse();
       void downloadService.wake();
     }

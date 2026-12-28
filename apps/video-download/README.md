@@ -161,13 +161,20 @@ All commands except `ops`/`help` require an explicit absolute `--project`.
 ### Continue a panel task from the terminal
 
 Use the same project directory and execution host as the panel. Expand
-**当前项目 → 核对目录与标识** in the header to compare the directory with
+**当前项目 → 目录、标识与 CLI** in the header to compare the directory with
 the console's `:status` or `jobs --summary` result. If the same path exists
 on multiple hosts, check the execution environment and project identifiers
 when provided. The save location can differ from the project directory.
 If the directory label includes **JSON**, compare the entire quoted string
 with the `project` field in `:status`. Line breaks and direction controls appear as
 escapes. The panel still uses the original path for operations.
+
+Click the `jobs --summary` example or press Tab from the expanded heading to
+select it. Copy it into the same project's resident Video Download CLI to
+list shared tasks. Use `:help jobs` there for the available filters. Selecting
+the example in the panel does not execute it or access the clipboard.
+If the directory contains a C0 control character such as a newline, the CLI
+cannot read task records. The panel offers `:status` to verify that directory.
 
 For duplicate titles, use the six-character suffix beside the source label to
 filter the list (for example, `#789abc`). Copy the **full UUID** from Task details or an
