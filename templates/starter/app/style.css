@@ -73,6 +73,10 @@ p {
   gap: 6px;
 }
 
+.actions button {
+  scroll-margin-block: 6px;
+}
+
 #count-keys {
   flex-basis: 100%;
   margin: 0;

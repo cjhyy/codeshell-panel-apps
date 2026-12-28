@@ -8,16 +8,18 @@
 2. 将 `.codeshell-panel/panel.json` 里的 `id` 改为 `demo-counter`，更新版本和所需权限。
    桌面和终端菜单会按语言选择标题。请同步修改 `title.default`、`title.en` 和 `title["zh-CN"]`，
    或将整个标题字段替换为 `"title": { "default": "Demo Counter" }`，让各处共用同一名称。
-3. 在 `agent/skills/project-runtime/SKILL.md` 里将 `starter-panel` 换成同一个 ID，并更新功能说明。
-4. 在 `app/` 中修改界面与业务逻辑。沿用模板 CLI 时，请保留 `app/tools/` 和 `app/counter.mjs`。
-   即使移除了计数按钮，`starter.mjs` 仍会导入计数模块。在新面板根目录运行
-   `node app/tools/console.mjs --help`，确认返回的 `result.panel` 是新 ID。
+3. 只做图形面板时，删除 `app/tools/`、`agent/` 和清单中的 `agent` 字段。
+   保留脚本时，在 `agent/skills/project-runtime/SKILL.md` 里将 `starter-panel` 换成同一个 ID，并更新功能说明。
+4. 在 `app/` 中修改界面与业务逻辑。界面和单次脚本都需要 `app/counter.mjs`。
+   若保留常驻 CLI，在新面板根目录运行 `node app/tools/console.mjs --help`，
+   确认返回的 `result.panel` 是新 ID。
 5. 在 CodeShell 切到目标项目，在 **扩展 → Panel Apps → 选择源码文件夹** 选择 `apps/demo-counter/`，
    审查并安装。桌面端会绑定当前项目。切换到其他项目时，在该面板的项目列表中启用它。
 
-**不提供常驻 CLI 时**，移除 `app/tools/console.mjs` 并更新安装包。可以保留单次脚本
-`app/tools/starter.mjs`。桌面端会隐藏该面板的 CLI 开关。宿主报告
-`capabilities.packageAssets.hasConsole` 为 `false` 时，模板也会隐藏常驻命令。
+**只保留单次脚本时**，保留 `app/tools/starter.mjs`，移除 `app/tools/console.mjs` 和
+`app/tools/panel-console.mjs`，并删除 Runtime Skill 中的常驻终端说明。
+更新安装包后，没有常驻入口的面板不会显示桌面 CLI 开关。宿主报告
+`capabilities.packageAssets.hasConsole` 为 `false` 时，模板也会隐藏常驻命令和相关提示。
 若还需兼容未提供此字段的旧宿主，请在 `app/app.js` 的 `renderContext` 中将 `hasConsole` 设为 `false`。
 
 在可信项目的本地对话右侧，从 **＋** 菜单打开图形面板。在 **＋ → 面板 CLI** 中选择带 ID 和
@@ -34,8 +36,8 @@
 **扩展 → Panel Apps → 终端启动页** 只影响在本机交互终端直接输入 `code-shell` 时打开的页面。
 没有对话也能设置。保存时不会运行命令。
 
-这个模板无需构建。制作 ZIP 时，将 `.codeshell-panel/`、`app/`、`agent/` 和 `README.md`
-放在压缩包根目录。只打包 `app/` 会丢失清单和 Runtime Skill。
+这个模板无需构建。制作 ZIP 时，将 `.codeshell-panel/`、`app/` 和 `README.md`
+放在压缩包根目录。清单中声明了 Runtime Skill 时，一并放入 `agent/`。
 
 也可以将目录推送到公开 GitHub 仓库，然后使用 **从 GitHub**。如果 Panel App
 位于 monorepo 中，同时填写分支/标签和面板子目录。CodeShell 会先临时拉取，
@@ -58,8 +60,9 @@ MCP 或普通 Plugin manifest。完整格式和 Host API 见
 页面从浏览器缓存恢复后会重新订阅并读取，迟到的旧响应不会覆盖新项目。
 恢复时若 CodeShell 连接中断，待宿主可用后点 **重新连接**，无需刷新页面。
 长路径默认显示末尾，方便核对项目名。点 **展开路径** 可查看和选取全文。
-若标题标有 **JSON**，路径中的特殊控制字符已转义。请与常驻 CLI 的 `:status` 中
-`project` 字符串逐字核对，包括引号和反斜杠。
+若标题标有 **JSON 转义**，双引号标明路径边界，`\t`、`\u202e` 等表示特殊字符。
+展开后可核对完整目录名，复制的内容仍含引号和转义符。若有常驻 CLI，还可与 `:status` 中的
+`project` 字符串核对。
 
 直接双击 `app/index.html` 时，浏览器可能拦截模块脚本。如已安装 Python 3，
 可在面板源码根目录运行以下命令，再打开 [本机预览](http://127.0.0.1:8000/)。

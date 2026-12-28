@@ -274,7 +274,8 @@ test("the trusted desktop shows the renamed panel's current console command only
 });
 
 test("a package without a console keeps its title and drops the launch command", async (t) => {
-  const page = await fixture(t, "pending", 320);
+  const page = await fixture(t, "pending", 280);
+  await page.setViewportSize({ width: 280, height: 260 });
   const title = await page.title();
   const current = { appId: "team-counter", cwd: "/团队/项目", host: "desktop", trusted: true };
   const withoutConsole = { packageAssets: { hasConsole: false } };
@@ -285,18 +286,24 @@ test("a package without a console keeps its title and drops the launch command",
   const expected = "code-shell panel console " + current.appId;
   const checkHidden = async () => {
     assert.equal(await page.title(), current.appId);
+    assert.doesNotMatch(await page.locator("main").innerText(), /CLI|终端/);
+    assert.equal(await page.getByRole("group", { name: /本页计数.*刷新后重置/ }).isVisible(), true);
     assert.equal(await page.locator("#terminal").isVisible(), false);
     assert.equal(await command.textContent(), "");
     assert.equal(await page.evaluate(() => window.getSelection().toString()), "");
   };
+  assert.doesNotMatch(await page.locator("main").innerText(), /CLI|终端/);
+  await page.keyboard.press("Tab");
+  await page.keyboard.press("ArrowUp");
   await page.evaluate((ctx) => window.__initialContext(ctx), {
     ...current,
     capabilities: withoutConsole,
   });
   await checkHidden();
-  await page.keyboard.press("Tab");
   assert.equal(await focusId(page), "increment");
+  assert.equal(await page.locator("#count").innerText(), "1 次点击");
   await update({ capabilities: withConsole });
+  assert.match(await page.locator("#count-title").innerText(), /独立于 CLI/);
   await command.click();
   assert.equal(await page.evaluate(() => window.getSelection().toString()), expected);
   await update({ capabilities: withoutConsole });
@@ -305,15 +312,40 @@ test("a package without a console keeps its title and drops the launch command",
 
   // A legacy Host reports package assets without console metadata.
   await update({ capabilities: { packageAssets: { wasm: true, fetch: "package" } } });
+  assert.match(await page.locator("#count-title").innerText(), /独立于 CLI/);
   assert.equal(await command.innerText(), expected);
   await command.click();
-  await update({ cwd: "/另一团队/项目", capabilities: withoutConsole });
+  const cwd = "/另一团队/很长的目录/同名项目/\u202e甲";
+  await update({ cwd, capabilities: withoutConsole });
   await checkHidden();
+  assert.match(await page.locator("#context-title").innerText(), /JSON/);
+  await page.keyboard.press("Tab");
+  assert.equal(await focusId(page), "toggle-path");
+  await page.keyboard.press("Enter");
+  assert.equal(JSON.parse(await page.locator("#workspace").innerText()), cwd);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   await update({ capabilities: withConsole });
   assert.equal(await command.innerText(), expected);
   await update({ trusted: false, capabilities: withConsole });
   assert.equal(await page.title(), title);
   assert.equal(await command.textContent(), "");
+});
+
+test("workspace discovery keeps the active counter in view in a shallow dock", async (t) => {
+  const page = await fixture(t, "pending", 320);
+  await page.setViewportSize({ width: 320, height: 350 });
+  const cwd = "/团队/长路径/".repeat(8) + "\u202e甲";
+  const project = { appId: "team-counter", host: "desktop", trusted: true, cwd };
+  await page.keyboard.press("Tab");
+  for (const hasConsole of [false, true, false]) {
+    await page.evaluate((ctx) => window.__listeners["context.changed"](ctx), {
+      ...project,
+      capabilities: { packageAssets: { hasConsole } },
+    });
+    assert.equal(await focusId(page), "increment");
+    const box = await page.locator("#increment").boundingBox();
+    assert.ok(box.y >= 4 && box.y + box.height <= 346);
+  }
 });
 
 test("host failure is visible and a later context event recovers the view", async (t) => {

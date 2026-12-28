@@ -9,6 +9,8 @@ const retry = document.querySelector("#retry");
 const terminal = document.querySelector("#terminal");
 const command = terminal.querySelector("code");
 const initialTitle = document.title;
+const countTitle = document.querySelector("#count-title");
+const initialCountTitle = countTitle.textContent;
 const count = document.querySelector("#count");
 const increment = document.querySelector("#increment");
 const reset = document.querySelector("#reset");
@@ -158,11 +160,13 @@ function displayPath(path) {
 
 function showWorkspace(text, label, options = {}) {
   const { path = "", trusted = false, action = "", appId = "", hasConsole } = options;
+  const active = acceptsInput() ? document.querySelector(".actions button:focus-visible") : null;
+  const before = active?.getBoundingClientRect();
   const shown = displayPath(path);
   const content = shown || text;
   if (workspaceText.textContent !== content || workspace.title !== shown) {
     clearSelectionIn(workspace, command);
-    contextTitle.textContent = shown === path ? "当前工作区" : "当前工作区 · JSON";
+    contextTitle.textContent = shown === path ? "当前工作区" : "当前工作区 · JSON 转义";
     workspaceText.textContent = content;
     workspace.title = shown;
     updatePath(false);
@@ -176,12 +180,17 @@ function showWorkspace(text, label, options = {}) {
   showContextControl(retry, Boolean(action));
   const title = appId || initialTitle;
   if (document.title !== title) document.title = title;
+  const countLabel = hasConsole ? "本页计数 · 独立于 CLI" : initialCountTitle;
+  if (countTitle.textContent !== countLabel) countTitle.textContent = countLabel;
   const launch = appId && hasConsole ? `code-shell panel console ${appId}` : "";
   if (command.textContent !== launch) {
     clearSelectionIn(command);
     command.textContent = launch;
     showContextControl(terminal, Boolean(launch));
   }
+  // Late workspace details can push a focused button out of a shallow dock.
+  if (before && before.top >= 0 && before.bottom <= innerHeight)
+    active.scrollIntoView({ block: "nearest" });
 }
 
 function renderContext(context) {
