@@ -593,6 +593,11 @@ Tab 聚焦可选中 `overview`，再自行复制到视频工作台的常驻 CLI 
 桌面端确认未安装常驻 CLI 时，这里只显示“与独立命令行工具交换工程”，可按上面的
 `node` 示例核对工程并手动交换 JSON。旧宿主未提供安装信息时保留原有命令提示。
 
+常驻控制台的 `:help` 返回 `result.example`，可将 `["overview"]` 整行粘贴运行。
+用 `:commands --read-only 工程 ID` 查找核对命令。单个命令帮助中的 `result.inputExample`
+是请求文件内容。在已有 CLI 工程中，将 `:help inspect` 的示例对象保存为 `asset.json`，
+再执行 `inspect --input-file asset.json` 可读第一个素材条目。
+
 在空目录里也可以直接执行 `overview`。它只读指定目录的 CLI 工程，无需请求文件、
 素材或模型。`result.exists` 为 `false` 时，可按需执行 `init` 新建工程。已有工程时，
 `overview` 返回版本、素材数和活动序列的画幅、帧率、片段数与时长，可用 `inspect`
@@ -613,8 +618,13 @@ Host 私有任务。文件是正式 schema-2 编辑文档，时间为每秒 2400
 其中 `expectedRevision` 取自最近一次 `inspect` 返回的 `result.revision`。
 一次成功批次仅增加一个文档修订。已审批旁白依赖改变时撤销旧审批。
 
-`validate` 可验证当前 CLI 工程或显式指定的 `documentFile`。面板顶部的“打开工程”
-提供两个 JSON 交接入口。即使打开了同名文件，面板自动保存也只更新面板副本。
+`validate` 默认校验当前 CLI 工程。核对面板下载的 JSON 时，可将
+`{"documentFile":"面板工程.video-project.json"}` 中的文件名换成实际路径，保存为
+`check.json`，在常驻控制台执行 `validate --input-file check.json`。即使尚未初始化
+CLI 工程，也可读取文件的 `result.id` 和 `result.documentRevision`。这一步不会导入文件，
+也不会返回目标 CLI 版本。运行 `overview` 核对目标目录（顶层 `project`）和工程 ID。
+
+面板顶部的“打开工程”提供两个 JSON 交接入口。即使打开了同名文件，面板自动保存也只更新面板副本。
 已有工程与所选 JSON 同名时，若工程 ID 不同，或同一工程的文件修订号较小，
 面板会在切换前显示文件名、工程 ID 和文档修订号供核对。取消会保留当前内容。
 空白的未命名项目仍可直接打开备份。

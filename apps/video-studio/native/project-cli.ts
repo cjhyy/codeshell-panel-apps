@@ -81,7 +81,7 @@ const commands = [
     readOnly: true,
     inputSchema: objectSchema({}),
     description:
-      "只读查看所选目录的 CLI 工程版本、当前序列和素材数量。空目录也可用，不创建文件，不读取桌面面板工程或原素材。",
+      "直接执行 overview，只读查看 CLI 工程摘要、当前序列和素材数量。核对项目目录（顶层 project）和工程 ID（result.id）。文档修订号是 result.documentRevision，导入时 expectedRevision 使用 CLI 版本字符串 result.revision。空目录也可用，不创建文件，不读取桌面面板工程或原素材。",
   },
   {
     name: "init",
@@ -109,13 +109,14 @@ const commands = [
       format: { enum: ["tree", "json"] },
     }),
     description:
-      "只读分页查看 CLI 工程。将 overview 的 result.inspectInput 单独保存为 page.json，执行 inspect --input-file page.json 查看当前序列。path 取自 result.activeSequencePath，版本 expectedRevision 取自 result.revision。示例读取 /assets 的首个素材，改用 /sequences 可查看序列。翻页时保持版本一致，nextOffset 为 null 时停止。",
+      "只读分页查看 CLI 工程。直接执行 inspect 会读取根节点，可能显示素材明细。将 overview 的 result.inspectInput 单独保存为 page.json，执行 inspect --input-file page.json 查看当前序列。path 取自 result.activeSequencePath，版本 expectedRevision 取自 result.revision。inputExample 是读取 /assets 首项的请求文件内容，改用 /sequences 可查看序列。翻页时保持版本一致，nextOffset 为 null 时停止。",
   },
   {
     name: "validate",
     readOnly: true,
     inputSchema: objectSchema({ documentFile: stringSchema }),
-    description: "Validate the saved project, or an explicitly supplied schema-2 JSON file.",
+    description:
+      "只读校验当前 CLI 工程。验证面板下载的工程 JSON 时，将 inputExample 中的 documentFile 改为文件路径，把该对象另存为 check.json，执行 validate --input-file check.json。可在空目录核对文件的工程 ID（result.id）和文档修订号（result.documentRevision）。指定文件时不会导入或返回 CLI 版本。Validate the saved project, or an explicitly supplied schema-2 JSON file.",
   },
   {
     name: "edit",
@@ -178,7 +179,7 @@ const commands = [
       ),
     }),
     description:
-      "Validate export settings, rational frame count, encoder names and the audio-plan summary. Planning produces no media.",
+      "只读核对导出设置、帧数、编码器和音频计划，不渲染视频。Validate export settings, rational frame count, encoder names and the audio-plan summary. Planning produces no media.",
   },
   {
     name: "import",
@@ -328,7 +329,10 @@ export async function runProjectCli(argv: string[], cwd = process.cwd()): Promis
         time: "240000 ticks/second; frameRate is {numerator,denominator}. Media commands take seconds.",
         media:
           "add-media registers local files read in place (video-studio-media.json); render/voiceover/transcribe/frames run on this device with FFmpeg, Chrome, voice engines and Whisper. Device state lives in VIDEO_STUDIO_CLI_HOME or ~/.cache/video-studio-cli.",
-        inputExamples: { inspect: { path: "/assets", limit: 1 } },
+        inputExamples: {
+          inspect: { path: "/assets", limit: 1 },
+          validate: { documentFile: "面板工程.video-project.json" },
+        },
         editExample: {
           expectedRevision: "<inspect revision>",
           label: "重命名",

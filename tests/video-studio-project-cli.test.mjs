@@ -150,6 +150,40 @@ test("relocated installed CLI discovers commands and Skill without a project, cr
   assert.match(skill, /bundled-video-studio-cli-not-found/);
 });
 
+test("read-only help distinguishes the panel JSON revision from the target CLI version", async (t) => {
+  const f = await fixture(t);
+  const { commands, inputExamples } = (await f.run("ops")).result;
+  const description = (name) => commands.find((item) => item.name === name && item.readOnly).description;
+  assert.match(description("overview"), /核对.*工程 ID.*result\.id/);
+  assert.match(description("overview"), /文档修订.*result\.documentRevision.*版本.*result\.revision/);
+  assert.match(description("inspect"), /根节点.*素材/);
+  assert.match(description("inspect"), /inputExample.*请求文件/);
+  assert.match(description("validate"), /校验.*面板.*JSON.*check\.json.*validate --input-file check\.json/);
+  assert.match(description("validate"), /saved project/);
+  assert.match(description("plan"), /导出设置.*export settings/);
+
+  const { result: target } = await f.run("init", { name: "同名工程" });
+  const original = await f.bytes();
+  const panel = { ...await f.document(), id: "panel-copy", revision: 13 };
+  const request = inputExamples.validate;
+  assert.deepEqual(request, { documentFile: "面板工程.video-project.json" });
+  const file = join(f.project, request.documentFile);
+  await writeFile(file, JSON.stringify(panel));
+  const { result: checked } = await f.run("validate", request);
+  assert.equal(checked.valid, true);
+  assert.equal(checked.id, panel.id);
+  assert.equal(checked.documentRevision, panel.revision);
+  assert.equal("revision" in checked, false, "The file check does not issue a target revision");
+  const current = (await f.run("overview")).result;
+  assert.equal(checked.name, current.name);
+  assert.equal(current.id, target.id);
+  assert.notEqual(checked.id, current.id);
+  assert.equal(current.revision, target.revision);
+  assert.equal(current.documentRevision, target.documentRevision);
+  assert.deepEqual(await f.bytes(), original);
+  assert.equal(await readFile(file, "utf8"), JSON.stringify(panel));
+});
+
 test("overview guides an empty CLI project and summarizes a saved timeline without writing", async (t) => {
   const f = await fixture(t);
   const empty = await f.run("overview");
