@@ -340,6 +340,49 @@ test("notes --summary pages only titles and IDs from the selected project, witho
   assert.deepEqual([await snapshot(project), await snapshot(cwd)], before);
 });
 
+test("notes --id selects just one exact record without leaking other notes or falling back to full output", async t => {
+  const f = await fixture(t);
+  const doc = createEmptyNotes("2026-10-01T00:00:00Z");
+  const ids = ["cli.1", "CLI.1", "a".repeat(96)];
+  for (const [index, id] of ids.entries()) {
+    doc.entries.push(createNote({
+      title: '同名 "引号" #提示', body: "PRIVATE_BODY_" + index, tags: ["PRIVATE_TAG_" + index], links: [],
+    }, { id, now: doc.updatedAt }));
+  }
+  await mkdir(join(f.project, "portfolio"));
+  await writeFile(join(f.project, "portfolio/journal.json"), serializeNotes(doc));
+  const path = "portfolio/归档 #提示.json";
+  const archive = createEmptyNotes(doc.updatedAt);
+  archive.entries.push(createNote({ title: "其他归档", body: "仅此归档", tags: [], links: [] },
+    { id: ids[0], now: doc.updatedAt }));
+  await writeFile(join(f.project, path), serializeNotes(archive));
+  await writeFile(join(f.project, "选择 #提示.json"), JSON.stringify({ path }));
+  const before = await snapshot(f.project);
+  for (const [index, id] of ids.entries()) {
+    const receipt = f.invoke("notes", {}, { args: ["--id", id] });
+    assert.deepEqual(receipt.result, { path: "portfolio/journal.json", note: doc.entries[index] });
+  }
+  const selected = f.invoke("notes", undefined, {
+    cwd: f.root, args: ["--project", f.project, "--id", "cli.1", "--input-file", "选择 #提示.json"],
+  });
+  assert.deepEqual(selected.result, { path, note: archive.entries[0] });
+  const missing = f.invoke("notes", {}, { args: ["--id", "cli"], expected: 2 });
+  assert.equal(missing.error.code, "NOTE_NOT_FOUND");
+  assert.equal(missing.result, undefined);
+  assert.equal(f.invoke("ops", {}, { args: ["--id", "cli.1"], expected: 2 }).error.code, "INVALID_ARGUMENT");
+  for (const args of [["--id"], ["--id", "cli.1", "--id", "CLI.1"],
+    ["--id", ids[2] + "A"], ["--id", "cli.1 #PRIVATE_MARKER"], ["--id", "cli.1", "--summary"],
+    ["--summary", "--id", "cli.1"], ["--id", "cli.1", "--page", "1"]]) {
+    const receipt = f.invoke("notes", {}, { args, expected: 2 });
+    assert.equal(receipt.error.code, "INVALID_ARGUMENT");
+    assert.doesNotMatch(JSON.stringify(receipt), /PRIVATE_|同名/u);
+  }
+  const ledger = f.invoke("notes", { ledger: "unused.json" }, { args: ["--id", "cli.1"], expected: 2 });
+  assert.equal(ledger.error.code, "INVALID_INPUT");
+  assert.match(f.invoke("ops").result.inputSchemas.notes.description, /notes --id/u);
+  assert.deepEqual(await snapshot(f.project), before);
+});
+
 test("summary flags reject ambiguous pages and other commands before a write can run", async t => {
   const f = await fixture(t);
   await writeFile(join(f.project, "empty.json"), serializeNotes(createEmptyNotes("2026-10-01T00:00:00Z")));

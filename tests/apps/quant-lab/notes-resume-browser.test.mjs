@@ -93,6 +93,34 @@ async function withResidentNotes(check) {
   }
 }
 
+test("note ID filter never turns a longer or malformed terminal value into another ID", () =>
+  withResidentNotes(async (page, resume) => {
+    const doc = createEmptyNotes("2026-10-01T00:00:00Z");
+    const full = "z".repeat(96);
+    for (const id of ["beta", "BETA", full]) {
+      doc.entries.push(createNote({ title: '同名 "引号" #提示', body: "模拟正文", tags: [], links: [] },
+        { id, now: doc.updatedAt }));
+    }
+    await resume(serializeNotes(doc));
+    const filter = page.locator("#notes-filter-id");
+    const matches = async value => {
+      await filter.focus();
+      await filter.selectText();
+      await page.keyboard.insertText(value);
+      return page.locator(".note-card").evaluateAll(rows => rows.map(row => row.dataset.noteId));
+    };
+    for (const value of [full + "A", full + " #提示", "be\nta", '"beta" #提示', '""', '" beta "',
+      JSON.stringify(doc.entries[0].title), JSON.stringify(["beta", "BETA"]), JSON.stringify({ id: "beta" })]) {
+      assert.deepEqual(await matches(value), []);
+      assert.match(await page.textContent("#notes-empty"), /ID 格式无效/u);
+    }
+    assert.deepEqual(await matches(JSON.stringify(full)), [full]);
+    assert.deepEqual(await matches("BETA"), ["BETA"]);
+    assert.deepEqual(await matches('"beta"'), ["beta"]);
+    await page.locator('[data-note-action="edit"]').press("Enter");
+    assert.equal(await page.inputValue("#notes-edit-id"), "beta");
+  }));
+
 test("notes keyboard cancel returns to the matching ID after an external edit", () =>
   withResidentNotes(async (page, resume) => {
     const targets = [];

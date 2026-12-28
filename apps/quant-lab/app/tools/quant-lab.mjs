@@ -18,7 +18,7 @@ import {
   walkForward,
 } from "../engine.mjs";
 import { deriveHoldings, parseTransactions } from "../portfolio.mjs";
-import { MAX_NOTES_BYTES, NOTES_PATH, buildReviewTimeline, parseNotes } from "../notes.mjs";
+import { MAX_NOTES_BYTES, NOTES_PATH, buildReviewTimeline, isNoteId, parseNotes } from "../notes.mjs";
 
 const INPUT_BYTES = 64 * 1024;
 const DATA_BYTES = 16 * 1024 * 1024;
@@ -167,7 +167,7 @@ const schemas = {
   },
   portfolio: object({ ledger: string }),
   notes: {
-    description: `notes 返回完整笔记与时间线。notes --summary [--page N] 按最近更新列出 ID 与标题，可指定 path，不能带 ledger。默认第 1 页，每页 ${NOTES_PAGE_SIZE} 条。page 是当前页，total 是总条数，totalPages 是总页数。空列表保留第 1 页。`,
+    description: `notes --summary [--page N] 按最近更新列出笔记 ID 与标题。默认第 1 页，每页 ${NOTES_PAGE_SIZE} 条。page 是当前页，total 是总条数，totalPages 是总页数。空列表保留第 1 页。notes --id <完整ID> 区分大小写，只返回匹配的单条笔记详情。两种查询互斥，均可指定 path，不能带 ledger。单独运行 notes 返回全部笔记和时间线。`,
     ...object({ path: string, ledger: string }),
   },
 };
@@ -443,11 +443,19 @@ function notesSummary(entries, page) {
   };
 }
 
-export async function runQuantLab(command, input, { project = process.cwd(), notesPage } = {}) {
-  const selectedPackage = await packageIdentity();
-  command = aliases[command] ?? command;
+function validateNotesOptions(command, notesPage, noteId) {
   if (notesPage !== undefined && command !== "notes")
     throw failure("INVALID_ARGUMENT", "--summary 仅适用于 notes");
+  if (noteId === undefined) return;
+  if (command !== "notes") throw failure("INVALID_ARGUMENT", "--id 仅适用于 notes");
+  if (notesPage !== undefined) throw failure("INVALID_ARGUMENT", "--id 不能与 --summary 或 --page 同用");
+  if (!isNoteId(noteId)) throw failure("INVALID_ARGUMENT", "--id 需要完整笔记 ID，请先用 notes --summary 查看");
+}
+
+export async function runQuantLab(command, input, { project = process.cwd(), notesPage, noteId } = {}) {
+  const selectedPackage = await packageIdentity();
+  command = aliases[command] ?? command;
+  validateNotesOptions(command, notesPage, noteId);
   if (command === "ops" || command === "--help")
     return {
       ok: true,
@@ -530,12 +538,16 @@ export async function runQuantLab(command, input, { project = process.cwd(), not
           "No current prices supplied; market value and unrealized P&L remain unavailable.",
       };
     } else if (command === "notes") {
-      if (notesPage !== undefined && input.ledger)
-        throw failure("INVALID_INPUT", "notes --summary 不使用账本，请移除 ledger 或使用完整 notes");
+      if ((notesPage !== undefined || noteId !== undefined) && input.ledger)
+        throw failure("INVALID_INPUT", "笔记摘要和单条详情不使用账本，请移除 ledger");
       const path = input.path ?? NOTES_PATH;
       const document = parseNotes(await readProjectFile(root, path, MAX_NOTES_BYTES, input.path ? "input.path" : NOTES_PATH));
       if (notesPage !== undefined) {
         result = { path, ...notesSummary(document.entries, notesPage) };
+      } else if (noteId !== undefined) {
+        const note = document.entries.find(entry => entry.id === noteId);
+        if (!note) throw failure("NOTE_NOT_FOUND", "未找到该笔记，请用 notes --summary 核对完整 ID 和大小写");
+        result = { path, note };
       } else {
         const ledger = input.ledger
           ? parseTransactions(await readProjectFile(root, input.ledger, DATA_BYTES, "input.ledger")).ledger
@@ -626,10 +638,10 @@ export async function main(argv = process.argv.slice(2), { readStdin = true } = 
     project = process.cwd(),
     inputFile;
   const used = new Set();
-  let page = 1;
+  let page = 1, noteId;
   for (let index = 0; index < argv.length; index++) {
     const token = argv[index];
-    if (["--project", "--input-file", "--summary", "--page"].includes(token)) {
+    if (["--project", "--input-file", "--summary", "--page", "--id"].includes(token)) {
       if (used.has(token)) throw failure("INVALID_ARGUMENT", `Duplicate option: ${token}`);
       used.add(token);
       if (token === "--summary") continue;
@@ -637,6 +649,7 @@ export async function main(argv = process.argv.slice(2), { readStdin = true } = 
       if (!value || value.startsWith("--"))
         throw failure("INVALID_ARGUMENT", `${token} requires a value`);
       if (token === "--project") project = value;
+      else if (token === "--id") noteId = value;
       else if (token === "--page") {
         if (!/^[1-9]\d*$/u.test(value) || !Number.isSafeInteger(Number(value)))
           throw failure("INVALID_ARGUMENT", "--page 需要从 1 开始的整数");
@@ -647,8 +660,8 @@ export async function main(argv = process.argv.slice(2), { readStdin = true } = 
   }
   if (used.has("--page") && !used.has("--summary"))
     throw failure("INVALID_ARGUMENT", "请使用 notes --summary --page N");
-  if (used.has("--summary") && command !== "notes")
-    throw failure("INVALID_ARGUMENT", "--summary 仅适用于 notes");
+  const notesPage = used.has("--summary") ? page : undefined;
+  validateNotesOptions(command, notesPage, noteId);
   if (command === "ops" || command === "--help") {
     if (inputFile) throw failure("INVALID_ARGUMENT", "ops does not accept an input file");
     return runQuantLab(command, {}, { project });
@@ -682,7 +695,7 @@ export async function main(argv = process.argv.slice(2), { readStdin = true } = 
     }
   }
   return runQuantLab(command, text.trim() ? json(text) : {}, {
-    project, notesPage: used.has("--summary") ? page : undefined,
+    project, notesPage, noteId,
   });
 }
 
@@ -710,6 +723,7 @@ if (invokedPath && pathToFileURL(invokedPath).href === import.meta.url) {
         "INVALID_INPUT",
         "INVALID_PATH",
         "FILE_NOT_FOUND",
+        "NOTE_NOT_FOUND",
         "INPUT_TOO_LARGE",
         "WORK_LIMIT",
       ].includes(code)

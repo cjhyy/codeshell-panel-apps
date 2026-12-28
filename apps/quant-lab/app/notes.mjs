@@ -72,9 +72,13 @@ function iso(value, path) {
   return new Date(milliseconds).toISOString();
 }
 
+export function isNoteId(value) {
+  return typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/u.test(value);
+}
+
 function noteId(value, path) {
   const result = string(value, path, 96);
-  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/u.test(result)) {
+  if (!isNoteId(result)) {
     fail("invalid-id", path, "safe note id required");
   }
   return result;

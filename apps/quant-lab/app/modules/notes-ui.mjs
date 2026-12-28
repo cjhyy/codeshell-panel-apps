@@ -1,4 +1,4 @@
-import { buildDecisionFacts, buildReviewTimeline, resolveNoteLinks } from "../notes.mjs";
+import { buildDecisionFacts, buildReviewTimeline, isNoteId, resolveNoteLinks } from "../notes.mjs";
 import { NotesStoreConflictError, commitNoteChange, loadNotes } from "../notes-store.mjs";
 import { readNoteReferences } from "./notes-references.mjs";
 
@@ -186,8 +186,19 @@ export function createNotesController({
     return (composition?.control === control ? composition.value : control.value).trim();
   }
 
-  function filteredEntries() {
-    const id = filterText(elements.filterId);
+  function noteIdFilter() {
+    // Validate the entire paste. A maxlength would truncate a longer value to a real ID.
+    let value = filterText(elements.filterId);
+    if (!value) return "";
+    if (value.startsWith('"')) {
+      try { value = JSON.parse(value); }
+      catch { return null; }
+    }
+    return isNoteId(value) ? value : null;
+  }
+
+  function filteredEntries(id) {
+    if (id === null) return [];
     const instrumentInput = filterText(elements.filterInstrument);
     const instrument = instrumentInput.toLocaleUpperCase("zh-CN");
     const resolved = resolveAShare(instrumentInput);
@@ -217,15 +228,18 @@ export function createNotesController({
     const focusedId = focused?.closest?.("#notes-list .note-card")?.dataset.noteId;
     let restoreFocus;
     elements.list.replaceChildren();
-    const entries = filteredEntries().slice().sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt) || a.id.localeCompare(b.id));
+    const id = noteIdFilter();
+    const entries = filteredEntries(id).sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt) || a.id.localeCompare(b.id));
     const completeness = state.document ? facts() : null;
     elements.count.textContent = completeness?.status === "available"
       ? `${entries.length} 条 · ${completeness.linkedTransactions} 笔交易有笔记 / ${completeness.unlinkedTransactions} 笔无关联笔记`
       : `${entries.length} 条${completeness ? " · 交易关联待核对" : ""}`;
     elements.empty.hidden = entries.length > 0;
-    elements.empty.textContent = state.document?.entries.length
-      ? "没有匹配的笔记。请核对完整 ID 和其他筛选条件，或重新读取项目笔记。"
-      : "尚无笔记。点击「新建笔记」开始记录。";
+    elements.empty.textContent = id === null
+      ? "笔记 ID 格式无效。请粘贴完整 ID 或 JSON 中带双引号的 ID，不含标题或其他字段。"
+      : state.document?.entries.length
+        ? "没有匹配的笔记。请核对完整 ID 和其他筛选条件，或重新读取项目笔记。"
+        : "尚无笔记。点击「新建笔记」开始记录。";
     for (const note of entries) {
       const resolved = resolveNoteLinks(note, sourceContext());
       const card = document.createElement("article");
