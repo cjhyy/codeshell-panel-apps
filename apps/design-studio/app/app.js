@@ -579,11 +579,18 @@ function chooseRenderer(next, {persist = true} = {}) {
   if (persist) void hostCall("storage.set", {key:scopedStorageKey("rendererMode"),value:next}).catch(() => undefined);
 }
 
-async function loadRendererPreference(expectedEpoch = workspaceEpoch) {
+async function loadWorkspacePreferences(expectedEpoch) {
   const ticket = rendererPreferenceGeneration, key = scopedStorageKey("rendererMode");
-  const value = await hostCall("storage.get", {key}).catch(() => null);
-  if (expectedEpoch !== workspaceEpoch || ticket !== rendererPreferenceGeneration) return;
-  chooseRenderer(["gpu", "browser"].includes(value) ? value : "gpu", {persist:false});
+  const [mode, preferences] = await Promise.all([
+    hostCall("storage.get", { key }).catch(() => null),
+    hostCall("storage.get", { key: "uiPreferences" }).catch(() => null),
+  ]);
+  if (expectedEpoch !== workspaceEpoch) return;
+  showGrid = typeof preferences?.showGrid === "boolean" ? preferences.showGrid : true;
+  snapEnabled = typeof preferences?.snapEnabled === "boolean" ? preferences.snapEnabled : true;
+  if (ticket === rendererPreferenceGeneration) {
+    chooseRenderer(["gpu", "browser"].includes(mode) ? mode : "gpu", {persist:false});
+  }
 }
 
 function advanceDocumentEpoch() {
@@ -8351,10 +8358,7 @@ function updateContext(next) {
   context = nextContext;
   if (workspaceChanged || wasTrusted !== context.trusted) resetFileHints();
   else if (hadConsole !== hasPanelConsole(context)) syncFileConsole();
-  if (workspaceChanged) {
-    chooseRenderer("gpu", {persist:false});
-    void loadRendererPreference(workspaceEpoch);
-  }
+  if (workspaceChanged) chooseRenderer("gpu", {persist:false});
   if (wasVisible !== (context.visible !== false)) refreshPanelVisibility();
   else if (controlsChanged) {
     syncGpuRenderer();
@@ -8709,6 +8713,10 @@ async function initializeWorkspaceDocument(expectedWorkspaceEpoch = workspaceEpo
   setWorkspaceLoading(true);
   document.querySelector("#recovery-reload").disabled = true;
   try {
+    // A renderer change finishes inline text. Keep the canvas inert until
+    // the current project's renderer and editing preferences have settled.
+    await loadWorkspacePreferences(expectedWorkspaceEpoch);
+    assertWorkspaceEpoch(expectedWorkspaceEpoch);
     const initializationWorkspaceIdentity = context.cwd ?? null;
     const workspaceRoot = initializationWorkspaceIdentity ?? "preview";
     if (context.trusted !== true) {
@@ -11200,15 +11208,6 @@ async function initialize() {
 
   initialContextPending = false;
   const initializationWorkspaceEpoch = workspaceEpoch;
-  await loadRendererPreference(initializationWorkspaceEpoch);
-  if (initializationWorkspaceEpoch !== workspaceEpoch) return;
-  const uiPreferences = await hostCall("storage.get", { key: "uiPreferences" }).catch(() => null);
-  if (initializationWorkspaceEpoch !== workspaceEpoch) return;
-  if (uiPreferences && typeof uiPreferences === "object") {
-    if (typeof uiPreferences.showGrid === "boolean") showGrid = uiPreferences.showGrid;
-    if (typeof uiPreferences.snapEnabled === "boolean") snapEnabled = uiPreferences.snapEnabled;
-    renderAll();
-  }
   try {
     await initializeWorkspaceDocument(initializationWorkspaceEpoch);
   } catch (error) {

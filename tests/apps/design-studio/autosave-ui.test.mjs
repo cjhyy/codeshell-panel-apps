@@ -784,6 +784,89 @@ for (const inline of [true, false]) {
   });
 }
 
+test("resident project switches restore grid and snap independently, including missing or partial preferences", async t => {
+  const f = await fixture(t);
+  const { page } = f;
+  const flags = () => page.locator("#toggle-grid, #toggle-snap").evaluateAll(buttons =>
+    buttons.map(button => button.getAttribute("aria-pressed")));
+  const switchTo = async scope => {
+    await page.evaluate(scope => window.switchAutosaveProject(scope), scope);
+    await page.waitForFunction(() => !document.querySelector(".workspace").inert);
+    return flags();
+  };
+  await page.locator("#toggle-snap").click();
+  f.records.set("/project/B:uiPreferences", { showGrid: true, snapEnabled: true });
+  assert.deepEqual(await switchTo("/project/B"), ["true", "true"]);
+  await page.locator("#toggle-grid").click();
+  await page.evaluate(() => window.codeshellPanel.call("workspace.info", {}));
+  assert.deepEqual(f.records.get("/project/B:uiPreferences"), { showGrid: false, snapEnabled: true });
+  assert.deepEqual(f.records.get("/project/A:uiPreferences"), { showGrid: true, snapEnabled: false });
+  assert.deepEqual(await switchTo("/project/C"), ["true", "true"]);
+  assert.deepEqual(await switchTo("/project/A"), ["true", "false"]);
+  f.records.set("/project/D:uiPreferences", { showGrid: false, snapEnabled: "legacy" });
+  assert.deepEqual(await switchTo("/project/D"), ["false", "true"]);
+  assert.deepEqual(await switchTo("/project/B"), ["false", "true"]);
+  await page.evaluate(() => {
+    window.updateAutosaveContext({});
+    window.showPanel(false);
+    window.showPanel(true);
+  });
+  await repaint(page);
+  const prefs = f.calls.filter(call => call.key === "uiPreferences");
+  assert.deepEqual(prefs.filter(call => call.method === "storage.get").map(call => call.scope),
+    ["/project/A", "/project/B", "/project/C", "/project/A", "/project/D", "/project/B"]);
+  assert.deepEqual(prefs.filter(call => call.method === "storage.set").map(call => call.scope), ["/project/A", "/project/B"]);
+  assert.deepEqual(f.errors, []);
+});
+
+test("resident project preferences settle before editing and stale replies cannot confirm hidden text", { timeout: 10000 }, async t => {
+  const f = await residentLayers(t, { clock: true });
+  const { page } = f;
+  const original = f.files.get("/project/A:" + initialPath);
+  f.files.set("/project/B:" + initialPath, JSON.stringify({ ...JSON.parse(original), name: "Other" }));
+  f.records.set("/project/B:uiPreferences", { showGrid: false, snapEnabled: false });
+  const ready = title => page.waitForFunction(title => !document.querySelector(".workspace").inert &&
+    document.querySelector("#prop-document-name").value === title, title);
+  const hold = f.pauseCall("storage.get", params => params.key.startsWith("rendererMode."));
+  await page.evaluate(() => window.switchAutosaveProject("/project/B"));
+  await hold.entered;
+  const mode = f.calls.find(call => call.scope === "/project/B" && call.key?.startsWith("rendererMode."));
+  f.records.set("/project/B:" + mode.key, "browser");
+  await repaint(page);
+  assert.equal(await page.locator(".workspace").evaluate(el => el.inert), true);
+  hold.release();
+  await ready("Other");
+  assert.equal(await page.locator("#renderer-mode").inputValue(), "browser");
+  assert.equal(await page.locator("#toggle-grid").getAttribute("aria-pressed"), "false");
+
+  // A delayed reply from A must not switch B back to GPU or confirm B's pending text.
+  const stale = f.pauseCall("storage.get", params => params.key.startsWith("rendererMode."));
+  await page.evaluate(() => window.switchAutosaveProject("/project/A"));
+  await stale.entered;
+  await page.evaluate(() => window.switchAutosaveProject("/project/B"));
+  await ready("Other");
+  await page.locator('.layer-row[data-id="title"]').click();
+  await page.locator("#stage").press("Enter");
+  const editor = page.locator("#inline-text-editor");
+  await editor.fill("未确认");
+  await page.evaluate(() => { window.showPanel(false); window.updateAutosaveContext({}); });
+  stale.release();
+  await repaint(page);
+  await page.clock.fastForward(2000);
+  await page.evaluate(() => window.showPanel(true));
+  await repaint(page);
+  assert.equal(await editor.isVisible(), true);
+  assert.equal(await editor.inputValue(), "未确认");
+  assert.equal(await page.locator("#renderer-mode").inputValue(), "browser");
+  assert.equal(await page.locator("#toggle-grid").getAttribute("aria-pressed"), "false");
+  await editor.press("Escape");
+  await page.clock.fastForward(2000);
+  await page.evaluate(() => window.codeshellPanel.call("workspace.info", {}));
+  assert.equal(f.calls.some(call => call.method === "workspace.writeText"), false);
+  assert.equal(f.files.get("/project/A:" + initialPath), original);
+  assert.deepEqual(f.errors, []);
+});
+
 test("resident panel keeps unfinished text, then resumes the earlier edit's autosave on cancel", async t => {
   const f = await residentLayers(t, { clock: true });
   const { page } = f;
