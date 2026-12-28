@@ -30,7 +30,9 @@ const entry = fileURLToPath(
   new URL("../../../apps/video-download/app/tools/environment.mjs", import.meta.url),
 );
 const supported = process.platform !== "win32";
-const pause = (milliseconds) => new Promise((done) => setTimeout(done, milliseconds));
+// Poll the child fixture on real time even when the probe deadline is virtual.
+const realTimeout = setTimeout;
+const pause = (milliseconds) => new Promise((done) => realTimeout(done, milliseconds));
 const networkDenied = () => {
   throw new Error("Unlisted network request");
 };
@@ -616,27 +618,58 @@ test(
   },
 );
 
+async function stoppingProbe(f) {
+  const started = join(f.root, "started");
+  const stopped = join(f.root, "stopped");
+  await withExecutable(
+    f,
+    "yt-dlp",
+    `
+      const fs = require("node:fs");
+      process.on("SIGTERM", () => setTimeout(() => {
+        fs.writeFileSync(process.env.FIXTURE_STOPPED, "stopped");
+        process.exit(0);
+      }, 30));
+      fs.writeFileSync(process.env.FIXTURE_STARTED, String(process.pid));
+      setTimeout(() => process.exit(9), 10000);
+    `,
+  );
+  await withExecutable(f, "ffmpeg", "console.log('ffmpeg version 8.0');");
+  return {
+    started,
+    env: { ...f.env, FIXTURE_STARTED: started, FIXTURE_STOPPED: stopped },
+    async assertStopped() {
+      const pid = Number(await readFile(started, "utf8"));
+      assert.ok(Number.isSafeInteger(pid) && pid > 1);
+      assert.throws(() => process.kill(-pid, 0), { code: "ESRCH" });
+      assert.equal(await readFile(stopped, "utf8"), "stopped");
+    },
+  };
+}
+
 test(
   "timeout waits for the owned version process to stop before recording the failure",
   { skip: !supported },
   async (t) => {
     const f = await fixture(t);
-    const stopped = join(f.root, "stopped");
-    await withExecutable(
-      f,
-      "yt-dlp",
-      `process.on('SIGTERM',()=>setTimeout(()=>{require('node:fs').writeFileSync(process.env.FIXTURE_STOPPED,'stopped');process.exit(0)},30));setInterval(()=>{},1000);`,
-    );
-    await withExecutable(f, "ffmpeg", "console.log('ffmpeg version 8.0');");
-    const result = await getEnvironment(f.project, {
+    const child = await stoppingProbe(f);
+    const probeTimeout = 2000;
+    // A busy machine can take longer than the test deadline just to start
+    // Node. Trigger the probe timer only once the real SIGTERM handler is armed.
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const pending = getEnvironment(f.project, {
       ...f.options,
       probe: undefined,
-      probeTimeout: 2000,
-      env: { ...f.env, FIXTURE_STOPPED: stopped },
+      probeTimeout,
+      env: child.env,
     });
+    await until(child.started);
+    t.mock.timers.tick(probeTimeout);
+    const result = await pending;
+    await child.assertStopped();
     assert.equal(result.result.ready, false);
     assert.equal(result.result.dependencies["yt-dlp"].error, "timeout");
-    assert.equal(await readFile(stopped, "utf8"), "stopped");
+    assert.equal((await f.read()).dependencies["yt-dlp"].error, "timeout");
   },
 );
 
@@ -645,25 +678,19 @@ test(
   { skip: !supported },
   async (t) => {
     const f = await fixture(t);
-    const started = join(f.root, "started"),
-      stopped = join(f.root, "stopped");
-    await withExecutable(
-      f,
-      "yt-dlp",
-      `require('node:fs').writeFileSync(process.env.FIXTURE_STARTED,'started');process.on('SIGTERM',()=>setTimeout(()=>{require('node:fs').writeFileSync(process.env.FIXTURE_STOPPED,'stopped');process.exit(0)},30));setInterval(()=>{},1000);`,
-    );
+    const child = await stoppingProbe(f);
     const controller = new AbortController();
     const result = getEnvironment(f.project, {
       ...f.options,
       probe: undefined,
       signal: controller.signal,
-      env: { ...f.env, FIXTURE_STARTED: started, FIXTURE_STOPPED: stopped },
+      env: child.env,
     });
     const rejection = assert.rejects(result, { code: "CANCELLED" });
-    await until(started);
+    await until(child.started);
     controller.abort();
     await rejection;
-    assert.equal(await readFile(stopped, "utf8"), "stopped");
+    await child.assertStopped();
     assert.deepEqual(await f.records(), []);
   },
 );
