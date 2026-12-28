@@ -62,6 +62,7 @@ async function openPanel(
     startupFault = null,
     waitForReady = true,
     initiallyHidden = false,
+    embedded = false,
     projectCases = {},
   } = {},
 ) {
@@ -514,14 +515,21 @@ async function openPanel(
     },
     { chatId, hostId, videoUrl, denyNode, startupFault, initiallyHidden, projectCases },
   );
-  await page.goto(baseUrl);
-  if (!waitForReady) return page;
+  const host = baseUrl + "/host";
+  if (embedded)
+    await page.route(host, (route) => route.fulfill({
+      contentType: "text/html",
+      body: '<input id="host-editor"><iframe name="panel" width="320" height="644" src="/"></iframe>',
+    }));
+  await page.goto(embedded ? host : baseUrl);
+  const view = embedded ? page.frame({ name: "panel" }) : page;
+  if (!waitForReady) return view;
   if (denyNode)
-    await page.waitForFunction(
+    await view.waitForFunction(
       () => document.querySelector("#shared-refresh")?.textContent === "手动重试",
     );
-  else await ready(page);
-  return page;
+  else await ready(view);
+  return view;
 }
 
 async function ready(page) {
@@ -3008,6 +3016,47 @@ test("offscreen task details return to the same keyboard target without starting
   assert.deepEqual(await page.evaluate(() => window.__serviceCalls.filter((c) => c.action !== "list")), []);
   assert.deepEqual(await hostCalls(page, "tasks.start"), []);
 });
+
+for (const target of ["Host", "History"]) {
+  test(`a delayed retry leaves the ${target} editor and saved task selection alone`, async (t) => {
+    const frame = await openIdlePanel(t, { embedded: true, width: 760, height: 720 });
+    const page = frame.page();
+    await frame.evaluate(async (id) => {
+      window.__emit("context.changed", { visible: true });
+      window.__jobs[id] = window.__chatJob({ id, source: "cli", status: "pending" });
+      window.__addChatJob({ source: "cli", status: "failed", finishedAt: 300 });
+      await window.__tickList(1);
+      window.__holdAction = "retry";
+    }, hostId);
+    await frame.locator("#tab-task").click();
+    await frame.locator(".task-overview-open").press("Enter");
+    await frame.locator("#task-search").fill(hostId);
+    await frame.locator("#tab-history").click();
+    const preferences = () => frame.evaluate(() =>
+      Object.entries(localStorage).filter(([key]) => key.startsWith("video-download.")).sort(),
+    );
+    const before = await preferences();
+    await frame.locator('[data-history-shortcut="retry"]').press("Enter");
+    await frame.waitForFunction(() => window.__releaseAction);
+    const host = page.locator("#host-editor");
+    await host.fill("draft");
+    assert.deepEqual(await frame.evaluate(() => [document.hidden, document.hasFocus()]), [false, false]);
+    const editor = target === "Host" ? host : frame.locator("#history-search");
+    if (target === "History") await editor.fill("draft");
+    await frame.evaluate(() => window.__releaseAction());
+    const updated = frame.locator(`[data-task-id="cli:${chatId}"][data-state="queued"]`);
+    await updated.waitFor({ state: "attached" });
+    await page.keyboard.type("-continued");
+    assert.equal(await editor.inputValue(), "draft-continued");
+    assert.equal(await frame.locator("#tab-history").getAttribute("aria-selected"), "true");
+    assert.equal(await frame.locator("#task-search").inputValue(), hostId);
+    assert.deepEqual(await preferences(), before);
+    assert.deepEqual(await frame.evaluate(() => window.__serviceCalls.filter((c) => c.action !== "list")), [
+      { action: "retry", id: chatId, expectedAttempt: 1 },
+    ]);
+    assert.deepEqual(await hostCalls(frame, "tasks.start"), []);
+  });
+}
 
 test("keyboard retry from history brings the exact CLI task and its actions into view at 320px", async (t) => {
   const page = await openPanel(t, { width: 320, height: 640 });

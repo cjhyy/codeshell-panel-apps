@@ -5255,9 +5255,13 @@ async function handleHistoryAction(event) {
       else if (projectContains(item.directory?.path))
         await downloadService.check(item.cliJobId, item.attempt);
       else await checkFiles(item, true);
+      // Disabling the retry button normally leaves focus on the body. If
+      // the user moved to the Host or another control, only sync the queue.
       if (
         action === "retry" &&
         !projectBinding?.invalidated &&
+        panelHasFocus() &&
+        (document.activeElement === document.body || document.activeElement === button) &&
         !document.querySelector("#page-history").hidden
       ) {
         const retried = allTasks().find((job) => job.queueId === item.queueId);
