@@ -118,6 +118,59 @@ test("visible workspace paths preserve the exact spaces used by the CLI", async 
   assert.equal(await workspace.innerText(), folder + "\nnext");
 });
 
+test("direction controls in a path are visible as the CLI's JSON string", async (t) => {
+  const page = await fixture(t, "pending", 280);
+  const workspace = page.locator("#workspace");
+  const cwd = '/项目/同名目录/Build\u202eLIVE/\u2066"客户"\u2069/\u009b\u2028';
+  const expected = String.raw`"/项目/同名目录/Build\u202eLIVE/\u2066\"客户\"\u2069/\u009b\u2028"`;
+  await page.evaluate((cwd) => window.__initialContext({ cwd }), cwd);
+  assert.equal(await workspace.getAttribute("title"), expected);
+  assert.match(await page.locator("#context-title").innerText(), /JSON/);
+  await page.locator("#toggle-path").press("Enter");
+  assert.equal(await workspace.innerText(), expected);
+  const selected = await workspace.evaluate((el) => {
+    window.getSelection().selectAllChildren(el);
+    return window.getSelection().toString();
+  });
+  assert.equal(JSON.parse(selected), cwd);
+  await page.locator("#toggle-path").press("Space");
+  assert.equal(await page.evaluate(() => window.getSelection().toString()), "");
+
+  await page.evaluate(() => window.__listeners["context.changed"]({ cwd: "/A\tB\u001bX\rY" }));
+  assert.equal(await workspace.innerText(), String.raw`"/A\tB\u001bX\rY"`);
+  const literal = String.raw`/项目/同名目录/Build\u202eLIVE`;
+  await page.evaluate((cwd) => window.__listeners["context.changed"]({ cwd }), literal);
+  assert.equal(await workspace.innerText(), literal);
+  assert.equal(await workspace.getAttribute("title"), literal);
+  assert.doesNotMatch(await page.locator("#context-title").innerText(), /JSON/);
+});
+
+test("selection cannot transfer between same-name projects or outlive a hidden command", async (t) => {
+  const page = await fixture(t, "pending", 320);
+  const context = { appId: "demo-counter", host: "desktop", trusted: true };
+  const update = (cwd, visible = true) =>
+    page.evaluate((ctx) => window.__listeners["context.changed"](ctx), {
+      ...context,
+      cwd,
+      visible,
+    });
+  const selection = () => page.evaluate(() => window.getSelection().toString());
+  const first = "/项目/English/同名 workspace";
+  const second = "/项目/中文/同名 workspace";
+  await update(first);
+  await page.locator("#workspace").evaluate((el) => window.getSelection().selectAllChildren(el));
+  assert.equal(await selection(), first);
+  await update(second);
+  assert.equal(await selection(), "");
+  await page.locator("#terminal code").click();
+  assert.equal(await selection(), "code-shell panel console demo-counter");
+  await update(second, false);
+  assert.equal(await selection(), "");
+  await page.locator("#count").evaluate((el) => window.getSelection().selectAllChildren(el));
+  await update(first);
+  assert.equal(await selection(), "0 次点击");
+});
+
 test("blank workspace data never advertises a trusted launch command", async (t) => {
   const page = await fixture(t);
   const context = { appId: "team-counter", host: "desktop", trusted: true };

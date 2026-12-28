@@ -25,9 +25,20 @@ function focusWorkspaceStatus() {
   contextTitle.scrollIntoView({ block: "nearest" });
 }
 
+function clearSelectionIn(...controls) {
+  const selection = window.getSelection();
+  if (!selection || selection.isCollapsed) return;
+  for (const control of controls) {
+    if (control.contains(selection.anchorNode) && control.contains(selection.focusNode))
+      return selection.removeAllRanges();
+  }
+}
+
 function updateInput() {
-  if (!acceptsInput()) spaceButton = null;
-  else if (restoreContextFocus) {
+  if (!acceptsInput()) {
+    spaceButton = null;
+    clearSelectionIn(workspace, command);
+  } else if (restoreContextFocus) {
     restoreContextFocus = false;
     if (document.hasFocus() && document.activeElement === document.body)
       focusWorkspaceStatus();
@@ -96,11 +107,7 @@ document.querySelector(".actions").addEventListener("keydown", (event) => {
 command.addEventListener("focus", () => {
   if (acceptsInput()) window.getSelection()?.selectAllChildren(command);
 });
-command.addEventListener("blur", () => {
-  const selection = window.getSelection();
-  if (selection && command.contains(selection.anchorNode) && command.contains(selection.focusNode))
-    selection.removeAllRanges();
-});
+command.addEventListener("blur", () => clearSelectionIn(command));
 
 function showContextControl(control, visible) {
   if (control.hidden === !visible) return;
@@ -126,6 +133,7 @@ function updatePath(expanded) {
 
 onButton(togglePath, (event) => {
   const expanded = !workspace.classList.contains("expanded");
+  if (!expanded) clearSelectionIn(workspace);
   updatePath(expanded);
   if (expanded && event.detail === 0) workspace.focus();
 });
@@ -133,10 +141,24 @@ const pathObserver = new ResizeObserver(() => {
   if (!workspace.classList.contains("expanded")) updatePath(false);
 });
 
+function displayPath(path) {
+  // Keep visible line breaks. Expose hidden controls as the :status JSON string.
+  const controls = /[\x00-\x09\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/gu;
+  if (!controls.test(path)) return path;
+  return JSON.stringify(path).replace(
+    controls,
+    (character) => "\\u" + character.charCodeAt(0).toString(16).padStart(4, "0"),
+  );
+}
+
 function showWorkspace(text, label, { path = "", trusted = false, action = "", appId = "" } = {}) {
-  if (workspaceText.textContent !== text || workspace.title !== path) {
-    workspaceText.textContent = text;
-    workspace.title = path;
+  const shown = displayPath(path);
+  const content = shown || text;
+  if (workspaceText.textContent !== content || workspace.title !== shown) {
+    clearSelectionIn(workspace, command);
+    contextTitle.textContent = shown === path ? "当前工作区" : "当前工作区 · JSON";
+    workspaceText.textContent = content;
+    workspace.title = shown;
     updatePath(false);
   }
   // Visibility and theme events can repeat unchanged workspace information.
@@ -187,7 +209,7 @@ function showConnectionFailure() {
 
 function disconnect() {
   panelVisible = false;
-  spaceButton = null;
+  updateInput();
   generation++;
   clearTimeout(slowTimer);
   pathObserver.disconnect();
