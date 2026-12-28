@@ -512,6 +512,9 @@ button {
   border-radius: 8px 8px 0 0;
   background: var(--surface);
 }
+#project-details:has(.project-cli[hidden]) dl {
+  border-radius: 8px;
+}
 #project-details dd {
   margin: 0;
   color: var(--ink);

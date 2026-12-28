@@ -307,6 +307,9 @@ async function openPanel(
               ...projectCase?.scope,
             },
             capabilities: {
+              ...(projectCase?.hasConsole !== undefined
+                ? { packageAssets: { hasConsole: projectCase.hasConsole } }
+                : {}),
               tasks: {
                 directoryBookmarks: true,
                 queueControl: true,
@@ -1806,6 +1809,106 @@ test("the resident CLI example selects one read-only command without waking the 
   assert.equal(await page.locator("#url-input").inputValue(), videoUrl);
   assert.deepEqual(await page.evaluate(() => window.__serviceCalls.filter((c) => c.action !== "list")), []);
   assert.deepEqual(await hostCalls(page, "tasks.start"), []);
+});
+
+async function setConsoleCapability(page, hasConsole) {
+  await page.evaluate(async (hasConsole) => {
+    const { capabilities } = await window.codeshellPanel.getContext();
+    window.__emit("context.changed", { capabilities: { ...capabilities, packageAssets: { hasConsole } } });
+  }, hasConsole);
+}
+
+test("a package without a console keeps project verification and skips even :status at 320px", async (t) => {
+  const cwd = "/fixture/项目\n目录";
+  const page = await openIdlePanel(t, {
+    width: 320, height: 644, projectCases: { "": { cwd, hasConsole: false } },
+  });
+  const details = page.locator("#project-details");
+  await details.locator("summary").press("Enter");
+  await details.locator("dd").first().waitFor();
+  assert.deepEqual(await details.locator("dd").allInnerTexts(), [
+    JSON.stringify(cwd), "fixture-host", "fixture-project", "fixture-root",
+  ]);
+  assert.doesNotMatch(await details.innerText(), /CLI|:status|只读|选中/);
+  assert.equal(await details.locator("#project-cli-example").textContent(), "");
+  await page.keyboard.press("Tab");
+  assert.equal(await page.evaluate(() => document.activeElement.id), "tab-download");
+  const context = await page.evaluate(() => window.__tools.get_video_download_context());
+  assert.equal(context.destination.path, cwd);
+  await setConsoleCapability(page, true);
+  assert.equal(await details.locator("#project-cli-example").innerText(), ":status");
+  assert.equal(await page.evaluate(() => document.activeElement.id), "tab-download");
+  await details.locator("dd").first().evaluate((node) => window.getSelection().selectAllChildren(node));
+  await setConsoleCapability(page, false);
+  assert.equal(await page.evaluate(() => window.getSelection().toString()), JSON.stringify(cwd));
+  assert.doesNotMatch(await details.innerText(), /CLI|:status|只读|选中/);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+});
+
+test("changing console availability clears only the retired command and never runs a task", async (t) => {
+  const page = await openIdlePanel(t, {
+    width: 320, height: 644, projectCases: { "": { hasConsole: true } },
+  });
+  await page.locator("#url-input").fill(videoUrl);
+  const details = page.locator("#project-details");
+  const selection = () => page.evaluate(() => window.getSelection().toString());
+  await details.locator("summary").press("Enter");
+  await details.locator("dd").first().waitFor();
+  await page.keyboard.press("Tab");
+  assert.equal(await selection(), "jobs --summary");
+  const before = await page.evaluate(() => window.__serviceCalls.length);
+  await setConsoleCapability(page, true);
+  assert.equal(await selection(), "jobs --summary");
+  await page.keyboard.down("Control");
+  await page.keyboard.down("Enter");
+  await setConsoleCapability(page, false);
+  assert.equal(await selection(), "");
+  assert.equal(await details.locator("summary:focus").count(), 1);
+  assert.equal(await details.locator(".project-cli").isVisible(), false);
+  assert.doesNotMatch(await details.innerText(), /CLI|jobs --summary|选中/);
+  await page.keyboard.down("Enter");
+  await page.keyboard.up("Enter");
+  await page.keyboard.up("Control");
+  assert.equal(await details.locator("dd").first().innerText(), "/fixture/project");
+  await setConsoleCapability(page, true);
+  assert.equal(await selection(), "");
+  assert.equal(await details.locator("#project-cli-example").isVisible(), true);
+  assert.deepEqual(await page.evaluate((n) => window.__serviceCalls.slice(n), before), []);
+  assert.deepEqual(await hostCalls(page, "tasks.start"), []);
+  assert.equal(await page.locator("#url-input").inputValue(), videoUrl);
+});
+
+test("a console capability change preserves the UUID and updates partial lookup hints in place", async (t) => {
+  const page = await openIdlePanel(t, { width: 320, height: 644 });
+  await page.evaluate(async () => {
+    window.__listWarnings = [{ id: "bad", code: "INVALID_RECORD" }];
+    window.__addChatJob({ source: "cli", status: "failed", finishedAt: 300 });
+    await window.__tickList(1);
+  });
+  await page.locator("#tab-task").click();
+  await page.locator("#task-search").fill(hostId);
+  const status = page.locator("#task-filter-status");
+  assert.match(await status.innerText(), /status --summary/);
+  await page.locator("#task-history-link").press("Enter");
+  const empty = page.locator(".empty-history");
+  assert.match(await empty.innerText(), /status --summary/);
+  await setConsoleCapability(page, false);
+  for (const text of [await status.textContent(), await empty.innerText()]) {
+    assert.match(text, /范围.*完整任务 ID/);
+    assert.doesNotMatch(text, /status --summary|常驻 CLI/);
+  }
+  await setConsoleCapability(page, true);
+  assert.match(await empty.innerText(), /status --summary/);
+  await setConsoleCapability(page, false);
+  await page.locator("#history-search").fill(chatId);
+  await page.locator(".history-row-heading").press("Enter");
+  await page.locator(".shared-identity code").click();
+  for (const value of [true, false]) {
+    await setConsoleCapability(page, value);
+    assert.equal(await page.evaluate(() => window.getSelection().toString()), chatId);
+    assert.equal(await page.locator(".shared-identity code:focus").count(), 1);
+  }
+  assert.deepEqual(await page.evaluate(() => window.__serviceCalls.filter((c) => c.action !== "list")), []);
 });
 
 test("a destination grant alone cannot advertise a project CLI example", async (t) => {

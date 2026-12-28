@@ -369,10 +369,15 @@ let sharedQueue = null;
 let sharedListNotice = "";
 const sharedListIncomplete = () => sharedObservationTruncated || sharedObservationWarnings.length > 0;
 const unreadableTaskIds = new Set();
+// Older Hosts omit this flag. It only describes the resident console, not
+// the standalone tool or the shared queue.
+const hasResidentConsole = () => context.capabilities?.packageAssets?.hasConsole !== false;
 function incompleteLookupMessage(query) {
-  return unreadableTaskIds.has(downloadLookupId(query))
-    ? "这条任务记录无法读取。请在「任务」页刷新核对，避免重复提交。"
-    : "当前列表范围内没有匹配项。可在终端用 status --summary --job <完整任务 ID> 核对。";
+  if (unreadableTaskIds.has(downloadLookupId(query)))
+    return "这条任务记录无法读取。请在「任务」页刷新核对，避免重复提交。";
+  return hasResidentConsole()
+    ? "当前列表范围内没有匹配项。可在终端用 status --summary --job <完整任务 ID> 核对。"
+    : "当前列表范围内没有匹配项。请核对项目和完整任务 ID，再到「任务」页刷新。";
 }
 let previousSharedTaskId = null;
 let restoreSharedSelection = true;
@@ -2548,7 +2553,9 @@ function bindProjectDetails({ cwd, projectScope }) {
   const details = elements.projectDetails;
   const summary = details.querySelector("summary");
   const name = summary.querySelector("bdi");
+  const label = summary.querySelector("span");
   const list = details.querySelector("dl");
+  const cli = details.querySelector(".project-cli");
   const example = details.querySelector("#project-cli-example");
   const usage = details.querySelector("#project-cli-usage");
   // cli-store's checkedDirectory rejects C0 controls. :status can still
@@ -2557,7 +2564,10 @@ function bindProjectDetails({ cwd, projectScope }) {
   const hint = verifyOnly
     ? "目录含控制字符，无法查询任务。可在常驻 CLI 中核对项目。"
     : "在本项目的下载面板常驻 CLI 中只读查询任务";
-  const clearExampleSelection = selectCodeOnFocus(example, () => details.open && !details.hidden);
+  const clearExampleSelection = selectCodeOnFocus(
+    example,
+    () => details.open && !details.hidden && !cli.hidden,
+  );
   // Backslashes are ordinary filename characters on a POSIX project root.
   const parts = cwd.startsWith("/") ? cwd.split("/") : cwd.split(/[\\/]/);
   const projectName = projectDisplayText(parts.filter(Boolean).at(-1) || "根目录");
@@ -2566,7 +2576,6 @@ function bindProjectDetails({ cwd, projectScope }) {
     // without waiting for the browser's asynchronous, coalesced toggle event.
     const hide = projectBinding.invalidated || context.trusted === false ||
       context.visible === false || document.hidden;
-    if (!hide && !details.hidden) return;
     if (hide) {
       releaseChangedAction(summary);
       if (details.contains(document.activeElement)) {
@@ -2574,13 +2583,25 @@ function bindProjectDetails({ cwd, projectScope }) {
         interruptPanelInput();
         document.activeElement.blur();
       }
-      clearExampleSelection();
     }
+    // Package availability can change without rebinding the project. Keep
+    // the user's open directory, UUID selection and unrelated focus intact.
+    const hideCli = hide || !hasResidentConsole();
+    if (cli.hidden !== hideCli) {
+      if (hideCli && document.activeElement === example) {
+        interruptPanelInput();
+        summary.focus({ preventScroll: true });
+      }
+      clearExampleSelection();
+      cli.hidden = hideCli;
+      label.textContent = hideCli ? "目录与标识" : "目录、标识与 CLI";
+      usage.textContent = hideCli ? "" : hint;
+      example.textContent = hideCli ? "" : verifyOnly ? ":status" : "jobs --summary";
+    }
+    if (!hide && !details.hidden) return;
     details.open = false;
     list.replaceChildren();
     name.textContent = hide ? "" : projectName;
-    usage.textContent = hide ? "" : hint;
-    example.textContent = hide ? "" : verifyOnly ? ":status" : "jobs --summary";
     details.hidden = hide;
   };
   syncProjectDetails();
@@ -2692,10 +2713,15 @@ function watchBatchAction(button, entries, fallback) {
 function updateSessionContext(next) {
   if (projectBinding?.invalidated) return;
   const wasVisible = context.visible !== false;
+  const hadConsole = hasResidentConsole();
   context = { ...context, ...(next || {}) };
   const visible = context.visible !== false;
   if (context.trusted === false) releaseTaskIdentity();
   syncProjectDetails?.();
+  if (hadConsole !== hasResidentConsole() && sharedListIncomplete()) {
+    const empty = elements.historyList.querySelector(".empty-history");
+    if (empty) empty.textContent = incompleteLookupMessage(historySearch.value);
+  }
   if (wasVisible && !visible) interruptPanelInput();
   if (next?.visible === true) requestFirstUse();
   downloadService?.setVisible(visible);

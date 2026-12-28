@@ -169,6 +169,10 @@ If the directory label includes **JSON**, compare the entire quoted string
 with the `project` field in `:status`. Line breaks and direction controls appear as
 escapes. The panel still uses the original path for operations.
 
+When CodeShell reports that the package has no resident console, the heading
+reads **当前项目 → 目录与标识**. You can still verify the project, select a full
+task UUID and use the standalone commands below.
+
 Click the `jobs --summary` example or press Tab from the expanded heading to
 select it. Copy it into the same project's resident Video Download CLI to
 list shared tasks. Use `:help jobs` there for the available filters. Selecting
