@@ -27,6 +27,17 @@ const operations = [
 ];
 const catalog = { operations, inputExamples: { counter: { value: 5, amount: 4 } } };
 
+async function projectRoot(directory) {
+  try {
+    const root = await realpath(directory);
+    if ((await stat(root)).isDirectory()) return root;
+  } catch ({ code }) {
+    const message = "Cannot access project directory. Check --project and permissions.";
+    throw Object.assign(new Error(message), { code });
+  }
+  throw invalid("project must be a directory");
+}
+
 async function readInput(cwd, file) {
   const flags = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0);
   const handle = await open(resolve(cwd, file), flags).catch(({ code, errno }) => {
@@ -91,8 +102,7 @@ export async function main(argv, { cwd = process.cwd() } = {}) {
   }
   if (command === "ops") return { ok: true, result: catalog };
   if (command === "context") {
-    const root = await realpath(resolve(cwd, options["--project"] || "."));
-    if (!(await stat(root)).isDirectory()) throw invalid("project must be a directory");
+    const root = await projectRoot(resolve(cwd, options["--project"] || "."));
     return { ok: true, result: { root, runtime: "node", persistence: "none" } };
   }
   if (!options["--input-file"]) throw invalid("counter requires --input-file");

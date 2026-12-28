@@ -73,6 +73,24 @@ test("copied Starter package discovers operations and reads local context withou
   assert.deepEqual(manifest.agent.skills, ["agent/skills/project-runtime/SKILL.md"]);
 });
 
+test("context keeps an inaccessible project private and returns its exact path after retry", async (t) => {
+  const { project, run } = await fixture(t);
+  const name = "PRIVATE_TARGET" + (process.platform === "win32" ? " " : "\n") + "项目";
+  const target = join(project, name);
+  for (const path of [name, target]) {
+    const { status, error } = await run(["context", "--project", path]);
+    assert.equal(status, 1);
+    assert.equal(error.code, "ENOENT");
+    assert.doesNotMatch(error.message, /PRIVATE_TARGET/);
+    assert.ok(!error.message.includes(project));
+    assert.match(error.message, /project/);
+  }
+  await mkdir(target);
+  const { status, result } = await run(["context", "--project", name]);
+  assert.equal(status, 0);
+  assert.equal(result.root, await realpath(target));
+});
+
 test("counter help supplies a runnable file example matching the copied README", async (t) => {
   const { run, packageRoot, project } = await fixture(t);
   const { result } = await run(["ops"]);
