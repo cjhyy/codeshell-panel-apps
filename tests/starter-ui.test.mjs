@@ -735,37 +735,44 @@ test("a hidden retry cannot supersede a newer project or start another read", as
 });
 
 test("a late read leaves focus and scrolling alone while the host editor is active", async (t) => {
-  const panel = await fixture(t, "slow", 320);
-  await panel.setViewportSize({ width: 320, height: 220 });
-  await panel.clock.fastForward(12000);
-  await panel.keyboard.press("Tab");
+  const host = await fixture(t, "slow");
+  await host.route("https://starter.test/host", (route) =>
+    route.fulfill({
+      contentType: "text/html",
+      body: `<meta charset="UTF-8"><textarea id="editor">保留待替换内容</textarea>
+        <iframe name="panel" src="/" width="320" height="220"></iframe>`,
+    }),
+  );
+  await host.goto("https://starter.test/host");
+  const panel = host.frame({ name: "panel" });
+  const editor = host.locator("#editor");
+  await host.clock.fastForward(12000);
+  await editor.focus();
+  await host.keyboard.press("Tab");
   assert.equal(await focusId(panel), "retry");
   const scroll = await panel.evaluate(() => {
     window.scrollTo(0, document.body.scrollHeight);
     return window.scrollY;
   });
 
-  // Chromium keeps the last active control in a visible but unfocused guest.
-  const cdp = await panel.context().newCDPSession(panel);
-  await cdp.send("Emulation.setFocusEmulationEnabled", { enabled: false });
-  const host = await panel.context().newPage();
-  await host.setContent("<textarea>保留待替换内容</textarea>");
-  await host.bringToFront();
-  const editor = host.locator("textarea");
-  await editor.focus();
+  await host.keyboard.press("Shift+Tab");
+  assert.equal(await focusId(host), "editor");
   await editor.evaluate((el) => el.setSelectionRange(2, 5, "backward"));
   assert.equal(await panel.evaluate(() => document.hasFocus()), false);
-  assert.equal(await focusId(panel), "retry");
-  await panel.evaluate(() =>
+  await panel.locator("#retry").evaluate((button) => {
+    // An iframe clears activeElement on blur. A desktop guest can retain the
+    // button. Reproduce only that difference, keeping keyboard focus native.
+    Object.defineProperty(document, "activeElement", { configurable: true, value: button });
     window.__initialContext({
       appId: "demo-counter",
       cwd: "/团队".repeat(20),
       host: "desktop",
       trusted: true,
-    }),
-  );
+    });
+  });
   assert.equal(await panel.locator("#retry").isVisible(), false);
-  assert.notEqual(await focusId(panel), "context-title");
+  await panel.evaluate(() => delete document.activeElement);
+  assert.equal(await focusId(host), "editor");
   assert.ok((await panel.evaluate(() => window.scrollY)) >= scroll);
   await host.keyboard.insertText("原有");
   assert.equal(await editor.inputValue(), "保留原有内容");
