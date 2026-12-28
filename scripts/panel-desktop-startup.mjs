@@ -260,6 +260,42 @@ async function verifyPanelTerminals(win, cwd, ids, receipts) {
     launcherReturns.push(id);
   }
   console.log("PASS launcher finds each existing CLI and preserves all six input targets");
+  // The last CLI is already active. A startup card must offer it as well
+  // as the other running CLIs, without adding another process or tab.
+  const settingsReturns = [];
+  const center = win.locator("[data-panel-launcher]");
+  const search = center.getByRole("searchbox");
+  await chooseFromPalette(win, "Panel startup");
+  for (let index = ids.length - 1; index >= 0; index--) {
+    const id = ids[index];
+    await search.fill(id);
+    await center.locator("[data-startup-console-menu]").click({ timeout: 10_000 });
+    await filter.waitFor({ timeout: 5_000 });
+    assert.equal(await filter.inputValue(), id);
+    assert.equal(await rows.count(), 2);
+    await filter.press("Enter");
+    const existing = rows.first();
+    assert.match(await existing.innerText(), new RegExp("(标签|Tab) " + (index + 2) + "$"));
+    assert.ok(await existing.evaluate((el) => el === document.activeElement));
+    await win.keyboard.press("Enter");
+    // If this is already the active terminal its old prompt is visible
+    // behind the modal. Wait for Radix to release the dock before counting.
+    await picker.waitFor({ state: "hidden", timeout: 5_000 });
+    await tabs.nth(index + 1).waitFor({ timeout: 5_000 });
+    await readOutput(id + ">");
+    assert.equal(await tabs.count(), ids.length + 1);
+    assert.equal(await tabs.nth(index + 1).getAttribute("aria-selected"), "true");
+    await checkTerminalIdentity(dock, id, project);
+    await enter(":format");
+    await readOutput('"format":"compact"');
+    settingsReturns.push(id);
+    await win.locator('[data-panel-action="new-tab"]').click();
+    await search.waitFor({ timeout: 5_000 });
+    assert.equal(await search.inputValue(), id);
+  }
+  await win.getByRole("button", { name: /^(关闭标签|Close tab): (新标签页|New tab)$/ }).click();
+  assert.equal((await receipts()).filter((row) => row.event === "terminal-start").length, ids.length);
+  console.log("PASS six startup cards return to existing CLIs and preserve the settings search");
   for (let index = ids.length - 1; index >= 0; index--) {
     const tab = tabs.nth(index + 1);
     await tab.click();
@@ -277,7 +313,7 @@ async function verifyPanelTerminals(win, cwd, ids, receipts) {
   await enter(":quit");
   await restart.waitFor({ timeout: 10_000 });
   console.log("PASS six concurrent panel terminals, project status, exit and explicit reopen");
-  return { launched, revisited, paletteReturns, launcherReturns, reopened: ids[0] };
+  return { launched, revisited, paletteReturns, launcherReturns, settingsReturns, reopened: ids[0] };
 }
 
 /** Run once after the six exact package restores, under the same network,

@@ -414,8 +414,13 @@ seeds a synthetic conversation through the Host fixture, and reloads the
 renderer. The report records each guest's visibility and whether its manifest
 allows session context. It verifies command palette selection and opens all
 six installed consoles alongside the original shell. It checks the project
-with `:status`, switches back to each live tab to request `:help ops`, exits
-each console with `:quit`, and reopens one in place.
+with `:status` and returns to each live tab from the menu, command palette,
+launcher and startup settings. The startup card must preserve the search,
+offer the matching existing tab before a new launch, and accept a fresh
+`:format` query without starting another process. The test exits each console
+with `:quit` and reopens one in place. It then verifies opt-in for all six
+desktop CLIs, checks the settings from the host CLI, reloads, and turns
+automatic startup off while the running consoles are still usable.
 Only local control commands run in those PTYs. The test checks for duplicate
 guests or conversations and changes to the terminal default, then runs the
 normal process cleanup checks. Use a new report filename for each run.
