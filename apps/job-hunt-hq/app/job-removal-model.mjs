@@ -1,4 +1,5 @@
 import { questionBankCurationGaps } from "./interview-bank-model.mjs";
+import { projectSnapshotsSemanticallyEqual } from "./snapshot-sharding-model.mjs";
 
 function recordId(record = {}) {
   return String(record.versionId || record.id || "").trim();
@@ -75,6 +76,60 @@ export function jobRemovalPreview(state = {}, jobId = "") {
   };
 }
 
+function removalLinks(state, id) {
+  const interviewSets = (state.interviewSets || [])
+    .map((item) => interviewSetAfterJobRemoval(item, id))
+    .filter(Boolean);
+  const retainedInterviewSetIds = new Set(interviewSets.map((item) => item.id));
+  const removedDebriefSourceRefs = new Set(
+    (state.interviewDebriefs || [])
+      .filter((item) => linkedToJob(item, id))
+      .map((item) => `real-interview:${item.id}`),
+  );
+  // Timed practice has no set and survives removal of any job.
+  const keepSession = session => !session.interviewSetId || retainedInterviewSetIds.has(session.interviewSetId);
+  return { interviewSets, retainedInterviewSetIds, removedDebriefSourceRefs, keepSession };
+}
+
+// Compare only affected IDs and links, independent of list order. Keep these
+// internal to the check so the preview never exposes linked document contents.
+function removalTargets(state, id) {
+  const { retainedInterviewSetIds, removedDebriefSourceRefs, keepSession } = removalLinks(state, id);
+  const keys = [];
+  const add = (field, item, extra = []) => keys.push(JSON.stringify([
+    field, item.id, item.versionId, item.jobId, Array.isArray(item.jobIds) ? [...item.jobIds].sort() : [], extra,
+  ]));
+  for (const field of ["jobResearch", "versions", "interviewSets", "preparationPlans", "interviewDebriefs"]) {
+    for (const item of state[field] || []) {
+      if (linkedToJob(item, id)) add(field, item);
+    }
+  }
+  if (linkedToJob(state.resume, id)) add("resume", state.resume);
+  for (const session of state.mockInterviewSessions || []) {
+    if (!keepSession(session)) add("mockInterviewSessions", session, session.interviewSetId);
+  }
+  for (const item of state.jdIntakeItems || []) {
+    if (item.jobIds?.includes(id)) add("jdIntakeItems", item, item.status);
+  }
+  for (const item of state.questionBank || []) {
+    const sets = (item.sourceSetIds || []).filter(setId => !retainedInterviewSetIds.has(setId));
+    const refs = (item.sourceRefs || []).filter(ref => removedDebriefSourceRefs.has(ref));
+    if (item.jobIds?.includes(id) || sets.length || refs.length) {
+      add("questionBank", item, [sets.sort(), refs.sort()]);
+    }
+  }
+  return keys.sort();
+}
+
+export function sameJobRemovalScope(previous, next, id) {
+  const before = jobRemovalPreview(previous, id);
+  const after = jobRemovalPreview(next, id);
+  if (!before || !after || !projectSnapshotsSemanticallyEqual(before, after)) return false;
+  const targets = removalTargets(previous, id);
+  const updated = removalTargets(next, id);
+  return targets.length === updated.length && targets.every((value, index) => value === updated[index]);
+}
+
 export function removeJobAndLinkedArtifacts(state = {}, jobId = "", emptyResume = {}) {
   const preview = jobRemovalPreview(state, jobId);
   if (!preview) return { next: state, removed: null };
@@ -103,15 +158,7 @@ export function removeJobAndLinkedArtifacts(state = {}, jobId = "", emptyResume 
     }
   }
 
-  const interviewSets = (state.interviewSets || [])
-    .map((item) => interviewSetAfterJobRemoval(item, id))
-    .filter(Boolean);
-  const retainedInterviewSetIds = new Set(interviewSets.map((item) => item.id));
-  const removedDebriefSourceRefs = new Set(
-    (state.interviewDebriefs || [])
-      .filter((item) => linkedToJob(item, id))
-      .map((item) => `real-interview:${item.id}`),
-  );
+  const { interviewSets, retainedInterviewSetIds, removedDebriefSourceRefs, keepSession } = removalLinks(state, id);
   const interviewDebriefs = (state.interviewDebriefs || []).filter(
     (item) => !linkedToJob(item, id),
   );
@@ -151,9 +198,7 @@ export function removeJobAndLinkedArtifacts(state = {}, jobId = "", emptyResume 
         }
         return nextQuestion;
       }),
-      mockInterviewSessions: (state.mockInterviewSessions || []).filter((item) =>
-        retainedInterviewSetIds.has(item.interviewSetId),
-      ),
+      mockInterviewSessions: (state.mockInterviewSessions || []).filter(keepSession),
       selectedInterviewSetId,
       preparationPlans: (state.preparationPlans || []).filter((item) => !linkedToJob(item, id)),
       interviewDebriefs,

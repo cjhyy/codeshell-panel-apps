@@ -2236,6 +2236,59 @@ for (const change of ["replace", "link"]) {
   });
 }
 
+for (const change of ["replace report", "move reports", "rebind set", "reorder"]) {
+  test("resident job deletion checks linked records with unchanged counts on " + change, async t => {
+    const page = await applicationFixture(t, "saved", { lifecycle: true });
+    await page.setViewportSize({ width: 390, height: 640 });
+    await page.evaluate(() => {
+      const host = window.__fixture;
+      const root = host.projects.a.files["job-hunt-panel.json"];
+      root.jobs.push({ ...root.jobs[0], id: "third", title: "岗位 third" });
+      root.jobResearch = [{ id: "r1", jobId: "first" }, { id: "r2", jobId: "second" }, { id: "r3", jobId: "second" }];
+      root.interviewSets = [{ id: "joint", jobIds: ["second", "first"], sourceMode: "aggregate", title: "联合题单" }];
+      root.mockInterviewSessions = [
+        { id: "timed", interviewSetId: "", status: "in_progress" },
+        { id: "joined", interviewSetId: "joint", status: "in_progress" },
+      ];
+      root.profile.name = "准备删除";
+      host.tick();
+    });
+    await page.waitForFunction(() => document.querySelector("#profile-name").value === "准备删除", undefined, { timeout: 2500 });
+    await page.locator('#job-list [data-job-id="second"]').press("Enter");
+    await page.locator("#delete-job").press("Enter");
+    const confirm = page.locator("#confirm-delete-job");
+    await confirm.focus();
+    assert.match(await page.locator("#delete-job-impact-summary").textContent(), /2 份公司情报.*1 套联合题单/);
+    await page.evaluate(change => {
+      const host = window.__fixture;
+      const root = host.projects.a.files["job-hunt-panel.json"];
+      if (change === "replace report") root.jobResearch[1].id = "new-report";
+      if (change === "move reports") {
+        root.jobResearch[1].jobId = "first";
+        root.jobResearch[0].jobId = "second";
+      }
+      if (change === "rebind set") root.interviewSets[0].jobIds = ["second", "third"];
+      root.jobResearch.reverse();
+      root.interviewSets[0].jobIds.reverse();
+      root.profile.name = change;
+      host.tick();
+    }, change);
+    await page.waitForFunction(change => document.querySelector("#profile-name").value === change, change, { timeout: 2500 });
+    await page.keyboard.press("Enter");
+    if (change !== "reorder") {
+      assert.equal(await confirm.isDisabled(), true);
+      assert.equal(await page.evaluate(() => window.__fixture.calls.some(c => c.method === "workspace.writeText")), false);
+      return;
+    }
+    await page.waitForFunction(() => window.__fixture.projects.a.files["job-hunt-panel.json"].jobs.length === 2,
+      undefined, { timeout: 2500 });
+    const saved = await page.evaluate(() => window.__fixture.projects.a.files["job-hunt-panel.json"]);
+    assert.deepEqual(saved.jobResearch.map(r => r.id), ["r1"]);
+    assert.deepEqual(saved.interviewSets[0].jobIds, ["first"]);
+    assert.deepEqual(saved.mockInterviewSessions.map(s => s.id).sort(), ["joined", "timed"]);
+  });
+}
+
 test("switching projects closes the pending job deletion even if both projects use the same job ID", async t => {
   const page = await applicationFixture(t);
   await page.locator("#delete-job").click();

@@ -29,7 +29,7 @@ import {
   normalizeJdCompleteness,
   upsertJobDiscovery,
 } from "./job-opportunities.mjs";
-import { jobRemovalPreview, removeJobAndLinkedArtifacts } from "./job-removal-model.mjs";
+import { jobRemovalPreview, removeJobAndLinkedArtifacts, sameJobRemovalScope } from "./job-removal-model.mjs";
 import {
   JD_INBOX_PATH,
   JD_INTAKE_SOURCE_KIND_IDS,
@@ -12844,8 +12844,7 @@ function closeDialog(id) {
 
 function checkPendingJobRemoval(next) {
   if (!pendingDeleteJobId || !document.querySelector("#delete-job-dialog").open) return;
-  const preview = source => JSON.stringify([snapshotRestoreId(source), jobRemovalPreview(source, pendingDeleteJobId)]);
-  if (preview(state) === preview(next)) return;
+  if (snapshotRestoreId(state) === snapshotRestoreId(next) && sameJobRemovalScope(state, next, pendingDeleteJobId)) return;
   const confirming = document.activeElement === elements.confirmDeleteJob;
   pendingDeleteJobId = "";
   elements.confirmDeleteJob.disabled = true;
