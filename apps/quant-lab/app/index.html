@@ -2352,7 +2352,7 @@
             <div>
               <span class="eyebrow">LOCAL DECISION RECORD</span>
               <h1 id="module-notes-title" tabindex="-1">笔记</h1>
-              <p>记录当时的判断、依据和复盘结果；可关联标的、交易、资讯或规则。</p>
+              <p>记录判断与复盘，关联标的、交易、资讯或规则。<span id="notes-project-hint" hidden>可在「数据源」核对项目目录。</span></p>
             </div>
             <div class="notes-actions">
               <button id="notes-reload" type="button" class="ghost-button">重新读取</button>
@@ -2443,6 +2443,11 @@
     <dialog id="data-sources-dialog" aria-labelledby="sources-title">
       <div class="dialog-card sources-dialog-card">
         <header><div><span class="eyebrow">DATA SOURCES</span><h2 id="sources-title">数据源管理</h2></div><button id="sources-close" type="button" aria-label="关闭数据源">关闭</button></header>
+        <details id="sources-project-check" hidden>
+          <summary>核对项目目录</summary>
+          <p>在常驻 CLI 输入 <code>:status</code>，核对 <code>result.project</code> 与下方目录。</p>
+          <pre id="sources-project-path" dir="ltr"></pre>
+        </details>
         <p>按数据用途接入。这里显示实际支持的能力，行情时点和来源故障单独保留。</p>
         <form id="sources-form">
           <label for="sources-industry">行业分类与成分</label>

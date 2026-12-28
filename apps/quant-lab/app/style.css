@@ -16077,6 +16077,17 @@ button.stock-financial-history-row:focus-visible {
 .sources-dialog-card #sources-custom:not([hidden]) { display: grid; gap: 8px; }
 .sources-dialog-card p, .sources-dialog-card small { color: var(--muted, #687181); line-height: 1.6; }
 .sources-dialog-card pre { white-space: pre-wrap; overflow-wrap: anywhere; padding: 14px; background: var(--surface, #f4f6f9); border-radius: 10px; font-size: 12px; }
+#sources-project-check { border-bottom: 1px solid var(--line); }
+#sources-project-check summary { cursor: pointer; min-height: 44px; padding: 12px 0; font-size: 13px; font-weight: 650; }
+#sources-project-check p { margin: 0; }
+#sources-project-path {
+  margin: 8px 0 14px;
+  border: 1px solid var(--line);
+  padding: 10px 12px;
+  background: var(--surface-2);
+  user-select: text;
+  unicode-bidi: isolate;
+}
 .sources-catalog { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; }
 .sources-catalog article { border: 1px solid var(--border, #dfe4ec); border-radius: 12px; padding: 14px; }
 .sources-catalog h3 { margin: 0 0 8px; }

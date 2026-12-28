@@ -789,11 +789,13 @@ function scheduleBackgroundWatchRestore() {
 }
 
 document.addEventListener("visibilitychange", () => {
+  dataSourcesController?.resetProjectCheck();
   syncSelectionActivity();
   if (!selectionVisible) clearBackgroundMarketProbe();
   if (document.visibilityState !== "hidden") scheduleBackgroundWatchRestore();
 });
 
+window.addEventListener("pagehide", () => dataSourcesController?.resetProjectCheck());
 window.addEventListener("pageshow", event => {
   // A cached document may have an older preference than a newly opened panel.
   if (event.persisted && context.trusted && bootstrap.isOpen()) {
@@ -4749,6 +4751,8 @@ function updateContext(next) {
   }
   context = nextContext;
   contextInitialized = true;
+  if (workspaceChanged || wasVisible !== (context.visible !== false) || wasTrusted !== context.trusted)
+    dataSourcesController?.resetProjectCheck();
   if (!workspaceChanged && hadInitializedContext && context.trusted !== wasTrusted) {
     if (context.trusted) void selectionRefresh.restore();
     else selectionRefresh.reset();
@@ -6328,6 +6332,8 @@ async function initialize() {
 dataSourcesController = createDataSourcesController({
   hostCall, currentEpoch: () => workspaceEpoch,
   getContext: () => context,
+  getProjectDirectory: () => panelVisible() && context.trusted && window.codeshellPanel?.call &&
+    typeof context.cwd === "string" && context.cwd.trim() ? context.cwd : null,
   storageKey: () => scopedStorageKey("dataSources", context.cwd ?? "preview"),
   async onApply() {
     const epoch = workspaceEpoch;

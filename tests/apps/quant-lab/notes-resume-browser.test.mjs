@@ -40,6 +40,7 @@ async function withResidentNotes(check) {
         content, reads: 0, blocked: [],
         show(visible) { host.visible = visible; changed({ ...host }); },
         changeProject(cwd) { host.cwd = cwd; changed({ ...host }); },
+        update(patch) { Object.assign(host, patch); changed({ ...host }); },
         visibility(value) {
           Object.defineProperty(document, "visibilityState", { configurable: true, value });
           document.dispatchEvent(new Event("visibilitychange"));
@@ -104,6 +105,101 @@ async function withResidentNotes(check) {
     await browser.close();
   }
 }
+
+test("users can compare same-name note projects with CLI status only on request", () =>
+  withResidentNotes(async (page, _resume, settle) => {
+    const a = "/fixture/甲 组/研究";
+    const b = "/fixture/乙组📚/研究";
+    const project = page.locator("#sources-project-check");
+    const value = page.locator("#sources-project-path");
+    const toggle = project.locator("summary");
+    const switchTo = async cwd => {
+      await page.evaluate(cwd => window.fixture.changeProject(cwd), cwd);
+      await settle();
+      assert.equal(await page.textContent('[data-note-id="beta"] h3'), "同名");
+    };
+    await switchTo(a);
+    const first = await page.innerText("#module-notes");
+    assert.match(first, /数据源.*核对项目目录/u);
+    await switchTo(b);
+    assert.equal(await page.innerText("#module-notes"), first);
+    assert.doesNotMatch(await page.content(), /甲 组|乙组/u);
+    await page.click("#data-sources-open");
+    assert.equal(await project.isVisible(), true, "the visible notes and their IDs are identical");
+    assert.match(await project.textContent(), /:status.*result\.project/su);
+    assert.equal(await value.textContent(), "");
+    const reads = await page.evaluate(() => window.fixture.reads);
+    await toggle.press("Enter");
+    assert.equal(await value.textContent(), JSON.stringify(b));
+    await toggle.press("Enter");
+    assert.equal(await value.textContent(), "");
+    await toggle.click();
+    assert.equal(await value.textContent(), JSON.stringify(b));
+    assert.equal(await page.evaluate(() => window.fixture.reads), reads);
+    await switchTo(a);
+    assert.equal(await value.textContent(), "");
+    assert.equal(await project.evaluate(el => el.open), false);
+    await toggle.click();
+    assert.equal(await value.textContent(), JSON.stringify(a));
+    await page.keyboard.press("Escape");
+    await settle();
+    assert.doesNotMatch(await page.content(), /甲 组|乙组/u);
+  }));
+
+test("project disclosure clears on hide, trust loss, same-path rebinding and dialog close", () =>
+  withResidentNotes(async (page, _resume, settle) => {
+    const cwd = '/fixture/PRIVATE_TEAM/带"引号\u202e方向\n' + "长路径".repeat(48) + "/研究";
+    const project = page.locator("#sources-project-check");
+    const toggle = project.locator("summary");
+    const path = page.locator("#sources-project-path");
+    const update = patch => page.evaluate(patch => window.fixture.update(patch), patch);
+    const cleared = async () => {
+      assert.equal(await project.evaluate(el => el.open), false);
+      assert.doesNotMatch(await page.content(), /PRIVATE_TEAM/u);
+    };
+    const reveal = async () => {
+      await toggle.click();
+      assert.equal(await path.textContent(), JSON.stringify(cwd).replace("\u202e", "\\u202e"));
+    };
+    await update({ cwd });
+    await settle();
+    await page.click("#data-sources-open");
+    await toggle.evaluate(el => el.click());
+    await cleared();
+    await reveal();
+    assert.ok(await path.evaluate(el => [el, el.closest("dialog")].every(box => box.scrollWidth <= box.clientWidth + 1)));
+    await update({ visible: false });
+    await cleared();
+    await update({ visible: true });
+    await cleared();
+    await reveal();
+    await page.evaluate(() => window.fixture.visibility("hidden"));
+    await cleared();
+    await page.evaluate(() => window.fixture.visibility("visible"));
+    await cleared();
+    await reveal();
+    await update({ executionId: "other-environment" });
+    await cleared();
+    await settle();
+    await reveal();
+    await update({ trusted: false });
+    await cleared();
+    assert.equal(await project.isVisible(), false);
+    assert.equal(await page.locator("#notes-project-hint").isVisible(), false);
+    await update({ trusted: true });
+    await cleared();
+    await reveal();
+    assert.equal(await page.evaluate(() => {
+      document.querySelector("#data-sources-dialog").close();
+      return document.querySelector("#sources-project-path").textContent;
+    }), "");
+    await update({ cwd: null });
+    await settle();
+    await page.click("#data-sources-open");
+    assert.equal(await project.isVisible(), false);
+    assert.equal(await page.locator("#notes-project-hint").isVisible(), false);
+    await cleared();
+  }));
 
 test("note ID filter never turns a longer or malformed terminal value into another ID", () =>
   withResidentNotes(async (page, resume) => {

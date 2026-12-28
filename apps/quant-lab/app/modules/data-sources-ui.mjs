@@ -11,6 +11,7 @@ export function createDataSourcesController({
   storageKey,
   currentEpoch,
   getContext = () => ({}),
+  getProjectDirectory = () => null,
   onApply,
   onHistory,
 }) {
@@ -21,6 +22,33 @@ export function createDataSourcesController({
     busy = false,
     generation = 0;
   const dialog = el("data-sources-dialog");
+  const projectCheck = el("sources-project-check");
+  const projectPath = el("sources-project-path");
+  function resetProjectCheck() {
+    projectCheck.open = false;
+    projectPath.textContent = "";
+    projectCheck.hidden = !getProjectDirectory();
+    el("notes-project-hint").hidden = projectCheck.hidden;
+  }
+  projectCheck.querySelector("summary").addEventListener("click", event => {
+    const directory = getProjectDirectory();
+    if (!event.isTrusted || !dialog.open || !directory) {
+      event.preventDefault();
+      resetProjectCheck();
+      return;
+    }
+    // Match the console's JSON string, including escaped direction controls.
+    projectPath.textContent = projectCheck.open ? "" : JSON.stringify(directory).replace(
+      /[\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/gu,
+      ch => "\\u" + ch.charCodeAt(0).toString(16).padStart(4, "0"),
+    );
+  });
+  // The dialog's close event is queued. Clear the directory synchronously
+  // on current webviews and retain close as a fallback for older ones.
+  dialog.addEventListener("beforetoggle", event => {
+    if (event.newState === "closed") resetProjectCheck();
+  });
+  dialog.addEventListener("close", () => { if (!dialog.open) resetProjectCheck(); });
   function render() {
     el("sources-industry").value = config.industry;
     el("sources-label").value = config.label;
@@ -105,6 +133,7 @@ export function createDataSourcesController({
     setTimeout(() => URL.revokeObjectURL(url), 60_000);
   });
   el("data-sources-open").addEventListener("click", () => {
+    resetProjectCheck();
     dialog.showModal();
   });
   el("sources-close").addEventListener("click", () => dialog.close());
@@ -161,6 +190,7 @@ export function createDataSourcesController({
   });
   render();
   return {
+    resetProjectCheck,
     get config() {
       return config;
     },
