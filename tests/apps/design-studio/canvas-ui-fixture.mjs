@@ -47,11 +47,11 @@ export async function canvasNodes(page) {
   return normalizeDesignDocument(result.document).nodes;
 }
 export async function waitCanvasText(page, id, text) {
-  await page.waitForFunction(async ({ id, text }) => {
-    if (document.querySelector(".workspace").inert || !window.tools?.get_design_context) return false;
-    try { return (await window.tools.get_design_context({ node_id: id })).node.text === text; }
-    catch { return false; }
-  }, { id, text });
+  // Playwright 1.60 treats a Promise returned by the predicate as truthy,
+  // even if it resolves to false while the previous project is still visible.
+  await page.waitForFunction(() =>
+    !document.querySelector(".workspace").inert && Boolean(window.tools?.get_design_context));
+  assert.equal((await canvasNode(page, id)).text, text);
 }
 export const canvasTransform = (page) => page.locator("#stage").evaluate((canvas) => {
   const { a, b, c, d, e, f } = canvas.getContext("2d").getTransform();
