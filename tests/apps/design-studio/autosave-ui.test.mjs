@@ -646,6 +646,67 @@ for (const change of ["reorder", "removal", "focus change"]) {
   });
 }
 
+test("resident buttons reject a mouse release while hidden or just restored", async t => {
+  const f = await residentLayers(t, { clock: true });
+  const { page } = f;
+  await page.locator('.layer-row[data-id="back"]').click();
+  const duplicate = page.locator("#duplicate-layer");
+  for (const restored of [false, true]) {
+    await duplicate.hover();
+    await page.mouse.down();
+    await page.evaluate(() => window.showPanel(false));
+    if (restored) await page.evaluate(() => window.showPanel(true));
+    assert.equal(await page.evaluate(() => document.hidden), false);
+    await page.mouse.up();
+    if (!restored) await page.evaluate(() => window.showPanel(true));
+    assert.equal(await page.locator(".layer-row").count(), 2);
+  }
+  await page.clock.fastForward(1200);
+  assert.equal(f.calls.some(c => c.method === "workspace.writeText"), false);
+  await duplicate.click();
+  assert.equal(await page.locator(".layer-row").count(), 3);
+  assert.deepEqual(f.errors, []);
+});
+
+for (const action of ["mouse release", "Delete repeat"]) {
+  test(`a held ${action} cannot edit a same-named design in the next project`, { timeout: 10000 }, async t => {
+    const f = await residentLayers(t, { clock: true });
+    const { page } = f;
+    const second = JSON.parse(f.files.get(`/project/A:${initialPath}`));
+    second.name = "Second project";
+    f.files.set(`/project/B:${initialPath}`, JSON.stringify(second));
+    const add = page.locator("#add-page");
+    if (action === "mouse release") {
+      await add.hover();
+      await page.mouse.down();
+    } else {
+      await add.focus();
+      await page.keyboard.down("Delete");
+    }
+    await page.evaluate(() => window.switchAutosaveProject("/project/B"));
+    await page.waitForFunction(() => !document.querySelector(".workspace").inert &&
+      document.querySelector("#prop-document-name").value === "Second project");
+    if (action === "mouse release") await page.mouse.up();
+    else {
+      await page.locator('.layer-row[data-id="back"]').click();
+      await page.keyboard.down("Delete");
+      await page.keyboard.up("Delete");
+    }
+    await page.clock.fastForward(1200);
+    assert.equal(await page.locator("#active-page option").count(), 1);
+    assert.equal(await page.locator(".layer-row").count(), 2);
+    assert.equal(f.calls.some(c => c.method === "workspace.writeText"), false);
+    if (action === "mouse release") {
+      await add.click();
+      assert.equal(await page.locator("#active-page option").count(), 2);
+    } else {
+      await page.keyboard.press("Delete");
+      assert.equal(await page.locator(".layer-row").count(), 1);
+    }
+    assert.deepEqual(f.errors, []);
+  });
+}
+
 test("resident panel discards a button's Space release across a hide, then accepts a new press", async t => {
   const { page, errors } = await residentLayers(t);
   await page.locator('.layer-row[data-id="back"]').click();

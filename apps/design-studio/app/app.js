@@ -588,6 +588,7 @@ async function loadRendererPreference(expectedEpoch = workspaceEpoch) {
 
 function advanceDocumentEpoch() {
   documentAutosave.cancel();
+  resetPanelPresses();
   pendingFieldExit = null;
   collapsedLayerIds.clear();
   layerFilter = elements.layerFilter.value = "";
@@ -7947,6 +7948,32 @@ window.addEventListener("focusout", ({ target }) => {
 // A mounted Host panel can be hidden while the browser still has focus.
 // Capture before layer shortcuts, native text insertion and Space activation.
 const pressedPanelKeys = new Set();
+let panelPointerId = null;
+function resetPanelPresses() {
+  pressedPanelKeys.clear();
+  panelPointerId = null;
+  spacePressed = false;
+  lastTextPointer = null;
+}
+
+// Chromium still sends a native click when the same toolbar button survives
+// a Host hide or project switch between pointerdown and pointerup. Keyboard
+// and assistive activations have no pointer press to match.
+window.addEventListener("pointerdown", event => {
+  if (event.isPrimary && event.button === 0) panelPointerId = panelVisible() ? event.pointerId : null;
+}, true);
+window.addEventListener("pointercancel", event => {
+  if (event.pointerId === panelPointerId) panelPointerId = null;
+}, true);
+function guardPanelClick(event) {
+  if (!event.isTrusted || !event.detail) return;
+  if (panelVisible() && panelPointerId !== null &&
+      (event.pointerId == null || event.pointerId === panelPointerId)) return;
+  event.preventDefault();
+  event.stopImmediatePropagation();
+}
+for (const type of ["click", "dblclick"]) window.addEventListener(type, guardPanelClick, true);
+
 function guardPanelInput(event) {
   if (panelVisible()) {
     // A Host hide may interrupt a composition without sending compositionend.
@@ -8142,9 +8169,7 @@ window.addEventListener("keyup", (event) => {
 
 function cancelPanelGestures() {
   if (composition) composition.suspended = true;
-  pressedPanelKeys.clear();
-  spacePressed = false;
-  lastTextPointer = null;
+  resetPanelPresses();
   clearLayerDrag();
   cancelInteraction();
   updateCursor();
@@ -8664,7 +8689,7 @@ function resetToRepoBlankDocument() {
 }
 
 function setWorkspaceLoading(loading) {
-  if (loading) cancelInteraction();
+  if (loading) cancelPanelGestures();
   workspaceLoading = loading;
   scheduleExternalSync({ reset: true });
   syncGpuRenderer();
