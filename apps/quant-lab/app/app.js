@@ -765,8 +765,8 @@ function automaticSelectionAllowed() {
 function syncSelectionActivity() {
   const current = selectionState();
   const resumed = current.visible && !selectionVisible;
+  if (current.visible !== selectionVisible) cancelPanelPress();
   selectionVisible = current.visible;
-  if (!current.visible) cancelPanelPress();
   // Host and document visibility can arrive in either order. Read once at
   // the combined visible edge, before either controller checks freshness.
   if (resumed && context.trusted) void selectionRefresh.resume();
@@ -6291,18 +6291,18 @@ for (const button of document.querySelectorAll("[data-prompt]")) {
 elements.chart.addEventListener("pointermove", updateChartTooltip);
 elements.chart.addEventListener("pointerleave", hideChartTooltip);
 window.addEventListener("blur", cancelPanelPress);
-// A native pointer click can arrive after a hidden panel has become visible
-// again. Leave keyboard and assistive activation (detail === 0) alone.
+// Cancel native presses interrupted by a visibility change. A complete tap
+// in one Host state is still an explicit action, even in a preloaded view.
 window.addEventListener("pointerdown", event => {
   if (event.isTrusted && event.button === 0 && event.isPrimary)
-    pressedPointer = panelVisible() ? event.pointerId : null;
+    pressedPointer = event.pointerId;
 }, true);
 window.addEventListener("pointercancel", event => {
   if (event.pointerId === pressedPointer) pressedPointer = null;
 }, true);
 window.addEventListener("click", event => {
   if (!event.isTrusted || !event.pointerType || !event.detail) return;
-  const current = event.pointerId === pressedPointer && panelVisible();
+  const current = event.pointerId === pressedPointer;
   pressedPointer = null;
   if (current) return;
   event.preventDefault();

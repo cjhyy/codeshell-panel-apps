@@ -425,6 +425,14 @@ test("background keyboard activation cannot refresh or navigate the panel", t =>
     await page.evaluate(() => { window.idle.showHost(false); window.idle.showHost(true); });
     await page.mouse.up();
     assert.equal(await clicks(), 0, "a delayed mouse release must not start a manual refresh");
+    for (const [before, after] of [[true, false], [false, true], [false, false], [true, true]]) {
+      await show(before);
+      await refresh.hover();
+      await page.mouse.down();
+      await show(after);
+      await page.mouse.up();
+      assert.equal(await clicks(), before === after ? 1 : 0, `Host visibility ${before} → ${after}`);
+    }
     await refresh.click({ timeout: 2500 });
     assert.equal(await clicks(), 1);
     await page.evaluate(() => document.activeElement.blur());
