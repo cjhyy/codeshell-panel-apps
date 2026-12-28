@@ -1279,11 +1279,16 @@
                 <div>
                   <span class="panel-kicker">PROJECT BINDING</span>
                   <h2 id="project-context-name">正在读取当前项目</h2>
-                  <p>项目绑定、CODESHELL.md 与面板快照的技术细节</p>
+                  <p>核对项目目录、配置与快照状态</p>
                 </div>
                 <span><b id="project-context-state">检测中</b><i aria-hidden="true">⌄</i></span>
               </summary>
               <div class="source-technical-details-body">
+                <details id="project-directory" hidden>
+                  <summary>查看项目目录</summary>
+                  <code id="project-directory-path" dir="ltr"></code>
+                  <p>在常驻 CLI 输入 <code>:status</code>，核对 <code>project</code> 是否指向同一目录。</p>
+                </details>
                 <div class="project-context-row">
                   <span>工作区范围</span>
                   <strong>仅绑定的求职数据项目</strong>

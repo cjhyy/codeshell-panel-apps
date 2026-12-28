@@ -1447,6 +1447,8 @@ const sourceReadinessPanel = document.querySelector(".source-readiness");
 const candidateSourceOverview = document.querySelector(".candidate-source-overview");
 const sourceProvenanceFlow = document.querySelector(".source-provenance-flow");
 const projectDetailsPanel = document.querySelector("#project-details");
+const projectDirectory = document.querySelector("#project-directory");
+const projectDirectoryPath = document.querySelector("#project-directory-path");
 const repoSourceCard = document.querySelector("#repo-source-card");
 const experienceSourceCard = document.querySelector("#experience-source-card");
 if (elements.dataProfileWorkspace) {
@@ -2288,6 +2290,7 @@ function updateContext(next) {
   syncActiveTraceLifecycle(wasBusy, Boolean(context.busy));
   if (wasBusy && !context.busy) activeSessionTraceId = "";
   renderWorkspaceLabel();
+  renderProjectDirectory();
   elements.generateResume.disabled = Boolean(context.busy);
   elements.tailorResume.disabled =
     Boolean(context.busy) ||
@@ -4375,6 +4378,7 @@ async function checkProjectSnapshotRevision({ notifyOnReload = true } = {}) {
 }
 
 function pauseProjectSnapshotWatch() {
+  closeProjectDirectory();
   clearInterval(projectSnapshotWatchTimer);
   projectSnapshotWatchTimer = null;
   activeSnapshotCheck = null;
@@ -4619,6 +4623,23 @@ function revealActiveNavigation() {
   }
 }
 
+// The directory may contain private names. Keep it out of the DOM until the
+// user asks, and never carry a disclosure into a different project or view.
+function closeProjectDirectory() {
+  projectDirectory.open = false;
+  projectDirectoryPath.textContent = "";
+}
+
+function renderProjectDirectory() {
+  projectDirectory.hidden = !(window.codeshellPanel?.call && context.trusted === true && context.cwd);
+  if (projectDirectory.hidden || !projectDirectory.open || !projectDetailsPanel.open ||
+      state.activeView !== "materials" || elements.dataSyncWorkspace.hidden || panelHidden()) {
+    closeProjectDirectory();
+    return;
+  }
+  if (projectDirectoryPath.textContent !== context.cwd) projectDirectoryPath.textContent = context.cwd;
+}
+
 function renderDataWorkspace() {
   const mode = ["profile", "evidence", "sync"].includes(state.dataWorkspaceMode)
     ? state.dataWorkspaceMode
@@ -4626,6 +4647,7 @@ function renderDataWorkspace() {
   elements.dataProfileWorkspace.hidden = mode !== "profile";
   elements.dataEvidenceWorkspace.hidden = mode !== "evidence";
   elements.dataSyncWorkspace.hidden = mode !== "sync";
+  renderProjectDirectory();
   document.querySelectorAll("[data-data-workspace]").forEach((button) => {
     button.classList.toggle("active", button.dataset.dataWorkspace === mode);
   });
@@ -16334,6 +16356,8 @@ function bindEvents() {
       renderDataWorkspace();
     });
   });
+  projectDetailsPanel.addEventListener("toggle", renderProjectDirectory);
+  projectDirectory.addEventListener("toggle", renderProjectDirectory);
   document.querySelectorAll("[data-source-section]").forEach((button) => {
     button.addEventListener("click", () => {
       const section = document.querySelector(`#${button.dataset.sourceSection}`);
@@ -16346,7 +16370,10 @@ function bindEvents() {
             : "evidence";
       persist();
       renderDataWorkspace();
-      if (section instanceof HTMLDetailsElement) section.open = true;
+      if (section instanceof HTMLDetailsElement) {
+        section.open = true;
+        section.querySelector(":scope > summary")?.focus({ preventScroll: true });
+      }
       section.scrollIntoView({ behavior: "smooth", block: "start" });
     });
   });

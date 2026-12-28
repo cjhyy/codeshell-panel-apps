@@ -5222,6 +5222,7 @@ summary:focus-visible {
 .source-technical-details > summary h2 {
   margin: 3px 0 0;
   font-size: 11px;
+  overflow-wrap: anywhere;
 }
 
 .source-technical-details > summary p {
@@ -5261,6 +5262,32 @@ summary:focus-visible {
 
 .source-technical-details-body {
   padding: 4px 17px 17px;
+}
+
+#project-directory {
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+#project-directory summary {
+  padding: 12px 0;
+  color: var(--accent);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+#project-directory-path {
+  display: block;
+  padding-top: 8px;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  user-select: all;
+}
+
+#project-directory p {
+  color: var(--muted);
+  font-size: 11px;
 }
 
 .project-context-row {
@@ -9404,9 +9431,14 @@ body.panel-interview-focus-active .toast {
     min-height: 650px;
   }
 
+  #project-details,
+  #project-details summary,
+  .job-reader-panel {
+    scroll-margin-top: calc(var(--topbar-height) + 58px);
+  }
+
   .job-reader-panel {
     min-height: 680px;
-    scroll-margin-top: calc(var(--topbar-height) + 58px);
   }
 
   .job-reader-header {

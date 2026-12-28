@@ -77,7 +77,7 @@ async function fixture(t, options = {}) {
     const methods = ['storage.getSnapshot', 'storage.compareAndSet', 'workspace.info', 'workspace.list', 'workspace.readText', 'workspace.writeText', ...(options.extraMethods || [])];
     if (options.pdfTasks) methods.push('tasks.start', 'tasks.find', 'tasks.get', 'tasks.list', 'tasks.cancel', 'tasks.retry', 'resources.open');
     if (options.audioTasks) methods.push('resources.recordAudio', 'resources.list', 'resources.get', 'resources.open', 'tasks.start', 'tasks.find', 'tasks.get', 'tasks.list', 'tasks.cancel', 'credentials.connections.list');
-    const ctx = () => ({ cwd: '/workspace', sessionId: 'session-' + current, trusted: true, busy: false, availableMethods: methods,
+    const ctx = () => ({ cwd: options.projectPaths?.[current] || '/workspace', sessionId: 'session-' + current, trusted: true, busy: false, availableMethods: methods,
       ...(options.scoped ? { projectScope: { version: 1, environmentId: 'fixture', projectId: current, rootId: 'root-' + current } } : {}), ...(options.hostContext || {}) });
     const snapshot = async (data, key) => {
       if (!(key in data)) return { exists: false, value: null, revision: null };
@@ -169,7 +169,10 @@ async function fixture(t, options = {}) {
           return { updated, snapshot: await snapshot(project.storage, params.key) };
         }
         if (method.startsWith('workspace.') && window.__workspace) return window.__workspace(method, params);
-        if (method === 'workspace.info') return { name: id, cwd: '/workspace' };
+        if (method === 'workspace.info') {
+          const cwd = options.projectPaths?.[id];
+          return cwd ? { name: cwd.split('/').at(-1), cwd } : { name: id, cwd: '/workspace' };
+        }
         if (method === 'workspace.list') {
           const prefix = params.path === '.' ? '' : params.path + '/';
           const children = new Map();
@@ -304,6 +307,47 @@ test('a completed cloud PDF remains downloadable when its receipt save fails and
   await page.locator('.resume-pdf-tasks').getByRole('button', { name: '刷新任务' }).click();
   await page.waitForFunction(() => window.__fixture.projects.a.files['job-hunt-panel.json'].resume.pdfExports?.length === 1);
   assert.equal(await page.evaluate(() => window.__fixture.calls.filter(call => call.method === 'tasks.start').length), 1);
+});
+
+test("same-name project directories are visible only on request and cleared across a switch or hide", async t => {
+  const base = "/PRIVATE_PARENT_" + "x".repeat(48);
+  const paths = { a: base + "/甲 组/求职清单", b: base + "/乙 组/求职清单" };
+  const page = await fixture(t, { scoped: true, lifecycle: true, projectPaths: paths, hostContext: { sessionId: "shared" } });
+  const path = page.locator("#project-directory-path");
+  assert.equal(await path.count(), 1, "project details provide an on-demand directory check");
+  const expand = async (id, width) => {
+    await page.setViewportSize({ width, height: 680 });
+    await ready(page);
+    assert.equal(await page.locator("#workspace-label").getAttribute("title"), "求职清单");
+    assert.equal(await path.textContent(), "");
+    await page.locator('.side-nav [data-view-target="materials"]').press("Enter");
+    await page.locator('[data-data-workspace="evidence"]').press("Enter");
+    await page.locator('[data-source-section="project-details"]').press("Enter");
+    await page.waitForFunction(() => {
+      const heading = document.querySelector("#project-details > summary:focus")?.getBoundingClientRect();
+      return heading?.top >= document.querySelector(".side-nav").getBoundingClientRect().bottom && heading.bottom < innerHeight;
+    }, undefined, { timeout: 2000 });
+    assert.equal(await path.textContent(), "", "opening project details alone must not reveal private folders");
+    await page.keyboard.press("Tab");
+    assert.equal(await page.locator("#project-directory > summary:focus").count(), 1);
+    await page.keyboard.press("Enter");
+    await page.waitForFunction(() => document.querySelector("#project-directory-path").textContent, undefined, { timeout: 2000 });
+    assert.equal(await path.textContent(), paths[id]);
+    assert.ok(await path.evaluate(node => node.scrollWidth <= node.clientWidth && document.documentElement.scrollWidth <= innerWidth));
+    assert.doesNotMatch(await page.locator(".topbar").innerText(), /PRIVATE_PARENT/);
+  };
+  await expand("a", 320);
+  await page.evaluate(() => window.__fixture.switch("b"));
+  await expand("b", 390);
+  await page.evaluate(() => window.__fixture.setVisible(false));
+  assert.equal(await path.textContent(), "");
+  await page.evaluate(() => window.__fixture.setVisible(true));
+  assert.equal(await page.locator("#project-directory").evaluate(node => node.open), false);
+  await page.locator("#project-directory > summary").press("Enter");
+  await page.waitForFunction(() => document.querySelector("#project-directory-path").textContent, undefined, { timeout: 2000 });
+  await page.locator('.side-nav [data-view-target="dashboard"]').press("Enter");
+  assert.equal(await path.textContent(), "");
+  assert.equal(await page.evaluate(() => window.__fixture.calls.some(c => c.method === "workspace.writeText")), false);
 });
 
 test('same-path project switch reads its own draft and old unowned browser bytes remain exportable', async t => {
