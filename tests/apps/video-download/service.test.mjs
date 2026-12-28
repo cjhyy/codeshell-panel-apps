@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { spawn } from "node:child_process";
 import {
+  chmod,
   cp,
   mkdtemp,
   mkdir,
@@ -247,6 +248,81 @@ test("a paused retry does not inherit the previous worker start or inventory che
     assert.equal(queued[field], undefined, field);
   assert.deepEqual(await f.log(), []);
 });
+
+test("read-only task lookups keep file errors private and distinguish damaged records from empty lists", async (t) => {
+  const project = await realpath(await mkdtemp(join(tmpdir(), "PRIVATE_PATH-")));
+  t.after(() => rm(project, { recursive: true, force: true }));
+  const id = "12345678-1234-4567-8901-123456789abc";
+  const jobs = join(project, ".mimi-download-cli", "jobs");
+  const directory = join(jobs, id);
+  const task = join(directory, "task.json");
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  const call = (input) => handleServiceRequest(input, { cwd: project, env: {} });
+  const list = () => main(["jobs", "--summary", "--project", project]);
+  const status = () => main(["status", "--summary", "--project", project, "--job", id]);
+  const invalid = await call({ action: "status", id: "https://media.invalid/?token=PRIVATE_LINK" });
+  assert.equal(invalid.error.code, "INVALID_JOB");
+  assert.doesNotMatch(JSON.stringify(invalid.error), /PRIVATE_|media\.invalid|jobId/);
+  const record = {
+    id, schemaVersion: 1, status: "completed", attempt: 2, source: "cli", createdAt: 100, updatedAt: 300,
+    request: {}, url: "https://media.invalid/?token=PRIVATE_LINK", outputDirectory: project,
+  };
+  const invalidUtf8 = Buffer.concat([
+    Buffer.from(JSON.stringify(record).slice(0, -1) + ',"title":"'), Buffer.from([0xff]), Buffer.from('"}'),
+  ]);
+  for (const bytes of [null, Buffer.from('{"url":"PRIVATE_LINK","field":broken}'), invalidUtf8]) {
+    const code = bytes ? "INVALID_RECORD" : "ENOENT";
+    if (bytes) await writeFile(task, bytes, { mode: 0o600 });
+    for (const reply of [await list(), await call({ action: "list" })]) {
+      assert.equal(reply.ok, true);
+      assert.equal(reply.result.project, project);
+      assert.deepEqual(reply.result.jobs, []);
+      assert.deepEqual(reply.result.warnings, [{ id, code }]);
+    }
+    const reply = await call({ action: "status", id });
+    assert.equal(reply.ok, false);
+    assert.equal(reply.error.code, code);
+    assert.doesNotMatch(JSON.stringify(reply.error), /PRIVATE_|media\.invalid/);
+    assert.equal(reply.error.jobId, id);
+    await assert.rejects(status(), { code, jobId: id, message: reply.error.message });
+    if (bytes) assert.deepEqual(await readFile(task), bytes);
+  }
+  await writeFile(task, JSON.stringify(record));
+  const recovered = await list();
+  assert.equal(recovered.result.jobs[0].id, id);
+  assert.equal(recovered.result.warnings, undefined);
+  assert.deepEqual((await status()).result, recovered.result.jobs[0]);
+  assert.equal((await call({ action: "status", id })).result.attempt, 2);
+  assert.deepEqual(await readdir(directory), ["task.json"]);
+});
+
+test(
+  "an unreadable jobs directory fails both panel and CLI reads until repaired",
+  { skip: !supported || process.getuid?.() === 0 },
+  async (t) => {
+    const project = await realpath(await mkdtemp(join(tmpdir(), "PRIVATE_PATH-")));
+    t.after(() => rm(project, { recursive: true, force: true }));
+    const jobs = join(project, ".mimi-download-cli", "jobs");
+    await mkdir(jobs, { recursive: true, mode: 0o700 });
+    const list = () => main(["jobs", "--summary", "--project", project]);
+    const panelList = () => handleServiceRequest({ action: "list" }, { cwd: project, env: {} });
+    await chmod(jobs, 0);
+    try {
+      const denied = await panelList();
+      assert.equal(denied.ok, false);
+      assert.equal(denied.error.code, "EACCES");
+      assert.doesNotMatch(denied.error.message, /PRIVATE_PATH/);
+      await assert.rejects(list(), { code: "EACCES", message: denied.error.message });
+    } finally {
+      await chmod(jobs, 0o700);
+    }
+    for (const reply of [await list(), await panelList()]) {
+      assert.equal(reply.ok, true);
+      assert.deepEqual(reply.result.jobs, []);
+      assert.equal(reply.result.warnings, undefined);
+    }
+  },
+);
 
 test("service validates complete input before state changes and read-only calls create nothing", async (t) => {
   const f = await fixture(t);

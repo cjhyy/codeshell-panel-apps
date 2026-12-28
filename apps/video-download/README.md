@@ -188,8 +188,10 @@ and filenames. Verify the full ID and attempt with
 `status --summary --job "<full-uuid>"` before acting.
 
 `--summary` keeps the full ID, attempt, status, source, update time and any
-cancellation time, archive time or error code. It omits links, titles, request
-keys, file details and messages. The default full records and replies to
+cancellation time, archive time or error code. It omits task links, titles,
+request keys, file details and task messages. `jobs --summary` still includes
+the absolute project directory in `result.project`, even for an empty list.
+Remove it before sharing a receipt. The default full records and replies to
 actions such as `retry` may contain sensitive URLs. Keep those replies private.
 
 `jobs` returns up to 100 unarchived records. If a known ID is missing, check
@@ -201,9 +203,11 @@ Use `:commands 归档` or `:help status` to find this lookup.
 For an unarchived task, copy a full ID from `result.jobs[].id` or the
 `result.id` field of `status` into **任务**. If the task has already finished,
 **在下载记录中查找** carries the same ID into History.
-If `result.truncated` is true or
-`result.warnings` contains unreadable records, verify a known ID with `status`
-before resubmitting. An empty list creates no project state. Account-backed Host
+If `result.truncated` is true or `result.warnings` lists unreadable IDs, an
+empty result can be incomplete. Check the affected ID with `status` before
+resubmitting. If directory access fails, the entire list request fails.
+After repairing access or a damaged record, repeat the same read in the
+running console. An empty list creates no project state. Account-backed Host
 tasks use the panel's separate authorized queue.
 
 | Observed state | How to continue |

@@ -932,6 +932,39 @@ async function validateOutputDirectory(project, value, restricted) {
   return output;
 }
 
+async function readTaskSnapshot(operation, project, signal) {
+  const id = operation.action === "status" ? operation.id : undefined;
+  try {
+    const root = await checkedDirectory(project);
+    signal?.throwIfAborted();
+    if (operation.action === "status") return await getCliJob(root, id);
+    const listed = await listCliJobs(root, {
+      limit: operation.limit ?? 100,
+      includeArchived: operation.includeArchived ?? false,
+    });
+    const queue = await (await createCliStore(root)).getQueue();
+    const blocked = listed.jobs.filter((record) =>
+      record.status === "queued" &&
+      record.outputDirectory !== root &&
+      !record.outputDirectory.startsWith(root + sep),
+    );
+    const warnings = blocked.map((record) => ({
+      id: record.id,
+      code: "OUTPUT_AUTHORIZATION_REQUIRED",
+      message: "项目外保存任务仍在等待授权；请在 CLI 核查后运行 pump --allow-outside-project 明确继续。",
+    }));
+    return { ...listed, queue: { ...queue, warnings: [...(queue.warnings ?? []), ...warnings] } };
+  } catch (error) {
+    // A native diagnostic contains the entire private path. Both clients can
+    // identify a failed lookup by its validated ID and filesystem error code.
+    const failure = error.syscall
+      ? cliError(error.code, "任务记录读取失败，请核对项目、任务 ID 和文件权限后重试。")
+      : error;
+    if (id) failure.jobId = id;
+    throw failure;
+  }
+}
+
 // Shared domain operations. The CLI supplies an explicit project; the reviewed
 // stdin entry supplies only its Host-authorized cwd and always limits outputs.
 export async function runTaskOperation(
@@ -948,19 +981,10 @@ export async function runTaskOperation(
   } = {},
 ) {
   const operation = validateTaskInput(input, { requireAttempt });
+  if (operation.action === "list" || operation.action === "status")
+    return readTaskSnapshot(operation, project, signal);
   const root = await checkedDirectory(project);
   signal?.throwIfAborted();
-  if (operation.action === "list") {
-    const listed = await listCliJobs(root, {
-      limit: operation.limit ?? 100,
-      includeArchived: operation.includeArchived ?? false,
-    });
-    const queue = await (await createCliStore(root)).getQueue();
-    const blocked = listed.jobs.filter(record => record.status === "queued" && record.outputDirectory !== root && !record.outputDirectory.startsWith(root + sep));
-    return { ...listed, queue: { ...queue, warnings: [...(queue.warnings ?? []), ...blocked.map(record => ({ id: record.id,
-      code: "OUTPUT_AUTHORIZATION_REQUIRED", message: "项目外保存任务仍在等待授权；请在 CLI 核查后运行 pump --allow-outside-project 明确继续。" }))] } };
-  }
-  if (operation.action === "status") return getCliJob(root, operation.id);
   if (operation.action === "cancel") {
     const result = await requestCliCancellation(root, operation.id, operation.expectedAttempt);
     await pump(await createCliStore(root), { ...options, background: true, restrictedOutput }, { env });
@@ -1164,17 +1188,7 @@ async function readTaskCommand(command, options, signal) {
   const operation = command === "status"
     ? { action: "status", id: options.job }
     : { action: "list", limit };
-  let result;
-  try {
-    result = await runTaskOperation(operation, { project: options.project, signal });
-  } catch (error) {
-    // Native filesystem diagnostics include the entire private project path.
-    const failure = error.syscall
-      ? cliError(error.code, "任务记录读取失败，请核对项目、任务 ID 和文件权限后重试。")
-      : error;
-    if (options.job) failure.jobId = options.job;
-    throw failure;
-  }
+  const result = await runTaskOperation(operation, { project: options.project, signal });
   if (command === "status") return options.summary ? jobSummary(result) : result;
   const matches = result.jobs.filter((job) =>
     (!options.status || job.status === options.status) && (!suffix || job.id.endsWith(suffix)),
