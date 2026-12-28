@@ -269,10 +269,17 @@ node -- "<selected-package>/app/tools/console.mjs" --project .
 - 在 Mimi Download 页头展开「当前项目 → 目录、标识与 CLI」。旧版宿主可能只提供路径。
 - 在 Starter 的工作区卡片点「展开路径」查看完整目录。
 
-求职面板的项目详情提供 `run get_job_search_context --counts`，仅读取初始化状态和数量。
-在投资工作台的「笔记」页打开「数据源」可选中 `notes --summary`，每页最多显示五条笔记的 ID 和标题。
-Mimi Download 提供 `jobs --summary`。目录名含换行等控制字符时，只能用 `:status` 核对路径。
-这些示例需要复制到同一项目的对应面板 CLI，按回车才执行。确认项目后，再用相对路径或 ID 查找记录。
+桌面面板里可以点按命令框，或用 Tab 选中示例。选中后自行复制，在下表指定的位置按回车运行。
+先核对项目，再用相对路径或 ID 查找记录。
+
+| 面板 | 在哪里选中 | 在哪里运行 |
+| --- | --- | --- |
+| 设计工作台 | 文件窗口或文件侧栏 | 在设计 CLI 输入 `run list` |
+| 求职作战室 | 数据 → 文件与同步 → 当前项目 | 在求职 CLI 输入 `run get_job_search_context --counts`，只查初始化状态和数量 |
+| 投资工作台 | 笔记 → 数据源 | 在投资 CLI 输入 `notes --summary`，每页最多五条笔记的 ID 和标题 |
+| Mimi Download | 当前项目 → 目录、标识与 CLI | 在下载 CLI 输入 `jobs --summary`。目录名含换行等控制字符时，用 `:status` 核对路径 |
+| 视频工作台 | 打开工程 → 常驻 CLI 只读命令与工程交换 | 在视频 CLI 输入 `overview`，只查 `video-studio-cli.json`，不含桌面自动保存的工程 |
+| Starter | 工作区路径下方 | 在本机项目目录的 shell 运行 `code-shell panel console <面板 ID>`。已进入对应 CLI 时只需输入 `context` |
 
 | 从 CLI 复制 | 粘贴到 | 如何确认 |
 | --- | --- | --- |
