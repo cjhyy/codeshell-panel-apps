@@ -4645,6 +4645,133 @@ test("hidden resident studio leaves focus alone until the first visible library 
   assert.equal(await page.locator("#asset-search:focus").count(), 1);
 });
 
+// A real hidden interval lets Chromium blur controls when their ancestor becomes
+// display:none. Synchronous hide/show in a single JS task can skip that step.
+async function notifyResidentDesktop(page, visible) {
+  await page.evaluate(async (visible) => {
+    __projectContext.visible = visible;
+    const context = await codeshellPanel.getContext();
+    for (const listener of __mainHost.events["context.changed"]) listener(structuredClone(context));
+  }, visible);
+  await settle(page);
+}
+
+test("resident desktop suspends an inspector edit without committing it and resumes exactly once", async (t) => {
+  const page = await openPage(t, { projectContext: { host: "desktop", trusted: true, visible: false } });
+  const original = await saved(page);
+  const writes = () => page.evaluate(() => __mainHost.attempted.length);
+  const initial = await writes();
+  await notifyResidentDesktop(page, false);
+  await notifyResidentDesktop(page, true);
+  await page.locator('[data-et-clip="picture"]').click();
+  const name = page.getByLabel("片段名称", { exact: true });
+  await name.fill("等待手动确认");
+  await name.evaluate((el) => el.setSelectionRange(2, 4, "backward"));
+  const live = await name.elementHandle();
+  for (let i = 0; i < 2; i++) {
+    await notifyResidentDesktop(page, false);
+    await notifyResidentDesktop(page, false);
+    assert.equal(await page.locator("#editor-workspace").isVisible(), false);
+    assert.equal(await page.getByRole("textbox", { name: "片段名称" }).count(), 0);
+    assert.equal(await page.evaluate(() => document.activeElement === document.body), true);
+    await page.keyboard.type("XYZ");
+    assert.equal((await windowState(page)).dirty, false);
+    assert.deepEqual(await windowDocument(page), original);
+    await notifyResidentDesktop(page, true);
+    await notifyResidentDesktop(page, true);
+    assert.deepEqual(await live.evaluate((el) =>
+      [el === document.activeElement, el.value, el.selectionStart, el.selectionEnd, el.selectionDirection]),
+    [true, "等待手动确认", 2, 4, "backward"]);
+  }
+  await page.keyboard.press("Escape");
+  await settle(page);
+  assert.equal(await writes(), initial);
+  assert.deepEqual(await windowDocument(page), original);
+
+  // Tab must still commit an untouched resumed number field.
+  const position = page.getByLabel("水平位置（%）", { exact: true });
+  await position.fill("24");
+  await notifyResidentDesktop(page, false);
+  await notifyResidentDesktop(page, true);
+  assert.equal(await position.evaluate((el) => el === document.activeElement), true);
+  assert.deepEqual(await windowDocument(page), original);
+  await page.keyboard.press("Tab");
+  await page.waitForFunction(() => __mainHost.current().sequences[0].clips.find((c) => c.id === "picture").transform.x === 0.24);
+  assert.equal((await waitSaved(page)).revision, original.revision + 1);
+  assert.equal(await writes(), initial + 1);
+});
+
+test("resident desktop resumes a sequence dialog selection but never restores focus across access changes", async (t) => {
+  const page = await openPage(t, { projectContext: { host: "desktop", trusted: true, visible: false } });
+  await notifyResidentDesktop(page, true);
+  const original = await saved(page);
+  await clickEditorAction(page, "sequence-settings");
+  const field = page.locator(".ew-dialog[open] [name=name]");
+  await field.fill("序列初稿名称");
+  await field.evaluate((el) => el.setSelectionRange(2, 4));
+  await notifyResidentDesktop(page, false);
+  assert.equal(await field.isVisible(), false);
+  assert.equal(await field.evaluate((el) => el === document.activeElement), false);
+  await page.keyboard.insertText("不应写入");
+  assert.equal(await field.inputValue(), "序列初稿名称");
+  await notifyResidentDesktop(page, true);
+  assert.equal(await field.evaluate((el) => el === document.activeElement), true);
+  await page.keyboard.insertText("更新");
+  assert.equal(await field.inputValue(), "序列更新名称");
+  await notifyResidentDesktop(page, false);
+  await desktopTrust(page, false, true);
+  await notifyResidentDesktop(page, true);
+  assert.equal(await field.evaluate((el) => el === document.activeElement), false);
+  await page.keyboard.press("Escape");
+  assert.deepEqual(await windowDocument(page), original);
+});
+
+test("resident desktop keeps a track name through redraws and commits continued typing once", async (t) => {
+  const page = await openPage(t, { projectContext: { host: "desktop", trusted: true, visible: false } });
+  const original = await saved(page);
+  await notifyResidentDesktop(page, true);
+  const input = page.locator("[data-et-track-name]").first();
+  const trackId = await input.getAttribute("data-et-track-name");
+  await input.fill("绘制中的名称");
+  await input.evaluate((el) => el.setSelectionRange(0, 3));
+  for (let i = 0; i < 2; i++) {
+    await notifyResidentDesktop(page, false);
+    await notifyResidentDesktop(page, true);
+  }
+  assert.deepEqual(await windowDocument(page), original);
+  assert.deepEqual(await input.evaluate((el) => [el === document.activeElement, el.value, el.selectionStart, el.selectionEnd]),
+    [true, "绘制中的名称", 0, 3]);
+  await page.keyboard.insertText("完成");
+  await page.keyboard.press("Tab");
+  await page.waitForFunction((id) =>
+    __mainHost.current().sequences[0].tracks.find((track) => track.id === id).name === "完成的名称", trackId);
+  assert.equal((await waitSaved(page)).revision, original.revision + 1);
+});
+
+test("resident desktop never steals focus from another control or a replacement editor generation", async (t) => {
+  const page = await openPage(t, { projectContext: { host: "desktop", trusted: true } });
+  await clickEditorAction(page, "sequences");
+  const field = page.getByRole("textbox", { name: "序列名称", exact: true });
+  await field.fill("留在原页");
+  await notifyResidentDesktop(page, false);
+  const opener = oldAction(page, "projects");
+  await opener.focus();
+  await notifyResidentDesktop(page, true);
+  assert.equal(await opener.evaluate((el) => el === document.activeElement), true);
+  await field.fill("仅旧版草稿");
+  await notifyResidentDesktop(page, false);
+  await page.evaluate(async () => {
+    const session = __mainReadAudit.session();
+    await session.replace({ ...session.read(), name: "同 ID 新一版" });
+  });
+  const replaced = await windowDocument(page);
+  await notifyResidentDesktop(page, true);
+  assert.equal(await page.evaluate(() => document.activeElement === document.body), true);
+  await page.keyboard.insertText("迟到输入");
+  await settle(page);
+  assert.deepEqual(await windowDocument(page), replaced);
+});
+
 async function beginChineseInput(cdp, field, text) {
   await field.evaluate((el) => {
     el.focus();

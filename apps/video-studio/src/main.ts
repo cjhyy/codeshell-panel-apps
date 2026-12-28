@@ -1718,7 +1718,56 @@ function stop(): void {
   library.pause();
 }
 
+// Hiding the workspace blurs its inputs. Chromium otherwise dispatches change
+// and saves a half-entered inspector or track value while the panel is away.
+let resumeEditorField: (() => void) | undefined;
+const deferredChanges = new WeakMap<Element, () => boolean>();
+function suspendEditorField(): (() => void) | undefined {
+  const field = document.activeElement;
+  if (!editorSession || !editorRoot?.contains(field) || projectSwitching ||
+      !(field instanceof HTMLTextAreaElement ||
+        (field instanceof HTMLInputElement && ["text", "number", "search"].includes(field.type)))) return;
+  const session = editorSession, identity = session.getState().identity;
+  const check = captureProjectAccess();
+  const current = () => {
+    if (projectSwitching || editorSession !== session || !editorRoot?.contains(field) ||
+        !sameIdentity(identity, session.getState().identity)) return false;
+    try { check(); return true; } catch { return false; }
+  };
+  const { selectionStart, selectionEnd, selectionDirection } = field;
+  let changed = deferredChanges.get(field)?.() ?? false;
+  const defer = (event: Event) => {
+    event.stopImmediatePropagation();
+    changed = true;
+  };
+  field.addEventListener("change", defer, true);
+  try { field.blur(); } finally { field.removeEventListener("change", defer, true); }
+  const value = field.value;
+  return () => {
+    if (document.activeElement !== document.body || !current() || field.value !== value || field.disabled) return;
+    field.focus({ preventScroll: true });
+    if (document.activeElement !== field) return;
+    if (selectionStart !== null && selectionEnd !== null)
+      field.setSelectionRange(selectionStart, selectionEnd, selectionDirection ?? "none");
+    if (!changed) return;
+    // A further edit produces its own native change. Otherwise the next deliberate
+    // blur (e.g. Tab) still needs the change that was deferred during suspension.
+    const controller = new AbortController();
+    const clear = () => {
+      controller.abort();
+      deferredChanges.delete(field);
+      return current();
+    };
+    deferredChanges.set(field, clear);
+    field.addEventListener("change", clear, { capture: true, signal: controller.signal });
+    field.addEventListener("blur", () => {
+      if (clear()) field.dispatchEvent(new Event("change", { bubbles: true }));
+    }, { signal: controller.signal });
+  };
+}
+
 function suspendPreview(): void {
+  resumeEditorField ??= suspendEditorField();
   editorWorkspace?.setVisible(false);
   stop();
   ++seekVersion;
@@ -1730,7 +1779,9 @@ function suspendPreview(): void {
 function resumePreview(): void {
   // The editor can already accept shortcuts while background jobs are restoring.
   if (!panelVisible || document.hidden || (!editorWorkspace && !productionBooted)) return;
-  editorWorkspace?.setVisible(editorVisible);
+  const restore = resumeEditorField;
+  resumeEditorField = undefined;
+  editorWorkspace?.setVisible(editorVisible, restore);
   render();
 }
 window.addEventListener("pagehide", () => library.clear(), { once: true });

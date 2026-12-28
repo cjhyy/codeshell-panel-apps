@@ -1179,7 +1179,7 @@ export class EditorWorkspace {
       this.updatePlayButton(this.preview.playing);
     }
   }
-  setVisible(visible: boolean): void {
+  setVisible(visible: boolean, restoreField?: () => void): void {
     if (this.disposed || this.visible === visible) return;
     if (!visible) this.cancelExportOpening();
     this.visible = visible;
@@ -1194,6 +1194,8 @@ export class EditorWorkspace {
       this.cancelPreparation();
       this.preview.pause();
     } else {
+      // The timeline preserves the active track input during its redraw.
+      restoreField?.();
       this.timeline.render();
       if (!this.sourcePreview) this.run(() => this.seek(this.playhead));
     }
