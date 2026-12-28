@@ -576,6 +576,43 @@ test("a panel opened hidden defers native work until its first visible event", a
   assert.deepEqual(await hostCalls(page, "tasks.start"), []);
 });
 
+for (const boundary of ["local probe", "project grant"]) {
+  test("hiding during the " + boundary + " defers automatic update discovery until shown", async (t) => {
+    const page = await openHiddenPanel(t, {
+      startupFault: { method: "process.get", entry: "entry-download-environment" },
+    });
+    const probes = () => page.evaluate(() => window.__environmentCalls.map((call) => call.includeLatest));
+    await page.evaluate(() => window.__emit("context.changed", { visible: true }));
+    await page.waitForFunction(() => window.__startupWaiting === 1);
+    if (boundary === "project grant") {
+      await page.evaluate(() => {
+        window.__releaseStartup();
+        window.__startupFault = { method: "filesystem.getKnownDirectory" };
+      });
+      await page.waitForFunction(() => window.__startupWaiting === 2);
+    }
+    const show = (visible) => page.evaluate(({ visible, byHost }) => {
+      if (byHost) window.__emit("context.changed", { visible });
+      else {
+        Object.defineProperty(document, "hidden", { value: !visible, configurable: true });
+        document.dispatchEvent(new Event("visibilitychange"));
+      }
+    }, { visible, byHost: boundary === "local probe" });
+    await show(false);
+    await page.evaluate(() => window.__releaseStartup());
+    await ready(page);
+    await page.waitForTimeout(350);
+    assert.deepEqual(await probes(), [false]);
+    assert.equal(await page.locator("#environment-status").textContent(), "已就绪");
+    await show(true);
+    await show(true);
+    await page.waitForFunction(() => window.__environmentCalls.some((call) => call.includeLatest));
+    assert.deepEqual(await probes(), [false, true]);
+    assert.deepEqual(await hostCalls(page, "tasks.start"), []);
+    assert.deepEqual(await page.evaluate(() => window.__serviceCalls.filter(({ action }) => action !== "list")), []);
+  });
+}
+
 test("repeated Host snapshots leave a preloaded queue and selected warning untouched", async (t) => {
   const page = await openHiddenPanel(t, {
     width: 320, height: 644, projectCases: { "": { hasConsole: false } },
@@ -635,6 +672,7 @@ test("concurrent hidden Chat reads share the first list without waiting for tool
   await page.evaluate(() => window.__releaseStartup());
   await ready(page);
   await page.waitForTimeout(350);
+  assert.deepEqual(await page.evaluate(() => window.__environmentCalls.map((call) => call.includeLatest)), [false]);
   assert.equal((await sharedCalls(page, "list")).length, 1);
   assert.deepEqual(await hostCalls(page, "tasks.start"), []);
   assert.deepEqual(await sharedCalls(page, "start"), []);
@@ -877,6 +915,7 @@ test("a hidden first-use refresh forces the initial probe only once", async (t) 
   const page = await openHiddenPanel(t);
   const receipt = await page.evaluate(() => window.__tools.refresh_video_download_dependencies());
   assert.equal(receipt.ready, true);
+  await page.waitForFunction(() => window.__environmentCalls.some((call) => call.includeLatest));
   const local = await page.evaluate(() => window.__environmentCalls.filter((input) => !input.includeLatest));
   assert.deepEqual(local.map((call) => call.action), ["refresh"]);
   assert.equal((await sharedCalls(page, "list")).length, 1);

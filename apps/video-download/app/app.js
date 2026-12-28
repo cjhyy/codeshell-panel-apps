@@ -243,6 +243,7 @@ let history = [];
 let dependencyProbeJob = null;
 let versionRefreshPending = false;
 let pendingLatestLookups = 0;
+let deferredLatestLookup = false;
 let versionRefreshError = "";
 let taskModelCatalog = { defaultModel: "", models: [] };
 let taskModelsLoading = false;
@@ -1010,7 +1011,7 @@ function renderVersionInfo() {
   } else if (comparison === -1) {
     state = "update";
     label = "有更新";
-  } else if (!latest) {
+  } else if (!latest && !deferredLatestLookup) {
     state = pendingLatestLookups ? "checking" : "error";
     label = pendingLatestLookups ? "检查中" : "检查失败";
   }
@@ -2644,6 +2645,7 @@ function bindProjectDetails({ cwd, projectScope }) {
 }
 
 function closeProjectRuntime() {
+  deferredLatestLookup = false;
   releaseTaskIdentity();
   syncProjectDetails?.();
   panelComposition = null;
@@ -2742,6 +2744,7 @@ function updateSessionContext(next) {
   if (wasVisible && !visible) interruptPanelInput();
   if (next?.visible === true) requestFirstUse();
   downloadService?.setVisible(visible);
+  if (visible && !wasVisible) resumeLatestLookup();
   if (visible !== wasVisible) updateDurableTimer(visible);
   // The Host can send freshly cloned snapshots of the same context. Only
   // changes affecting the controls warrant rewriting the task list.
@@ -3219,7 +3222,8 @@ function setDestination(directory) {
 
 const sharedActionStates = new Map();
 const duplicateSuffixes = new Set();
-const panelHasFocus = () => context.visible !== false && !document.hidden && document.hasFocus();
+const panelVisible = () => context.visible !== false && !document.hidden;
+const panelHasFocus = () => panelVisible() && document.hasFocus();
 function syncSharedIdentities(records, tasks) {
   const active = document.activeElement;
   const row = active?.closest(".task-overview-item, .queue-item, .history-item, #task-card");
@@ -7043,13 +7047,25 @@ function applyEnvironmentSnapshot(snapshot) {
   renderDependencyHealth();
 }
 
-async function refreshVersionInfo({ force = false } = {}) {
+function resumeLatestLookup() {
+  if (deferredLatestLookup && panelVisible() && !projectBinding?.invalidated && !directSetupRunning)
+    void refreshVersionInfo({ automatic: true });
+}
+
+async function refreshVersionInfo({ force = false, automatic = false } = {}) {
+  deferredLatestLookup = false;
   if (!previewMode && context.availableMethods?.includes("process.resolveEntry")) {
     if (!runtime.ytDlp?.handle) return { installed: null, latest: null };
     pendingLatestLookups++;
     updateActionAvailability();
     try {
-      const snapshot = await environmentClient.read({ refresh: force, includeLatest: true });
+      const snapshot = await environmentClient.read({
+        refresh: force, includeLatest: true, canStart: automatic ? panelVisible : undefined,
+      });
+      if (!snapshot) {
+        deferredLatestLookup = true;
+        return;
+      }
       runtime.latestYtDlpVersion = snapshot.latest?.version || null;
       versionRefreshError = runtime.latestYtDlpVersion ? "" : "可以直接运行更新，重新查询官方版本。";
       renderVersionInfo();
@@ -7233,7 +7249,7 @@ async function refreshRuntimeDependencies({ force = false, initialization = fals
       applyEnvironmentSnapshot(snapshot);
       versions = { installed: runtime.ytDlp?.version || null, latest: runtime.latestYtDlpVersion };
       // Remote update discovery has an independent cache and never blocks local readiness.
-      if (!directSetupRunning) void refreshVersionInfo();
+      if (!directSetupRunning) void refreshVersionInfo({ automatic: initialization && !force });
     } else versions = await refreshVersionInfo();
     const ready = runtime.ytDlp?.verified === true && runtime.ffmpeg?.verified === true;
     if (!ready) setupTaskResult = "";
@@ -8119,6 +8135,7 @@ if (panel) {
   document.addEventListener("visibilitychange", () => {
     syncProjectDetails?.();
     if (document.hidden) interruptPanelInput();
+    else resumeLatestLookup();
   });
   document.addEventListener("compositionstart", ({ target: field }) => {
     if (background() || projectBinding.invalidated) return;

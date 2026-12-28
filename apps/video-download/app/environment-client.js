@@ -7,11 +7,13 @@ export function createEnvironmentClient({ panel, processes, assertCurrent = () =
     assertCurrent();
     if (closed) throw new Error("项目页面已关闭。");
   }
-  async function read({ refresh = false, includeLatest = false, onPhase } = {}) {
+  async function read({ refresh = false, includeLatest = false, onPhase, canStart = () => true } = {}) {
     const operation = tail
       .catch(() => {})
       .then(async () => {
         current();
+        // A background update check can become unnecessary while a grant is pending.
+        if (!canStart()) return null;
         const directory = await panel.call("filesystem.getKnownDirectory", { name: "project" });
         current();
         if (!handles) {
@@ -28,6 +30,7 @@ export function createEnvironmentClient({ panel, processes, assertCurrent = () =
           handles = { executableHandle: executable.handle, entryHandle: entry.handle };
         }
         current();
+        if (!canStart()) return null;
         const receipt = await processes.run({
           ...handles,
           directoryHandle: directory.handle,
