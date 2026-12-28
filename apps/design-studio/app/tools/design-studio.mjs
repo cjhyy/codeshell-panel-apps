@@ -34,6 +34,7 @@ import {
   MAX_INPUT_BYTES,
   parseLocalJson,
   readTextFile,
+  readWithContextSync,
   sha256,
 } from "./node-project.mjs";
 
@@ -566,8 +567,11 @@ export async function main(argv, { cwd = process.cwd() } = {}) {
   if (parsed.command === "ops") return { ok: true, result: operations };
   let input = parsed.options["--path"] ? { path: parsed.options["--path"] } : {};
   try {
-    if (parsed.options["--input-file"])
-      input = parseLocalJson(readTextFile(resolve(cwd, parsed.options["--input-file"])).content, "input-file");
+    if (parsed.options["--input-file"]) {
+      const file = readWithContextSync("请求文件（--input-file）", () =>
+        readTextFile(resolve(cwd, parsed.options["--input-file"])));
+      input = parseLocalJson(file.content, "input-file");
+    }
   } catch (error) {
     if (error instanceof SyntaxError) {
       const hint = pathExamples.has(parsed.name) ? ` ${requestHint(parsed.name)}` : "";
@@ -577,12 +581,16 @@ export async function main(argv, { cwd = process.cwd() } = {}) {
   }
   if (pathExamples.has(parsed.name) && typeof input?.format === "string" && /^codeshell\.design(?:\.|$)/u.test(input.format))
     throw fail("INVALID_ARGUMENT", `这是设计文档。${requestHint("inspect")}`);
-  const project = createNodeProject(resolve(cwd, parsed.options["--project"] ?? "."));
+  const project = readWithContextSync("项目目录", () =>
+    createNodeProject(resolve(cwd, parsed.options["--project"] ?? ".")));
   const result = await runOperation(project, parsed.name, input, { filter: parsed.options["--filter"] }).catch((error) => {
     // A stale primary path is recoverable via list. Missing pages or resources
     // still need their own diagnostics, even if the primary file exists.
-    if (parsed.name === "inspect" && error.code === "ENOENT" && error.path === resolve(project.root, input.path))
+    if (parsed.name === "inspect" && error.code === "ENOENT" && error.projectPath === input.path)
       throw fail("ENOENT", `未找到设计文件 ${input.path}。${lookupHint}${projectHint}`);
+    // The codecs include arbitrary source keys after the failing field location.
+    if (error instanceof Error && !error.code)
+      error.message = error.message.replace(/ 包含未知字段：.*/su, " 包含未知字段");
     throw error;
   });
   const response = { ok: true, result };

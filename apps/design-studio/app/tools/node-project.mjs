@@ -98,6 +98,22 @@ export function isPortableProjectPath(path) {
   );
 }
 
+// Native diagnostics can include an absolute path. Keep the OS code and only
+// the requested project-relative location, including for nested diagnostics.
+export function readWithContextSync(label, read, projectPath) {
+  try {
+    return read();
+  } catch (error) {
+    if (typeof error?.syscall !== "string" || typeof error.code !== "string") throw error;
+    const path = isPortableProjectPath(projectPath) ? projectPath : null;
+    const action = error.code === "ENOENT" ? "未找到" :
+      ["EACCES", "EPERM"].includes(error.code) ? "无权读取" : "无法读取";
+    const failure = fail(error.code, `${action}${label}${path ? " " + path : ""}。请检查位置和读取权限后重试。`);
+    if (path) failure.projectPath = path;
+    throw failure;
+  }
+}
+
 export function createNodeProject(projectRoot) {
   checkPathEncoding(projectRoot);
   const supplied = resolve(projectRoot);
@@ -147,7 +163,8 @@ export function createNodeProject(projectRoot) {
   };
   let readBytes = 0;
   const read = (path, limit = MAX_INPUT_BYTES) => {
-    const result = readTextFile(pathFor(path), Math.min(limit, MAX_PROJECT_READ_BYTES - readBytes));
+    const result = readWithContextSync("项目文件", () =>
+      readTextFile(pathFor(path), Math.min(limit, MAX_PROJECT_READ_BYTES - readBytes)), path);
     readBytes += result.bytes;
     return { path, ...result };
   };
@@ -308,7 +325,7 @@ export function createNodeProject(projectRoot) {
   return {
     root,
     read,
-    listDesignDirectory,
+    listDesignDirectory: path => readWithContextSync("目录", () => listDesignDirectory(path), path),
     write,
     withWriteLock: (fn) => withLock(join(root, ".design-studio-write.lock"), check, fn),
   };

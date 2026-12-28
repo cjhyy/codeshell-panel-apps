@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { spawn, execFileSync } from "node:child_process";
-import { cp, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, cp, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -315,6 +315,66 @@ test("resident inspect never redirects unpaired JSON surrogates to a real U+FFFD
   await f.put(paired, JSON.stringify(document("Paired")));
   assert.equal((await inspect("--path", paired)).result.name, "Paired");
 });
+
+test("read failures preserve the failing part or layer location without leaking local directories or field names", async t => {
+  const f = await fixture(t);
+  const { main } = await import(pathToFileURL(join(f.installed, "app/tools/design-studio.mjs")));
+  const run = (...args) => main(["run", ...args], { cwd: f.project });
+  const plan = await createDesignIndexPersistencePlan({
+    document: normalizeDesignDocument(document()), sha256: hash,
+  });
+  await f.put(path, plan.primarySource);
+  for (const [args, subject] of [
+    [["list", "--project", join(f.root, "absent")], "项目目录"],
+    [["inspect", "--input-file", "missing.json"], "--input-file"],
+    [["brief", "--path", "docs/missing.md"], "docs/missing.md"],
+    [["inspect", "--path", path], plan.parts[0].path],
+  ]) {
+    await assert.rejects(run(...args), error => {
+      assert.equal(error.code, "ENOENT");
+      assert.equal(error.message.includes(f.root), false);
+      assert.ok(error.message.includes(subject));
+      assert.doesNotMatch(error.message, /run list/u);
+      return true;
+    });
+  }
+  for (const part of plan.parts) await f.put(part.path, part.content);
+  assert.equal((await run("inspect", "--path", path)).result.pages.length, 2);
+  await f.put(path, JSON.stringify(document("Invalid", [rectangle("card", { PRIVATE_MARKER: 1 })])));
+  const bad = await f.invoke(["run", "inspect", "--path", path]);
+  assert.equal(bad.value.ok, false);
+  assert.match(bad.value.error.message, /page-one\.children\[0\].*未知字段/u);
+  assert.doesNotMatch(bad.output, /PRIVATE_MARKER/u);
+});
+
+test("temporary read denial is retryable and stays private in both errors and prototype diagnostics",
+  { skip: process.platform === "win32" || process.getuid?.() === 0 }, async t => {
+    const f = await fixture(t);
+    const { main } = await import(pathToFileURL(join(f.installed, "app/tools/design-studio.mjs")));
+    const run = (...args) => main(["run", ...args], { cwd: f.project });
+    const prototype = "designs/design.prototype.json";
+    await f.put(path, JSON.stringify(document()));
+    await f.put(prototype, "{}");
+    await f.put("check.json", JSON.stringify({ path }));
+    const inspect = () => run("inspect", "--input-file", "check.json");
+    for (const file of ["designs", path, "check.json", prototype]) {
+      await chmod(join(f.project, file), 0);
+      try {
+        if (file === prototype) {
+          const { result } = await run("validate", "--input-file", "check.json");
+          assert.equal(result.prototype.diagnostics[0].sourceCode, "EACCES");
+          assert.equal(JSON.stringify(result).includes(f.root), false);
+        } else await assert.rejects(file === "designs" ? run("list") : inspect(), error => {
+          assert.equal(error.code, "EACCES");
+          assert.equal(error.message.includes(f.root), false);
+          return true;
+        });
+      } finally {
+        await chmod(join(f.project, file), file === "designs" ? 0o700 : 0o600);
+      }
+      assert.equal((await inspect()).result.name, "Fixture");
+    }
+  });
 
 test("read-only CLI shortcuts reject ambiguous or unsupported arguments before opening files", async t => {
   const f = await fixture(t);
