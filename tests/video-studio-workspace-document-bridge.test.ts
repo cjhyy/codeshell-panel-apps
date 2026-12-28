@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { createWorkspaceDocumentBridge } from "../apps/video-studio/src/workspace-document-bridge";
+import { publishesCurrentDocument } from "../apps/video-studio/src/editor/host-storage";
 import { createBridgeTraffic } from "../apps/video-studio/src/sdk/bridge-traffic";
 import { createMediaTaskBridge } from "../apps/video-studio/src/media-task-bridge";
 import { ProductionController } from "../apps/video-studio/src/production";
@@ -582,6 +583,70 @@ function stableCloud() {
     set scope(value) { scope = value; },
   };
 }
+
+test("document trust changes do not require trust metadata from older Hosts or gate local storage", async () => {
+  const f = stableCloud();
+  const bridge = createWorkspaceDocumentBridge(f.raw);
+  await bridge.getContext();
+  const pending = bridge.captureDocumentAccess();
+  f.emit({ visible: false });
+  f.emit({ trusted: true });
+  pending();
+  f.emit({ trusted: false });
+  assert.throws(pending, /未受信任/);
+  f.emit({ trusted: true });
+  assert.throws(pending, /信任已变化/);
+  bridge.captureDocumentAccess()();
+
+  const local = stableCloud();
+  const legacy = createWorkspaceDocumentBridge({
+    ...local.raw,
+    getContext: async () => ({
+      ...await local.raw.getContext(), availableMethods: ["storage.get", "storage.set"], trusted: true,
+    }),
+  });
+  await legacy.getContext();
+  const offline = legacy.captureDocumentAccess();
+  local.emit({ trusted: false });
+  offline();
+});
+
+test("a trust change during admission blocks publishing the selected project without blocking task journals", async () => {
+  const f = stableCloud();
+  const call = f.raw.call;
+  let refused = false;
+  f.raw.call = async (method, input) => {
+    if (!refused && publishesCurrentDocument(method, input)) {
+      refused = true;
+      f.emit({ trusted: false });
+      f.emit({ trusted: true });
+      throw Object.assign(new Error("limit"), { code: "RATE_LIMITED", retryAfterMs: 1 });
+    }
+    return call(method, input);
+  };
+  let check: (() => void) | undefined;
+  const traffic = createBridgeTraffic(f.raw, {
+    beforeDispatch(method, input) {
+      if (check && publishesCurrentDocument(method, input)) check();
+    },
+  });
+  try {
+    const bridge = createWorkspaceDocumentBridge(traffic.bridge);
+    await bridge.getContext();
+    f.emit({ trusted: true });
+    check = bridge.captureDocumentAccess();
+    const payload = { key: "video-studio-current", baseRevision: 0, data: { draft: 1 }, label: "held" };
+    await assert.rejects(bridge.call("media.document.set", payload), /信任已变化/);
+    assert.equal(refused, true);
+    assert.equal((await bridge.call("media.document.get", { key: payload.key }) as any).data, null);
+    await bridge.call("media.document.set", { ...payload, key: "video-studio-production" });
+    check = bridge.captureDocumentAccess();
+    await bridge.call("media.document.set", payload);
+    assert.deepEqual((await bridge.call("media.document.get", { key: payload.key }) as any).data, payload.data);
+  } finally {
+    traffic.dispose();
+  }
+});
 
 test("stable project storage and native tasks remain usable across a selected-chat change", async () => {
   const f = stableCloud(), bridge = createWorkspaceDocumentBridge(f.raw);

@@ -1934,6 +1934,132 @@ for (const when of ["while reading JSON", "during a local write"]) {
   });
 }
 
+// Desktop publishes the full context on rebind. Its manifest-derived methods
+// stay present even when the trusted workspace gate changes.
+async function desktopTrust(page, ...states) {
+  await page.evaluate(async (states) => {
+    for (const trusted of states) {
+      window.__projectContext.trusted = trusted;
+      const context = await window.codeshellPanel.getContext();
+      for (const listener of window.__mainHost.events["context.changed"]) listener(context);
+    }
+  }, states);
+}
+
+test("CLI exchange rejects a file picked before Desktop trust was withdrawn and restored", async (t) => {
+  const page = await openPage(t, { projectContext: { host: "desktop", trusted: true } });
+  const original = await saved(page);
+  await oldAction(page, "projects").click();
+  await holdProjectRead(page, original);
+  const writes = await page.evaluate(() => __mainHost.attempted.length);
+  await desktopTrust(page, false, true);
+  await page.evaluate(() => __finishProjectRead());
+  await page.waitForFunction(() => !document.querySelector("#project-input").value);
+  assert.equal(await page.evaluate(() => __mainHost.attempted.length), writes);
+  assert.deepEqual(await saved(page), original);
+  assert.match(await page.locator('#plan-dialog [role="alert"]').innerText(), /信任.*重新/);
+  const chooser = await chooseProjectJSON(page);
+  await desktopTrust(page, false);
+  await chooser.setFiles({ name: "blocked.json", mimeType: "application/json", buffer: Buffer.from("{}") });
+  await page.waitForFunction(() => !document.querySelector("#project-input").value);
+  assert.match(await page.locator('#plan-dialog [role="alert"]').innerText(), /未受信任/);
+  await desktopTrust(page, true);
+  await holdProjectRead(page, original);
+  await desktopTrust(page, true);
+  await page.evaluate(() => __finishProjectRead());
+  await page.waitForFunction(() => __mainHost.current().name === "迟到的替换");
+});
+
+test("CLI exchange rechecks Desktop trust after reading the latest document for a replacement", async (t) => {
+  const page = await openPage(t, { projectContext: { host: "desktop", trusted: true } });
+  const before = await saved(page);
+  await oldAction(page, "projects").click();
+  await holdProjectRead(page, before);
+  const writes = await page.evaluate(() => {
+    const call = window.codeshellPanel.call;
+    window.codeshellPanel.call = async (method, args) => {
+      const value = await call(method, args);
+      if (method === "media.document.get" && args.key === "video-studio-current") {
+        window.codeshellPanel.call = call;
+        await new Promise((resolve) => { window.__resumeRead = resolve; });
+      }
+      return value;
+    };
+    __finishProjectRead();
+    return __mainHost.latestStorageRevision();
+  });
+  await page.waitForFunction(() => !!window.__resumeRead);
+  await desktopTrust(page, false, true);
+  await page.evaluate(() => __resumeRead());
+  await page.waitForFunction(() => !document.querySelector("#project-input").value);
+  assert.equal(await page.evaluate(() => __mainHost.latestStorageRevision()), writes);
+  assert.deepEqual(await saved(page), before);
+  assert.match(await page.locator('#plan-dialog [role="alert"]').innerText(), /信任.*重新/);
+});
+
+for (const target of ["backup export", "history restore"]) {
+  test("Desktop trust changes fence a delayed " + target + " and allow a fresh choice", async (t) => {
+    const page = await openPage(t, { projectContext: { host: "desktop", trusted: true } });
+    const before = await saved(page);
+    const version = await page.evaluate(() => __mainHost.latestStorageRevision());
+    await clickEditorAction(page, "rectangle");
+    const edited = await waitSaved(page);
+    await production(page);
+    await oldAction(page, "versions").first().click();
+    const exporting = target === "backup export";
+    const button = page.locator(exporting ? "[data-upgrade-export]" : `[data-version="${version}"]`);
+    await button.waitFor();
+    await page.setViewportSize({ width: 390, height: 480 });
+    const writes = await page.evaluate((exporting) => {
+      const call = window.codeshellPanel.call;
+      window.codeshellPanel.call = async (method, args) => {
+        const value = await call(method, args);
+        if (method === "media.document.get" && (exporting
+          ? args.key.startsWith("video-studio-legacy-")
+          : args.key === "video-studio-current" && args.revision !== undefined)) {
+          window.codeshellPanel.call = call;
+          await new Promise((resolve) => { window.__resumeRead = resolve; });
+        }
+        return value;
+      };
+      window.__downloads = [];
+      document.addEventListener("click", (event) => {
+        if (event.target instanceof HTMLAnchorElement && event.target.download) {
+          window.__downloads.push(event.target.download);
+          event.preventDefault();
+        }
+      }, true);
+      return __mainHost.attempted.length;
+    }, exporting);
+    await button.click();
+    await page.waitForFunction(() => !!window.__resumeRead);
+    await desktopTrust(page, false, true);
+    await page.evaluate(() => __resumeRead());
+    await page.waitForFunction(() =>
+      !document.querySelector('#plan-dialog[open] [data-version]:disabled'));
+    assert.deepEqual(await page.evaluate(() => __downloads), []);
+    assert.equal(await page.evaluate(() => __mainHost.attempted.length), writes);
+    assert.deepEqual(await saved(page), edited);
+    assert.match(await page.locator("#toast").textContent(), /信任.*重新/);
+    const feedback = page.locator('#plan-dialog[open] [role="alert"]');
+    assert.equal(await feedback.count(), 1, "The modal covers the toast on a short screen");
+    assert.match(await feedback.innerText(), /信任.*重新/);
+    assert.equal(await button.evaluate((node) => document.activeElement === node), true);
+    assert.equal(await feedback.evaluate((node) => {
+      const box = node.getBoundingClientRect(), dialog = node.closest("dialog").getBoundingClientRect();
+      return box.top >= dialog.top && box.bottom <= dialog.bottom;
+    }), true);
+    await button.click();
+    if (exporting) {
+      await page.waitForFunction(() => __downloads.length === 1);
+      assert.match(await page.evaluate(() => __downloads[0]), /before-upgrade\.video-project\.json$/);
+    } else {
+      await page.waitForFunction((r) => __mainHost.current().revision > r, edited.revision);
+      assert.deepEqual((await saved(page)).sequences, before.sequences);
+    }
+  });
+}
+
 test("CLI exchange ignores a pending read after closing and reopening the project dialog", async (t) => {
   const page = await openPage(t);
   const original = await saved(page);

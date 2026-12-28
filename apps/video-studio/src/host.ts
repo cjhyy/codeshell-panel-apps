@@ -20,6 +20,7 @@ export interface PanelBridge {
     cwd?: string;
     appId?: string;
     host?: string;
+    trusted?: boolean;
     sessionId?: string | null;
     environmentId?: string;
     projectId?: string;

@@ -100,7 +100,7 @@ import {
   editorClipIdForLegacyAudio,
   type LegacyProjectView,
 } from "./editor/legacy-adapter";
-import { createEditorHostStorage, type EditorHostStorage } from "./editor/host-storage";
+import { createEditorHostStorage, publishesCurrentDocument, type EditorHostStorage } from "./editor/host-storage";
 import { createWorkspaceDocumentBridge } from "./workspace-document-bridge";
 import type { EditorDocument } from "./editor/types";
 import { applyEditorOperations, type EditorOperation } from "./editor/operations";
@@ -223,10 +223,18 @@ if (
 }
 
 let checkBinding = (_method?: string) => {};
+let captureProjectAccess: () => () => void = () => checkBinding;
+let checkReplacement: (() => void) | undefined;
 if (panel) {
-  const traffic = createBridgeTraffic(panel, { beforeDispatch: (method) => checkBinding(method) });
+  const traffic = createBridgeTraffic(panel, {
+    beforeDispatch(method, input) {
+      checkBinding(method);
+      if (checkReplacement && publishesCurrentDocument(method, input)) checkReplacement();
+    },
+  });
   const documents = createWorkspaceDocumentBridge(traffic.bridge);
   checkBinding = documents.assertActive;
+  captureProjectAccess = documents.captureDocumentAccess;
   const mediaBridge = createMediaTaskBridge(documents, { confirmRecovery: confirmMediaRequestRecovery });
   setPanelBridge(mediaBridge.bridge);
   window.addEventListener("pagehide", () => {
@@ -1390,6 +1398,15 @@ const spoken = createSpokenUI({
   toast,
 });
 
+async function readProjectHistory(read: (storage: EditorHostStorage) => Promise<unknown>) {
+  if (!editorStorage) throw new Error("工程存储尚未恢复");
+  const check = captureProjectAccess();
+  check();
+  const value = await read(editorStorage);
+  check();
+  return value;
+}
+
 const { sceneDialog, versionsDialog, handleJobAction } = createProductionUI(
   production,
   {
@@ -1402,15 +1419,9 @@ const { sceneDialog, versionsDialog, handleJobAction } = createProductionUI(
     toast,
     render,
     versions: () => editorStorage?.versions() ?? Promise.resolve([]),
-    readVersion: (revision) => {
-      if (!editorStorage) return Promise.reject(new Error("工程存储尚未恢复"));
-      return editorStorage.readVersion(revision);
-    },
+    readVersion: (revision) => readProjectHistory((storage) => storage.readVersion(revision)),
     upgradeBackups: () => editorStorage?.upgradeBackups() ?? Promise.resolve([]),
-    readUpgradeBackup: (digest) => {
-      if (!editorStorage) return Promise.reject(new Error("工程存储尚未恢复"));
-      return editorStorage.readUpgradeBackup(digest);
-    },
+    readUpgradeBackup: (digest) => readProjectHistory((storage) => storage.readUpgradeBackup(digest)),
     exportUpgradeBackup: (value, name) =>
       download(
         new Blob([JSON.stringify(value, null, 2)], { type: "application/json" }),
@@ -2003,9 +2014,9 @@ function openDialog(dialog: HTMLDialogElement, focus?: string): void {
   if (focus) dialog.querySelector<HTMLElement>(focus)?.focus();
 }
 /** Keep the project list mounted so cancelling returns to the chosen row or file button. */
-async function confirmProjectOpen(name: string): Promise<boolean> {
+async function confirmProjectOpen(name: string, check: () => void): Promise<boolean> {
   // A late file or recent row cannot justify discarding drafts after a Host switch.
-  checkBinding();
+  check();
   const warnings = projectDraftWarnings();
   if (!warnings.length) return true;
   const dialog = document.createElement("dialog");
@@ -2093,8 +2104,12 @@ function showEmptyProjectLibrary(doc: EditorDocument): void {
   if (tab === "media" && !doc.assets.length && !doc.sequences.some((sequence) => sequence.clips.length))
     narrowPanel = "library";
 }
-async function replace(next: unknown, expectedIdentity?: SessionIdentity): Promise<void> {
-  checkBinding();
+async function replace(
+  next: unknown,
+  expectedIdentity?: SessionIdentity,
+  check = captureProjectAccess(),
+): Promise<void> {
+  check();
   assertEditable();
   if (expectedIdentity && !sameIdentity(editorSession?.getState().identity, expectedIdentity))
     throw new Error("工程已变化，请重新打开工程包");
@@ -2121,7 +2136,9 @@ async function replace(next: unknown, expectedIdentity?: SessionIdentity): Promi
   projectSwitching = true;
   try {
     await editorSession.flush();
+    check();
     await editorStorage.archive(editorSession.read());
+    check();
     if (currentGeneration !== generation || currentRevision !== project.revision)
       throw new Error("工程已变化，请重新打开目标工程");
     if (mediaImporting || exporting) throw new Error("请等待当前导入或导出完成");
@@ -2138,7 +2155,15 @@ async function replace(next: unknown, expectedIdentity?: SessionIdentity): Promi
     if ((next as { schemaVersion?: number })?.schemaVersion === 1)
       await editorStorage.backupLegacy(next);
     if (sameProjectId) await voicePreparation.rememberReference();
-    await editorSession.replace(validated, { identity: expectedIdentity });
+    check();
+    // The session serializes replacements. Recheck after the revision read and
+    // Host admission queue, never after a successful write has been accepted.
+    checkReplacement = check;
+    try {
+      await editorSession.replace(validated, { identity: expectedIdentity });
+    } finally {
+      checkReplacement = undefined;
+    }
     clearToast();
     synchronizeLegacyView();
     library.clear();
@@ -4298,10 +4323,11 @@ async function action(name: string, id?: string): Promise<void> {
           // Selecting a recent project supersedes any JSON file still being read.
           clearProjectPick();
           const identity = editorSession?.getState().identity;
+          const check = captureProjectAccess();
           prepareProjectOpen(button);
           try {
-            if ((await confirmProjectOpen(target.name)) && dialog.open && button.isConnected)
-              await replace(target, identity);
+            if ((await confirmProjectOpen(target.name, check)) && dialog.open && button.isConnected)
+              await replace(target, identity, check);
           } catch (error) {
             projectOpenError(button, error);
           }
@@ -5358,30 +5384,33 @@ $("#voice-reference-input").addEventListener("cancel", () => {
 });
 // A background edit may finish while the native picker is still open, before change fires.
 const projectInput = $<HTMLInputElement>("#project-input");
-let projectPick: { identity?: SessionIdentity; trigger: HTMLButtonElement | null } | undefined;
+function startProjectPick(trigger: HTMLButtonElement | null) {
+  return { identity: editorSession?.getState().identity, trigger, check: captureProjectAccess() };
+}
+let projectPick: ReturnType<typeof startProjectPick> | undefined;
 function clearProjectPick(): void {
   projectInput.value = "";
   projectPick = undefined;
 }
 projectInput.addEventListener("click", () => {
   const trigger = studio.querySelector<HTMLButtonElement>('#plan-dialog[open] [data-action="open-project"]');
-  projectPick = { identity: editorSession?.getState().identity, trigger };
+  projectPick = startProjectPick(trigger);
   if (trigger) prepareProjectOpen(trigger);
 });
 projectInput.addEventListener("cancel", clearProjectPick);
 projectInput.addEventListener("change", async () => {
-  const pick = (projectPick ??= { identity: editorSession?.getState().identity, trigger: null });
+  const pick = (projectPick ??= startProjectPick(null));
   const current = () =>
     projectPick === pick &&
     (!pick.trigger || (pick.trigger.isConnected && !!pick.trigger.closest("#plan-dialog[open]")));
   try {
     const file = projectInput.files?.[0];
     if (!file || !current()) return;
-    checkBinding();
+    pick.check();
     if (file.size > 32 * 1024 * 1024) throw new Error("工程 JSON 不能超过 32 MB");
     const text = await file.text().catch(() => null);
     if (!current()) return;
-    checkBinding();
+    pick.check();
     if (text === null)
       throw new Error("无法读取工程 JSON，请确认文件仍在且有读取权限，再重新选择文件。");
     if (!pick.identity) throw new Error("工程存储尚未恢复");
@@ -5394,8 +5423,8 @@ projectInput.addEventListener("change", async () => {
       throw new Error("文件不是有效的工程 JSON，请重新选择文件。");
     }
     const target = readEditorDocument(next);
-    if (!(await confirmProjectOpen(target.name)) || !current()) return;
-    await replace(next, pick.identity);
+    if (!(await confirmProjectOpen(target.name, pick.check)) || !current()) return;
+    await replace(next, pick.identity, pick.check);
     toast(
       "工程已打开。自动保存仅更新面板副本。" +
         (project.assets.length ? "缺失的原素材需要重新连接。" : ""),

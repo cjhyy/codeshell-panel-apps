@@ -1,4 +1,4 @@
-import { workspaceDocumentBackend } from "./workspace-storage";
+import { workspaceDocumentBackend, workspaceDocumentIndex } from "./workspace-storage";
 import type { PanelBridge, ProjectVersion } from "../host";
 import { migrateLegacyProject } from "./migration";
 import { EditorStorageConflictError, type EditorSessionStorage } from "./session";
@@ -73,6 +73,14 @@ const plain = (value: unknown): value is Record<string, any> =>
   typeof value === "object" &&
   !Array.isArray(value) &&
   [Object.prototype, null].includes(Object.getPrototypeOf(value));
+/** Only the current document's final publication, excluding task journals and immutable parts. */
+export function publishesCurrentDocument(method: string | undefined, input: unknown): boolean {
+  return plain(input) && (
+    (method === "media.document.set" && input.key === CURRENT) ||
+    (method === "workspace.writeText" && input.path === workspaceDocumentIndex(CURRENT))
+  );
+}
+
 function integer(value: unknown, label: string, minimum = 0): number {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < minimum)
     throw new Error(`${label}无效，原存储已保留`);
