@@ -15,12 +15,16 @@
 5. 在 CodeShell 切到目标项目，在 **扩展 → Panel Apps → 选择源码文件夹** 选择 `apps/demo-counter/`，
    审查并安装。桌面端会绑定当前项目。切换到其他项目时，在该面板的项目列表中启用它。
 
-在可信项目的本地对话右侧，从 **＋** 菜单打开图形面板，或在 **＋ → 面板 CLI** 中按 ID 和版本
-选择控制台。输入 `:status` 核对 `panel` 和 `project`。
+在可信项目的本地对话右侧，从 **＋** 菜单打开图形面板。在 **＋ → 面板 CLI** 中选择带 ID 和
+版本的条目会新开终端标签，输入 `:status` 核对 `panel` 和 `project`。
+切换标签时进程继续运行。要回到当前对话的控制台，点 **＋ → 已有 CLI**。
+输入 `:quit` 结束进程后，标签保留输出。核对版本后点 **重新打开** 可启动新进程。
 
 在 **＋ → 启动设置** 中，**打开** 控制图形面板，**运行 CLI** 控制桌面终端，两项可独立设置。
-点面板名称可复制常驻命令。开启 **桌面启动时运行 CLI** 后，下次启动桌面端并首次进入该项目的
-可信本地对话时才运行。没有对话时会等待，不会新建对话。
+点面板名称可复制常驻命令。**桌面启动时运行 CLI** 默认关闭。开启后，下次启动桌面端并首次
+进入该项目的可信本地对话时才运行。没有对话时会等待，不会新建对话。
+在项目目录运行 `code-shell panel startup --desktop` 只查看自启动设置。
+关闭自启动不会结束已运行的控制台。模板未声明后台服务。
 
 **扩展 → Panel Apps → 终端启动页** 只影响在本机交互终端直接输入 `code-shell` 时打开的页面。
 没有对话也能设置。保存时不会运行命令。
@@ -74,7 +78,7 @@ python3 -m http.server 8000 --bind 127.0.0.1 --directory app
 输入 `/计数` 即可找到它。筛选后按原序号或 ID 选择，输入 `/` 恢复全部。
 在可信桌面项目中，点击工作区路径下方的命令或按 Tab 切到它，即可选中整条命令。
 用 ⌘C 或 Ctrl+C 复制，粘贴到该目录的终端运行。
-也可以先列出面板，再将下面的 `demo-counter` 换成目标 ID。
+也可以先列出面板。请把下文的 `demo-counter` 换成清单里的 ID，未改名的模板用 `starter-panel`。
 列表为空时，先确认当前目录，再到 **扩展 → Panel Apps** 检查项目绑定。
 
 ```sh
@@ -97,11 +101,16 @@ code-shell panel console demo-counter
 也可用 `code-shell panel startup demo-counter` 直接指定。
 想每次启动时再选，可运行 `code-shell panel startup --menu`。之后直接输入 `code-shell` 时，
 可在菜单中选择面板，也可按回车进入聊天。
-用 `code-shell panel startup` 查看状态，`code-shell repl` 临时进入聊天，`code-shell panel startup --off` 关闭。
+用 `code-shell panel startup` 查看当前目录的终端启动页，`code-shell repl` 临时进入聊天。
+`code-shell panel startup --off` 只把终端启动页恢复为普通聊天。
 更新安装包或替换项目目录后，请重新核对版本和路径，再开启桌面 CLI 自启动或重新指定固定启动页。
 
-旧版 CodeShell CLI 若不支持 `panel` 命令，可用 `node -- "<package>/app/tools/console.mjs" --project .`。
-这里和下文的 `<package>` 都要替换成当前项目所选安装包的绝对路径。
+旧版 CLI 若不支持 `panel` 命令，可在项目目录直接用 Node.js 打开常驻控制台。
+将下文的 `<package>` 换成当前项目所选安装包的绝对路径。
+
+```sh
+node -- "<package>/app/tools/console.mjs" --project .
+```
 
 ## 单次 CLI
 
@@ -121,8 +130,8 @@ node -- "<package>/app/tools/starter.mjs" counter --input-file "counter data.jso
 单次 CLI 输出一行 JSON，失败时返回非零退出码。
 
 更改面板 ID 时可以保留 `starter.mjs` 文件名。若也重命名脚本，请同步更新
-`app/tools/console.mjs` 中的导入和 Runtime Skill 中的入口。始终从项目所选包内解析脚本，
-不要从其他版本或源码目录补找缺失文件。
+`app/tools/console.mjs` 中的导入、Runtime Skill 中的入口和 README 单次命令中的文件名。
+始终从项目所选包内解析脚本，不要从其他版本或源码目录补找缺失文件。
 
 若以后让界面和 CLI 共同编辑项目文件，双方应使用相同的文件格式，将版本检查与写入合并为一次原子操作。
 发现冲突时保留本地草稿，提示用户重新加载或合并。写入结果不确定时先读取现状，避免重复提交。
