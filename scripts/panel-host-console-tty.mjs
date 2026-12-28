@@ -146,6 +146,10 @@ export async function verifyPanelPicker({ host, entry, project, ids, status }) {
   await session(["panel", "console"], zh, async (send, expect) => {
     const initial = await expect("回车取消");
     assert.ok(initial.includes(saved.appId + "  " + saved.version + "  [启动页]"));
+    send("/starter " + saved.version + "\r");
+    const exact = await expect("回车取消");
+    assert.ok(exact.includes(saved.appId + "  " + saved.version + "  [启动页]"));
+    assert.ok(!exact.includes("quant-lab"));
     send("/studio\r");
     const filtered = await expect("回车取消");
     assert.ok(filtered.includes("video-studio") && !filtered.includes("[启动页]"));
