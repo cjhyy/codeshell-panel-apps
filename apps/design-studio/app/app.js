@@ -201,11 +201,13 @@ const elements = {
   filesList: document.querySelector("#files-list"),
   fileSearch: document.querySelector("#design-file-search"),
   workspaceSummary: document.querySelector("#workspace-summary"),
+  pickerProjectPath: document.querySelector("#files-dialog .file-project button"),
   newDocument: document.querySelector("#new-document"),
   repoFilesTab: document.querySelector("#repo-files-tab"),
   repoFilesList: document.querySelector("#repo-files-list"),
   repoFileSearch: document.querySelector("#repo-file-search"),
   repoFilesSummary: document.querySelector("#repo-files-summary"),
+  repoProjectPath: document.querySelector("#repo-files-tab .file-project button"),
   refreshRepoFiles: document.querySelector("#refresh-repo-files"),
   repoNewDocument: document.querySelector("#repo-new-document"),
   htmlImportDialog: document.querySelector("#html-import-dialog"),
@@ -4862,14 +4864,28 @@ function repoFilesSummary(workspace, discovery) {
 
 // CLI paths are relative. Let users compare the exact root with :status
 // before opening a same-named file, without exposing it in every listing.
+let projectPathPress = null;
 function showProjectPath(button, expanded = false) {
+  if (projectPathPress === button) projectPathPress = null;
   const root = window.codeshellPanel?.call && context.trusted ? context.cwd ?? workspaceInfo?.root : null;
   const field = document.getElementById(button.getAttribute("aria-controls"));
+  if (document.activeElement === field || (!root && document.activeElement === button)) {
+    // Keep focus off the canvas, but don't let a held key activate the
+    // search result or edit the filter when focus moves to the search box.
+    for (const code of ["Enter", "NumpadEnter", "Space"]) pressedPanelKeys.delete(code);
+    const search = button === elements.pickerProjectPath ? elements.fileSearch : elements.repoFileSearch;
+    (root ? button : search).focus({ preventScroll: true });
+  }
   button.hidden = !root;
   field.hidden = !root || !expanded;
   field.value = field.hidden ? "" : root;
   button.setAttribute("aria-expanded", String(!field.hidden));
   button.textContent = field.hidden ? "项目路径" : "收起路径";
+}
+
+function resetProjectPaths() {
+  showProjectPath(elements.pickerProjectPath);
+  showProjectPath(elements.repoProjectPath);
 }
 
 function updateDocumentTitle() {
@@ -5118,7 +5134,7 @@ async function showFiles() {
   fileSwitchStatus("正在读取文件…");
   if (!elements.filesDialog.open) {
     elements.fileSearch.value = "";
-    showProjectPath(elements.filesDialog.querySelector(".file-project button"));
+    showProjectPath(elements.pickerProjectPath);
     elements.filesDialog.showModal();
     elements.fileSearch.focus();
   }
@@ -7232,6 +7248,7 @@ function activateInspectorTab(button, { focus = false } = {}) {
   document.querySelector("#delivery-tab").hidden = button.dataset.tab !== "delivery";
   elements.repoFilesTab.hidden = button.dataset.tab !== "files";
   if (button.dataset.tab === "files") showRepoFilesPanel();
+  else showProjectPath(elements.repoProjectPath);
   if (focus) button.focus();
 }
 for (const [index, button] of inspectorTabs.entries()) {
@@ -7477,11 +7494,24 @@ elements.repairQuality.addEventListener("click", () => {
 });
 elements.exportSvg.addEventListener("click", () => void exportSvg());
 elements.openFiles.addEventListener("click", () => void showFiles());
-const projectPathButtons = document.querySelectorAll(".file-project button");
-for (const button of projectPathButtons)
-  button.addEventListener("click", () => showProjectPath(button, button.getAttribute("aria-expanded") !== "true"));
+for (const button of [elements.pickerProjectPath, elements.repoProjectPath]) {
+  // A pointer can go down in one project and up over the same control in
+  // another. Keyboard and assistive activations don't have a pointer press.
+  button.addEventListener("pointerdown", () => {
+    projectPathPress = panelVisible() && !workspaceLoading ? button : null;
+  });
+  button.addEventListener("keydown", event => {
+    if (event.repeat && event.key === "Enter") event.preventDefault();
+  });
+  button.addEventListener("click", event => {
+    if (!panelVisible() || workspaceLoading || (event.detail && projectPathPress !== button)) return;
+    showProjectPath(button, button.getAttribute("aria-expanded") !== "true");
+  });
+}
 elements.filesDialog.addEventListener("close", () => {
-  if (!elements.filesDialog.open) releasePendingFileOpen(elements.filesList);
+  if (elements.filesDialog.open) return;
+  showProjectPath(elements.pickerProjectPath);
+  releasePendingFileOpen(elements.filesList);
 });
 function bindFileNavigation(search, list) {
   const picker = list === elements.filesList;
@@ -7652,7 +7682,7 @@ function dismissIdleToast() {
 
 function showRepoFilesPanel() {
   dismissIdleToast();
-  showProjectPath(elements.repoFilesTab.querySelector(".file-project button"));
+  showProjectPath(elements.repoProjectPath);
   void refreshRepoFilesPanel({ force: true });
 }
 
@@ -7663,7 +7693,12 @@ function closeFileDrawer() {
   elements.toggleInspector.focus();
 }
 
+window.matchMedia("(max-width: 680px)").addEventListener("change", ({ matches }) => {
+  if (matches && !elements.workspace.classList.contains("inspector-open")) showProjectPath(elements.repoProjectPath);
+});
+
 function setResponsivePanel(panel, open) {
+  if (!open || panel !== "inspector") showProjectPath(elements.repoProjectPath);
   for (const name of ["inspector", "layers"]) {
     const expanded = name === panel && open;
     elements.workspace.classList.toggle(`${name}-open`, expanded);
@@ -8006,6 +8041,7 @@ window.addEventListener("resize", () => scheduleViewportRender(true));
 new ResizeObserver(() => scheduleViewportRender(true)).observe(elements.stageWrap);
 function pausePanelWork() {
   cancelPanelGestures();
+  resetProjectPaths();
   // Keep unfinished text and its caret intact without retrying a deferred save
   // throughout the hidden period. Leave ordinary and in-flight saves alone.
   if (inlineTextEdit && documentAutosave.cancel())
@@ -8150,9 +8186,7 @@ function updateContext(next) {
     elements.path.disabled = false;
   }
   context = nextContext;
-  if (workspaceChanged || wasTrusted !== context.trusted) {
-    for (const button of projectPathButtons) showProjectPath(button);
-  }
+  if (workspaceChanged || wasTrusted !== context.trusted) resetProjectPaths();
   if (workspaceChanged) {
     chooseRenderer("gpu", {persist:false});
     void loadRendererPreference(workspaceEpoch);
@@ -8533,6 +8567,7 @@ async function initializeWorkspaceDocument(expectedWorkspaceEpoch = workspaceEpo
     if (session !== recoverySession) return;
     recoveryStoredValue = structuredClone(recovery);
     workspaceInfo = nextWorkspaceInfo;
+    if (context.cwd == null) resetProjectPaths();
     updateRepoLinkState();
     try {
       if (

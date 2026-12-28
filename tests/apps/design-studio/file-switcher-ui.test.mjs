@@ -497,6 +497,96 @@ test("keyboard users can verify same-named projects against CLI :status at 320px
   assert.deepEqual(f.errors, []);
 });
 
+test("project paths are cleared on hide and close without repeating keys into a restored picker", { timeout: 10000 }, async t => {
+  const f = await setup(t);
+  const { page } = f;
+  await page.setViewportSize({ width: 320, height: 568 });
+  await page.keyboard.press("Control+o");
+  await page.locator("#files-list .file-row").first().waitFor();
+  await page.keyboard.insertText(secondPath);
+  const picker = page.locator("#picker-project-path");
+  const button = page.locator("#files-dialog .file-project button");
+  const search = page.locator("#design-file-search");
+  for (const key of ["Enter", "Space"]) {
+    await button.focus();
+    await page.keyboard.down(key);
+    await page.keyboard.down(key);
+    if (key === "Enter") assert.equal(await picker.inputValue(), "/project/A");
+    await page.evaluate(() => window.updateAutosaveContext({ trusted: false }));
+    assert.equal(await button.isHidden(), true);
+    assert.equal(await picker.inputValue(), "");
+    await page.evaluate(() => window.updateAutosaveContext({ trusted: true }));
+    await page.keyboard.down(key);
+    await page.keyboard.up(key);
+    assert.equal(await search.evaluate(el => el === document.activeElement), true);
+    assert.equal(await search.inputValue(), secondPath);
+    assert.equal(await picker.isHidden(), true);
+  }
+  await button.click();
+  await picker.focus();
+  await page.evaluate(() => { window.showPanel(false); window.showPanel(true); });
+  assert.equal(await picker.inputValue(), "");
+  assert.equal(await button.evaluate(el => el === document.activeElement && el.ariaExpanded === "false"), true);
+  await page.keyboard.press("Enter");
+  assert.equal(await picker.inputValue(), "/project/A");
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector("#files-dialog").open &&
+    document.querySelector("#picker-project-path").value === "");
+  await page.locator("#toggle-inspector").press("Enter");
+  await page.keyboard.press("End");
+  const drawer = page.locator("#repo-project-path");
+  await page.locator("#repo-files-tab .file-project button").press("Space");
+  assert.equal(await drawer.inputValue(), "/project/A");
+  await page.keyboard.press("Escape");
+  assert.equal(await drawer.inputValue(), "");
+  assert.equal(f.calls.some(c => c.method === "workspace.readText" && c.path === secondPath), false);
+  noWrites(f);
+  assert.deepEqual(f.errors, []);
+});
+
+test("drawer path disclosure cannot carry a pointer press across project or visibility changes", { timeout: 10000 }, async t => {
+  const f = await setup(t);
+  const { page } = f;
+  await page.locator("#repo-files-tab-button").press("Enter");
+  await page.locator("#repo-files-list .file-row").first().waitFor();
+  const button = page.locator("#repo-files-tab .file-project button");
+  const field = page.locator("#repo-project-path");
+  const scope = projectId => ({ version: 1, environmentId: "test", projectId, rootId: "shared" });
+  const change = patch => page.evaluate(next => window.updateAutosaveContext(next), patch);
+  await change({ projectScope: scope("A") });
+  await page.waitForFunction(() => !document.querySelector(".workspace").inert);
+  for (const mode of ["visibility", "trust", "identity"]) {
+    await button.hover();
+    await page.mouse.down();
+    if (mode === "visibility") await page.evaluate(() => { window.showPanel(false); window.showPanel(true); });
+    if (mode === "trust") { await change({ trusted: false }); await change({ trusted: true }); }
+    if (mode === "identity") {
+      await change({ projectScope: scope("B") });
+      await page.waitForFunction(() => !document.querySelector(".workspace").inert);
+    }
+    await page.mouse.up();
+    assert.equal(await button.getAttribute("aria-expanded"), "false", mode);
+    assert.equal(await field.inputValue(), "", mode);
+  }
+  await button.click();
+  assert.equal(await field.inputValue(), "/project/A");
+  await page.locator("#repo-files-tab-button").press("Home");
+  assert.equal(await field.inputValue(), "");
+  await page.locator("#repo-files-tab-button").press("End");
+  await page.locator("#repo-files-list .file-row").first().waitFor();
+  const hold = f.pauseCall("workspace.info", () => true);
+  await change({ cwd: null, projectScope: scope("C") });
+  await hold.entered;
+  await page.evaluate(() => window.switchAutosaveProject("/project/D"));
+  await change({ cwd: null, projectScope: scope("D") });
+  await page.waitForFunction(() => !document.querySelector(".workspace").inert);
+  hold.release();
+  await button.click();
+  assert.equal(await field.inputValue(), "/project/D");
+  noWrites(f);
+  assert.deepEqual(f.errors, []);
+});
+
 test("a new picker can open another file without waiting for a cancelled read", { timeout: 10000 }, async t => {
   const f = await setup(t);
   const { page } = f;

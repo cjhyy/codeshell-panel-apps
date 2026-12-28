@@ -91,6 +91,7 @@ export async function fixture(t, { blank = false, browserOnly = false, sourceOve
         on: (name, callback) => { if (name === "context.changed") listener = callback; }, registerTool(name, callback) { window.tools[name] = callback; },
       };
       window.switchAutosaveProject = next => { scope = next; state.cwd = next; state.sessionId = next; listener?.({ ...state }); };
+      window.updateAutosaveContext = patch => { Object.assign(state, patch); listener?.({ ...state }); };
       window.showPanel = next => { state.visible = next; listener?.({ ...state }); };
     }, { gpu, visible });
   }
