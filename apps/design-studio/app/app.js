@@ -4860,6 +4860,18 @@ function repoFilesSummary(workspace, discovery) {
   return `${repository}${branch}${trust} · ${count} 个设计${truncated}`;
 }
 
+// CLI paths are relative. Let users compare the exact root with :status
+// before opening a same-named file, without exposing it in every listing.
+function showProjectPath(button, expanded = false) {
+  const root = window.codeshellPanel?.call && context.trusted ? context.cwd ?? workspaceInfo?.root : null;
+  const field = document.getElementById(button.getAttribute("aria-controls"));
+  button.hidden = !root;
+  field.hidden = !root || !expanded;
+  field.value = field.hidden ? "" : root;
+  button.setAttribute("aria-expanded", String(!field.hidden));
+  button.textContent = field.hidden ? "项目路径" : "收起路径";
+}
+
 function updateDocumentTitle() {
   const title = document.querySelector("#document-title");
   const path = currentSourcePath ?? elements.path.value.trim();
@@ -5106,6 +5118,7 @@ async function showFiles() {
   fileSwitchStatus("正在读取文件…");
   if (!elements.filesDialog.open) {
     elements.fileSearch.value = "";
+    showProjectPath(elements.filesDialog.querySelector(".file-project button"));
     elements.filesDialog.showModal();
     elements.fileSearch.focus();
   }
@@ -7464,6 +7477,9 @@ elements.repairQuality.addEventListener("click", () => {
 });
 elements.exportSvg.addEventListener("click", () => void exportSvg());
 elements.openFiles.addEventListener("click", () => void showFiles());
+const projectPathButtons = document.querySelectorAll(".file-project button");
+for (const button of projectPathButtons)
+  button.addEventListener("click", () => showProjectPath(button, button.getAttribute("aria-expanded") !== "true"));
 elements.filesDialog.addEventListener("close", () => {
   if (!elements.filesDialog.open) releasePendingFileOpen(elements.filesList);
 });
@@ -7636,6 +7652,7 @@ function dismissIdleToast() {
 
 function showRepoFilesPanel() {
   dismissIdleToast();
+  showProjectPath(elements.repoFilesTab.querySelector(".file-project button"));
   void refreshRepoFilesPanel({ force: true });
 }
 
@@ -8133,6 +8150,9 @@ function updateContext(next) {
     elements.path.disabled = false;
   }
   context = nextContext;
+  if (workspaceChanged || wasTrusted !== context.trusted) {
+    for (const button of projectPathButtons) showProjectPath(button);
+  }
   if (workspaceChanged) {
     chooseRenderer("gpu", {persist:false});
     void loadRendererPreference(workspaceEpoch);

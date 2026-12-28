@@ -442,6 +442,58 @@ test("a file listing from a previous project cannot close the new project's open
   assert.deepEqual(f.errors, []);
 });
 
+test("keyboard users can verify same-named projects against CLI :status at 320px", { timeout: 10000 }, async t => {
+  const f = await setup(t);
+  const { page } = f;
+  const other = "/project/第 二 份/客户/与旧项目同名的设计工作区/迭代六/A";
+  f.files.set(`${other}:${initialPath}`, source("Other first"));
+  f.files.set(`${other}:${secondPath}`, source("Other second"));
+  await page.setViewportSize({ width: 320, height: 568 });
+  const checkProject = async (path, drawer = false) => {
+    const container = page.locator(drawer ? "#repo-files-tab" : "#files-dialog");
+    const field = container.getByLabel("当前项目路径", { exact: true });
+    const button = container.getByRole("button", { name: "项目路径", exact: true });
+    assert.equal(await field.inputValue(), "");
+    for (const key of drawer ? ["Tab", "Tab", "Tab"] : ["Shift+Tab"]) await page.keyboard.press(key);
+    assert.equal(await button.evaluate(el => el === document.activeElement), true);
+    await page.keyboard.press("Enter");
+    assert.equal(await field.inputValue(), path);
+    assert.equal(await field.evaluate(el => el.readOnly && el.clientWidth > 0 && el.scrollWidth === el.clientWidth), true);
+  };
+  await page.locator("#repo-files-list .file-row").first().waitFor({ state: "attached" });
+  const hold = f.pauseCall("workspace.list", () => true);
+  await page.keyboard.press("Control+o");
+  await hold.entered;
+  await checkProject("/project/A");
+  await page.evaluate(root => {
+    window.showPanel(false);
+    window.switchAutosaveProject(root);
+    window.showPanel(true);
+  }, other);
+  await page.waitForFunction(() => !document.querySelector(".workspace").inert &&
+    document.querySelector("#prop-document-name").value === "Other first");
+  await page.keyboard.press("Control+o");
+  await page.locator("#files-list .file-row").first().waitFor();
+  await page.keyboard.insertText(JSON.stringify(secondPath));
+  await checkProject(other);
+  hold.release();
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.equal(await page.locator("#picker-project-path").inputValue(), other);
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("Tab");
+  assert.equal(await page.locator("#design-file-search").inputValue(), JSON.stringify(secondPath));
+  await page.keyboard.press("Enter");
+  await page.waitForFunction(() => document.querySelector("#prop-document-name").value === "Other second");
+  await page.locator("#toggle-inspector").press("Enter");
+  await page.keyboard.press("End");
+  await page.keyboard.press("Tab");
+  await checkProject(other, true);
+  assert.equal(f.calls.some(call => call.method === "workspace.readText" && call.path === secondPath &&
+    call.scope !== other), false);
+  noWrites(f);
+  assert.deepEqual(f.errors, []);
+});
+
 test("a new picker can open another file without waiting for a cancelled read", { timeout: 10000 }, async t => {
   const f = await setup(t);
   const { page } = f;

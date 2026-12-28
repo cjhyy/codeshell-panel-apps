@@ -543,8 +543,11 @@ to check the project and `:commands 设计` to find the lookup commands. To swit
 projects, enter `:quit`, reopen the console in the new project and check
 `:status` again. Enter `:help run list` for the schema, then `run list`. Save a
 design in the same project and repeat the command to see the new path. To open
-a listed design, press **Ctrl+O** or **⌘O** in Design Studio and paste its
-`path` value. You can include the surrounding JSON quotes. Press Enter to open it.
+a listed design, press **Ctrl+O** or **⌘O** in Design Studio. Use **项目路径**
+(Shift+Tab then Enter from the search box) to compare the project directory
+with `project` in `:status`. The same relative path can exist in multiple
+projects. Once the directories match, paste the `path` value into the search
+box and press Enter. You can include the surrounding JSON quotes.
 
 In the resident console, you can narrow a long list and read a chosen file
 directly. Quote paths that contain spaces.

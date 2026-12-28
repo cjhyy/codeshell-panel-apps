@@ -4,10 +4,39 @@
   grid-template-rows: auto auto auto auto minmax(0, 1fr) auto;
 }
 
-#files-dialog .workspace-summary {
+.file-project {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: 6px;
+  padding-block: 4px;
+}
+
+.file-project > span {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.file-project button {
+  min-height: 24px;
+  padding: 0 4px;
+  color: var(--accent-text);
+  background: transparent;
+}
+
+.file-project textarea {
+  grid-column: 1 / -1;
+  margin-top: 5px;
+  padding: 3px 6px;
+  min-width: 0;
+  resize: none;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  color: var(--text);
+  background: var(--surface-2);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 #new-document { white-space: nowrap; }
@@ -97,6 +126,7 @@
 }
 
 @media (pointer: coarse) {
+  .file-project button { min-height: 44px; }
   #repo-file-search, .repo-files-heading button { height: 44px; }
   .repo-files-heading button { min-width: 44px; }
 }

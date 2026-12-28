@@ -50,8 +50,9 @@ const pathExamples = new Map([
   ["brief", 'run brief --path "docs/产品需求.md"'],
 ]);
 const lookupHint = "先用 run list 查找当前项目的设计文件路径。";
-const projectHint = "在常驻控制台用 :status 核对项目。切换项目请用 :quit 退出，在目标项目中重开。";
-const openPathHint = "在同一项目的 Design Studio 按 Ctrl+O 或 ⌘O，粘贴 path 的值（可保留双引号）并按回车。";
+const switchProjectHint = "切换项目请用 :quit 退出，在目标项目中重开。";
+const projectHint = "在常驻控制台用 :status 核对项目。" + switchProjectHint;
+const openPathHint = "在 Design Studio 按 Ctrl+O 或 ⌘O。核对「项目路径」（常驻控制台可用 :status），再粘贴 path 的值（可保留双引号）并按回车。";
 const requestHint = (name) =>
   (name === "inspect" ? lookupHint : "") +
   `--input-file 需要 JSON 请求文件。直接读取项目文件时可用 --path，例如 ${pathExamples.get(name)}。`;
@@ -159,7 +160,7 @@ export const operations = [
     name: "list",
     readOnly: true,
     description:
-      `用 run list 列出当前项目已保存的设计文件路径，或用 run list --filter "首页" 查找路径片段。${projectHint}${openPathHint} ` +
+      `用 run list 列出当前项目已保存的设计文件路径，或用 run list --filter "首页" 查找路径片段。${openPathHint}${switchProjectHint} ` +
       "List saved design paths and metadata under designs/ without a request file. Full designs/*.codesign.json paths must match exactly. Use run inspect --path to inspect a design.",
     inputSchema: schema({}, []),
   },

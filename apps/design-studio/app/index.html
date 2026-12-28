@@ -1146,7 +1146,11 @@
               <button id="refresh-repo-files" type="button" title="刷新 Repo 设计文件">刷新</button>
               <button id="repo-new-document" type="button" aria-label="新建设计">新建</button>
             </div>
-            <div id="repo-files-summary" class="repo-files-summary" role="status">正在读取 Repo…</div>
+            <div class="repo-files-summary file-project">
+              <span id="repo-files-summary" role="status">正在读取 Repo…</span>
+              <button type="button" aria-controls="repo-project-path" aria-expanded="false" hidden>项目路径</button>
+              <textarea id="repo-project-path" aria-label="当前项目路径" rows="2" readonly hidden></textarea>
+            </div>
             <div
               id="repo-files-list"
               class="files-list repo-files-list"
@@ -1190,7 +1194,11 @@
           </div>
           <button class="dialog-close" value="cancel" aria-label="关闭">×</button>
         </header>
-        <div id="workspace-summary" class="workspace-summary">正在读取工作区…</div>
+        <div class="workspace-summary file-project">
+          <span id="workspace-summary">正在读取工作区…</span>
+          <button type="button" aria-controls="picker-project-path" aria-expanded="false" hidden>项目路径</button>
+          <textarea id="picker-project-path" aria-label="当前项目路径" rows="2" readonly hidden></textarea>
+        </div>
         <label class="file-search"><span class="sr-only">搜索设计文件</span><input id="design-file-search" type="search" placeholder="搜索文件名或路径" aria-label="搜索设计文件" aria-controls="files-list" autocomplete="off"></label>
         <p id="file-switch-status" role="status" aria-live="polite"></p>
         <div id="files-list" class="files-list" role="listbox" aria-label="设计文件"></div>

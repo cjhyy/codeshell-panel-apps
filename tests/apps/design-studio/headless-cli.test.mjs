@@ -106,6 +106,7 @@ test("installed package discovers CLI schemas without a webview, dependencies or
   const list = result.value.result.find((op) => op.name === "list");
   assert.equal(list.readOnly, true);
   assert.match(list.description, /--filter/u);
+  assert.match(list.description, /项目路径.*:status.*:quit/u);
   // The resident console matches :commands keywords against these descriptions.
   for (const keyword of ["查找", "项目", "设计文件", "路径", "已保存", "Ctrl+O"]) assert.ok(list.description.includes(keyword));
   const inspect = result.value.result.find((op) => op.name === "inspect");
@@ -124,7 +125,7 @@ test("installed package discovers CLI schemas without a webview, dependencies or
 test("project lookup help recovers from bad arguments and a stale path after reopening elsewhere", async t => {
   const f = await fixture(t);
   const { main } = await import(pathToFileURL(join(f.installed, "app/tools/design-studio.mjs")));
-  const other = join(f.root, "第二个项目");
+  const other = join(f.root, "第二个项目", "project");
   const shared = "designs/移动 首页.codesign.json";
   await f.put(shared, JSON.stringify(document("First")));
   await f.put(path, JSON.stringify(document("Only in first")));
@@ -147,7 +148,9 @@ test("project lookup help recovers from bad arguments and a stale path after reo
     assert.match(error.message, /:status/u);
     return true;
   });
-  const files = (await main(["run", "list"], { cwd: other })).result.files;
+  const { files, nextStep } = (await main(["run", "list"], { cwd: other })).result;
+  assert.match(nextStep, /项目路径.*:status/u);
+  assert.ok(!nextStep.includes(f.root));
   assert.deepEqual(files.map(file => file.path), [shared]);
   assert.equal((await inspect(other, files[0].path)).result.name, "Second");
   assert.equal((await inspect(f.project, shared)).result.name, "First");
