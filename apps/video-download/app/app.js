@@ -193,6 +193,7 @@ let inspectedVideo = null;
 let inspectedBatch = new Map();
 let inspectionFailures = new Map();
 let context = { apiVersion: 0 };
+let trustRevision = 0;
 let durableDownloads = null;
 let durableTimer = null;
 let dependenciesChecked = false;
@@ -429,11 +430,21 @@ function rememberCliDisplay(item) {
   if (cliDisplayCache.size > MAX_HISTORY)
     cliDisplayCache.delete(cliDisplayCache.keys().next().value);
 }
+function captureDownloadTrust() {
+  const revision = trustRevision;
+  return () => {
+    if (context.trusted === false || revision !== trustRevision)
+      throw Object.assign(new Error("项目信任状态已变化，请核对任务后重新操作。"), {
+        code: "TRUST_CHANGED", confirmed: true,
+      });
+  };
+}
 const downloadService = panel
   ? createDownloadService({
       panel,
       processes: serviceProcesses,
       getContext: () => context,
+      captureMutationGuard: captureDownloadTrust,
       assertCurrent: () => projectBinding?.assertCurrent(),
       onChanged(records, result, { sameIdleList = false } = {}) {
         if (!libraryReady) return;
@@ -1347,6 +1358,7 @@ async function prepareItem(item, allowPick = false) {
 }
 
 async function enqueueCandidates(candidates, { copy = false, start = true } = {}) {
+  const checkTrust = captureDownloadTrust();
   if (!libraryReady) throw new Error("下载记录尚未准备好，请稍后重试。");
   if (
     queueSubmissionPending ||
@@ -1389,6 +1401,7 @@ async function enqueueCandidates(candidates, { copy = false, start = true } = {}
       throw new Error("请至少选择一集。");
     const credentialId = elements.cookieSelect.value || "";
     for (const candidate of candidates) {
+      checkTrust();
       const url = videoUrl(typeof candidate === "string" ? candidate : candidate.url);
       if (!url) throw new Error("请输入完整的 http 或 https 视频链接。");
       const isSnapshot = Boolean(candidate?.configuration && candidate?.directory);
@@ -1465,6 +1478,7 @@ async function enqueueCandidates(candidates, { copy = false, start = true } = {}
         }
       }
       if (usesSharedRuntime(item)) {
+        checkTrust();
         if (!sharedServiceUsable()) throw new Error("共享下载服务尚未就绪，请在任务页刷新后再提交。");
         const { cookieAccount: _cookie, ...configuration } = item.configuration;
         const request = {
@@ -1501,6 +1515,7 @@ async function enqueueCandidates(candidates, { copy = false, start = true } = {}
         // Cookie grants are scoped by site; the first link is already validated by the form.
         item.fileArgumentHandles = await cookieFileArguments(normalizedUrl());
       } else await prepareItem(item, false);
+      checkTrust();
       accepted.push(item);
     }
     downloadQueue.push(...accepted.filter((item) => item.backend !== "cli"));
@@ -1554,9 +1569,10 @@ async function enqueueCandidates(candidates, { copy = false, start = true } = {}
 
 async function restoreQueue(items = null) {
   if (items?.some((item) => item.backend === "cli")) {
+    const revision = trustRevision;
     for (const item of items.filter((item) => item.backend === "cli")) {
       await sharedTaskAction(item, item.status === "pending" ? "start" : "retry");
-      if (projectBinding?.invalidated) return;
+      if (projectBinding?.invalidated || revision !== trustRevision) return;
     }
     items = items.filter((item) => item.backend !== "cli");
     if (!items.length) return;
@@ -2735,7 +2751,11 @@ function updateSessionContext(next) {
   const hadConsole = hasResidentConsole();
   context = { ...context, ...(next || {}) };
   const visible = context.visible !== false;
-  if (context.trusted === false) releaseTaskIdentity();
+  // A new grant cannot complete a press or an unsent command from the old one.
+  if ((previous.trusted === false) !== (context.trusted === false)) {
+    trustRevision++;
+    interruptPanelInput();
+  }
   syncProjectDetails?.();
   if (hadConsole !== hasResidentConsole() && sharedListIncomplete()) {
     const empty = elements.historyList.querySelector(".empty-history");
@@ -5296,7 +5316,9 @@ async function handleHistoryAction(event) {
       if (highlightedHistoryId === item.queueId) clearHistoryHighlight();
       renderHistory();
     } else if (action === "retry") {
+      const checkTrust = captureDownloadTrust();
       await directoryFor(item, true);
+      checkTrust();
       const result = await enqueueCandidates([item]);
       activateTab("download");
       if (result.pending) duplicateReview.scrollIntoView({ block: "nearest" });
@@ -7813,10 +7835,11 @@ document.querySelector("#shared-refresh").addEventListener("click", () => {
 });
 document.querySelector("#shared-start-pending").addEventListener("click", async () => {
   if (startingSharedBatch || projectBinding?.invalidated) return;
+  const revision = trustRevision;
   startingSharedBatch = true;
   try {
     for (const item of filteredTasks(allTasks()).filter(isSharedPending)) {
-      if (projectBinding?.invalidated || !sharedServiceUsable()) break;
+      if (projectBinding?.invalidated || !sharedServiceUsable() || revision !== trustRevision) break;
       await sharedTaskAction(item, "start");
     }
   } finally {
@@ -7920,8 +7943,10 @@ elements.clearHistory.addEventListener("click", async () => {
   if (!entries.length) return;
   historyBulkAction = "clear";
   renderHistory();
+  const checkTrust = captureDownloadTrust();
   try {
     for (const item of entries.filter((item) => item.backend === "cli")) {
+      checkTrust();
       await downloadService.archive(item.cliJobId, item.attempt);
       if (projectBinding?.invalidated) return;
     }
@@ -7929,6 +7954,7 @@ elements.clearHistory.addEventListener("click", async () => {
     // while the service archives the selected CLI records.
     const selected = new Set(entries.filter((item) => item.backend !== "cli"));
     if (selected.size) {
+      checkTrust();
       const previous = history;
       history = history.filter((item) => !selected.has(item));
       try {

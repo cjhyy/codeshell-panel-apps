@@ -47,6 +47,7 @@ export function createDownloadService({
   processes,
   getContext = () => ({}),
   assertCurrent = () => {},
+  captureMutationGuard,
   onChanged = () => {},
   onError = () => {},
 }) {
@@ -140,18 +141,21 @@ export function createDownloadService({
     return entryPromise;
   }
 
-  async function request(input, dispatched = () => {}) {
+  async function request(input, { beforeDispatch, onDispatch } = {}) {
+    beforeDispatch?.();
     await current();
     const entry = await handles();
     await current();
     const directory = await panel.call("filesystem.getKnownDirectory", { name: "project" });
     await current();
     if (!directory?.handle) throw error("PROJECT_UNAVAILABLE", "当前项目目录尚未授权。");
-    dispatched();
+    beforeDispatch?.();
+    onDispatch?.();
     const receipt = await processes.run({
       ...entry,
       directoryHandle: directory.handle,
       input,
+      ...(beforeDispatch ? { beforeDispatch } : {}),
       timeout: 30_000,
     }).catch((failure) => {
       // A restarted Host may no longer own these handles. Re-resolve on the
@@ -317,13 +321,16 @@ export function createDownloadService({
     // mutate the newer attempt. Also check after earlier reads have settled.
     const staleError = () => error("SERVICE_STALE", "任务同步已中断，请先刷新核对最新状态。");
     if (stale && !closed && !invalidated) return Promise.reject(staleError());
+    // Capture at the gesture, before this command waits behind any slow read.
+    const beforeDispatch = captureMutationGuard?.();
     return serialize(async () => {
       if (stale && !closed && !invalidated) throw staleError();
       let dispatched = false,
         validated = false;
       try {
-        const result = await request(input, () => {
-          dispatched = true;
+        const result = await request(input, {
+          beforeDispatch,
+          onDispatch() { dispatched = true; },
         });
         if (queueResult) {
           if (!validQueue(result)) throw error("SERVICE_INVALID_RECEIPT", "下载队列结果不完整。");

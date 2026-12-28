@@ -41,6 +41,29 @@ function fixture(handlers = {}) {
 }
 const args = { executableHandle: "node-handle", directoryHandle: "directory-handle" };
 
+test("a revoked command stops before the next send while an accepted EOF keeps its receipt", async () => {
+  for (const boundary of ["process.spawn", "process.write", "process.end"]) {
+    let trusted = true;
+    const app = fixture({
+      [boundary]() {
+        trusted = false;
+        return boundary === "process.spawn" ? { processId: "helper-1" } : { ok: true };
+      },
+    });
+    const pending = app.process.run({
+      ...args, input: { action: "retry" },
+      beforeDispatch() {
+        if (!trusted) throw new Error("trust changed");
+      },
+    });
+    if (boundary === "process.end") assert.equal((await pending).code, 0);
+    else await assert.rejects(pending, /trust changed/);
+    const methods = app.calls.map((call) => call.method);
+    assert.deepEqual(methods.slice(methods.indexOf(boundary) + 1),
+      [boundary === "process.end" ? "process.get" : "process.cancel"]);
+  }
+});
+
 test("CLI task listing uses the reviewed library entry and accepts only its bounded protocol", async () => {
   const jobs = {
     format: "mimi-download.cli.jobs",

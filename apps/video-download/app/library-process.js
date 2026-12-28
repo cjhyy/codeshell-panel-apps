@@ -53,6 +53,7 @@ export function createLibraryProcess(
     args = [],
     input,
     signal,
+    beforeDispatch,
     timeout = 90_000,
     onPhase: reportPhase = onPhase,
   }) {
@@ -78,6 +79,9 @@ export function createLibraryProcess(
           // A concurrent helper may have been refused while this spawn waited
           // for rate capacity. Recheck the panel's local pause before retrying.
           if (method === "process.spawn") beforeStart();
+          // Recheck before each send, including a rate retry. After EOF the
+          // command is owned by the service. Keep reading its receipt normally.
+          if (!cleanup) beforeDispatch?.();
           return await panel.call(method, params);
         } catch (error) {
           const retryAfter = error?.retryAfterMs;

@@ -858,6 +858,8 @@ for (const [action, mode, gesture, selector] of [
   ["archive", "reopened", "Space", "#clear-history"],
   ["cancel", "refocused", "Space", '[data-task-action="cancel"]'],
   ["retry", "reopened", "pointer", '[data-history-shortcut="retry"]'],
+  ["retry", "retrusted", "Space", '[data-history-shortcut="retry"]'],
+  ["retry", "retrusted", "pointer", '[data-history-shortcut="retry"]'],
 ]) test(`a late ${gesture} release cannot ${action} after the panel is ${mode}`, async (t) => {
   const page = await openPanel(t, { width: 390, height: 760 });
   await page.evaluate((running) => window.__addChatJob({
@@ -876,6 +878,9 @@ for (const [action, mode, gesture, selector] of [
     if (mode === "refocused") {
       window.dispatchEvent(new Event("blur"));
       window.dispatchEvent(new Event("focus"));
+    } else if (mode === "retrusted") {
+      window.__emit("context.changed", { trusted: false });
+      window.__emit("context.changed", { trusted: true });
     } else {
       window.__emit("context.changed", { visible: false });
       if (mode === "reopened") window.__emit("context.changed", { visible: true });
@@ -891,6 +896,66 @@ for (const [action, mode, gesture, selector] of [
   else await button.press(gesture);
   await page.waitForFunction((action) => window.__serviceCalls.some((c) => c.action === action), action);
   assert.deepEqual(await sharedCalls(page, action), [{ action, id: chatId, expectedAttempt: 1 }]);
+});
+
+test("a late directory grant cannot retry across trust loss but a fresh retry can finish", async (t) => {
+  const page = await openPanel(t, {
+    width: 320, height: 644, projectCases: { "": { trusted: true, hasConsole: false } },
+  });
+  await page.evaluate(() => window.__addChatJob({ source: "cli", status: "failed", finishedAt: 300 }));
+  await page.locator("#tab-history").click();
+  const retry = page.locator('[data-history-shortcut="retry"]');
+  await retry.waitFor();
+  await page.evaluate(() => { window.__startupFault = { method: "filesystem.getKnownDirectory" }; });
+  await retry.click();
+  await page.waitForFunction(() => window.__startupWaiting > 0);
+  await page.evaluate(() => {
+    window.__emit("context.changed", { trusted: false });
+    window.__emit("context.changed", { trusted: true });
+    window.__releaseStartup();
+  });
+  await page.waitForFunction(() => document.querySelector(".history-item")?.getAttribute("aria-busy") !== "true");
+  assert.deepEqual(await sharedCalls(page, "retry"), []);
+  assert.match(await page.locator("#history-action-status").textContent(), /信任/);
+  // This second gesture reaches the service before revocation. Its accepted
+  // worker must stay independent, even if its receipt arrives after restoration.
+  await page.evaluate(() => { window.__holdAction = "retry"; });
+  await retry.click();
+  await page.waitForFunction(() => window.__releaseAction);
+  await page.evaluate(() => {
+    window.__emit("context.changed", { trusted: false });
+    window.__emit("context.changed", { trusted: true });
+    window.__releaseAction();
+  });
+  await page.waitForFunction(() => !document.querySelector(".history-item"));
+  assert.deepEqual(await sharedCalls(page, "retry"), [{ action: "retry", id: chatId, expectedAttempt: 1 }]);
+  assert.deepEqual(await sharedCalls(page, "cancel"), []);
+  assert.deepEqual(await hostCalls(page, "process.cancel"), []);
+  assert.equal(await page.evaluate((id) => window.__jobs[id].attempt, chatId), 2);
+});
+
+test("a trust change during a batch keeps the accepted job and waits for a new gesture", async (t) => {
+  const page = await openPanel(t);
+  await page.evaluate((id) => {
+    window.__addChatJob({ source: "cli", status: "pending" });
+    window.__jobs[id] = window.__chatJob({ id, source: "cli", status: "pending" });
+    window.__holdAction = "start";
+  }, hostId);
+  await page.locator("#tab-task").click();
+  const button = page.locator("#shared-start-pending");
+  await button.click();
+  await page.waitForFunction(() => window.__releaseAction);
+  await page.evaluate(() => {
+    window.__emit("context.changed", { trusted: false });
+    window.__emit("context.changed", { trusted: true });
+    window.__releaseAction();
+  });
+  await page.waitForFunction(() => !document.querySelector("#shared-start-pending").disabled);
+  assert.equal((await sharedCalls(page, "start")).length, 1);
+  await button.click();
+  await page.waitForFunction(() => window.__serviceCalls.filter((c) => c.action === "start").length === 2);
+  assert.deepEqual((await sharedCalls(page, "start")).map((c) => c.id).sort(), [chatId, hostId]);
+  assert.deepEqual(await sharedCalls(page, "cancel"), []);
 });
 
 test("a direct Chat cancellation can use a hidden panel before environment probes finish", async (t) => {
