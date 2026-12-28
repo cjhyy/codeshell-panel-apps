@@ -834,7 +834,11 @@ export function createLiveMarketController({
             ? "最近收盘"
             : "当日收盘";
     const snapshotLabel = snapshot.session.provisional ? "盘中快照" : "收盘快照";
-    const label = loading || !autoRefresh || lastRefreshFailed ? snapshotLabel : phaseLabel;
+    // Settlement describes the clock. The retained data can still be an
+    // intraday snapshot, especially when the refresh failed.
+    const label = autoRefresh && displayPhase === "settling"
+      ? `${phaseLabel} · ${snapshotLabel}`
+      : loading || !autoRefresh || lastRefreshFailed ? snapshotLabel : phaseLabel;
     elements.overviewSession.textContent = `${label} · ${snapshot.marketDate} ${formatClock(snapshot.asOf)}`;
     for (const index of snapshot.indexes) {
       const button = element("button", "market-home-index");
