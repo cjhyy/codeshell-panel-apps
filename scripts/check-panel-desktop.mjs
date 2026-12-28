@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { chmod, cp, mkdir, mkdtemp, readFile, realpath, stat, writeFile } from "node:fs/promises";
+import { chmod, cp, mkdir, mkdtemp, readFile, realpath, stat, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -618,6 +618,21 @@ app.on("session-created", session => {
     assert.equal(permissionDenied.ok, false);
     const networkDenied = await first.execute("fetch('https://example.invalid/desktop-acceptance').then(()=>false,()=>true)");
     assert.equal(networkDenied, true);
+    const checkConsoleRemoval = id === "starter-panel" && first.context.capabilities?.packageAssets?.hasConsole !== undefined;
+    async function verifyStarterConsole(guest, present) {
+      assert.equal(guest.panel.hasConsole === true, present);
+      assert.equal(guest.context.capabilities.packageAssets.hasConsole, present);
+      await untilGuest(guest, "document.getElementById('status').dataset.ready === 'true'");
+      const prompt = await guest.execute(`({
+        title: document.title,
+        hidden: document.getElementById("terminal").hidden,
+        command: document.querySelector("#terminal code").textContent,
+      })`);
+      assert.deepEqual(prompt, {
+        title: id, hidden: !present, command: present ? "code-shell panel console " + id : "",
+      });
+    }
+    if (checkConsoleRemoval) await verifyStarterConsole(first, true);
     if (id === "starter-panel") {
       assert.equal(await first.execute("document.getElementById('workspace').textContent"), projectA);
     }
@@ -639,6 +654,9 @@ app.on("session-created", session => {
     // Same-version package changes exercise digest isolation without changing any
     // checked-in manifest, version or permission. The candidate is private only.
     stage = `${id}: project update and exact-package restore`;
+    // Modify only the disposable source copy. Keep the one-shot tool in
+    // place and withdraw the interactive entry without bumping the version.
+    if (checkConsoleRemoval) await unlink(join(source, "app/tools/console.mjs"));
     const candidateReview = await ipc("previewPanelAppUpdate", id, projectA, (await binding(projectA, id)).revision);
     assert.equal(candidateReview.ok, true, JSON.stringify(candidateReview));
     // A real filesystem publication failure after package staging must preserve
@@ -679,6 +697,10 @@ app.on("session-created", session => {
     assert.equal(currentB.version, originalB.version);
     const current = await attach(projectA, id, "candidate-A");
     const advancedB = await attach(projectB, id, "candidate-B");
+    if (checkConsoleRemoval) {
+      await verifyStarterConsole(current, false);
+      await verifyStarterConsole(advancedB, false);
+    }
     assert.notEqual(current.prepared.partition, first.prepared.partition);
     assert.notEqual(advancedB.prepared.partition, second.prepared.partition);
     if (manifest.permissions.includes("storage")) {
@@ -698,6 +720,10 @@ app.on("session-created", session => {
     assert.equal((await binding(projectB, id)).packageDigest, originalB.packageDigest);
     assert.equal((await binding(projectA, id)).packageDigest, updated.packageDigest, "restoring B changed A's exact candidate selection");
     const retainedB = await attach(projectB, id, "restored-B");
+    if (checkConsoleRemoval) {
+      await verifyStarterConsole(retainedB, true);
+      await verifyStarterConsole(current, false);
+    }
     if (manifest.permissions.includes("storage")) {
       const revokedB = await advancedB.call("storage.get", { key: markerKey }).catch(error => ({ ok: false, destroyed: String(error) }));
       assert.equal(revokedB.ok, false, "B's candidate guest survived its reviewed restore");
@@ -720,6 +746,10 @@ app.on("session-created", session => {
       assert.equal(cleared.selection, null);
     }
     const rolledBack = await attach(projectA, id, "restored-A");
+    if (checkConsoleRemoval) {
+      await verifyStarterConsole(rolledBack, true);
+      console.log("PASS Starter console removed and restored independently per project");
+    }
     if (manifest.permissions.includes("storage")) {
       const revokedA = await current.call("storage.get", { key: markerKey }).catch(error => ({ ok: false, destroyed: String(error) }));
       assert.equal(revokedA.ok, false, "A's candidate guest survived its reviewed restore");
@@ -738,6 +768,7 @@ app.on("session-created", session => {
       loadedTitle: first.globals.title, actualEntryHtmlBytes: first.globals.html,
       checks: ["review-install-ipc", "unbound-project-denied", "real-sandboxed-entry-and-package-module", "project-partition-isolation",
         ...(approved ? ["console-startup-scope-same-version-and-exact-restore"] : []),
+        ...(checkConsoleRemoval ? ["starter-console-entry-removed-and-restored"] : []),
         manifest.permissions.includes("storage") ? "real-storage-cas-and-project-authority" : "undeclared-storage-denied",
         "changed-review-update-rejected-old-guest-and-data-preserved", "same-version-global-update-exact-digest-in-both-projects",
         "reviewed-other-project-restore-preserves-current-project-digest-and-authority",

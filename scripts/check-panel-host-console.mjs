@@ -77,7 +77,7 @@ if (!process.env.PANEL_CONSOLE_FIXTURE) {
   await mkdir(join(project, ".code-shell"), { recursive: true });
   const settings = join(project, ".code-shell/settings.json");
   await writeFile(settings, JSON.stringify({ panelAppBindings: ids }));
-  function run(args, input) {
+  function run(args, input, expected = 0) {
     const child = spawnSync(process.execPath, [entry, "panel", ...args, "--project", project], {
       input,
       encoding: "utf8",
@@ -85,8 +85,8 @@ if (!process.env.PANEL_CONSOLE_FIXTURE) {
       maxBuffer: 2 * 1024 * 1024,
     });
     if (child.error) throw child.error;
-    assert.equal(child.status, 0, child.stderr);
-    return child.stdout;
+    assert.equal(child.status, expected, child.stderr);
+    return expected ? child.stderr : child.stdout;
   }
   function cli(args, input) {
     return run(args, input)
@@ -125,9 +125,13 @@ if (!process.env.PANEL_CONSOLE_FIXTURE) {
   // resolve to the selected manifest ID after installing a renamed copy.
   const starter = packages.find(({ manifest }) => manifest.id === "starter-panel");
   const copies = ["a", "a".repeat(64)];
-  for (const id of copies) {
+  const oneShot = "one-shot-only";
+  for (const id of [...copies, oneShot]) {
     const directory = join(home, "copy-" + id);
-    await cp(starter.output, directory, { recursive: true });
+    await cp(starter.output, directory, {
+      recursive: true,
+      filter: (path) => id !== oneShot || path !== join(starter.output, "app/tools/console.mjs"),
+    });
     const manifest = { ...starter.manifest, id };
     await writeFile(join(directory, ".codeshell-panel/panel.json"), JSON.stringify(manifest));
     const skill = join(directory, "agent/skills/project-runtime/SKILL.md");
@@ -150,6 +154,17 @@ if (!process.env.PANEL_CONSOLE_FIXTURE) {
     assert.deepEqual(status(), saved, "one-time console changed the selected copy");
   }
   run(["startup", "--off"]);
+  // A package can still bundle its one-shot tool without exposing any
+  // interactive launch or automatic terminal setting to the project.
+  await writeFile(settings, JSON.stringify({ panelAppBindings: [oneShot] }));
+  assert.deepEqual(cli(["list", "--json"])[0].panels, [
+    { id: oneShot, version, console: false },
+  ]);
+  assert.deepEqual(cli(["startup", "--desktop", "--json"])[0], { project, panels: [] });
+  for (const action of ["console", "startup"])
+    assert.match(run([action, oneShot], ":quit\n", 1), /does not provide an interactive CLI/);
+  assert.deepEqual(status(), { project, state: "off" });
+  console.log("PASS a one-shot tool alone offers no interactive CLI or desktop startup switch");
   await writeFile(settings, JSON.stringify({ panelAppBindings: [] }));
   assert.deepEqual(await readdir(project), [".code-shell"]);
   console.log("PASS matching Starter titles and versions with 1- and 64-character IDs");

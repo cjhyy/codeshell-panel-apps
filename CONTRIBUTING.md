@@ -263,6 +263,8 @@ console as the directory default, reads the checked selection, runs the
 foreground command and clears the selection after removing bindings. It also
 installs two copies of Starter with identical titles and versions to verify
 that selecting one by ID and opening the other preserves the chosen default.
+The check also binds a copy without the interactive entry and verifies
+that its one-shot tool cannot become a terminal or desktop startup choice.
 The check installs into a temporary home, binds the apps to a disposable project,
 executes the real `code-shell panel list` and `panel console` commands, and unbinds
 the fixtures. No provider account is required.
