@@ -49,6 +49,7 @@ async function fixture(t, options = {}) {
       project.storage['job-hunt-state-v1'] = { localStateVersion: 2,
         interviewDraft: { answer: 'draft-' + id, updatedAt: '2026-01-01T00:00:00Z' },
       };
+      if (options.sessionHistory?.[id]) project.storage['job-hunt-state-v1'].sessionActivity = options.sessionHistory[id];
       if (options.projectSnapshots?.[id]) project.files['job-hunt-panel.json'] = options.projectSnapshots[id];
       if (options.projectFiles?.[id]) Object.assign(project.files, options.projectFiles[id]);
       if (options.readyDiscovery) {
@@ -239,6 +240,114 @@ async function fixture(t, options = {}) {
   return page;
 }
 const ready = page => page.waitForFunction(() => !document.querySelector('.app-shell').inert && document.querySelector('#draft-storage-status').textContent !== '正在连接草稿存储…');
+
+async function jobInstructionPanel(t, otherId = "shared") {
+  const snapshot = (company, id) => ({
+    schemaVersion: 2, careerLibraryMigrationVersion: 1, selectedJobId: id, profile: { name: company },
+    jobs: [{ id, company, title: "测试岗位", status: "applied",
+      description: "岗位职责：改进示例。任职要求：软件测试。".repeat(20) }],
+  });
+  const page = await fixture(t, {
+    scoped: true, lifecycle: true, hostContext: { sessionId: "shared-session" },
+    projectPaths: { a: "/workspace", b: "/workspace" },
+    projectSnapshots: { a: snapshot("甲机构", "shared"), b: snapshot("乙机构", otherId) },
+    sessionHistory: { a: [{
+      id: "trace-a", status: "completed", workspace: "/workspace", instruction: "历史指令甲",
+      target: { kind: "job", title: "甲机构 · 测试岗位", payload: { jobId: "shared" } },
+    }] },
+  });
+  await ready(page);
+  await page.locator('.side-nav [data-view-target="dashboard"]').press("Enter");
+  const open = page.locator("#open-session-bridge");
+  const input = page.locator("#session-instruction");
+  const send = page.locator("#send-session-instruction");
+  await open.press("Enter");
+  await input.fill("甲项目未发送草稿");
+  await input.evaluate(field => field.setSelectionRange(1, 5, "backward"));
+  return { page, open, input, send };
+}
+
+test("job instructions follow the Host project proof even for the same directory, Session and job ID", async t => {
+  for (const update of ["none", "before", "away"]) {
+    const { page, open, input, send } = await jobInstructionPanel(t, update === "before" ? "different" : "shared");
+    if (update === "before") {
+      await page.evaluate(() => {
+        const host = window.__fixture;
+        host.projects.a.files["job-hunt-panel.json"].jobs[0].company = "替换机构";
+        host.tick();
+      });
+      await page.waitForFunction(() => document.querySelector("#send-session-instruction").disabled,
+        undefined, { timeout: 2500 });
+    }
+    assert.deepEqual(await page.evaluate(() => {
+      window.__fixture.switch("b");
+      const drawer = document.querySelector("#session-bridge");
+      return [drawer.hidden, drawer.querySelector("textarea").value, drawer.textContent.includes("甲")];
+    }), [true, "", false], "clear the detached drawer synchronously before any Host reads settle");
+    await ready(page);
+    await open.press("Enter");
+    assert.doesNotMatch(await page.locator("#session-bridge").textContent(), /甲|替换机构/);
+    assert.doesNotMatch(await input.inputValue(), /甲/);
+    assert.equal(await send.isEnabled(), true);
+    await input.fill("乙项目未发送草稿");
+    await page.evaluate(update => {
+      const host = window.__fixture;
+      if (update === "away") host.projects.a.files["job-hunt-panel.json"].jobs[0].company = "新机构";
+      host.switch("a");
+    }, update);
+    await ready(page);
+    assert.equal(await input.inputValue(), "");
+    await open.press("Enter");
+    assert.deepEqual(await input.evaluate(field => [field.value, field.selectionStart, field.selectionEnd,
+      field.selectionDirection]), ["甲项目未发送草稿", 1, 5, "backward"]);
+    assert.equal(await send.isDisabled(), update !== "none");
+    await page.evaluate(() => window.__fixture.switch("b"));
+    await ready(page);
+    await open.press("Enter");
+    assert.equal(await input.inputValue(), "乙项目未发送草稿");
+    assert.equal(await page.evaluate(() => window.__fixture.calls.some(c =>
+      /未发送草稿/.test(JSON.stringify(c.params)) || ["workspace.writeText", "agent.submitPrompt"].includes(c.method))), false);
+  }
+});
+
+test("revoked job instructions stay private until trusted and stale traces cannot undo target review", async t => {
+  const { page, open, input, send } = await jobInstructionPanel(t);
+  const reuse = page.locator('[data-session-activity-id="trace-a"]');
+  const rerun = page.locator('[data-rerun-session-activity-id="trace-a"]');
+  assert.equal(await reuse.isEnabled(), true);
+  assert.equal(await rerun.isEnabled(), true);
+  assert.deepEqual(await page.evaluate(() => {
+    window.__fixture.switch("a", { trusted: false });
+    const drawer = document.querySelector("#session-bridge");
+    return [drawer.hidden, drawer.querySelector("textarea").value, drawer.textContent.includes("甲")];
+  }), [true, "", false]);
+  await open.press("Enter");
+  assert.equal(await input.isVisible(), false);
+  assert.equal(await send.isDisabled(), true);
+  await page.evaluate(() => {
+    const host = window.__fixture;
+    host.projects.a.files["job-hunt-panel.json"].jobs[0].location = "新地点";
+    host.hold = "workspace.readText";
+    host.switch("a", { trusted: true });
+  });
+  await page.waitForFunction(() => Boolean(window.__fixture.release), undefined, { timeout: 2500 });
+  await open.press("Enter");
+  assert.equal(await input.inputValue(), "甲项目未发送草稿");
+  assert.equal(await send.isDisabled(), true);
+  assert.equal(await rerun.isDisabled(), true);
+  await page.evaluate(() => { window.__fixture.hold = null; window.__fixture.release(); });
+  const rebind = page.locator("#session-quick-actions button").filter({ hasText: "新地点" });
+  await rebind.waitFor({ timeout: 2500 });
+  assert.equal(await send.isDisabled(), true);
+  await rebind.press("Enter");
+  assert.equal(await send.isEnabled(), true);
+  assert.equal(await reuse.isDisabled(), true);
+  assert.equal(await rerun.isDisabled(), true);
+  await reuse.dispatchEvent("click");
+  assert.equal(await input.inputValue(), "甲项目未发送草稿");
+  assert.equal(await page.evaluate(() => window.__fixture.calls.some(c =>
+    ["workspace.writeText", "agent.submitPrompt"].includes(c.method))), false);
+});
 
 test('Session instruction acknowledgement reports submission and preserves the user display text', async t => {
   const page = await fixture(t, { extraMethods: ['agent.submitPrompt'] }); await ready(page);

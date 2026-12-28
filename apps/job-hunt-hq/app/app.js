@@ -6,7 +6,7 @@ import { commitNativeProjectSnapshot, supportsNativeProjectCommit } from "./nati
 import { migrateCareerLibrary, syncLegacyCareerQa, upsertCareerSource, upsertCareerEpisode, upsertCareerQa, applyCareerPendingRevision, careerRecordId } from "./career-library-model.mjs";
 import { mountCareerLibrary } from "./career-library-ui.mjs";
 import { normalizeCareerDraft } from "./career-draft-model.mjs";
-import { projectContextChanged } from "./project-context.mjs";
+import { projectContextChanged, projectContextKey } from "./project-context.mjs";
 import { normalizeCareerLibraryVersions } from "./career-library-version-model.mjs";
 let careerLibraryUI = null;
 let careerMutationPending = false;
@@ -1610,6 +1610,10 @@ let panelAudioTimer = null;
 let panelAudioStartedAt = 0;
 let panelAudioState = "idle";
 let resumePrintCleanupTimer = null;
+// Unsent instructions belong to this live panel, never to the snapshot or trace history.
+const parkedSessionDrafts = new Map();
+const sessionTraceJobKeys = new Map();
+let sessionTrustReviewPending = false;
 let sessionJobDraftChanged = false;
 let sessionBridgeContext = {
   kind: "panel",
@@ -2239,6 +2243,7 @@ function updateContext(next) {
   const wasBusy = Boolean(context.busy);
   const nextContext = next && typeof next === "object" && !Array.isArray(next) ? next : {};
   const bindingChanged = projectContextChanged(context, nextContext);
+  if (context.trusted === true && nextContext.trusted !== true) parkSessionDraft();
   let lifecycleProjectStateChanged = false;
   const bootstrapTrace = wasBusy
     ? state.sessionActivity.find((item) => item.id === activeSessionTraceId) || activeTrace()
@@ -2987,7 +2992,79 @@ function latestTraceForArtifact(kind, id) {
   );
 }
 
+function sessionDraftKey() {
+  return JSON.stringify([projectContextKey(context), draftStorage?.owner ?? null]);
+}
+
+function sessionJobKey(target, source = state) {
+  const ids = target?.kind === "job" ? [target.payload?.jobId]
+    : target?.kind === "jobs" && Array.isArray(target.payload?.jobIds) ? target.payload.jobIds : [];
+  if (!ids.length) return "";
+  return JSON.stringify([snapshotRestoreId(source), ids.map(id => {
+    const job = source.jobs.find(entry => entry.id === id);
+    return job && [id, jobDedupeKey(job), jobMetadataKey(job)];
+  })]);
+}
+
+function parkSessionDraft() {
+  const input = elements.sessionInstruction;
+  if (projectReady && context.trusted === true && input.value) {
+    parkedSessionDrafts.set(sessionDraftKey(), {
+      target: clone(sessionBridgeContext), parent: sessionBridgeParentTraceId,
+      value: input.value, selection: [input.selectionStart, input.selectionEnd, input.selectionDirection],
+      changed: sessionJobDraftChanged, jobs: sessionJobKey(sessionBridgeContext),
+    });
+  }
+  closeSessionBridge();
+  input.blur();
+  sessionBridgeParentTraceId = "";
+  sessionJobDraftChanged = false;
+  sessionBridgeContext = { kind: "panel", title: "", detail: "", payload: {} };
+  input.value = "";
+  elements.sessionContextTitle.textContent = elements.sessionContextDetail.textContent = "";
+  elements.sessionPromptPreview.textContent = "";
+  elements.sessionInstructionCount.textContent = "0 / 2000";
+  elements.sessionQuickActions.replaceChildren();
+  elements.sessionActivityList.replaceChildren();
+  elements.sendSessionInstruction.disabled = true;
+}
+
+function restoreSessionDraft() {
+  const key = sessionDraftKey();
+  const draft = parkedSessionDrafts.get(key);
+  if (!draft) return false;
+  parkedSessionDrafts.delete(key);
+  sessionBridgeContext = draft.target;
+  sessionBridgeParentTraceId = draft.parent;
+  sessionJobDraftChanged = draft.changed || draft.jobs !== sessionJobKey(draft.target);
+  elements.sessionInstruction.value = draft.value;
+  elements.sessionInstruction.setSelectionRange(...draft.selection);
+  return true;
+}
+
+function sessionBridgeAvailable() {
+  return context.trusted === true && projectReady && !document.querySelector(".app-shell").inert;
+}
+
+function sessionTraceJobChanged(activity) {
+  const target = activity?.target;
+  if (!["job", "jobs"].includes(target?.kind)) return false;
+  if (projectContext.snapshotConflict || sessionTrustReviewPending) return true;
+  const ids = target.kind === "job" ? [target.payload?.jobId] : target.payload?.jobIds;
+  if (!Array.isArray(ids) || !ids.length) return true;
+  const jobs = ids.map(id => state.jobs.find(job => job.id === id));
+  if (jobs.some(job => !job)) return true;
+  // Older traces carry the displayed title, not the job location or source.
+  // Remember the observed binding even if another draft is later reattached.
+  const original = sessionTraceJobKeys.get(sessionDraftKey())?.get(activity.id);
+  if (original && original !== sessionJobKey(target)) return true;
+  const titles = jobs.map(job => `${job.company} · ${job.title}`);
+  return target.kind === "job" ? target.title !== cleanText(titles[0], 500)
+    : target.detail !== cleanText(titles.join("；"), 1000);
+}
+
 function inspectSessionTrace(traceId) {
+  if (!sessionBridgeAvailable()) return;
   const workspace = context.cwd || "preview";
   const activity = state.sessionActivity.find(
     (item) => item.id === traceId && (item.workspace || "preview") === workspace,
@@ -2995,8 +3072,11 @@ function inspectSessionTrace(traceId) {
   if (!activity) return notify("这条生成记录已经不在当前项目的最近 Trace 中", "error");
   focusedSessionTraceId = activity.id;
   state.sessionTraceFilter = "all";
-  sessionBridgeContext = clone(activity.target || currentSessionTarget());
-  sessionBridgeParentTraceId = activity.id;
+  restoreSessionDraft();
+  if (!elements.sessionInstruction.value && !sessionJobDraftChanged && !sessionTraceJobChanged(activity)) {
+    sessionBridgeContext = clone(activity.target || currentSessionTarget());
+    sessionBridgeParentTraceId = activity.id;
+  }
   renderSessionBridge();
   elements.sessionBridge.hidden = false;
   requestAnimationFrame(() => {
@@ -3007,17 +3087,20 @@ function inspectSessionTrace(traceId) {
 }
 
 function sessionDraftWarning() {
-  if (projectContext.snapshotConflict && (sessionJobDraftChanged || ["job", "jobs"].includes(sessionBridgeContext.kind)))
-    return "请先处理项目同步冲突，再核对岗位。";
+  if (!sessionJobDraftChanged && !["job", "jobs"].includes(sessionBridgeContext.kind)) return "";
+  if (projectContext.snapshotConflict) return "请先处理项目同步冲突，再核对岗位。";
+  if (sessionTrustReviewPending) return "正在重新核对项目中的岗位，暂不能发送。";
   if (sessionJobDraftChanged) return "原岗位已删除或变更。草稿仍保留，请核对并选择新目标。";
   return "";
 }
 
 function updateSessionSendButton() {
-  elements.sendSessionInstruction.disabled = Boolean(context.busy || sessionSubmissionPending || sessionDraftWarning());
+  elements.sendSessionInstruction.disabled = !sessionBridgeAvailable() ||
+    Boolean(context.busy || sessionSubmissionPending || sessionDraftWarning());
 }
 
 function renderSessionBridge(replacement = null) {
+  if (!sessionBridgeAvailable()) return;
   const target = sessionBridgeContext;
   const kindLabels = {
     panel: "当前面板",
@@ -3047,11 +3130,12 @@ function renderSessionBridge(replacement = null) {
     const requested = replacement?.kind === "job" && state.jobs.find(job => job.id === replacement.payload?.jobId);
     const next = requested ? sessionJobTarget(requested) : currentSessionTarget();
     const id = next.kind === "job" ? next.payload.jobId : "";
-    const rebind = makeTextElement("button", "", `将草稿用于「${next.title}」${id ? `（${id}）` : ""}`);
+    const location = id && state.jobs.find(job => job.id === id)?.location;
+    const rebind = makeTextElement("button", "", `将草稿用于「${next.title}」${location || ""}${id ? `（${id}）` : ""}`);
     rebind.type = "button";
-    rebind.disabled = projectContext.snapshotConflict;
+    rebind.disabled = projectContext.snapshotConflict || sessionTrustReviewPending;
     rebind.addEventListener("click", () => {
-      if (!rebind.isConnected || !sessionJobDraftChanged || projectContext.snapshotConflict) return;
+      if (!rebind.isConnected || !sessionBridgeAvailable() || !sessionJobDraftChanged || rebind.disabled) return;
       sessionJobDraftChanged = false;
       openSessionBridge(next, elements.sessionInstruction.value);
     });
@@ -3061,6 +3145,7 @@ function renderSessionBridge(replacement = null) {
       ...sessionActionsFor(target).map((action, index) => {
         const button = makeTextElement("button", "", action.label);
         button.type = "button";
+        button.disabled = Boolean(warning);
         button.dataset.sessionQuickIndex = String(index);
         return button;
       }),
@@ -3076,7 +3161,8 @@ function openSessionBridge(
   suggestedPrompt = "",
   parentTraceId = "",
 ) {
-  if (sessionJobDraftChanged) {
+  if (!sessionBridgeAvailable()) return;
+  if (restoreSessionDraft() || sessionJobDraftChanged) {
     renderSessionBridge(target);
     elements.sessionBridge.hidden = false;
     elements.sessionInstruction.focus();
@@ -3175,10 +3261,21 @@ function renderSessionInstructionPreview() {
 }
 
 function renderSessionActivity() {
+  if (!sessionBridgeAvailable()) return;
   const workspace = context.cwd || "preview";
   const workspaceActivities = (state.sessionActivity || []).filter(
     (item) => (item.workspace || "preview") === workspace,
   );
+  // Bound the remembered job links to the current trace history (24 entries).
+  const owner = sessionDraftKey();
+  const previous = sessionTraceJobKeys.get(owner);
+  const links = new Map();
+  for (const activity of workspaceActivities) {
+    const link = previous?.get(activity.id) || sessionJobKey(activity.target);
+    if (link) links.set(activity.id, link);
+  }
+  if (links.size) sessionTraceJobKeys.set(owner, links);
+  else sessionTraceJobKeys.delete(owner);
   const finalizedActivities = workspaceActivities.filter((item) =>
     ["completed", "partial", "failed"].includes(item.status),
   );
@@ -3346,6 +3443,10 @@ function renderSessionActivity() {
     const rerunButton = makeTextElement("button", "session-trace-rerun", "重新执行");
     rerunButton.type = "button";
     rerunButton.dataset.rerunSessionActivityId = activity.id;
+    if (sessionTraceJobChanged(activity)) {
+      continueButton.disabled = rerunButton.disabled = true;
+      continueButton.title = rerunButton.title = "请先核对最新岗位，旧记录仅供查看";
+    }
     const traceActions = document.createElement("div");
     traceActions.className = "session-trace-actions";
     traceActions.append(rerunButton, continueButton);
@@ -4214,9 +4315,7 @@ async function syncProjectContext({
       projectContext.detachedAnswer = detachChangedInterviewDraft(migrated);
       checkPendingJobRemoval(migrated);
       if ((beforeAdopt || retry) && (!elements.sessionBridge.hidden || elements.sessionInstruction.value.trim())) {
-        const { kind, payload } = sessionBridgeContext;
-        const ids = kind === "job" ? [payload?.jobId] : kind === "jobs" && Array.isArray(payload?.jobIds) ? payload.jobIds : [];
-        sessionJobDraftChanged ||= ids.some(id => !sameJobRecord(state, migrated, id));
+        sessionJobDraftChanged ||= sessionJobKey(sessionBridgeContext) !== sessionJobKey(sessionBridgeContext, migrated);
       }
       state = migrated;
       // beforeAdopt already checked the live form. An untouched editor must
@@ -4241,6 +4340,7 @@ async function syncProjectContext({
       projectContext.snapshotError = "";
       projectContext.snapshotUnreadable = false;
       projectReadInterrupted = false;
+      if (retry && context.trusted) sessionTrustReviewPending = false;
       renderWorkspaceLabel();
       projectContext.snapshotStorageMigrationPending = projectSnapshotNeedsMigration || projectStorageNeedsMigration;
       clearProjectSnapshotConflict();
@@ -4445,7 +4545,13 @@ async function checkProjectSnapshotRevision({ notifyOnReload = true } = {}) {
       renderWorkspaceLabel();
     }
   } finally {
-    if (activeSnapshotCheck === readActive) activeSnapshotCheck = null;
+    if (activeSnapshotCheck === readActive) {
+      activeSnapshotCheck = null;
+      if (sessionTrustReviewPending && !projectReadInterrupted && context.trusted) {
+        sessionTrustReviewPending = false;
+        renderSessionBridge();
+      }
+    }
   }
 }
 
@@ -14517,7 +14623,7 @@ async function submitSessionTask(prompt, successMessage, options = {}) {
 }
 
 function rerunSessionTrace(activity) {
-  if (!activity) return false;
+  if (!activity || !sessionBridgeAvailable() || sessionTraceJobChanged(activity)) return false;
   const prompt =
     activity.requestPrompt ||
     buildSessionBridgePrompt(activity.instruction, activity.target || currentSessionTarget());
@@ -15916,7 +16022,7 @@ function bindEvents() {
   document.querySelector("#close-session-bridge").addEventListener("click", closeSessionBridge);
   elements.sessionQuickActions.addEventListener("click", (event) => {
     const button = event.target.closest("[data-session-quick-index]");
-    if (!button) return;
+    if (!button || button.disabled || !sessionBridgeAvailable() || sessionDraftWarning()) return;
     const action =
       sessionActionsFor(sessionBridgeContext)[Number(button.dataset.sessionQuickIndex)];
     if (!action) return;
@@ -15974,11 +16080,11 @@ function bindEvents() {
     const activity = state.sessionActivity.find(
       (item) => item.id === button.dataset.sessionActivityId,
     );
-    if (!activity) return;
+    if (!activity || sessionTraceJobChanged(activity)) return;
     openSessionBridge(activity.target, activity.instruction, activity.id);
   });
   elements.sendSessionInstruction.addEventListener("click", async () => {
-    if (sessionDraftWarning()) return;
+    if (!sessionBridgeAvailable() || elements.sessionBridge.hidden || sessionDraftWarning()) return;
     const instruction = elements.sessionInstruction.value.trim();
     if (!instruction) return notify("先写一句希望 Agent 做什么", "error");
     const submissionId = recordSessionSubmission(instruction);
@@ -17467,6 +17573,8 @@ function bindEvents() {
 
 async function activateProject(next, { restoreBrowserDrafts = true, keepSnapshotRecovery = false } = {}) {
   textComposition = null;
+  parkSessionDraft();
+  sessionTrustReviewPending = false;
   if (draftStorage && projectReady && lastDraftRecovery !== null) {
     saveCriticalDraftRecovery();
     const { cwd, sessionId } = context;
@@ -17676,10 +17784,16 @@ function initialize() {
         void activateProject(next);
       else {
         const wasHidden = panelHidden();
+        const regainedTrust = context.trusted !== true && next?.trusted === true;
+        if (regainedTrust) {
+          // A read started before trust returned cannot validate a parked instruction.
+          activeSnapshotCheck = null;
+          sessionTrustReviewPending = true;
+        }
         updateContext(next);
         if (panelHidden()) {
           if (!wasHidden) pauseProjectSnapshotWatch();
-        } else if (wasHidden || projectReadInterrupted) {
+        } else if (wasHidden || projectReadInterrupted || regainedTrust) {
           resumeProjectSnapshotWatch();
         }
       }
