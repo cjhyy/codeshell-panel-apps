@@ -5285,9 +5285,29 @@ summary:focus-visible {
   user-select: all;
 }
 
-#project-directory p {
+#project-directory p,
+#project-cli-help {
   color: var(--muted);
   font-size: 11px;
+}
+
+.project-cli-command {
+  padding: 12px 0;
+  border-bottom: 1px solid var(--line);
+  line-height: 1.5;
+}
+
+.project-cli-command label {
+  color: var(--text);
+  font-size: 12px;
+}
+
+#project-cli-counts {
+  display: block;
+  field-sizing: content;
+  resize: none;
+  margin: 6px 0;
+  font: 11px/1.5 ui-monospace, monospace;
 }
 
 .project-context-row {

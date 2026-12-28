@@ -1447,6 +1447,7 @@ const sourceReadinessPanel = document.querySelector(".source-readiness");
 const candidateSourceOverview = document.querySelector(".candidate-source-overview");
 const sourceProvenanceFlow = document.querySelector(".source-provenance-flow");
 const projectDetailsPanel = document.querySelector("#project-details");
+const projectCliCounts = document.querySelector("#project-cli-counts");
 const projectDirectory = document.querySelector("#project-directory");
 const projectDirectoryPath = document.querySelector("#project-directory-path");
 const projectDirectoryToggle = projectDirectory.querySelector("summary");
@@ -16379,6 +16380,7 @@ function bindEvents() {
   });
   projectDetailsPanel.addEventListener("toggle", renderProjectDirectory);
   projectDirectory.addEventListener("toggle", renderProjectDirectory);
+  projectCliCounts.addEventListener("focus", () => projectCliCounts.select());
   // A summary can keep focus across a Host context switch. Its native Space
   // and pointer activations complete on release, after the old grant expired.
   projectDirectoryToggle.addEventListener("keydown", event => {
@@ -17336,17 +17338,19 @@ function bindEvents() {
 
   bindPanelKeydown(document, (event) => {
     if (trapPanelInterviewFocus(event)) return;
+    const onCliExample = event.target === projectCliCounts;
     if (
       !elements.sessionBridge.hidden &&
       (event.metaKey || event.ctrlKey) &&
       event.key === "Enter"
     ) {
       event.preventDefault();
-      elements.sendSessionInstruction.click();
+      if (!onCliExample) elements.sendSessionInstruction.click();
       return;
     }
     if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
       event.preventDefault();
+      if (onCliExample) return;
       if (candidateProfileEditMode && state.activeView === "materials") {
         void saveCandidateProfileEdit();
       } else if (resumeMode === "edit") {
@@ -17368,7 +17372,7 @@ function bindEvents() {
         closeSessionBridge();
       } else if (panelInterviewStage) {
         closePanelInterviewStage();
-      } else if (candidateProfileEditMode) {
+      } else if (candidateProfileEditMode && !onCliExample) {
         cancelCandidateProfileEdit();
       }
     }

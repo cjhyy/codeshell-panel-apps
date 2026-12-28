@@ -159,6 +159,74 @@ for (const sharded of [false, true]) test(`registered Panel Tools and standalone
   assert.equal(host.calls.filter(item => item.method === "workspace.writeText").length, priorWrites);
 });
 
+test("the project CLI example selects the read-only help command at 320px without disclosing the directory", async t => {
+  const project = await tempProject(t);
+  const { example } = (await cli(["--help"], { cwd: project })).json.result;
+  assert.deepEqual(example, ["run", "get_job_search_context", "--counts"]);
+  const { page, host } = await panel(t, project);
+  await page.setViewportSize({ width: 320, height: 640 });
+  await page.locator('.side-nav [data-view-target="materials"]').press("Enter");
+  await page.locator('[data-data-workspace="sync"]').press("Enter");
+  const details = page.locator("#project-details > summary");
+  assert.match(await details.innerText(), /CLI/);
+  await details.press("Enter");
+  await page.keyboard.press("Tab");
+  await page.keyboard.press("Tab");
+  const command = page.getByRole("textbox", { name: /只读命令/ });
+  assert.equal(await command.count(), 1);
+  assert.match(await page.locator("#project-cli-help").innerText(), /仅在求职面板的常驻 CLI 内运行/);
+  assert.equal(await command.evaluate(field => {
+    const rect = field.getBoundingClientRect();
+    return document.activeElement === field && field.readOnly &&
+      field.scrollWidth <= field.clientWidth && field.scrollHeight <= field.clientHeight &&
+      rect.left >= 0 && rect.right <= innerWidth && rect.bottom <= innerHeight &&
+      rect.top >= document.querySelector(".side-nav").getBoundingClientRect().bottom;
+  }), true);
+  assert.equal(await command.evaluate(field => field.value.slice(field.selectionStart, field.selectionEnd)), example.join(" "));
+  assert.equal(await page.locator("#project-directory-path").textContent(), "");
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("Tab");
+  assert.equal(await command.evaluate(field => field === document.activeElement), false);
+  assert.equal(host.calls.some(({ method }) => method === "workspace.writeText"), false);
+  assert.deepEqual(await fileInventory(project), {});
+});
+
+test("the project CLI example never submits the Session or saves or discards a separate profile draft", async t => {
+  const project = await tempProject(t);
+  await writeFile(join(project, snapshotPath), JSON.stringify({
+    schemaVersion: 2, careerLibraryMigrationVersion: 1, profile: { name: "示例", role: "测试" },
+  }));
+  const { page, host } = await panel(t, project);
+  host.failWrites = true;
+  let confirmations = 0;
+  page.on("dialog", async dialog => { confirmations++; await dialog.dismiss(); });
+  await page.evaluate(() => {
+    window.__headless.sendClicks = 0;
+    document.querySelector("#send-session-instruction").addEventListener("click", event => {
+      event.stopImmediatePropagation();
+      window.__headless.sendClicks++;
+    }, { capture: true });
+  });
+  await page.locator('.side-nav [data-view-target="materials"]').press("Enter");
+  await page.locator("#edit-candidate-profile").press("Enter");
+  await page.locator("#profile-name").fill("未保存的示例");
+  await page.locator('[data-data-workspace="sync"]').press("Enter");
+  await page.locator("#project-details > summary").press("Enter");
+  const command = page.locator("#project-cli-counts");
+  await command.press("Escape");
+  await page.locator("#open-session-bridge").press("Enter");
+  for (const key of ["Control+Enter", "Meta+Enter", "Control+s", "Meta+s"]) await command.press(key);
+  assert.equal(await page.evaluate(() => window.__headless.sendClicks), 0);
+  assert.equal(confirmations, 0);
+  assert.equal(await page.locator("#profile-name").inputValue(), "未保存的示例");
+  assert.equal(await page.locator("#candidate-profile-note").getAttribute("data-state"), "dirty");
+  assert.equal(host.calls.some(({ method }) => method === "workspace.writeText"), false);
+  await page.locator("#session-instruction").press("Meta+Enter");
+  assert.equal(await page.evaluate(() => window.__headless.sendClicks), 1);
+  await command.press("Escape");
+  assert.equal(await page.locator("#session-bridge").isHidden(), true);
+});
+
 test("a second-page CLI ID selects only its job or resume on a narrow panel and stays safe after removal", async t => {
   const folder = "跨团队岗位和定制简历的长期项目-上海组";
   const project = join(await tempProject(t), folder);

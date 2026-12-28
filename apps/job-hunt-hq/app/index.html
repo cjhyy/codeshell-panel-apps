@@ -1279,7 +1279,7 @@
                 <div>
                   <span class="panel-kicker">PROJECT BINDING</span>
                   <h2 id="project-context-name">正在读取当前项目</h2>
-                  <p>核对项目目录、配置与快照状态</p>
+                  <p>项目目录、CLI 命令与快照状态</p>
                 </div>
                 <span><b id="project-context-state">检测中</b><i aria-hidden="true">⌄</i></span>
               </summary>
@@ -1289,6 +1289,11 @@
                   <code id="project-directory-path" dir="ltr"></code>
                   <p>在常驻 CLI 输入 <code>:status</code>，核对 <code>project</code> 是否指向同一目录。</p>
                 </details>
+                <div class="project-cli-command">
+                  <label for="project-cli-counts">只读命令 · 查看初始化状态和记录数</label>
+                  <textarea id="project-cli-counts" rows="2" readonly spellcheck="false" aria-describedby="project-cli-help">run get_job_search_context --counts</textarea>
+                  <p id="project-cli-help">仅在求职面板的常驻 CLI 内运行。</p>
+                </div>
                 <div class="project-context-row">
                   <span>工作区范围</span>
                   <strong>仅绑定的求职数据项目</strong>
