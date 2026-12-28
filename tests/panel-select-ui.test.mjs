@@ -205,8 +205,14 @@ test("a menu skips a disabled group and never commits after its fieldset is disa
   });
   await page.locator("#first").click();
   assert.equal(await page.locator(".is-active").textContent(), "B");
-  await page.evaluate(() => (document.querySelector("fieldset").disabled = true));
-  await page.locator('[data-panel-select-index="1"]').dispatchEvent("pointerdown", { button: 0 });
+  // Exercise a pointer already targeting B when the fieldset is disabled.
+  // A separate Playwright call can run after ResizeObserver removes the menu.
+  const handled = await page.locator('[data-panel-select-index="1"]').evaluate((row) => {
+    document.querySelector("fieldset").disabled = true;
+    return !row.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0 }));
+  });
+  assert.equal(handled, true, "the menu must receive the pointer before layout cleanup");
+  assert.equal(await page.locator(".panel-select-menu").count(), 0);
   assert.equal(await page.locator("#first").inputValue(), "a");
   assert.deepEqual(await page.evaluate(() => changes), []);
 });
