@@ -118,6 +118,43 @@ test("visible workspace paths preserve the exact spaces used by the CLI", async 
   assert.equal(await workspace.innerText(), folder + "\nnext");
 });
 
+test("collapsed paths reveal the project name after a switch on a narrow panel", async (t) => {
+  const page = await fixture(t, "pending", 320);
+  const workspace = page.locator("#workspace");
+  const prefix = "/用户/研发 工作目录/同一团队/进行中的任务/2026 年/第 007 组/";
+  const context = { trusted: true, appId: "zh-counter", host: "desktop" };
+  const check = async (cwd) => {
+    assert.equal(await workspace.innerText(), cwd);
+    const visible = await workspace.evaluate((element) => {
+      const text = document.createTreeWalker(element, NodeFilter.SHOW_TEXT).nextNode();
+      const range = document.createRange();
+      range.setStart(text, text.data.lastIndexOf("/") + 1);
+      range.setEnd(text, text.length);
+      const name = range.getBoundingClientRect();
+      const box = element.getBoundingClientRect();
+      return name.left >= box.left && name.right <= box.right + 1 && name.width > 0;
+    });
+    assert.equal(visible, true);
+  };
+  const first = prefix + `今日 "甲"  #1's 进度`;
+  const second = prefix + `今日 "乙"  #1's 进度`;
+  await page.evaluate((ctx) => window.__initialContext(ctx), { ...context, cwd: first });
+  await check(first);
+  for (const visible of [false, true])
+    await page.evaluate((ctx) => window.__listeners["context.changed"](ctx), {
+      ...context,
+      cwd: second,
+      visible,
+    });
+  await check(second);
+  await page.locator("#toggle-path").tap();
+  const selected = await workspace.evaluate((element) => {
+    window.getSelection().selectAllChildren(element);
+    return window.getSelection().toString();
+  });
+  assert.equal(selected, second);
+});
+
 test("the trusted desktop shows the renamed panel's current console command only", async (t) => {
   const page = await fixture(t, "pending", 320);
   const current = { appId: "counter-lab", cwd: "/项目/Lab's  #2", host: "desktop", trusted: true };

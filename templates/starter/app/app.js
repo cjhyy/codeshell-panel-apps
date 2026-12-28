@@ -1,6 +1,7 @@
 import { incrementCount } from "./counter.mjs";
 
 const workspace = document.querySelector("#workspace");
+const workspaceText = workspace.querySelector("bdi");
 const contextTitle = document.querySelector("#context-title");
 const status = document.querySelector("#status");
 const togglePath = document.querySelector("#toggle-path");
@@ -128,8 +129,8 @@ const pathObserver = new ResizeObserver(() => {
 });
 
 function showWorkspace(text, label, { path = "", trusted = false, action = "", appId = "" } = {}) {
-  if (workspace.textContent !== text || workspace.title !== path) {
-    workspace.textContent = text;
+  if (workspaceText.textContent !== text || workspace.title !== path) {
+    workspaceText.textContent = text;
     workspace.title = path;
     updatePath(false);
   }

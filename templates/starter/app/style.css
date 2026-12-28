@@ -145,6 +145,12 @@ kbd {
   white-space: pre;
 }
 
+/* Clip the parent directories first. The inner bdi keeps path punctuation in order. */
+#workspace:not(.expanded) {
+  direction: rtl;
+  text-align: left;
+}
+
 #workspace.expanded {
   max-height: 10rem;
   overflow: auto;
