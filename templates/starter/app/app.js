@@ -17,10 +17,18 @@ const reset = document.querySelector("#reset");
 
 let clicks = 0;
 let panelVisible = true;
+let pageActive = true;
+let awaitingContext = false;
 let spaceButton;
+let pointerButton;
 let restoreContextFocus = false;
-const acceptsInput = () => panelVisible && !document.hidden;
 const isImeKey = (event) => event.isComposing || event.keyCode === 229;
+
+function acceptsInput(event) {
+  // A restored, previously hidden guest can still need a manual reconnect.
+  const reconnect = awaitingContext && event?.isTrusted && event.currentTarget === retry;
+  return pageActive && !document.hidden && (panelVisible || reconnect);
+}
 
 function focusWorkspaceStatus() {
   // A visible guest can remember a focused control while the host owns input.
@@ -38,9 +46,14 @@ function clearSelectionIn(...controls) {
   }
 }
 
+function cancelPress() {
+  spaceButton = null;
+  pointerButton = null;
+}
+
 function updateInput() {
   if (!acceptsInput()) {
-    spaceButton = null;
+    cancelPress();
     clearSelectionIn(workspace, command);
   } else if (restoreContextFocus) {
     restoreContextFocus = false;
@@ -60,7 +73,7 @@ function onButton(button, action) {
         event.preventDefault();
       return;
     }
-    if (event.key === " " && !event.repeat) spaceButton = acceptsInput() ? button : null;
+    if (event.key === " " && !event.repeat) spaceButton = acceptsInput(event) ? button : null;
   });
   button.addEventListener("keyup", (event) => {
     if (event.target !== button || button.isContentEditable) return;
@@ -68,8 +81,14 @@ function onButton(button, action) {
     if (spaceButton !== button || isImeKey(event)) event.preventDefault();
     spaceButton = null;
   });
+  button.addEventListener("pointerdown", (event) => {
+    pointerButton = acceptsInput(event) ? button : null;
+  });
   button.addEventListener("click", (event) => {
-    if (acceptsInput()) action(event);
+    // Keyboard and assistive clicks have no preceding pointer press.
+    if (event.detail > 0 && pointerButton !== button) return;
+    pointerButton = null;
+    if (acceptsInput(event)) action(event);
   });
 }
 
@@ -166,6 +185,7 @@ function showWorkspace(text, label, options = {}) {
   const shown = displayPath(path);
   const content = shown || text;
   if (workspaceText.textContent !== content || workspace.title !== shown) {
+    if (workspace.title && workspace.title !== shown) cancelPress();
     clearSelectionIn(workspace, command);
     contextTitle.textContent = shown === path ? "当前工作区" : "当前工作区 · JSON 转义";
     workspaceText.textContent = content;
@@ -195,6 +215,7 @@ function showWorkspace(text, label, options = {}) {
 }
 
 function renderContext(context) {
+  awaitingContext = false;
   panelVisible = context?.visible !== false;
   updateInput();
   const cwd = context?.cwd;
@@ -228,7 +249,7 @@ function showConnectionFailure() {
 }
 
 function disconnect() {
-  panelVisible = false;
+  pageActive = false;
   updateInput();
   generation++;
   clearTimeout(slowTimer);
@@ -243,7 +264,8 @@ function disconnect() {
 
 async function connect() {
   disconnect();
-  panelVisible = true;
+  pageActive = true;
+  awaitingContext = true;
   const bridge = window.codeshellPanel;
   if (!bridge) {
     if (hadBridge) showConnectionFailure();

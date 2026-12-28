@@ -367,13 +367,14 @@ test("a restored Host panel can retry a lost bridge without reviving the old ide
   await page.locator("#increment").click();
   const command = page.locator("#terminal code");
   assert.equal(await command.innerText(), "code-shell panel console first");
-  await page.evaluate(() => {
+  await page.evaluate((ctx) => {
+    window.__listeners["context.changed"]({ ...ctx, visible: false });
     window.__retired = window.__listeners["context.changed"];
     window.__bridge = window.codeshellPanel;
     delete window.codeshellPanel;
     window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
     window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
-  });
+  }, old);
   const retry = page.getByRole("button", { name: "重新连接" });
   assert.equal(await retry.isVisible(), true);
   assert.equal(await command.textContent(), "");
@@ -701,6 +702,64 @@ test("hidden panels ignore shortcuts and Space releases across a tab switch", as
   assert.equal(await count.innerText(), "1 次点击");
   await page.keyboard.press("ArrowUp");
   assert.equal(await count.innerText(), "2 次点击");
+});
+
+test("a held button cannot activate in a different workspace", async (t) => {
+  const page = await fixture(t, "pending", 320);
+  const context = { appId: "team-counter", host: "desktop", trusted: true };
+  const first = "/第一组/长路径/同名工作区/".repeat(4);
+  const second = "/第二组/长路径/同名工作区/".repeat(4);
+  const update = (cwd, visible = true) =>
+    page.evaluate((ctx) => window.__listeners["context.changed"](ctx), { ...context, cwd, visible });
+  await update(first);
+  const toggle = page.locator("#toggle-path");
+  await toggle.focus();
+  await page.keyboard.down("Space");
+  await update(second);
+  await page.evaluate((ctx) => window.__initialContext(ctx), { ...context, cwd: first });
+  await page.keyboard.up("Space");
+  assert.equal(await page.locator("#workspace").getAttribute("title"), second);
+  assert.equal(await toggle.getAttribute("aria-expanded"), "false");
+
+  await page.locator("#increment").click();
+  const reset = page.locator("#reset");
+  const count = page.locator("#count");
+  await reset.hover();
+  await page.mouse.down();
+  await update(first);
+  await page.mouse.up();
+  assert.equal(await count.innerText(), "1 次点击");
+  await page.mouse.down();
+  await update(first, false);
+  await update(first);
+  await page.mouse.up();
+  assert.equal(await count.innerText(), "1 次点击");
+  await page.mouse.down();
+  await update(first);
+  await page.mouse.up();
+  assert.equal(await count.innerText(), "0 次点击");
+});
+
+test("a restored guest waits for host visibility before accepting hidden actions", async (t) => {
+  const page = await fixture(t, "pending", 320);
+  const current = { appId: "team-counter", host: "desktop", trusted: true, cwd: "/B" };
+  await page.evaluate((ctx) => {
+    window.__listeners["context.changed"]({ ...ctx, cwd: "/A", visible: false });
+    window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+    window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+    document.dispatchEvent(new Event("visibilitychange"));
+    window.__requests[0].resolve({ ...ctx, cwd: "/A", visible: true });
+  }, current);
+  const button = page.locator("#increment");
+  await button.press("ArrowUp");
+  assert.equal(await page.locator("#count").innerText(), "0 次点击");
+  await page.evaluate((ctx) => window.__listeners["context.changed"](ctx), {
+    ...current,
+    visible: true,
+  });
+  await button.press("ArrowUp");
+  assert.equal(await page.locator("#count").innerText(), "1 次点击");
+  assert.equal(await page.locator("#workspace").getAttribute("title"), current.cwd);
 });
 
 test("a hidden retry cannot supersede a newer project or start another read", async (t) => {
