@@ -178,10 +178,13 @@ node "$tool" status --project "$project" --summary --job "<full-uuid>"
 In the resident console, use `jobs --summary --status failed` or
 `jobs --summary --id-suffix "#789abc"`. Both filters can be combined.
 Matching happens within the first 1,000 scanned entries before the 100-record
-limit. A suffix can match multiple jobs. In the panel, search for `#789abc`
-to match only ID suffixes. When two tasks share a suffix, their labels show
-full IDs. Pasting a full ID excludes other tasks that reference it in a title,
-URL or filename. Verify the full ID and attempt with
+limit. A suffix can match multiple jobs. When two tasks share a suffix, the
+panel shows full IDs on their labels.
+
+In Tasks or History, paste a full UUID or `#789abc` to match only task IDs.
+You can keep the surrounding single or double quotes from the terminal.
+Without the `#`, a six-character suffix also matches text in titles, URLs
+and filenames. Verify the full ID and attempt with
 `status --summary --job "<full-uuid>"` before acting.
 
 `--summary` keeps the full ID, attempt, status, source, update time and any

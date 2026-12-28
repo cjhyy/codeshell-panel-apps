@@ -58,6 +58,22 @@ test("pasted IDs and tagged suffixes only match identities, even inside a multi-
   assert.equal(downloadSearch("video")(reference), true);
 });
 
+test("quoted CLI identities stay exact while other quotes and apostrophes remain literal", () => {
+  const task = normalizeCliRecord(cli({ title: "A guide" }));
+  const reference = normalizeCliRecord(cli({
+    id: otherId,
+    title: `A guide "${id}" 'cli:${id}' "#789abc" '#789abc' "guide" Mimi's`,
+  }));
+  for (const query of [JSON.stringify(id), `聊天 'cli:${id}'`, ' "#789ABC"  ', "guide '#789abc'"]) {
+    assert.equal(downloadSearch(query)(task), true, query);
+    assert.equal(downloadSearch(query)(reference), false, query);
+  }
+  for (const query of ['"guide"', "Mimi's", `"${id}`]) {
+    assert.equal(downloadSearch(query)(task), false, query);
+    assert.equal(downloadSearch(query)(reference), true, query);
+  }
+});
+
 test("CLI records adapt to the shared display shape without inheriting Host grants", () => {
   const record = normalizeCliRecord(
     cli({

@@ -2160,6 +2160,37 @@ test("declining startup Node confirmation pauses all automatic shared checks unt
   assert.equal(await page.evaluate((id) => window.__jobs[id].status, chatId), "pending");
 });
 
+test("quoted terminal IDs never offer actions on another task quoting them at 320px", async (t) => {
+  const page = await openPanel(t, { width: 320, height: 640 });
+  await page.evaluate(({ id, other }) => {
+    const done = { source: "cli", status: "failed", title: "Task", finishedAt: 300 };
+    const title = `Task "${id}" "#789abc"`;
+    window.__jobs[other] = window.__chatJob({ ...done, id: other, title });
+    const pending = "87654321-1234-4567-8901-123456789def";
+    window.__jobs[pending] = window.__chatJob({ id: pending, source: "cli", status: "pending", title });
+    window.__addChatJob(done);
+  }, { id: chatId, other: hostId });
+  await page.locator("#tab-task").click();
+  await page.locator(".task-overview-item").waitFor();
+  const query = JSON.stringify(chatId);
+  await page.locator("#task-search").fill(query);
+  assert.equal(await page.locator(".task-overview-item:visible").count(), 0);
+  assert.equal(await page.locator("#shared-start-pending").isDisabled(), true);
+  await page.locator("#task-history-link").press("Enter");
+  const search = page.locator("#history-search");
+  assert.equal(await search.inputValue(), query);
+  const row = page.locator(".history-item");
+  assert.equal(await row.getAttribute("data-history-id"), `cli:${chatId}`);
+  await search.fill('终端 "#789abc"');
+  assert.equal(await row.getAttribute("data-history-id"), `cli:${chatId}`);
+  await page.evaluate((id) => { window.__jobs[id].archivedAt = 400; }, chatId);
+  await row.waitFor({ state: "detached" });
+  await search.fill(query);
+  assert.equal(await row.count(), 0);
+  assert.equal(await page.locator("#clear-history").isDisabled(), true);
+  assert.deepEqual(await page.evaluate(() => window.__serviceCalls.filter((c) => c.action !== "list")), []);
+});
+
 test("same-name CLI tasks with the same suffix stay distinct after an external archive at 320px", async (t) => {
   const page = await openPanel(t, { width: 320, height: 660 });
   const second = "87654321-1234-4567-8901-123456789abc";

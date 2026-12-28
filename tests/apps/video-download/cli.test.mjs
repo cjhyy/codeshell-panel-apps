@@ -272,6 +272,8 @@ test("status summary identifies archived tasks hidden from the current project's
   assert.deepEqual(await lookup(a), active);
   const { inputSchemas, inputExamples } = (await main(["ops"])).result;
   assert.match(inputSchemas.jobs.description, /任务.*未归档|未归档.*任务/);
+  assert.match(inputSchemas.jobs.description, /100 条.*保留 #/);
+  assert.equal(inputExamples.jobs.bySuffix, "jobs --summary --id-suffix '#789abc'");
   assert.match(inputSchemas.status.description, /归档.*archivedAt/);
   assert.equal(inputExamples.status, "status --summary --job <full-uuid>");
 });

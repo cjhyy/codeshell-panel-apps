@@ -27,9 +27,19 @@ export function downloadSourceLabel(record) {
   return record?.backend === "cli" ? sourceNames[record.source] || "终端" : "面板";
 }
 
+function searchTerm(term) {
+  // A copied JSON id or console suffix can include its surrounding quotes.
+  // Keep quotes literal in ordinary names, but never match an ID inside a title.
+  const key = term.match(/^(["'])(.+)\1$/u)?.[2] ?? term;
+  if (jobId.test(key) || (key.startsWith("cli:") && jobId.test(key.slice(4))))
+    return { id: key };
+  if (/^#[a-f0-9]{6}$/u.test(key)) return { suffix: key.slice(1) };
+  return { text: term };
+}
+
 // Query the display model only. Never index credentials, request keys or native handles.
 export function downloadSearch(query) {
-  const terms = query.trim().toLowerCase().split(/\s+/u).filter(Boolean);
+  const terms = query.trim().toLowerCase().split(/\s+/u).filter(Boolean).map(searchTerm);
   return (record) => {
     if (!terms.length) return true;
     const searchable = [
@@ -43,13 +53,10 @@ export function downloadSearch(query) {
       record.backend === "cli" ? record.source : "panel",
       ...(record.files || []).map((file) => file.path),
     ].join(" ").toLowerCase();
-    return terms.every((term) => {
-      // A link, filename or title can reference a different task, even after its archive.
-      if (jobId.test(term) || (term.startsWith("cli:") && jobId.test(term.slice(4))))
-        return record.queueId?.toLowerCase() === term || record.cliJobId?.toLowerCase() === term;
-      if (/^#[a-f0-9]{6}$/u.test(term))
-        return record.backend === "cli" && record.cliJobId?.toLowerCase().endsWith(term.slice(1));
-      return searchable.includes(term);
+    return terms.every(({ id, suffix, text }) => {
+      if (id) return record.queueId?.toLowerCase() === id || record.cliJobId?.toLowerCase() === id;
+      if (suffix) return record.backend === "cli" && record.cliJobId?.toLowerCase().endsWith(suffix);
+      return searchable.includes(text);
     });
   };
 }

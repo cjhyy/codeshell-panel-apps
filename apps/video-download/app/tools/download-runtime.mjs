@@ -1201,11 +1201,13 @@ export async function main(
         commands: COMMANDS,
         readOnlyCommands: ["help", "ops", "jobs", "status"],
         inputSchemas: {
-          jobs: { description: "列出当前项目未归档的下载任务和历史记录，可按状态（如失败）或 ID 末六位筛选。" },
+          jobs: {
+            description: "列出当前项目未归档的下载任务和历史记录，最多 100 条。可按状态（如失败）或 ID 末六位筛选。粘贴到面板查找时请保留 #，以免匹配标题或文件名。",
+          },
           status: { description: "用完整任务 ID 查询状态和轮次。已归档记录带有 archivedAt，不再出现在 jobs 中。" },
         },
         inputExamples: {
-          jobs: { failed: "jobs --summary --status failed", bySuffix: "jobs --summary --id-suffix 789abc" },
+          jobs: { failed: "jobs --summary --status failed", bySuffix: "jobs --summary --id-suffix '#789abc'" },
           status: "status --summary --job <full-uuid>",
         },
         usage:
