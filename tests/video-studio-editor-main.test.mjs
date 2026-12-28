@@ -280,9 +280,9 @@ async function openPage(t, options = {}) {
             availableMethods: [
               "storage.get",
               "storage.set",
-              "media.document.get",
-              "media.document.set",
-              "media.document.versions",
+              ...(options.browserStorage
+                ? []
+                : ["media.document.get", "media.document.set", "media.document.versions"]),
               ...(options.nativeTasks
                 ? ["tasks.start", "tasks.get", "tasks.list", "tasks.cancel", "resources.get"]
                 : []),
@@ -624,7 +624,7 @@ async function openPage(t, options = {}) {
         );
       });
     await page.waitForFunction(() => window.__mainHost.tools.read_video_project);
-    await waitSaved(page);
+    if (!options.browserStorage) await waitSaved(page);
     await settle(page);
   }
   return page;
@@ -1809,23 +1809,129 @@ test("CLI exchange preserves a desktop edit made while the JSON file chooser was
   assert.equal((await waitSaved(page)).name, initial.name);
 });
 
-async function holdProjectRead(page, original) {
+async function holdProjectFile(page, file) {
   const picker = await chooseProjectJSON(page);
   await page.evaluate(() => {
+    window.__finishProjectRead = undefined;
     const text = File.prototype.text;
     File.prototype.text = async function () {
       File.prototype.text = text;
-      const content = await text.call(this);
       await new Promise((resolve) => { window.__finishProjectRead = resolve; });
-      return content;
+      return text.call(this);
     };
   });
-  await picker.setFiles({
+  await picker.setFiles(file);
+  await page.waitForFunction(() => !!window.__finishProjectRead);
+}
+
+async function holdProjectRead(page, original) {
+  await holdProjectFile(page, {
     name: "late.json",
     mimeType: "application/json",
     buffer: Buffer.from(JSON.stringify({ ...original, name: "迟到的替换" })),
   });
-  await page.waitForFunction(() => !!window.__finishProjectRead);
+}
+
+test("CLI exchange explains a lost file and accepts a retry in the same Host project", async (t) => {
+  const page = await openPage(t, {
+    projectContext: {
+      sessionId: "chat-a",
+      projectScope: { version: 1, environmentId: "env", projectId: "project", rootId: "a" },
+    },
+  });
+  const original = await saved(page);
+  const file = resolve(directory, "disappearing-project.json");
+  const replacement = { ...original, name: "重新选择成功" };
+  await writeFile(file, JSON.stringify(replacement));
+  await oldAction(page, "projects").click();
+  await holdProjectFile(page, file);
+  await rm(file);
+  await page.evaluate(() => __finishProjectRead());
+  await page.waitForFunction(() => !document.querySelector("#project-input").value);
+  assert.deepEqual(await saved(page), original);
+  assert.match(await page.locator('#plan-dialog [role="alert"]').innerText(), /读取.*权限.*重新选择/);
+  assert.equal(await oldAction(page, "open-project").evaluate((el) => el === document.activeElement), true);
+  await writeFile(file, JSON.stringify(replacement));
+  const picker = await chooseProjectJSON(page);
+  await page.evaluate(() => {
+    __projectContext.sessionId = "chat-b";
+    for (const listener of __mainHost.events["context.changed"]) listener({ sessionId: "chat-b" });
+  });
+  await picker.setFiles(file);
+  await page.waitForFunction((name) => __mainHost.current().name === name, replacement.name);
+});
+
+test("CLI exchange rejects a late file before asking to discard drafts after a Host project change", async (t) => {
+  const page = await openPage(t, {
+    projectContext: { projectScope: { version: 1, environmentId: "env", projectId: "project", rootId: "a" } },
+  });
+  const original = await saved(page);
+  await production(page);
+  await page.locator("#ai-prompt").fill("保留原稿");
+  await oldAction(page, "projects").click();
+  await holdProjectRead(page, original);
+  const writes = await page.evaluate(() => {
+    const before = __mainHost.attempted.length;
+    const scope = __projectContext.projectScope;
+    for (const rootId of ["b", "a"]) {
+      __projectContext.projectScope = { ...scope, rootId };
+      for (const listener of __mainHost.events["context.changed"])
+        listener({ projectScope: __projectContext.projectScope });
+    }
+    __finishProjectRead();
+    return before;
+  });
+  await page.waitForFunction(() =>
+    document.querySelector("#project-switch-dialog[open]") || !document.querySelector("#project-input").value);
+  assert.equal(await page.locator("#project-switch-dialog").count(), 0);
+  assert.match(await page.locator('#plan-dialog [role="alert"]').innerText(), /重新打开视频面板/);
+  assert.equal(await oldAction(page, "open-project").evaluate((el) => el === document.activeElement), true);
+  assert.equal(await page.locator("#ai-prompt").inputValue(), "保留原稿");
+  assert.equal(await page.evaluate(() => __mainHost.attempted.length), writes);
+  assert.deepEqual(await saved(page), original);
+});
+
+for (const when of ["while reading JSON", "during a local write"]) {
+  test("CLI exchange keeps existing IndexedDB archives after losing Host access " + when, async (t) => {
+    const page = await openPage(t, { browserStorage: true });
+    const active = () => page.evaluate(() => __mainReadAudit.session().read());
+    const first = await active();
+    // A populated archive no longer needs a legacy storage.get on each switch.
+    await oldAction(page, "new").click();
+    await page.waitForFunction((id) => __mainReadAudit.session().read().id !== id, first.id);
+    const current = await active();
+    await oldAction(page, "projects").click();
+    await holdProjectRead(page, first);
+    await page.evaluate((late) => {
+      const revoke = () => {
+        window.__lostAccess = true;
+        for (const listener of __mainHost.events["context.changed"])
+          listener(late ? { availableMethods: [] } : { cwd: "/isolated/replaced" });
+      };
+      if (late) {
+        const get = IDBObjectStore.prototype.get;
+        IDBObjectStore.prototype.get = function (key) {
+          const request = get.call(this, key);
+          if (this.name === "documents" && this.transaction.mode === "readwrite" &&
+              key === JSON.stringify(["/isolated/editor-main", "video-studio-current"])) {
+            IDBObjectStore.prototype.get = get;
+            request.addEventListener("success", revoke, { once: true });
+          }
+          return request;
+        };
+      } else revoke();
+      __finishProjectRead();
+    }, when === "during a local write");
+    await page.waitForFunction(() => !document.querySelector("#project-input").value);
+    assert.equal(await page.evaluate(() => window.__lostAccess), true);
+    assert.equal((await active()).id, current.id);
+    assert.match(await page.locator('#plan-dialog [role="alert"]').innerText(), /重新打开视频面板/);
+    await page.reload();
+    await page.locator("#editor-workspace").waitFor();
+    assert.deepEqual(await active(), current, "The original IndexedDB document must survive reopening");
+    await oldAction(page, "projects").click();
+    await page.locator(`#plan-dialog[open] [data-project="${first.id}"]`).waitFor();
+  });
 }
 
 test("CLI exchange ignores a pending read after closing and reopening the project dialog", async (t) => {

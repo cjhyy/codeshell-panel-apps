@@ -24,6 +24,8 @@ export interface EditorHostStorageOptions {
   persistent: boolean;
   workspace?: boolean;
   scopeKey?: string;
+  /** A mounted Host can invalidate its project even when documents use IndexedDB. */
+  assertActive?: () => void;
 }
 type Bridge = Pick<PanelBridge, "call">;
 interface Stored {
@@ -241,7 +243,7 @@ interface BrowserRecord {
   key: string;
   versions: Array<ProjectVersion & { data: unknown }>;
 }
-function indexedBackend(scope: string): Backend {
+function indexedBackend(scope: string, assertActive?: () => void): Backend {
   let connection: Promise<IDBDatabase> | undefined;
   const open = (): Promise<IDBDatabase> =>
     (connection ??= new Promise((resolve, reject) => {
@@ -318,6 +320,8 @@ function indexedBackend(scope: string): Backend {
       };
       request.onsuccess = () => {
         try {
+          // A pending readwrite transaction may have waited behind another window.
+          assertActive?.();
           result = run(record(request.result), store, id);
         } catch (error) {
           failure = error;
@@ -387,7 +391,7 @@ export function createEditorHostStorage(
     ? hostBackend(panel!)
     : panel && options.workspace
       ? workspaceDocumentBackend(panel)
-      : indexedBackend(options.scopeKey ?? "browser");
+      : indexedBackend(options.scopeKey ?? "browser", options.assertActive);
   let initialRead: Promise<Stored> | undefined;
   const legacy = async (key: string): Promise<unknown | null> => {
     const value = panel

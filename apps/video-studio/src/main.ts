@@ -222,8 +222,8 @@ if (
   window.history.replaceState(window.history.state, "", entry.href);
 }
 
+let checkBinding = (_method?: string) => {};
 if (panel) {
-  let checkBinding = (_method?: string) => {};
   const traffic = createBridgeTraffic(panel, { beforeDispatch: (method) => checkBinding(method) });
   const documents = createWorkspaceDocumentBridge(traffic.bridge);
   checkBinding = documents.assertActive;
@@ -2004,6 +2004,8 @@ function openDialog(dialog: HTMLDialogElement, focus?: string): void {
 }
 /** Keep the project list mounted so cancelling returns to the chosen row or file button. */
 async function confirmProjectOpen(name: string): Promise<boolean> {
+  // A late file or recent row cannot justify discarding drafts after a Host switch.
+  checkBinding();
   const warnings = projectDraftWarnings();
   if (!warnings.length) return true;
   const dialog = document.createElement("dialog");
@@ -2092,6 +2094,7 @@ function showEmptyProjectLibrary(doc: EditorDocument): void {
     narrowPanel = "library";
 }
 async function replace(next: unknown, expectedIdentity?: SessionIdentity): Promise<void> {
+  checkBinding();
   assertEditable();
   if (expectedIdentity && !sameIdentity(editorSession?.getState().identity, expectedIdentity))
     throw new Error("工程已变化，请重新打开工程包");
@@ -5374,9 +5377,13 @@ projectInput.addEventListener("change", async () => {
   try {
     const file = projectInput.files?.[0];
     if (!file || !current()) return;
+    checkBinding();
     if (file.size > 32 * 1024 * 1024) throw new Error("工程 JSON 不能超过 32 MB");
-    const text = await file.text();
+    const text = await file.text().catch(() => null);
     if (!current()) return;
+    checkBinding();
+    if (text === null)
+      throw new Error("无法读取工程 JSON，请确认文件仍在且有读取权限，再重新选择文件。");
     if (!pick.identity) throw new Error("工程存储尚未恢复");
     if (!sameIdentity(pick.identity, editorSession?.getState().identity))
       throw new Error("选择文件期间工程已变化，已保留当前修改。请重新选择工程 JSON。");
@@ -6979,6 +6986,7 @@ async function boot(): Promise<void> {
       persistent: hasPersistentStorage(),
       workspace: workspaceDocumentStorage,
       scopeKey: initialContext?.cwd ?? "browser",
+      assertActive: checkBinding,
     });
     const restored = await editorStorage.read();
     editorSession = await EditorSession.open(

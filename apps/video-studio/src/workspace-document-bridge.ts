@@ -39,7 +39,7 @@ export function createWorkspaceDocumentBridge(
   raw: PanelBridge,
 ): PanelBridge & { assertActive(method?: string): void } {
   let initial:
-    | { mode: "desktop" | "workspace" | "unsupported"; scope: string; stable: boolean }
+    | { mode: "desktop" | "workspace" | "legacy" | "unsupported"; scope: string; stable: boolean }
     | undefined;
   let observed: Record<string, unknown> = {},
     invalidated = false,
@@ -49,6 +49,9 @@ export function createWorkspaceDocumentBridge(
     if (DOCUMENTS.slice(0, 2).every((method) => methods.includes(method)))
       return "desktop" as const;
     if (WORKSPACE.every((method) => methods.includes(method))) return "workspace" as const;
+    // Legacy Hosts use IndexedDB plus storage.get/set. Losing their storage grant
+    // must invalidate pending work even after the local archive has been populated.
+    if (methods.includes("storage.get") && methods.includes("storage.set")) return "legacy" as const;
     return "unsupported" as const;
   };
   const assertActive = (method = "") => {
