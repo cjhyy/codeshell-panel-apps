@@ -4633,9 +4633,13 @@ test("hidden resident studio ignores source shortcuts without playing or undoing
   assert.equal(await page.evaluate(() => document.hidden), false);
   await page.keyboard.press("ArrowRight");
   await page.keyboard.press("Space");
-  await page.keyboard.press("Control+z");
+  // Use native undo on every platform. Chromium can refocus the last edited
+  // field even when this shortcut was delivered to the document body.
+  await page.keyboard.press("ControlOrMeta+z");
   await page.evaluate(() => window.__mainReadAudit.session().flush());
   assert.deepEqual(await saved(page), renamed);
+  assert.equal(await name.inputValue(), renamed.name);
+  assert.equal(await page.evaluate(() => document.activeElement === document.body), true);
   assert.equal(await position.inputValue(), "0");
   assert.deepEqual(await page.evaluate(() => window.__handledKeys), []);
   await setResidentVisibility(page, true);
@@ -4646,6 +4650,22 @@ test("hidden resident studio ignores source shortcuts without playing or undoing
   const undone = await waitSaved(page);
   assert.equal(undone.name, original.name);
   assert.equal(undone.revision, renamed.revision + 1);
+});
+
+test("hidden resident studio blocks native redo and preserves the field history on return", async (t) => {
+  const page = await openPage(t);
+  const original = await saved(page);
+  const name = page.locator("#project-name");
+  await name.fill("待确认的名字");
+  await page.keyboard.press("ControlOrMeta+z");
+  assert.equal(await name.inputValue(), original.name);
+  await setResidentVisibility(page, false);
+  await page.keyboard.press("ControlOrMeta+Shift+z");
+  assert.equal(await name.inputValue(), original.name);
+  await setResidentVisibility(page, true);
+  await page.keyboard.press("ControlOrMeta+Shift+z");
+  assert.equal(await name.inputValue(), "待确认的名字");
+  assert.deepEqual(await saved(page), original);
 });
 
 test("hidden resident studio leaves focus alone until the first visible library shortcut", async (t) => {

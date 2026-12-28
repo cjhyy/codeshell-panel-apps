@@ -1788,6 +1788,13 @@ function suspendEditorField(): typeof resumeEditorField {
   };
 }
 
+// Even with focus on the body, Chromium can undo a blurred input and refocus it.
+// Cancel the native history edit while suspended without consuming the Host shortcut.
+document.addEventListener("beforeinput", (event) => {
+  if ((!panelVisible || document.hidden) && (event.inputType === "historyUndo" || event.inputType === "historyRedo"))
+    event.preventDefault();
+}, true);
+
 // Chromium can keep a toolbar button pressed across a Host tab switch. Its
 // native click follows pointerup (or Space keyup), even after the panel returns.
 let buttonGeneration = 0;
