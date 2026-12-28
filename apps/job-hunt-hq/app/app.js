@@ -1615,7 +1615,7 @@ let resumePrintCleanupTimer = null;
 // Unsent instructions belong to this live panel, never to the snapshot or trace history.
 const parkedSessionDrafts = new Map();
 const sessionTraceJobKeys = new Map();
-let sessionTrustReviewPending = false;
+let sessionJobReviewPending = false;
 let sessionJobDraftChanged = false;
 let sessionBridgeContext = {
   kind: "panel",
@@ -3059,7 +3059,7 @@ function sessionBridgeAvailable() {
 function sessionTraceJobChanged(activity) {
   const target = activity?.target;
   if (!["job", "jobs"].includes(target?.kind)) return false;
-  if (projectContext.snapshotConflict || sessionTrustReviewPending) return true;
+  if (projectContext.snapshotConflict || sessionJobReviewPending) return true;
   const ids = target.kind === "job" ? [target.payload?.jobId] : target.payload?.jobIds;
   if (!Array.isArray(ids) || !ids.length) return true;
   const jobs = ids.map(id => state.jobs.find(job => job.id === id));
@@ -3099,7 +3099,7 @@ function inspectSessionTrace(traceId) {
 function sessionDraftWarning() {
   if (!sessionJobDraftChanged && !["job", "jobs"].includes(sessionBridgeContext.kind)) return "";
   if (projectContext.snapshotConflict) return "请先处理项目同步冲突，再核对岗位。";
-  if (sessionTrustReviewPending) return "正在重新核对项目中的岗位，暂不能发送。";
+  if (sessionJobReviewPending) return "正在重新核对项目中的岗位，暂不能发送。";
   if (sessionJobDraftChanged) return "原岗位已删除或变更。草稿仍保留，请核对并选择新目标。";
   return "";
 }
@@ -3107,6 +3107,21 @@ function sessionDraftWarning() {
 function updateSessionSendButton() {
   elements.sendSessionInstruction.disabled = !sessionBridgeAvailable() ||
     Boolean(context.busy || sessionSubmissionPending || sessionDraftWarning());
+}
+
+function rememberSessionActionFocus() {
+  const active = document.activeElement;
+  if (!document.hasFocus() || !elements.sessionBridge.contains(active) || !(active instanceof HTMLButtonElement)) return;
+  const target = sessionBridgeContext;
+  const key = ["data-session-quick-index", "data-session-activity-id", "data-rerun-session-activity-id"]
+    .find(name => active.hasAttribute(name));
+  return () => {
+    if (target !== sessionBridgeContext || elements.sessionBridge.hidden || panelHidden() ||
+        !document.hasFocus() || document.activeElement !== document.body) return;
+    const action = active.isConnected ? active : key &&
+      elements.sessionBridge.querySelector(`[${key}="${CSS.escape(active.getAttribute(key))}"]`);
+    if (action && !action.disabled && action.textContent === active.textContent) action.focus({ preventScroll: true });
+  };
 }
 
 function renderSessionBridge(replacement = null) {
@@ -3143,7 +3158,7 @@ function renderSessionBridge(replacement = null) {
     const location = id && state.jobs.find(job => job.id === id)?.location;
     const rebind = makeTextElement("button", "", `将草稿用于「${next.title}」${location || ""}${id ? `（${id}）` : ""}`);
     rebind.type = "button";
-    rebind.disabled = projectContext.snapshotConflict || sessionTrustReviewPending;
+    rebind.disabled = projectContext.snapshotConflict || sessionJobReviewPending;
     rebind.addEventListener("click", () => {
       if (!rebind.isConnected || !sessionBridgeAvailable() || !sessionJobDraftChanged || rebind.disabled) return;
       sessionJobDraftChanged = false;
@@ -4350,7 +4365,7 @@ async function syncProjectContext({
       projectContext.snapshotError = "";
       projectContext.snapshotUnreadable = false;
       projectReadInterrupted = false;
-      if (retry && context.trusted) sessionTrustReviewPending = false;
+      if (retry && context.trusted) sessionJobReviewPending = false;
       renderWorkspaceLabel();
       projectContext.snapshotStorageMigrationPending = projectSnapshotNeedsMigration || projectStorageNeedsMigration;
       clearProjectSnapshotConflict();
@@ -4482,7 +4497,7 @@ function panelHidden() {
   return context.visible === false || document.hidden || pageSuspended;
 }
 
-async function checkProjectSnapshotRevision({ notifyOnReload = true } = {}) {
+async function checkProjectSnapshotRevision({ notifyOnReload = true, reviewSessionJobs = false } = {}) {
   const scope = currentProject();
   if (
     !projectReady ||
@@ -4501,7 +4516,15 @@ async function checkProjectSnapshotRevision({ notifyOnReload = true } = {}) {
   // A suspended page can return before a previous Host read has settled.
   const readActive = () => scope.active() && activeSnapshotCheck === readActive && !panelHidden();
   activeSnapshotCheck = readActive;
+  let restoreSessionFocus;
   try {
+    // While the panel was hidden a CLI edit could have reassigned the same job ID.
+    // Keep the draft editable, but hold sends and trace reuse until this read wins.
+    if (reviewSessionJobs && state.jobs.length && !sessionJobReviewPending) {
+      sessionJobReviewPending = true;
+      restoreSessionFocus = rememberSessionActionFocus();
+      if (!elements.sessionBridge.hidden) renderSessionBridge();
+    }
     const snapshot = await scope.call("workspace.readText", { path: PROJECT_STATE_PATH });
     if (!readActive()) return;
     if (projectReadInterrupted) {
@@ -4531,6 +4554,10 @@ async function checkProjectSnapshotRevision({ notifyOnReload = true } = {}) {
       return;
     }
     const reloaded = await refreshOpenProject({ quiet: true, readActive });
+    if (!reloaded && readActive() && sessionJobReviewPending && !projectContext.snapshotConflict) {
+      projectReadInterrupted = true;
+      renderWorkspaceLabel();
+    }
     if (reloaded && readActive() && notifyOnReload) {
       notify(
         state.resume.source === "cli"
@@ -4557,9 +4584,10 @@ async function checkProjectSnapshotRevision({ notifyOnReload = true } = {}) {
   } finally {
     if (activeSnapshotCheck === readActive) {
       activeSnapshotCheck = null;
-      if (sessionTrustReviewPending && !projectReadInterrupted && context.trusted) {
-        sessionTrustReviewPending = false;
-        renderSessionBridge();
+      if (sessionJobReviewPending && !projectReadInterrupted && context.trusted) {
+        sessionJobReviewPending = false;
+        if (!elements.sessionBridge.hidden) renderSessionBridge();
+        restoreSessionFocus?.();
       }
     }
   }
@@ -4585,9 +4613,10 @@ function resumeProjectSnapshotWatch() {
   if (panelHidden()) return;
   if (projectEpoch === 0) return void connectInitialProject();
   projectWatchResumeVersion++;
+  const wasPaused = projectSnapshotWatchTimer === null;
   startProjectSnapshotWatch();
   projectTaskPolling?.resume();
-  void checkProjectSnapshotRevision();
+  void checkProjectSnapshotRevision({ reviewSessionJobs: wasPaused });
 }
 
 function extractKeywords(job) {
@@ -17585,7 +17614,7 @@ function bindEvents() {
 async function activateProject(next, { restoreBrowserDrafts = true, keepSnapshotRecovery = false } = {}) {
   textComposition = null;
   parkSessionDraft();
-  sessionTrustReviewPending = false;
+  sessionJobReviewPending = false;
   if (draftStorage && projectReady && lastDraftRecovery !== null) {
     saveCriticalDraftRecovery();
     const { cwd, sessionId } = context;
@@ -17713,7 +17742,7 @@ async function activateProject(next, { restoreBrowserDrafts = true, keepSnapshot
     }
     startProjectSnapshotWatch();
     // Resume events during the initial read could not check an inert panel.
-    if (resumeVersion !== projectWatchResumeVersion) void checkProjectSnapshotRevision();
+    if (resumeVersion !== projectWatchResumeVersion) void checkProjectSnapshotRevision({ reviewSessionJobs: true });
     projectTaskPolling = createProjectTaskPolling(scope, panelHidden());
     if (supportsInterviewAudioTasks(context)) {
       const audioSource = () => panelInterviewStage && !panelInterviewStage.saving ? {
@@ -17799,7 +17828,7 @@ function initialize() {
         if (regainedTrust) {
           // A read started before trust returned cannot validate a parked instruction.
           activeSnapshotCheck = null;
-          sessionTrustReviewPending = true;
+          sessionJobReviewPending = true;
         }
         updateContext(next);
         if (panelHidden()) {

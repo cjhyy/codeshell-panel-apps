@@ -310,6 +310,69 @@ test("job instructions follow the Host project proof even for the same directory
   }
 });
 
+test("a resumed job instruction waits for the current project read before its shortcut works", async t => {
+  const { page, input, send } = await jobInstructionPanel(t);
+  const reuse = page.locator('[data-session-activity-id="trace-a"]');
+  const counts = () => page.evaluate(() => {
+    const host = window.__fixture;
+    return [host.listenerCount(), host.watchCount(), host.calls.filter(c =>
+      c.method === "workspace.readText" && c.params.path === "job-hunt-panel.json").length, host.sendClicks];
+  });
+  await page.evaluate(() => {
+    const host = window.__fixture;
+    host.sendClicks = 0;
+    document.querySelector("#send-session-instruction").addEventListener("click", event => {
+      event.stopImmediatePropagation();
+      host.sendClicks++;
+    }, { capture: true });
+    host.switch("a", { visible: false, capabilities: { packageAssets: { hasConsole: false } } });
+    host.setVisible(false);
+    host.tick();
+    host.hold = "workspace.readText";
+  });
+  await page.keyboard.press("Control+Enter");
+  assert.deepEqual(await counts(), [1, 0, 1, 0]);
+  await page.evaluate(() => {
+    const host = window.__fixture;
+    host.setVisible(true);
+    host.setVisible(true);
+  });
+  await page.waitForFunction(() => Boolean(window.__fixture.release), undefined, { timeout: 2500 });
+  await page.keyboard.press("Control+Enter");
+  assert.deepEqual(await counts(), [1, 1, 2, 0]);
+  assert.equal(await reuse.isDisabled(), true);
+  await page.evaluate(() => {
+    const host = window.__fixture;
+    const stale = host.release;
+    host.release = null;
+    host.setVisible(false);
+    host.projects.a.files["job-hunt-panel.json"].jobs[0].company = "替换机构";
+    host.setVisible(true);
+    stale();
+  });
+  await page.waitForFunction(() => Boolean(window.__fixture.release), undefined, { timeout: 2500 });
+  await page.keyboard.press("Meta+Enter");
+  assert.deepEqual(await counts(), [1, 1, 3, 0], "an older read cannot release the shortcut");
+  assert.equal(await send.isDisabled(), true);
+  await page.evaluate(() => { window.__fixture.hold = null; window.__fixture.release(); });
+  const rebind = page.locator("#session-quick-actions button").filter({ hasText: "替换机构" });
+  await rebind.waitFor({ timeout: 2500 });
+  assert.equal(await send.isDisabled(), true);
+  assert.deepEqual(await input.evaluate(field => [field === document.activeElement, field.value,
+    field.selectionStart, field.selectionEnd, field.selectionDirection]), [true, "甲项目未发送草稿", 1, 5, "backward"]);
+  await rebind.press("Enter");
+  const action = page.locator('[data-session-quick-index="0"]');
+  await action.focus();
+  await page.evaluate(() => { window.__fixture.setVisible(false); window.__fixture.setVisible(true); });
+  await page.waitForFunction(() => !document.querySelector("#send-session-instruction").disabled,
+    undefined, { timeout: 2500 });
+  assert.equal(await action.evaluate(button => document.activeElement === button), true);
+  await page.keyboard.press("Control+Enter");
+  assert.deepEqual(await counts(), [1, 1, 5, 1]);
+  assert.equal(await page.evaluate(() => window.__fixture.calls.some(c =>
+    ["workspace.writeText", "agent.submitPrompt"].includes(c.method))), false);
+});
+
 test("revoked job instructions stay private until trusted and stale traces cannot undo target review", async t => {
   const { page, open, input, send } = await jobInstructionPanel(t);
   const reuse = page.locator('[data-session-activity-id="trace-a"]');
