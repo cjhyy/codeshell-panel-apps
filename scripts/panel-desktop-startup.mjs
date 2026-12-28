@@ -74,6 +74,7 @@ async function verifyPanelTerminals(win, cwd, ids) {
   // cancelling the menu must not grant any of the six packages a process.
   await chooseFromPalette(win, "Panel CLI");
   const picker = win.getByRole("menu");
+  const filter = win.getByRole("searchbox", { name: /筛选面板 CLI|Filter panel CLI/ });
   await picker.getByText(project, { exact: true }).waitFor({ timeout: 5_000 });
   const rows = picker.getByRole("menuitem");
   assert.equal(await rows.count(), ids.length);
@@ -130,7 +131,12 @@ async function verifyPanelTerminals(win, cwd, ids) {
       await menu.click();
     }
     const item = win.getByRole("menuitem", { name: new RegExp(id + " ·") });
-    await item.click({ timeout: 10_000 });
+    await filter.fill(id);
+    assert.equal(await rows.count(), 1);
+    await filter.press("Enter");
+    assert.ok(await item.evaluate((el) => el === document.activeElement));
+    assert.equal(await tabs.count(), launched.length + 1, "Filtering must not start the package");
+    await win.keyboard.press("Enter");
     await status(id);
     launched.push(id);
     assert.equal(
@@ -146,6 +152,9 @@ async function verifyPanelTerminals(win, cwd, ids) {
   for (const [index, id] of ids.entries()) {
     await menu.click();
     const item = win.getByRole("menuitem", { name: new RegExp("(标签|Tab) " + (index + 2) + "$") });
+    assert.equal(await filter.inputValue(), "");
+    await filter.fill(id + " #" + (index + 2));
+    assert.equal(await rows.count(), 1);
     await item.click({ timeout: 10_000 });
     await readOutput(id + ">");
     assert.equal(await tabs.nth(index + 1).getAttribute("aria-selected"), "true");
