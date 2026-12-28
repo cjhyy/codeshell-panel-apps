@@ -2522,6 +2522,24 @@ function projectDisplayText(value) {
   );
 }
 
+function selectCodeOnFocus(code, available) {
+  code.onfocus = code.onclick = () => {
+    if (document.activeElement === code && available())
+      window.getSelection()?.selectAllChildren(code);
+  };
+  // Chromium can collapse an existing selection after dispatching click.
+  code.onmouseup = (event) => {
+    if (event.button === 0 && document.activeElement === code) event.preventDefault();
+  };
+  function clear() {
+    const selection = window.getSelection();
+    if (selection && code.contains(selection.anchorNode) && code.contains(selection.focusNode))
+      selection.removeAllRanges();
+  }
+  code.onblur = clear;
+  return clear;
+}
+
 let syncProjectDetails;
 function bindProjectDetails({ cwd, projectScope }) {
   // A task's output directory and a user-selected destination can both differ
@@ -2539,16 +2557,7 @@ function bindProjectDetails({ cwd, projectScope }) {
   const hint = verifyOnly
     ? "目录含控制字符，无法查询任务。可在常驻 CLI 中核对项目。"
     : "在本项目的下载面板常驻 CLI 中只读查询任务";
-  example.onfocus = example.onclick = () => {
-    if (details.open && !details.hidden && document.activeElement === example)
-      window.getSelection()?.selectAllChildren(example);
-  };
-  function clearExampleSelection() {
-    const selection = window.getSelection();
-    if (selection && example.contains(selection.anchorNode) && example.contains(selection.focusNode))
-      selection.removeAllRanges();
-  }
-  example.onblur = clearExampleSelection;
+  const clearExampleSelection = selectCodeOnFocus(example, () => details.open && !details.hidden);
   // Backslashes are ordinary filename characters on a POSIX project root.
   const parts = cwd.startsWith("/") ? cwd.split("/") : cwd.split(/[\\/]/);
   const projectName = projectDisplayText(parts.filter(Boolean).at(-1) || "根目录");
@@ -2598,6 +2607,7 @@ function bindProjectDetails({ cwd, projectScope }) {
 }
 
 function closeProjectRuntime() {
+  releaseTaskIdentity();
   syncProjectDetails?.();
   panelComposition = null;
   requestFirstUse();
@@ -2642,6 +2652,7 @@ let interruptedPointer = false;
 let pressedButton = null;
 let panelComposition = null;
 function interruptPanelInput() {
+  releaseTaskIdentity();
   pressedKeys.clear();
   panelComposition = null;
   pressedButton = null;
@@ -2683,6 +2694,7 @@ function updateSessionContext(next) {
   const wasVisible = context.visible !== false;
   context = { ...context, ...(next || {}) };
   const visible = context.visible !== false;
+  if (context.trusted === false) releaseTaskIdentity();
   syncProjectDetails?.();
   if (wasVisible && !visible) interruptPanelInput();
   if (next?.visible === true) requestFirstUse();
@@ -3191,7 +3203,9 @@ function syncSharedIdentities(records, tasks) {
   const next = sharedActionStates.get(id);
   if (!previous || !next || (previous.attempt === next.attempt && previous.pending === next.pending))
     return;
-  if (!active.matches(".task-overview-actions button, .queue-actions button, .history-item button, #cancel-button"))
+  if (active.matches(".shared-identity code")) {
+    if (previous.attempt === next.attempt) return;
+  } else if (!active.matches(".task-overview-actions button, .queue-actions button, .history-item button, #cancel-button"))
     return;
   const anchor = row.querySelector(".task-overview-open, .queue-open, .history-row-heading, #task-identity");
   row.querySelector(".history-menu")?.removeAttribute("open");
@@ -3202,8 +3216,14 @@ function syncSharedIdentities(records, tasks) {
 function sharedTaskSuffix(item) {
   if (item.backend !== "cli") return "";
   const suffix = item.cliJobId.slice(-6);
-  const id = duplicateSuffixes.has(suffix.toLowerCase()) ? item.cliJobId : `#${suffix}`;
+  // A filtered CLI lookup can reveal suffix peers outside this panel's window.
+  const id = sharedObservationTruncated || duplicateSuffixes.has(suffix.toLowerCase())
+    ? item.cliJobId : `#${suffix}`;
   return ` · ${id}${item.attempt > 1 ? ` · 第 ${item.attempt} 次` : ""}`;
+}
+
+function releaseTaskIdentity() {
+  if (document.activeElement?.matches(".shared-identity code")) document.activeElement.blur();
 }
 
 function renderSharedIdentity(element, item) {
@@ -3217,6 +3237,9 @@ function renderSharedIdentity(element, item) {
   if (element.textContent === label + item.cliJobId) return;
   const id = document.createElement("code");
   id.textContent = item.cliJobId;
+  id.tabIndex = 0;
+  id.title = "点击或按 Tab 选中完整任务 ID";
+  selectCodeOnFocus(id, () => panelHasFocus() && context.trusted !== false && !projectBinding?.invalidated);
   element.replaceChildren(label, id);
 }
 
@@ -4859,9 +4882,12 @@ function renderHistory() {
         fileIndex: active.dataset.fileIndex,
         menu: active.matches(".history-menu > summary"),
         summary: active.matches(".history-row-heading"),
+        identity: active.matches(".shared-identity code"),
         row: active === focusedRow,
       }
     : null;
+  const previousBox = focused?.identity && active.getBoundingClientRect();
+  const keepIdInView = previousBox && previousBox.top >= 0 && previousBox.bottom <= innerHeight;
   const openMenus = new Set(
     [...elements.historyList.querySelectorAll(".history-menu[open]")].map(
       (node) => node.closest(".history-item").dataset.historyId,
@@ -5128,7 +5154,8 @@ function renderHistory() {
       (node) => node.dataset.historyId === focused.id,
     );
     let target;
-    if (focused.menu) target = row?.querySelector(".history-menu > summary");
+    if (focused.identity) target = row?.querySelector(".shared-identity code");
+    else if (focused.menu) target = row?.querySelector(".history-menu > summary");
     else if (focused.summary) target = row?.querySelector(".history-row-heading");
     else if (focused.row) {
       target = row;
@@ -5140,7 +5167,7 @@ function renderHistory() {
           button.dataset.historyShortcut === focused.shortcut &&
           button.dataset.fileIndex === focused.fileIndex,
       );
-    if (target?.getClientRects().length && !target.disabled) target.focus({ preventScroll: true });
+    if (target?.getClientRects().length && !target.disabled) target.focus({ preventScroll: !keepIdInView });
     else if (!row) document.querySelector("#history-search").focus({ preventScroll: true });
   }
 }

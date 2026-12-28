@@ -177,9 +177,9 @@ If the directory contains a C0 control character such as a newline, the CLI
 cannot read task records. The panel offers `:status` to verify that directory.
 
 For duplicate titles, use the six-character suffix beside the source label to
-filter the list (for example, `#789abc`). Copy the **full UUID** from Task details or an
-expanded History row into `--job`. The internal
-`cli:` prefix belongs only to the panel. The following checks are read-only.
+filter the list (for example, `#789abc`). In Task details or an expanded History
+row, click the **full UUID** or press Tab to select it for copying into `--job`.
+The internal `cli:` prefix belongs only to the panel. The following checks are read-only.
 
 ```sh
 tool="<package>/app/tools/video-download.mjs"
@@ -193,8 +193,8 @@ node "$tool" status --project "$project" --summary --job "<full-uuid>"
 In the resident console, use `jobs --summary --status failed` or
 `jobs --summary --id-suffix "#789abc"`. Both filters can be combined.
 Matching happens within the first 1,000 scanned entries before the 100-record
-limit. A suffix can match multiple jobs. When two tasks share a suffix, the
-panel shows full IDs on their labels.
+limit. The panel shows full IDs when two tasks share a suffix or its list is
+truncated. A CLI filter can find older matches outside the panel's current list.
 
 In Tasks or History, paste a full UUID or `#789abc` to match only task IDs.
 You can keep the surrounding single or double quotes from the terminal.

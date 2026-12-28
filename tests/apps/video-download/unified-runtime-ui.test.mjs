@@ -1482,6 +1482,59 @@ test("idle reads keep a selected history UUID intact and show external edits wit
   assert.deepEqual(await page.evaluate(() => window.__serviceCalls.filter((call) => call.action !== "list")), []);
 });
 
+test("the selected UUID follows only its own failed attempt through active refreshes and reordering", async (t) => {
+  const page = await openIdlePanel(t, { width: 320, height: 644 });
+  const peer = "87654321-1234-4567-8901-123456789abc";
+  await page.evaluate(async ({ peer, hostId }) => {
+    const job = { source: "cli", status: "failed", title: "Same", finishedAt: 300, attempt: 3 };
+    window.__addChatJob(job);
+    window.__jobs[peer] = window.__chatJob({ ...job, id: peer, finishedAt: 200 });
+    window.__jobs[hostId] = window.__chatJob({ id: hostId, source: "cli" });
+    await window.__tickList(1);
+  }, { peer, hostId });
+  await page.locator("#tab-history").click();
+  await page.locator("#history-search").fill("#789abc");
+  const row = page.locator(`.history-item[data-history-id="cli:${chatId}"]`);
+  const code = row.locator(".shared-identity code");
+  const selection = () => page.evaluate(() => window.getSelection().toString());
+  await row.locator(".history-row-heading").press("Enter");
+  await page.keyboard.press("Tab");
+  assert.equal(await selection(), chatId);
+  await code.click();
+  assert.equal(await selection(), chatId);
+  await page.keyboard.press("Enter");
+  assert.deepEqual(await sharedCalls(page, "retry"), []);
+  await page.evaluate(async (peer) => {
+    window.__jobs[peer].finishedAt = 500;
+    await window.__tickList(2);
+  }, peer);
+  assert.equal(await code.evaluate((node) => document.activeElement === node), true);
+  assert.equal(await selection(), chatId);
+  const box = await code.boundingBox();
+  assert.ok(box && box.y >= 0 && box.y + box.height <= 644);
+  await page.evaluate(async (id) => {
+    window.__jobs[id].attempt++;
+    await window.__tickList(1);
+  }, chatId);
+  assert.equal(await selection(), "");
+  assert.equal(await row.locator(".history-row-heading:focus").count(), 1);
+  await code.click();
+  await page.evaluate(() => window.__tickList(1));
+  assert.equal(await selection(), chatId);
+  await page.evaluate(async (id) => {
+    window.__jobs[id].archivedAt = 600;
+    window.__listTruncated = true;
+    await window.__tickList(1);
+  }, chatId);
+  assert.equal(await selection(), "");
+  assert.equal(await page.locator("#history-search:focus").inputValue(), "#789abc");
+  assert.equal(await page.locator(".history-item").getAttribute("data-history-id"), "cli:" + peer);
+  // The CLI filter can still return suffix peers beyond the panel's 100-record window.
+  assert.ok((await page.locator(".history-source-label").innerText()).includes(peer));
+  assert.ok((await page.locator('[data-history-shortcut="retry"]').getAttribute("aria-label")).includes(peer));
+  assert.deepEqual(await page.evaluate(() => window.__serviceCalls.filter((c) => c.action !== "list")), []);
+});
+
 test("polling preserves an open history menu and its keyboard focus", async (t) => {
   const page = await openPanel(t);
   await page.evaluate(() =>
@@ -1721,6 +1774,8 @@ test("the resident CLI example selects one read-only command without waking the 
   assert.match(await details.innerText(), /常驻 CLI.*只读/);
   await page.keyboard.press("Tab");
   assert.equal(await command.evaluate((node) => node === document.activeElement), true);
+  assert.equal(await selection(), "jobs --summary");
+  await command.click();
   assert.equal(await selection(), "jobs --summary");
   await page.keyboard.press("Shift+Tab");
   assert.equal(await selection(), "");
@@ -2744,6 +2799,10 @@ test("offscreen task details return to the same keyboard target without starting
   await page.waitForFunction((reads) =>
     window.__serviceCalls.filter((call) => call.action === "list").length > reads, reads);
   await page.keyboard.press("Tab");
+  assert.equal(await page.locator("#task-identity code:focus").count(), 1);
+  assert.equal(await page.evaluate(() => window.getSelection().toString()), id.slice(4));
+  await page.keyboard.press("Tab");
+  assert.equal(await page.evaluate(() => window.getSelection().toString()), "");
   assert.equal(await page.locator("#task-back:focus").count(), 1);
   await page.keyboard.press("Enter");
   const selected = page.locator(`[data-task-id="${id}"] .task-overview-open:focus`);
@@ -2839,6 +2898,10 @@ test("reopening follows the selected CLI ID into history and retry reveals that 
   assert.equal(await selected.locator(".task-overview-open").getAttribute("aria-pressed"), "true");
   assert.match(await selected.innerText(), new RegExp(chatId.slice(-6)));
   assert.match(await page.locator("#task-identity").innerText(), /第 4 次/);
+  await page.locator("#task-identity code").click();
+  assert.equal(await page.evaluate(() => window.getSelection().toString()), chatId);
+  await page.evaluate(() => window.__emit("context.changed", { visible: false }));
+  assert.equal(await page.evaluate(() => window.getSelection().toString()), "");
   assert.equal(await page.locator("#task-guidance").isHidden(), true);
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
 });
