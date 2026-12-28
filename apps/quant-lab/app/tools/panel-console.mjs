@@ -115,6 +115,10 @@ function argumentsFor(text) {
     throw invalid("每行需要 1 到 64 个参数，包含命令名。");
   if (tokens.some((word) => typeof word !== "string" || !word || /[\u0000-\u001f]/u.test(word)))
     throw invalid("每个参数都需要是不含控制字符的非空字符串。");
+  // JSON escapes can encode a lone surrogate even on a valid UTF-8 line.
+  // File APIs would replace it with U+FFFD and could select a different file.
+  if (tokens.some((word) => /[\ud800-\udfff]/u.test(word)))
+    throw invalid("参数含有不完整的 Unicode 字符，请核对原始内容后重试。");
   if (tokens[0].startsWith("_")) throw invalid("请从 :commands 选择公开命令。");
   if (tokens.some((word) => /^--project(?:=|$)/u.test(word)))
     throw invalid("项目在控制台启动时固定，切换项目请重新启动。");

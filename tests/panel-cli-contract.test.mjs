@@ -506,19 +506,22 @@ test("bad argument arrays and encoding never echo snippets or dispatch a partial
     Buffer.concat([
       Buffer.from('[PRIVATE_MARKER]\n["ok", "PRIVATE_MARKER",]\n["ok", {"PRIVATE_MARKER":1}]\n'),
       Buffer.from([0xff, 0xfe, 0x0a]),
-      Buffer.from('["echo","重试成功"]\n:quit\n'),
+      Buffer.from('["echo","PRIVATE_MARKER\\ud800"]\n["echo","\\udfffPRIVATE_MARKER"]\n'),
+      Buffer.from('["echo","重试成功","\\ud83d\\udcc2","�","\\\\ud800"]\n:quit\n'),
     ]),
   );
   const { stdout, stderr } = await session;
   assert.equal(stderr, "");
   assert.doesNotMatch(stdout, /PRIVATE_MARKER/);
   const rows = stdout.trim().split("\n").map(JSON.parse);
-  assert.equal(rows.length, 5);
-  for (const row of rows.slice(0, 4)) assert.equal(row.error.code, "INVALID_ARGUMENT");
+  assert.equal(rows.length, 7);
+  for (const row of rows.slice(0, 6)) assert.equal(row.error.code, "INVALID_ARGUMENT");
   assert.match(rows[0].error.message, /JSON.*双引号/);
   assert.match(rows[2].error.message, /字符串/);
   assert.match(rows[3].error.message, /UTF-8/);
-  assert.deepEqual(rows[4], { ok: true, result: ["echo", "重试成功"] });
+  assert.match(rows[4].error.message, /Unicode/);
+  assert.match(rows[5].error.message, /Unicode/);
+  assert.deepEqual(rows[6], { ok: true, result: ["echo", "重试成功", "📂", "�", "\\ud800"] });
 });
 
 test("quoted arguments are literal, cannot change the project, and never expand shell syntax", async (t) => {
