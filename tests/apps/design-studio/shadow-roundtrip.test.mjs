@@ -63,6 +63,18 @@ test("outer CSS shadow masks include visible stroke outset without changing inne
   assert.match(text, /text-shadow:3px 5px 8px rgba\(0,0,0,0\.25\)/u);
 });
 
+async function screenshotAfterPaint(page, options) {
+  // setContent can finish before Chromium has a surface to capture. The
+  // first-paint entry survives later setContent calls, so also cross a
+  // rendering frame for each replacement HTML or SVG before capturing it.
+  await page.evaluate(async () => {
+    await document.fonts.ready;
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  });
+  await page.waitForFunction(() => performance.getEntriesByName("first-paint", "paint").length > 0);
+  return page.screenshot(options);
+}
+
 async function captureFixture(t) {
   const browser = await chromium.launch({ args: ["--disable-gpu", "--disable-lcd-text"] });
   t.after(() => browser.close());
@@ -103,7 +115,7 @@ test("generated center stroke roundtrip restores stroke and retains the actual s
     if (process.env.DESIGN_SHADOW_EVIDENCE_DIR) {
       await mkdir(process.env.DESIGN_SHADOW_EVIDENCE_DIR, { recursive: true });
       await writeFile(resolve(process.env.DESIGN_SHADOW_EVIDENCE_DIR, "roundtrip.json"), `${JSON.stringify(rows, null, 2)}\n`);
-      await page.screenshot({ path: resolve(process.env.DESIGN_SHADOW_EVIDENCE_DIR, `${strokeAlign ?? "legacy"}-${effect ? "shadow" : "plain"}.png`) });
+      await screenshotAfterPaint(page, { path: resolve(process.env.DESIGN_SHADOW_EVIDENCE_DIR, `${strokeAlign ?? "legacy"}-${effect ? "shadow" : "plain"}.png`) });
     }
     assert.equal(actual.stroke, "#dc2626", `${strokeAlign ?? "legacy"}: generated stroke must survive capture`);
     assert.equal(actual.strokeWidth, 4);
@@ -169,9 +181,9 @@ test("rounded leaf ring matches the SVG contour without a seam at DPR 1, DPR 2 a
         const source = documentFor([shape("ring", { type: "frame", layout: "none", gap: 0, padding: 0, alignItems: "start", justifyContent: "start", children: [],
           width: 120, height: 75, cornerRadius: 14, strokeWidth, clipContent, fill: "#eeeeee", stroke: "#111111" })]);
         await page.setContent(`${exportDesignFrontend(source)}<style>.cs-page{margin:0;transform:scale(${zoom});transform-origin:0 0}</style>`);
-        const html = await page.screenshot();
+        const html = await screenshotAfterPaint(page);
         await page.setContent(`<!doctype html><style>body{margin:0}svg{transform:scale(${zoom});transform-origin:0 0}</style>${exportDesignSvg(normalizeDesignDocument(source))}`);
-        const svg = await page.screenshot(), actual = PNG.sync.read(html), expected = PNG.sync.read(svg), scale = dpr * zoom;
+        const svg = await screenshotAfterPaint(page), actual = PNG.sync.read(html), expected = PNG.sync.read(svg), scale = dpr * zoom;
         const bounds = { x: 20 * scale, y: 20 * scale, width: 120 * scale, height: 75 * scale };
         const pixel = symmetricPixelDifference(expected, actual, { roi: { x: 14 * scale, y: 14 * scale, width: 132 * scale, height: 87 * scale } });
         const outset = strokeWidth / 2 * scale;
@@ -233,9 +245,9 @@ test("stroke-bearing scalar shadow exterior matches SVG geometry at DPR 1 and 2"
           shadow: { color: "#000000", opacity: .25, x: 4, y: 6, blur: 8 },
         })]);
         await page.setContent(exportDesignFrontend(document));
-        const html = await page.screenshot();
+        const html = await screenshotAfterPaint(page);
         await page.setContent(`<!doctype html><style>body{margin:0}</style>${exportDesignSvg(normalizeDesignDocument(document))}`);
-        const svg = await page.screenshot();
+        const svg = await screenshotAfterPaint(page);
         const outset = (strokeAlign === "inside" ? 0 : strokeAlign === "outside" ? 2 : 1) + 1;
         const metrics = compareShadowGeometry(PNG.sync.read(html), PNG.sync.read(svg), {
           roi: { x: 40 * dpr, y: 20 * dpr, width: 200 * dpr, height: 160 * dpr },
