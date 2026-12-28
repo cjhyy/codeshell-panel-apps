@@ -2624,6 +2624,81 @@ test("a CLI queued while paused follows the shared queue on reopening without an
   assert.deepEqual(await page.evaluate(() => window.__serviceCalls.filter((call) => call.action !== "list")), []);
 });
 
+for (const key of ["Backspace", "Delete"])
+  test(`task search keeps edits across an empty refresh with ${key} at 320px`, async (t) => {
+    const page = await openPanel(t, { width: 320, height: 568 });
+    await page.evaluate(() => window.__addChatJob({ source: "cli", status: "pending", title: "Same" }));
+    await page.locator("#tab-task").click();
+    const search = page.locator("#task-search");
+    await search.fill("Same");
+    await page.evaluate(() => {
+      window.__emit("context.changed", { visible: false });
+      window.__holdList = true;
+      window.__emit("context.changed", { visible: true });
+    });
+    await page.waitForFunction(() => window.__releaseList);
+    // The last visible record can disappear just before or after the edit.
+    await search.selectText();
+    if (key === "Backspace") await page.keyboard.press(key);
+    await page.evaluate((id) => {
+      window.__jobs[id].archivedAt = 300;
+      window.__releaseList();
+    }, chatId);
+    await page.locator(".task-overview-item").waitFor({ state: "detached" });
+    if (key === "Delete") await page.keyboard.press(key);
+    assert.equal(await search.isVisible(), true);
+    assert.equal(await page.locator("#task-search:focus").count(), 1);
+    await page.keyboard.type("Beta");
+    assert.equal(await search.inputValue(), "Beta");
+    await page.evaluate((id) => {
+      window.__jobs[id] = window.__chatJob({ id, title: "Beta", source: "cli", status: "pending" });
+      window.__addChatJob({ title: "Other", source: "cli", status: "pending", attempt: 2 });
+      window.__emit("context.changed", { visible: false });
+      window.__emit("context.changed", { visible: true });
+    }, hostId);
+    await page.waitForFunction(() => document.querySelectorAll(".task-overview-item").length === 2);
+    assert.equal(await page.locator(".task-overview-item:visible").getAttribute("data-task-id"), `cli:${hostId}`);
+    assert.match(await page.locator("#shared-start-pending").innerText(), /匹配的 1 项/);
+    assert.equal(await page.locator("#task-search:focus").count(), 1);
+    await page.keyboard.press("Enter");
+    assert.deepEqual(await page.evaluate(() => window.__serviceCalls.filter((c) => c.action !== "list")), []);
+  });
+
+for (const view of ["task", "queue"])
+  test(`a missing filtered ${view} action returns focus to search instead of another task`, async (t) => {
+    const page = await openPanel(t, { width: 320, height: 568 });
+    await page.evaluate((id) => {
+      window.__jobs[id] = window.__chatJob({ id, title: "Other", source: "cli", status: "pending" });
+      window.__addChatJob({ title: "Match", source: "cli", status: "pending" });
+    }, hostId);
+    await page.locator("#tab-task").click();
+    await page.locator("#task-search").fill("Match");
+    if (view === "queue") await openDetails(page, "queue-settings");
+    const action = page.locator(`[data-${view}-action="start"]:visible`);
+    await action.focus();
+    // Also exercise the original DOM API used by older embedded browsers.
+    if (view === "queue")
+      await page.locator("#queue-list").evaluate((list) => { list.moveBefore = undefined; });
+    // Reordering the same records must retain the exact control.
+    await page.evaluate(() => {
+      window.__jobs = Object.fromEntries(Object.entries(window.__jobs).reverse());
+    });
+    await page.waitForFunction((id) =>
+      document.querySelector(".task-overview-item").dataset.taskId === `cli:${id}`, chatId);
+    assert.equal(await action.evaluate((node) => node === document.activeElement), true);
+    await page.evaluate(({ id, other, view }) => {
+      window.__emit("context.changed", { visible: false });
+      if (view === "queue") window.__jobs[id].archivedAt = 300;
+      else window.__jobs[id].title = "Other";
+      window.__jobs[other].title = "Match";
+      window.__emit("context.changed", { visible: true });
+    }, { id: chatId, other: hostId, view });
+    await page.locator(`.task-overview-item[data-task-id="cli:${hostId}"]`).waitFor();
+    assert.equal(await page.locator("#task-search:focus").count(), 1);
+    await page.keyboard.press("Enter");
+    assert.deepEqual(await page.evaluate(() => window.__serviceCalls.filter((c) => c.action !== "list")), []);
+  });
+
 test("task search filters cards and details without changing admission; reopening restores the project selection", async (t) => {
   const page = await openPanel(t, { width: 390 });
   await page.evaluate((second) => {

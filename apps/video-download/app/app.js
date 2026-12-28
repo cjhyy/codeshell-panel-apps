@@ -423,7 +423,6 @@ const downloadService = panel
       assertCurrent: () => projectBinding?.assertCurrent(),
       onChanged(records, result, { sameIdleList = false } = {}) {
         if (!libraryReady) return;
-        syncSharedIdentities(records);
         // Replacing the history rows drops selected UUIDs and interrupts keyboard focus.
         // Keep observing freshness and refresh relative dates when the local day changes.
         const keepHistory =
@@ -453,6 +452,7 @@ const downloadService = panel
         sharedServiceReady = true;
         sharedQueue = downloadService.queue;
         const active = allTasks().filter((job) => job.backend === "cli");
+        syncSharedIdentities(records, active);
         let selectedId = currentJob?.backend === "cli" ? currentJob.queueId : previousSharedTaskId;
         if (restoreSharedSelection && Array.isArray(result?.jobs)) {
           restoreSharedSelection = false;
@@ -3053,7 +3053,8 @@ function setDestination(directory) {
 
 const sharedActionStates = new Map();
 const duplicateSuffixes = new Set();
-function syncSharedIdentities(records) {
+const panelHasFocus = () => context.visible !== false && !document.hidden && document.hasFocus();
+function syncSharedIdentities(records, tasks) {
   const active = document.activeElement;
   const row = active?.closest(".task-overview-item, .queue-item, .history-item, #task-card");
   const id = row?.dataset.taskId || row?.dataset.queueId || row?.dataset.historyId ||
@@ -3070,6 +3071,18 @@ function syncSharedIdentities(records) {
     const suffix = record.id.slice(-6).toLowerCase();
     if (seen.has(suffix)) duplicateSuffixes.add(suffix);
     seen.add(suffix);
+  }
+  // Move away before the old row is removed or hidden. A different job can
+  // match the same search by the time the refreshed list is rendered.
+  if (previous && row.matches(".task-overview-item, .queue-item")) {
+    const task = tasks.find((item) => item.queueId === id);
+    if (!task || !filteredTasks([task]).length) {
+      if (panelHasFocus()) {
+        releaseChangedAction(active, taskSearch);
+        taskSearch.scrollIntoView({ block: "center" });
+      }
+      return;
+    }
   }
   // Enter must not target a newer attempt or cancel a task another client just started.
   const next = sharedActionStates.get(id);
@@ -3960,7 +3973,9 @@ function applyTaskFilter(tasks = allTasks()) {
   const hasHistory = !matches.length && allHistory().length > 0;
   historyLink.hidden = !hasHistory;
   historyLink.textContent = taskSearch.value.trim() ? "在下载记录中查找" : "查看下载记录";
-  document.querySelector("#task-tools").hidden = !tasks.length && !filtering && !hasHistory;
+  // An empty snapshot can arrive between deleting the old query and typing its replacement.
+  const tools = document.querySelector("#task-tools");
+  tools.hidden = !tasks.length && !filtering && !hasHistory && !tools.contains(document.activeElement);
   document.querySelector("#task-reset").hidden = !filtering;
   info.hidden = !filtering && !hasHistory;
   document.querySelector("#queue-filter-note").hidden = !filtering;
@@ -3992,6 +4007,17 @@ function applyTaskFilter(tasks = allTasks()) {
   if (status.textContent !== message) status.textContent = message;
 }
 
+function placeTaskRow(list, row, index) {
+  const before = list.children[index] || null;
+  if (before === row) return;
+  // insertBefore temporarily detaches an existing row and drops its keyboard focus.
+  if (row.parentNode === list && list.moveBefore) return list.moveBefore(row, before);
+  const focused = document.activeElement;
+  list.insertBefore(row, before);
+  if (row.contains(focused) && document.activeElement === document.body && panelHasFocus())
+    focused.focus({ preventScroll: true });
+}
+
 function renderTaskOverview() {
   const list = elements.taskOverviewList;
   const tasks = allTasks();
@@ -4015,8 +4041,7 @@ function renderTaskOverview() {
         <button type="button" class="text-button task-overview-secondary"></button>
       </div>`;
     }
-    // Reuse cards so incoming progress and other task updates preserve keyboard focus.
-    if (list.children[index] !== row) list.insertBefore(row, list.children[index] || null);
+    placeTaskRow(list, row, index);
     updateTaskOverviewItem(job, row);
   });
   const count = (status) => tasks.filter((job) => status.includes(job.status)).length;
@@ -4283,9 +4308,7 @@ function renderQueue() {
       });
       for (const button of [...previousActions.children]) if (!keep.has(button)) button.remove();
     }
-    const target = previous || row;
-    if (elements.queueList.children[index] !== target)
-      elements.queueList.insertBefore(target, elements.queueList.children[index] || null);
+    placeTaskRow(elements.queueList, previous || row, index);
   }
   if (taskSearch.value.trim() || taskFilter.value !== "all") applyTaskFilter(tasks);
   updateTabIndicators();
