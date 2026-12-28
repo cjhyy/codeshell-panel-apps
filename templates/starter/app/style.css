@@ -117,6 +117,7 @@ kbd {
 
 .context-heading .label {
   margin: 0;
+  scroll-margin-block: 8px;
 }
 
 .context-heading,
@@ -152,7 +153,8 @@ kbd {
 }
 
 #workspace.expanded {
-  max-height: 10rem;
+  /* Leave room for the workspace status and retry button in a shallow dock. */
+  max-height: clamp(4rem, 100vh - 7rem, 10rem);
   overflow: auto;
   overflow-wrap: anywhere;
   white-space: pre-wrap;

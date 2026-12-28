@@ -20,12 +20,17 @@ let restoreContextFocus = false;
 const acceptsInput = () => panelVisible && !document.hidden;
 const isImeKey = (event) => event.isComposing || event.keyCode === 229;
 
+function focusWorkspaceStatus() {
+  contextTitle.focus({ preventScroll: true });
+  contextTitle.scrollIntoView({ block: "nearest" });
+}
+
 function updateInput() {
   if (!acceptsInput()) spaceButton = null;
   else if (restoreContextFocus) {
     restoreContextFocus = false;
     if (document.hasFocus() && document.activeElement === document.body)
-      contextTitle.focus({ preventScroll: true });
+      focusWorkspaceStatus();
   }
 }
 document.addEventListener("visibilitychange", updateInput);
@@ -100,7 +105,7 @@ command.addEventListener("blur", () => {
 function showContextControl(control, visible) {
   if (control.hidden === !visible) return;
   if (!visible && control.contains(document.activeElement)) {
-    if (acceptsInput()) contextTitle.focus({ preventScroll: true });
+    if (acceptsInput()) focusWorkspaceStatus();
     else restoreContextFocus = true;
   }
   control.hidden = !visible;
@@ -152,7 +157,8 @@ function showWorkspace(text, label, { path = "", trusted = false, action = "", a
 function renderContext(context) {
   panelVisible = context?.visible !== false;
   updateInput();
-  const path = typeof context?.cwd === "string" ? context.cwd : "";
+  const cwd = context?.cwd;
+  const path = typeof cwd === "string" && cwd.trim() ? cwd : "";
   const trusted = Boolean(path) && context?.trusted === true;
   // Use only a validated desktop ID. Workspace paths are not shell arguments.
   const id = context?.appId;

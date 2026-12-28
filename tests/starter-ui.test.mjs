@@ -118,6 +118,20 @@ test("visible workspace paths preserve the exact spaces used by the CLI", async 
   assert.equal(await workspace.innerText(), folder + "\nnext");
 });
 
+test("blank workspace data never advertises a trusted launch command", async (t) => {
+  const page = await fixture(t);
+  const context = { appId: "team-counter", host: "desktop", trusted: true };
+  await page.evaluate((ctx) => window.__initialContext(ctx), { ...context, cwd: "   " });
+  assert.equal(await page.locator("#workspace").innerText(), "未绑定项目");
+  assert.equal(await page.locator("#status").getAttribute("data-ready"), "false");
+  assert.equal(await page.locator("#terminal").isVisible(), false);
+  await page.getByRole("button", { name: "刷新工作区" }).press("Enter");
+  const cwd = "/项目/目录  ";
+  await page.evaluate((ctx) => window.__initialContext(ctx), { ...context, cwd });
+  assert.equal(await page.locator("#workspace").getAttribute("title"), cwd);
+  assert.equal(await page.locator("#terminal").isVisible(), true);
+});
+
 test("collapsed paths reveal the project name after a switch on a narrow panel", async (t) => {
   const page = await fixture(t, "pending", 320);
   const workspace = page.locator("#workspace");
@@ -480,6 +494,37 @@ test("Tab reveals and selects the entire renamed console command on a narrow des
   assert.equal(await command.isVisible(), false);
   assert.equal(await selection(), "");
   assert.equal(await focusId(page), "context-title");
+});
+
+test("losing CLI focus reveals read-only feedback after a direct or hidden update", async (t) => {
+  const page = await fixture(t, "pending", 280);
+  await page.setViewportSize({ width: 280, height: 220 });
+  const project = { appId: "team-counter", host: "desktop", cwd: "/长目录".repeat(64) };
+  const update = (trusted, visible) =>
+    page.evaluate((ctx) => window.__listeners["context.changed"](ctx), {
+      ...project,
+      trusted,
+      visible,
+    });
+  await update(true, true);
+  await page.locator("#toggle-path").press("Enter");
+  for (const visible of [true, false]) {
+    await page.locator("#toggle-path").press("Tab");
+    assert.equal(await page.evaluate(() => document.activeElement.tagName), "CODE");
+    await update(false, visible);
+    if (!visible) {
+      await page.waitForFunction(() => document.activeElement === document.body);
+      await update(false, true);
+    }
+    assert.equal(await focusId(page), "context-title");
+    const status = page.getByRole("status");
+    assert.equal(await status.innerText(), "只读上下文");
+    for (const item of [status, page.getByRole("button", { name: "刷新工作区" })]) {
+      const box = await item.boundingBox();
+      assert.ok(box.y >= 0 && box.y + box.height <= 220);
+    }
+    await update(true, true);
+  }
 });
 
 test("hidden panels ignore shortcuts and Space releases across a tab switch", async (t) => {
