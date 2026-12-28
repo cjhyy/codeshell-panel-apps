@@ -227,6 +227,52 @@ test("a second-page CLI ID selects only its job or resume on a narrow panel and 
   assert.equal(host.calls.some(c => c.method === "workspace.writeText" || c.method === "agent.submitPrompt"), false);
 });
 
+test("CLI summary puts exact IDs before longer prefixes and opens the same records at 320px", async t => {
+  const project = await tempProject(t);
+  const indexes = [10, 11, 12, 13, 14, 15, 1];
+  const jobs = indexes.map(n => ({
+    id: "岗位 " + n, company: "北岸", title: "同名工程师", status: "saved",
+    description: "岗位职责：优化客户端体验。任职要求：有跨团队协作经验。".repeat(18) + "PRIVATE_MARKER",
+  }));
+  const versions = indexes.map(n => ({
+    versionId: "简历 " + n, title: "北岸 同名简历", kind: "base", markdown: "# PRIVATE_MARKER " + n,
+  }));
+  await writeFile(join(project, snapshotPath), JSON.stringify({
+    schemaVersion: 2, careerLibraryMigrationVersion: 1, jobs, versions,
+    resume: versions[0], selectedJobId: jobs[0].id, selectedBaseResumeId: versions[0].versionId,
+  }));
+  const before = await fileInventory(project);
+  const { page, host } = await panel(t, project);
+  await page.setViewportSize({ width: 320, height: 640 });
+  const read = async (query, cursor = 0) => {
+    const receipt = await cli(["run", "get_job_search_context", "--summary", "--search", query, "--cursor", String(cursor)], { cwd: project });
+    assert.doesNotMatch(receipt.stdout + receipt.stderr, /PRIVATE_MARKER/);
+    return receipt.json.result;
+  };
+  for (const [field, prefix] of [["jobs", "岗位"], ["resumes", "简历"]]) {
+    const query = "　" + prefix + " 1 ";
+    const first = (await read(query))[field];
+    assert.equal(first.total, 7);
+    assert.equal(first.nextCursor, 5);
+    const second = (await read(query, first.nextCursor))[field];
+    assert.equal(second.nextCursor, null);
+    assert.deepEqual([...first.items, ...second.items].map(item => item.id),
+      [1, 10, 11, 12, 13, 14, 15].map(n => prefix + " " + n));
+    const job = field === "jobs";
+    await page.locator(job ? '.side-nav [data-view-target="dashboard"]' : '.side-nav [data-view-target="resumes"]').click();
+    if (!job) await page.locator('[data-resume-workspace="versions"]').click();
+    const input = page.locator(job ? "#job-search-query" : "#resume-version-search");
+    await input.fill(first.items[0].id);
+    await input.press("Enter");
+    const target = page.locator(job ? "#job-detail-id" : ".resume-version-card:focus .record-id");
+    assert.equal(await target.textContent({ timeout: 2000 }), prefix + " 1");
+    await assert.rejects(invoke(page, "get_job_search_context", job
+      ? { scope: "job", job_id: "　 " } : { scope: "resume", resume_id: "　 " }), /不能为空白/);
+  }
+  assert.equal(host.calls.some(call => call.method === "workspace.writeText"), false);
+  assert.deepEqual(await fileInventory(project), before);
+});
+
 async function filteredJobPanel(t) {
   const project = await tempProject(t);
   const data = { schemaVersion: 2, careerLibraryMigrationVersion: 1, selectedJobId: "job-0",

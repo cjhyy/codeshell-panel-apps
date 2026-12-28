@@ -156,6 +156,45 @@ test("CLI summary searches across sharded job and resume history without exposin
   assert.deepEqual(await fileInventory(project), before);
 });
 
+test("reused CLI rejects blank record IDs instead of falling back to private selections", async t => {
+  const project = await tempProject(t);
+  const request = join(project, "读取 指定记录.json");
+  const root = join(project, snapshotPath);
+  const data = {
+    schemaVersion: 2, careerLibraryMigrationVersion: 1,
+    selectedJobId: "岗位 甲", selectedBaseResumeId: "简历 甲", selectedInterviewSetId: "set-a",
+    jobs: [{ id: "岗位 甲", description: "PRIVATE_MARKER" }],
+    resume: { versionId: "简历 甲", kind: "base", markdown: "# PRIVATE_MARKER" },
+    versions: [{ versionId: "简历 乙", kind: "base", markdown: "# 模拟正文" }],
+    interviewSets: [{ id: "set-a", title: "PRIVATE_MARKER", questions: [{ bankQuestionId: "q" }] }],
+    questionBank: [{ id: "q", question: "如何验证示例内容？", practiceAttempts: [{ id: "p", answer: "PRIVATE_MARKER" }] }],
+    sourceMaterials: [{ id: "source", title: "PRIVATE_MARKER", status: "confirmed" }],
+  };
+  await writeFile(root, JSON.stringify(data));
+  const read = async input => {
+    await writeFile(request, JSON.stringify(input));
+    return invokeCli(["run", "get_job_search_context", "--input-file", request], { cwd: project });
+  };
+  for (const [scope, field] of [
+    ["job", "job_id"], ["resume", "resume_id"], ["interview", "interview_set_id"],
+    ["interview", "bank_question_id"], ["interview", "mock_session_id"],
+    ["practice", "practice_attempt_id"], ["career_sources", "source_id"],
+    ["career_episodes", "episode_id"], ["career_qa", "qa_id"],
+  ]) {
+    await assert.rejects(read({ scope, [field]: " \t　 ", ...(scope === "practice" ? { bank_question_id: "q" } : {}) }), error => {
+      assert.equal(error.code, "INVALID_ARGUMENT");
+      assert.ok(error.message.includes(field));
+      assert.doesNotMatch(error.message, /PRIVATE_MARKER/);
+      return true;
+    });
+  }
+  assert.equal((await read({ scope: "resume", resume_id: "　简历 乙  " })).result.resume.versionId, "简历 乙");
+  assert.equal((await read({ scope: "resume" })).result.resume.versionId, "简历 甲");
+  assert.equal((await read({ scope: "job" })).result.job.id, "岗位 甲");
+  assert.equal(await readFile(root, "utf8"), JSON.stringify(data));
+  assert.deepEqual((await readdir(project)).sort(), [snapshotPath, "读取 指定记录.json"]);
+});
+
 test("CLI summary finds desktop application stages without exposing free-form status text", async t => {
   const project = await tempProject(t);
   const jobs = [

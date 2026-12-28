@@ -25,7 +25,7 @@ const invalid = (message) => Object.assign(new Error(message), { code: "INVALID_
 const countsCommand = "run get_job_search_context --counts";
 const summaryCommand = "run get_job_search_context --summary";
 const summaryUsage = `${summaryCommand} [--search 关键词] [--cursor N]`;
-const contextDescription = `${countsCommand} 只读初始化状态和数量。${summaryUsage} 仅搜索并显示岗位和简历索引，每类最多 5 条，下一页使用 nextCursor。查看申请进度可用桌面的投递阶段名称，例如 ${summaryCommand} --search 已投递，也可将“已投递”换成“面试中”。两种方式都无需输入文件。改用 --input-file req.json 读取详情，可能包含私人资料。`;
+const contextDescription = `${countsCommand} 只读初始化状态和数量。${summaryUsage} 仅搜索并显示岗位和简历索引，每类最多 5 条，下一页使用 nextCursor。含空格的关键词用引号括起，完整 ID 匹配优先。查看申请进度可用桌面的投递阶段名称，例如 ${summaryCommand} --search 已投递，也可将“已投递”换成“面试中”。两种方式都无需输入文件。改用 --input-file req.json 读取详情，可能包含私人资料。读取单条岗位或简历时，省略 job_id 或 resume_id 可能返回当前选中的记录。`;
 const readDescriptions = {
   get_job_search_context: contextDescription,
   get_job_research_digest: "使用 --input-file req.json 读取已保存岗位和调研摘要，结果可能包含私人经历及问答原文。",
@@ -103,31 +103,37 @@ function parse(argv) {
 function catalogSummary(snapshot, { search = "", cursor = "0" }) {
   const start = Number(cursor);
   const limit = 5;
-  const terms = search.toLowerCase().split(/\s+/u).filter(Boolean);
+  const query = search.trim();
+  const terms = query.toLowerCase().split(/\s+/u).filter(Boolean);
   const label = (value, max) => typeof value === "string" ? value.trim().slice(0, max) : "";
   // Search only projected fields so hidden notes and document bodies cannot affect matches.
-  function page(records, project) {
+  function page(records, idOf, project) {
     const items = [];
     let total = 0;
-    for (const record of records) {
-      const item = project(record);
+    function visit(record) {
+      const item = { id: idOf(record), ...project(record) };
       const fields = Object.values(item);
       if (item.status) fields.push(APPLICATION_STAGE_LABELS[item.status]);
       const text = fields.join(" ").toLowerCase();
-      if (!terms.every(term => text.includes(term))) continue;
+      if (!terms.every(term => text.includes(term))) return;
       if (total >= start && items.length < limit) items.push(item);
       total++;
     }
+    // Match the panel's case-sensitive ID lookup before paginating. Preserve
+    // the original order and count of all remaining keyword matches.
+    const exact = query && records.find(record => idOf(record) === query);
+    if (exact) visit(exact);
+    for (const record of records) if (record !== exact) visit(record);
     const next = start + items.length;
     return { items, total, cursor: Math.min(start, total), limit, nextCursor: next < total ? next : null };
   }
   return {
-    jobs: page(snapshot.jobs, job => ({
-      id: label(job.id, 100), company: label(job.company, 80),
+    jobs: page(snapshot.jobs, job => label(job.id, 100), job => ({
+      company: label(job.company, 80),
       title: label(job.title, 120), status: normalizeJobApplication(job).status,
     })),
-    resumes: page(collectResumeRecords(snapshot.resume, snapshot.versions), resume => ({
-      id: resumeRecordId(resume), title: resume.title, kind: resume.kind, jobId: resume.jobId,
+    resumes: page(collectResumeRecords(snapshot.resume, snapshot.versions), resumeRecordId, resume => ({
+      title: resume.title, kind: resume.kind, jobId: resume.jobId,
     })),
   };
 }
