@@ -1454,6 +1454,7 @@ const projectDirectory = document.querySelector("#project-directory");
 const projectDirectoryPath = document.querySelector("#project-directory-path");
 const projectDirectoryToggle = projectDirectory.querySelector("summary");
 let projectDirectoryPress = null;
+const heldButtonInputs = new Set();
 const repoSourceCard = document.querySelector("#repo-source-card");
 const experienceSourceCard = document.querySelector("#experience-source-card");
 if (elements.dataProfileWorkspace) {
@@ -2245,7 +2246,10 @@ function updateContext(next) {
   const wasBusy = Boolean(context.busy);
   const nextContext = next && typeof next === "object" && !Array.isArray(next) ? next : {};
   const bindingChanged = projectContextChanged(context, nextContext);
-  if (context.trusted === true && nextContext.trusted !== true) parkSessionDraft();
+  if (context.trusted === true && nextContext.trusted !== true) {
+    heldButtonInputs.clear();
+    parkSessionDraft();
+  }
   let lifecycleProjectStateChanged = false;
   const bootstrapTrace = wasBusy
     ? state.sessionActivity.find((item) => item.id === activeSessionTraceId) || activeTrace()
@@ -4599,6 +4603,7 @@ async function checkProjectSnapshotRevision({ notifyOnReload = true, reviewSessi
 }
 
 function pauseProjectSnapshotWatch() {
+  heldButtonInputs.clear();
   closeProjectDirectory();
   clearInterval(projectSnapshotWatchTimer);
   projectSnapshotWatchTimer = null;
@@ -16027,7 +16032,42 @@ function bindPanelKeydown(target, handler) {
   });
 }
 
+// Chromium can finish a native button activation after the host has switched
+// tabs. A new press is required after blur, suspension or a project change.
+function bindPanelButtonPresses() {
+  const cancel = event => {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  };
+  window.addEventListener("blur", () => heldButtonInputs.clear());
+  document.addEventListener("pointerdown", event => {
+    if (!event.isTrusted || !event.isPrimary || event.button !== 0) return;
+    heldButtonInputs.delete("pointer");
+    if (!panelHidden() && event.target.closest?.("button")) heldButtonInputs.add("pointer");
+  }, true);
+  document.addEventListener("pointercancel", event => {
+    if (event.isPrimary) heldButtonInputs.delete("pointer");
+  }, true);
+  document.addEventListener("click", event => {
+    if (!event.isTrusted || !event.target.closest?.("button")) return;
+    // Keyboard, assistive technology and explicit shortcut clicks need no pointer.
+    const pointer = event.detail > 0 && event.pointerType;
+    if (panelHidden() || (pointer && !heldButtonInputs.delete("pointer"))) cancel(event);
+  }, true);
+  document.addEventListener("keydown", event => {
+    if (!event.isTrusted || (event.key !== " " && event.key !== "Enter") || !event.target.closest?.("button")) return;
+    if (!event.repeat && !panelHidden()) heldButtonInputs.add(event.key);
+    if (panelHidden() || !heldButtonInputs.has(event.key)) cancel(event);
+  }, true);
+  document.addEventListener("keyup", event => {
+    if (!event.isTrusted || (event.key !== " " && event.key !== "Enter")) return;
+    const pressed = heldButtonInputs.delete(event.key);
+    if (event.key === " " && !pressed && event.target.closest?.("button")) cancel(event);
+  }, true);
+}
+
 function bindEvents() {
+  bindPanelButtonPresses();
   document.addEventListener("compositionstart", ({ target }) => {
     const { value: before, selectionStart: start, selectionEnd: end, selectionDirection: direction } = target;
     textComposition = { target, before, start, end, direction };

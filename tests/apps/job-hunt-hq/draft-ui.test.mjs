@@ -2644,6 +2644,80 @@ for (const change of ["replace report", "move reports", "rebind set", "reorder"]
   });
 }
 
+test("interrupted Space and pointer releases cannot delete a job after the panel hides", async t => {
+  const page = await applicationFixture(t, "saved", { lifecycle: true, hostContext: { visible: true } });
+  await page.locator("#delete-job").press("Enter");
+  const confirm = page.locator("#confirm-delete-job");
+  const dialog = page.locator("#delete-job-dialog");
+  await confirm.focus();
+  await page.keyboard.down("Space");
+  await page.evaluate(() => window.__fixture.setVisible(false));
+  await page.keyboard.up("Space");
+  assert.equal(await dialog.isVisible(), true);
+  await page.evaluate(() => window.__fixture.setVisible(true));
+  await confirm.hover();
+  await page.mouse.down();
+  await page.evaluate(() => {
+    window.__fixture.setVisible(false);
+    window.__fixture.setVisible(true);
+  });
+  await page.mouse.up();
+  assert.equal(await dialog.isVisible(), true);
+  assert.equal(await page.evaluate(() => window.__fixture.calls.some(c => c.method === "workspace.writeText")), false);
+
+  // Repeated visible snapshots do not interrupt a new, deliberate confirmation.
+  await page.mouse.down();
+  await page.evaluate(() => window.__fixture.setVisible(true));
+  await page.mouse.up();
+  await page.waitForFunction(() => window.__fixture.projects.a.files["job-hunt-panel.json"].jobs.length === 1,
+    undefined, { timeout: 2500 });
+  assert.deepEqual(await page.evaluate(() => window.__fixture.calls.filter(c =>
+    c.method === "workspace.writeText").map(c => c.id)), ["a"]);
+});
+
+test("a held Session button cannot finish in the host input or after the panel resumes", async t => {
+  const host = await fixture(t, { embedded: true, scoped: true, lifecycle: true, hostContext: { visible: true } });
+  await host.locator("iframe").evaluate(frame => { frame.width = 320; });
+  const panel = host.frame({ name: "panel" });
+  await ready(panel);
+  await panel.locator("#open-session-bridge").press("Enter");
+  const input = panel.locator("#session-instruction");
+  const send = panel.locator("#send-session-instruction");
+  await input.fill("只留在本项目的草稿");
+  await send.evaluate(button => {
+    window.__fixture.sendClicks = 0;
+    button.addEventListener("click", event => {
+      event.stopImmediatePropagation();
+      window.__fixture.sendClicks++;
+    }, { capture: true });
+  });
+  const clicks = () => panel.evaluate(() => window.__fixture.sendClicks);
+  await send.hover();
+  await host.mouse.down();
+  await host.locator("#host-input").focus();
+  await host.mouse.up();
+  assert.equal(await clicks(), 0);
+  assert.equal(await host.locator("#host-input:focus").count(), 1);
+  await send.focus();
+  await host.keyboard.down("Space");
+  await panel.evaluate(() => { window.__fixture.setVisible(false); window.__fixture.setVisible(true); });
+  await host.keyboard.up("Space");
+  assert.equal(await clicks(), 0);
+  assert.equal(await input.inputValue(), "只留在本项目的草稿");
+  await host.keyboard.down("Enter");
+  assert.equal(await clicks(), 1);
+  await panel.evaluate(() => { window.__fixture.setVisible(false); window.__fixture.setVisible(true); });
+  await host.keyboard.down("Enter"); // OS repeat spanning a tab switch
+  await host.keyboard.up("Enter");
+  assert.equal(await clicks(), 1);
+  await send.press("Space");
+  await send.click();
+  await input.press("Control+Enter");
+  assert.equal(await clicks(), 4);
+  assert.equal(await panel.evaluate(() => window.__fixture.calls.some(c =>
+    ["workspace.writeText", "agent.submitPrompt"].includes(c.method))), false);
+});
+
 test("switching projects closes the pending job deletion even if both projects use the same job ID", async t => {
   const page = await applicationFixture(t);
   await page.locator("#delete-job").click();
