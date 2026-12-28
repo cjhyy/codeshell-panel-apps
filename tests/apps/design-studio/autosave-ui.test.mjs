@@ -814,6 +814,70 @@ test("resident panel keeps GPU assets and file polling idle until the hidden pan
   assert.deepEqual(f.errors, []);
 });
 
+test("resident panel skips document snapshots and canvas layout for repeated Host notifications", { timeout: 10000 }, async t => {
+  const f = await residentLayers(t, { visible: false });
+  const { page } = f;
+  await page.waitForFunction(() => document.querySelector("#repo-files-list .file-row"));
+  const repeat = async () => {
+    const stats = await page.evaluate(async () => {
+      const state = await window.codeshellPanel.getContext();
+      const stage = document.querySelector("#stage");
+      const stringify = JSON.stringify, rect = stage.getBoundingClientRect;
+      let snapshots = 0, layouts = 0;
+      JSON.stringify = (...args) => {
+        if (args[0]?.canvas && Array.isArray(args[0].pages?.[0]?.nodes)) snapshots++;
+        return stringify(...args);
+      };
+      stage.getBoundingClientRect = function () { layouts++; return rect.call(this); };
+      try {
+        for (let i = 0; i < 3; i++) window.updateAutosaveContext(structuredClone(state));
+        return { snapshots, layouts };
+      } finally {
+        JSON.stringify = stringify;
+        delete stage.getBoundingClientRect;
+      }
+    });
+    assert.deepEqual(stats, { snapshots: 0, layouts: 0 });
+  };
+  await repeat();
+  await page.evaluate(() => window.showPanel(true));
+  const color = page.locator("#prop-canvas-background");
+  await color.fill("#12");
+  await color.evaluate(el => el.setSelectionRange(1, 3, "backward"));
+  await repeat();
+  await page.evaluate(() => window.showPanel(false));
+  await repeat();
+  await page.evaluate(() => window.showPanel(true));
+  await repeat();
+  assert.deepEqual(await color.evaluate(el => [el === document.activeElement, el.value,
+    el.selectionStart, el.selectionEnd, el.selectionDirection]), [true, "#12", 1, 3, "backward"]);
+  assert.equal(f.calls.some(call => call.method === "workspace.writeText"), false);
+  assert.deepEqual(f.errors, []);
+});
+
+test("resident actions are ready after loading and context events cannot re-enable a pending save", { timeout: 10000 }, async t => {
+  const f = await fixture(t);
+  const { page } = f;
+  const actions = page.locator("#open-review-comments, #open-prototype-editor, #save-review-comment");
+  assert.deepEqual(await actions.evaluateAll(controls => controls.map(el => el.disabled)), [false, false, false]);
+  const hold = f.pauseWrite();
+  await f.rename("Saving");
+  await page.keyboard.press("Control+s");
+  await hold.entered;
+  const save = page.locator("#save");
+  assert.equal(await save.isDisabled(), true);
+  for (const patch of [{}, { visible: false }, { visible: true }, { busy: true }, { busy: false }]) {
+    await page.evaluate(next => window.updateAutosaveContext(next), patch);
+    assert.equal(await save.isDisabled(), true, JSON.stringify(patch));
+  }
+  hold.release();
+  await page.waitForFunction(() => document.querySelector("#save-state").textContent === "已保存");
+  assert.equal(await save.isEnabled(), true);
+  assert.equal(savedName(f), "Saving");
+  assert.equal(f.calls.filter(call => call.method === "workspace.writeText" && call.path === initialPath).length, 1);
+  assert.deepEqual(f.errors, []);
+});
+
 test("resident panel backs off unchanged reads and avoids serializing the document on every heartbeat", { timeout: 12000 }, async t => {
   const f = await fixture(t, { clock: true });
   const { page } = f;

@@ -2957,8 +2957,10 @@ function renderAll({ revealLayer } = {}) {
   elements.toggleSnap.classList.toggle("active", snapEnabled);
   elements.toggleSnap.setAttribute("aria-pressed", String(snapEnabled));
   updateCursor();
-  reviewCommentsUI?.update();
-  prototypeUI?.update();
+  if (!workspaceLoading) {
+    reviewCommentsUI?.update();
+    prototypeUI?.update();
+  }
 }
 
 function validHex(value) {
@@ -4004,11 +4006,11 @@ async function mockHostCall(method, params = {}) {
   return browserLocalStore().call(method, params);
 }
 
-function agentSubmissionAvailable() {
+function agentSubmissionAvailable(state = context) {
   if (!window.codeshellPanel?.call) return false;
   return (
-    !Array.isArray(context.availableMethods) ||
-    (context.availableMethods.includes("agent.submitPrompt") && Boolean(context.sessionId))
+    !Array.isArray(state.availableMethods) ||
+    (state.availableMethods.includes("agent.submitPrompt") && Boolean(state.sessionId))
   );
 }
 
@@ -8196,11 +8198,19 @@ function updateContext(next) {
   const wasTrusted = context.trusted === true;
   const hadConsole = hasPanelConsole(context);
   const previousWorkspaceRoot = typeof context.cwd === "string" ? context.cwd : null;
-  const nextContext =
-    next && typeof next === "object" && !Array.isArray(next)
-      ? { ...next, busy: next.busy === true, trusted: next.trusted === true }
-      : { busy: false, trusted: false };
+  // Some bridges reuse and mutate nested capability objects and method lists.
+  const nextContext = next && typeof next === "object" && !Array.isArray(next) ? structuredClone(next) : {};
+  nextContext.busy = nextContext.busy === true;
+  nextContext.trusted = nextContext.trusted === true;
   const workspaceChanged = contextInitialized && projectContextChanged(context, nextContext);
+  // A host can replay the current context on focus. Keep the latest snapshot
+  // for tools, but only rebuild controls for inputs they actually consume.
+  // A visibility-only change still pauses or resumes the viewport below.
+  const controlsChanged = !contextInitialized || workspaceChanged ||
+    wasTrusted !== nextContext.trusted || context.busy !== nextContext.busy ||
+    context.theme !== nextContext.theme || hadConsole !== hasPanelConsole(nextContext) ||
+    context.capabilities?.packageAssets?.wasm !== nextContext.capabilities?.packageAssets?.wasm ||
+    agentSubmissionAvailable() !== agentSubmissionAvailable(nextContext);
   if (workspaceChanged) {
     documentAutosave.cancel();
     finishInlineTextEdit();
@@ -8264,10 +8274,11 @@ function updateContext(next) {
     void loadRendererPreference(workspaceEpoch);
   }
   if (wasVisible !== (context.visible !== false)) refreshPanelVisibility();
-  else {
+  else if (controlsChanged) {
     syncGpuRenderer();
     if (wasTrusted !== (context.trusted === true)) scheduleExternalSync({ reset: true, immediate: true });
   }
+  if (!controlsChanged) return;
   contextInitialized = true;
   reviewCommentsUI?.update();
   prototypeUI?.update();
@@ -8275,7 +8286,7 @@ function updateContext(next) {
   applyContextTheme(context.theme);
   updateRepoLinkState();
   const workspaceUnavailable = context.trusted !== true;
-  elements.save.disabled = workspaceUnavailable;
+  elements.save.disabled = workspaceUnavailable || saveInFlight?.workspaceEpoch === workspaceEpoch;
   elements.exportSvg.disabled = workspaceUnavailable;
   elements.openFiles.disabled = workspaceUnavailable;
   elements.refreshRepoFiles.disabled = workspaceUnavailable;
@@ -8602,6 +8613,13 @@ function setWorkspaceLoading(loading) {
   syncGpuRenderer();
   document.querySelector(".topbar").inert = loading;
   elements.workspace.inert = loading;
+  if (!loading) {
+    // These actions depend on a ready design. A second Host notification
+    // may never arrive after the first project or a project switch.
+    reviewCommentsUI?.update();
+    prototypeUI?.update();
+    renderAgentAvailability();
+  }
 }
 
 async function initializeWorkspaceDocument(expectedWorkspaceEpoch = workspaceEpoch) {
