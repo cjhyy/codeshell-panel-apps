@@ -1596,6 +1596,10 @@ const applicationInputs = {
 };
 let resumeStyleSavePending = false;
 let resumePhotoSavePending = false;
+const candidateProfileInputs = {
+  name: elements.profileName, role: elements.profileRole, contact: elements.profileContact,
+  target: elements.profileTarget, summary: elements.profileSummary,
+};
 let candidateProfileEditMode = false;
 let candidateProfileSavePending = false;
 let resumeQaSkipSavePendingId = "";
@@ -4172,6 +4176,9 @@ async function syncProjectContext({
       projectContext.detachedAnswer = detachChangedInterviewDraft(migrated);
       checkPendingJobRemoval(migrated);
       state = migrated;
+      // beforeAdopt already checked the live form. An untouched editor must
+      // follow its new baseline or a later save would write the old profile.
+      if (beforeAdopt && candidateProfileEditMode) populateCandidateProfile();
       if (state.activeView === "dashboard") {
         renderSourceFilter();
         alignSelectedJobToCurrentFilter();
@@ -4279,6 +4286,8 @@ async function syncProjectContext({
 function hasUnsavedProjectEditors() {
   const draft = state.careerDraft;
   const field = textComposition?.target;
+  if (candidateProfileEditMode && Object.entries(candidateProfileInputs).some(([key, input]) =>
+    field === input || input.value !== state.profile[key])) return true;
   if (field && (field === elements.resumeEditor || field.matches?.("[data-career-field]") ||
       Object.values(applicationInputs).includes(field)) &&
       field.value !== textComposition.before) return true;
@@ -7447,21 +7456,8 @@ function renderMaterials() {
   } else {
     elements.sideProfileAvatar.textContent = candidateInitials();
   }
-  const profileControls = [
-    elements.profileName,
-    elements.profileRole,
-    elements.profileContact,
-    elements.profileTarget,
-    elements.profileSummary,
-  ];
-  if (!candidateProfileEditMode) {
-    elements.profileName.value = state.profile.name;
-    elements.profileRole.value = state.profile.role;
-    elements.profileContact.value = state.profile.contact;
-    elements.profileTarget.value = state.profile.target;
-    elements.profileSummary.value = state.profile.summary;
-  }
-  for (const control of profileControls) {
+  if (!candidateProfileEditMode) populateCandidateProfile();
+  for (const control of Object.values(candidateProfileInputs)) {
     control.readOnly = !candidateProfileEditMode || candidateProfileSavePending;
   }
   elements.candidateProfileCard.dataset.editing = String(candidateProfileEditMode);
@@ -7532,6 +7528,16 @@ function renderMaterials() {
         "尚未识别工作经历。初始化时会优先读取已有资料，没有资料文件时才创建待填写模板。",
       ),
     );
+  }
+}
+
+function populateCandidateProfile() {
+  for (const [key, input] of Object.entries(candidateProfileInputs)) {
+    if (input.value === state.profile[key]) continue;
+    const selected = input === document.activeElement && input.selectionStart === 0 &&
+      input.selectionEnd === input.value.length && input.value.length > 0;
+    input.value = state.profile[key];
+    if (selected) input.select();
   }
 }
 
@@ -16317,13 +16323,7 @@ function bindEvents() {
   elements.saveCandidateProfile.addEventListener("click", () => {
     void saveCandidateProfileEdit();
   });
-  for (const control of [
-    elements.profileName,
-    elements.profileRole,
-    elements.profileContact,
-    elements.profileTarget,
-    elements.profileSummary,
-  ]) {
+  for (const control of Object.values(candidateProfileInputs)) {
     control.addEventListener("input", committedInput(updateCandidateProfileEditState));
   }
   elements.reviewProjectConflict.addEventListener("click", () => {

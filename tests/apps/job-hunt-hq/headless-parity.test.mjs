@@ -528,6 +528,44 @@ test("CLI stage keywords keep the original application draft on failure and adva
   assert.match(await page.locator("#application-history").textContent(), /只属于第一条的合成备注/);
 });
 
+test("CLI updates refresh untouched profile inputs and preserve real edits on return", async t => {
+  const project = await tempProject(t);
+  const replace = (name, role) => writeFile(join(project, snapshotPath), JSON.stringify({
+    schemaVersion: 2, careerLibraryMigrationVersion: 1, profile: { name, role },
+  }));
+  await replace("初始姓名", "初始方向");
+  const { page, host } = await panel(t, project);
+  await page.locator('.side-nav [data-view-target="materials"]').press("Enter");
+  await page.locator("#edit-candidate-profile").press("Enter");
+  const name = page.locator("#profile-name");
+  const visible = value => page.evaluate(value => window.__headless.setVisible(value), value);
+  await visible(false);
+  await replace("外部更新姓名", "新方向");
+  await visible(true);
+  await page.waitForFunction(() => document.querySelector("#side-profile-name").textContent === "外部更新姓名",
+    undefined, { timeout: 2500 });
+  assert.equal(await name.inputValue(), "外部更新姓名");
+  assert.equal(await name.evaluate(input => input === document.activeElement &&
+    input.selectionStart === 0 && input.selectionEnd === input.value.length), true);
+  assert.equal(await page.locator("#profile-role").inputValue(), "新方向");
+  assert.equal(await page.locator("#candidate-profile-note").getAttribute("data-state"), "stable");
+  await name.fill("未提交的姓名");
+  await name.evaluate(input => input.setSelectionRange(1, 4, "backward"));
+  await visible(false);
+  await replace("第二次外部更新", "另一方向");
+  const latest = await fileInventory(project);
+  await visible(true);
+  await page.locator("#project-sync-conflict").waitFor({ timeout: 2500 });
+  assert.deepEqual(await name.evaluate(input => [input.value, input.selectionStart, input.selectionEnd,
+    input.selectionDirection, document.activeElement === input]), ["未提交的姓名", 1, 4, "backward", true]);
+  await page.locator('[data-data-workspace="sync"]').press("Enter");
+  await page.locator("#project-details > summary").press("Enter");
+  await page.locator("#sync-project-context").press("Enter");
+  assert.equal(await name.inputValue(), "未提交的姓名");
+  assert.equal(host.calls.some(call => call.method === "workspace.writeText"), false);
+  assert.deepEqual(await fileInventory(project), latest);
+});
+
 test("CLI updates reload a clean Panel and preserve a dirty Panel through conflict", async t => {
   const project = await tempProject(t);
   await cli(["init", "--project", project]);
