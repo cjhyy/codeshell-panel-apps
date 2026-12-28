@@ -24,7 +24,9 @@ function object(value, path) {
 
 function exact(value, allowed, path) {
   object(value, path);
-  for (const key of Object.keys(value)) if (!allowed.includes(key)) fail("unknown-field", `${path}.${key}`, "field is not allowed");
+  // Unknown keys may contain private text from an unrelated entry. Report
+  // only the validated container and its array indices to all readers.
+  for (const key of Object.keys(value)) if (!allowed.includes(key)) fail("unknown-field", path, "field is not allowed");
 }
 
 function string(value, path, maximum, { empty = false } = {}) {

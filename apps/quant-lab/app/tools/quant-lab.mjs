@@ -411,13 +411,8 @@ function validateConfiguration(input) {
 }
 
 function validationMessage(error) {
-  // Both document validators append unknown JSON keys verbatim to the path.
-  // Keep only the schema-defined container and its array indices. A key may
-  // itself contain dots, line breaks, or fragments of the original file.
-  if (error.name === "NotesValidationError" && error.code === "unknown-field") {
-    const path = /^\$notes(?:\.entries\[\d{1,4}\](?:\.links\[\d{1,2}\])?)?(?=\.)/u.exec(error.path)?.[0];
-    return `unknown-field at ${path ?? "$notes"}: field is not allowed`;
-  }
+  // The portfolio validator appends unknown JSON keys verbatim to the path.
+  // Keep only the schema-defined container and its array indices.
   if (error.name === "PortfolioValidationError" && error.issues.some(issue => issue.code === "unknown-field")) {
     return error.issues.map(({ path, code, message }) => {
       if (code === "unknown-field")

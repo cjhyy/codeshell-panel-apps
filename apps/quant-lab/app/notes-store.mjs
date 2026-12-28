@@ -28,8 +28,9 @@ async function readRaw(hostCall, epoch) {
   if (!listing || !Array.isArray(listing.entries) || listing.truncated) {
     throw new Error("portfolio listing is invalid or truncated");
   }
-  const exists = listing.entries.some((item) => item?.kind === "file" && (item.path === NOTES_PATH || item.name === "journal.json"));
-  if (!exists) return { exists: false, content: null, modifiedAt: null, revision: null };
+  const entry = listing.entries.find((item) => item?.path === NOTES_PATH || item?.name === "journal.json");
+  if (!entry) return { exists: false, content: null, modifiedAt: null, revision: null };
+  if (entry.kind !== "file") throw Object.assign(new Error("A regular journal file is required"), { code: "INVALID_PATH" });
   const result = await hostCall("workspace.readText", { path: NOTES_PATH });
   checkEpoch(epoch.expectedEpoch, epoch.currentEpoch);
   if (!result || typeof result.content !== "string") throw new Error("workspace.readText returned invalid notes content");

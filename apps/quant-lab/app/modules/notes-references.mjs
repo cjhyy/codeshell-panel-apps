@@ -3,7 +3,7 @@ import { parseNewsFeed } from "../news-feed.mjs";
 
 // The Notes page needs only the local sources used by its saved links. Loading
 // those sources must not initialize News, quote collection or historical returns.
-export async function readNoteReferences(notes, { hostCall, expectedEpoch, currentEpoch, signal } = {}) {
+export async function readNoteReferences(notes, { hostCall, expectedEpoch, currentEpoch, signal, retrySources } = {}) {
   const check = () => {
     if (signal?.aborted || currentEpoch() !== expectedEpoch) throw new Error("笔记关联项目已切换");
   };
@@ -11,7 +11,7 @@ export async function readNoteReferences(notes, { hostCall, expectedEpoch, curre
   const sources = [
     { key: "ledger", path: "portfolio/transactions.json", needed: links.some(link => ["instrument", "transaction"].includes(link.type)), parse: text => parseTransactions(text).ledger },
     { key: "news", path: "data/news/feed.json", needed: links.some(link => link.type === "news"), parse: parseNewsFeed },
-  ].filter(source => source.needed);
+  ].filter(source => source.needed && (!retrySources || retrySources.includes(source.key)));
   const context = { unavailableSources: {} }, errors = [];
   await Promise.all(sources.map(async source => {
     try {
@@ -31,10 +31,10 @@ export async function readNoteReferences(notes, { hostCall, expectedEpoch, curre
       check();
       if (typeof file?.content !== "string") throw new Error("文件读取结果无效");
       context[source.key] = source.parse(file.content);
-    } catch (error) {
+    } catch {
       check();
       context.unavailableSources[source.key] = true;
-      errors.push(`${source.path}：${error.message}`);
+      errors.push(source.path);
     }
   }));
   check();

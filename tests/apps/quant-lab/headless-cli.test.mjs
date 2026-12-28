@@ -383,6 +383,51 @@ test("notes --id selects just one exact record without leaking other notes or fa
   assert.deepEqual(await snapshot(f.project), before);
 });
 
+test("notes --id retries missing and invalid journals in the same process without mixing projects", async t => {
+  const root = await mkdtemp(join(tmpdir(), "quant-note-id-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const a = join(root, "PRIVATE_A"), b = join(root, "PRIVATE_B");
+  const path = "PRIVATE_FOLDER/journal.json";
+  const journal = body => {
+    const doc = createEmptyNotes("2026-10-01T00:00:00Z");
+    for (const id of ["other", "beta"])
+      doc.entries.push(createNote({ title: "同名", body: id === "beta" ? body : "PRIVATE_BODY", tags: [], links: [] },
+        { id, now: doc.updatedAt }));
+    return doc;
+  };
+  for (const project of [a, b]) {
+    await mkdir(project);
+    await writeFile(join(project, "request.json"), JSON.stringify({ path }));
+  }
+  const read = (project, id) => main(["notes", "--id", id, "--project", project, "--input-file", "request.json"]);
+  const reject = async (id, code) => {
+    const before = await snapshot(root);
+    await assert.rejects(read(a, id), error => {
+      assert.equal(error.code, code);
+      assert.doesNotMatch(error.message, /PRIVATE_|同名/u);
+      assert.ok(!error.message.includes(root));
+      return true;
+    });
+    assert.deepEqual(await snapshot(root), before);
+  };
+  await reject("beta", "FILE_NOT_FOUND");
+  for (const project of [a, b]) await mkdir(join(project, "PRIVATE_FOLDER"));
+  await reject("beta", "FILE_NOT_FOUND");
+  const broken = journal("甲");
+  broken.entries[0]["PRIVATE_KEY.more"] = "PRIVATE_VALUE";
+  await writeFile(join(a, path), JSON.stringify(broken));
+  await reject("beta", "INVALID_INPUT");
+  const first = journal("甲"), second = journal("乙");
+  await writeFile(join(a, path), serializeNotes(first));
+  await writeFile(join(b, path), serializeNotes(second));
+  const before = await snapshot(root);
+  assert.deepEqual((await read(a, "beta")).result, { path, note: first.entries[1] });
+  await reject("PRIVATE_MISSING_ID", "NOTE_NOT_FOUND");
+  assert.deepEqual((await read(b, "beta")).result, { path, note: second.entries[1] });
+  assert.deepEqual((await read(a, "beta")).result, { path, note: first.entries[1] });
+  assert.deepEqual(await snapshot(root), before);
+});
+
 test("summary flags reject ambiguous pages and other commands before a write can run", async t => {
   const f = await fixture(t);
   await writeFile(join(f.project, "empty.json"), serializeNotes(createEmptyNotes("2026-10-01T00:00:00Z")));

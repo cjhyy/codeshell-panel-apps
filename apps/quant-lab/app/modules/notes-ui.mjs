@@ -1,4 +1,4 @@
-import { buildDecisionFacts, buildReviewTimeline, isNoteId, resolveNoteLinks } from "../notes.mjs";
+import { NotesValidationError, buildDecisionFacts, buildReviewTimeline, isNoteId, resolveNoteLinks } from "../notes.mjs";
 import { NotesStoreConflictError, commitNoteChange, loadNotes } from "../notes-store.mjs";
 import { readNoteReferences } from "./notes-references.mjs";
 
@@ -40,6 +40,14 @@ function sourceLabel(source) {
   if (value.includes("news/feed.json")) return "资讯信息流";
   if (value.includes("portfolio-rules")) return "持仓规则";
   return value || "未知";
+}
+
+function noteReadFailure(error) {
+  if (error instanceof NotesValidationError) return error.message;
+  // Host diagnostics can include absolute paths or fragments of the file.
+  if (error?.code === "EACCES" || error?.code === "EPERM") return "请检查项目读取权限后重新读取。";
+  if (error?.code === "INVALID_PATH") return "请确认笔记路径指向普通文件后重新读取。";
+  return "请检查项目目录和笔记文件后重新读取。";
 }
 
 function recordSummary(item, ctx) {
@@ -228,6 +236,12 @@ export function createNotesController({
     const focusedId = focused?.closest?.("#notes-list .note-card")?.dataset.noteId;
     let restoreFocus;
     elements.list.replaceChildren();
+    if (!state.document && state.readError) {
+      elements.count.textContent = "暂不可用";
+      elements.empty.hidden = false;
+      elements.empty.textContent = "未能读取当前项目的笔记。请点「重新读取」后再查找。";
+      return;
+    }
     const id = noteIdFilter();
     const entries = filteredEntries(id).sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt) || a.id.localeCompare(b.id));
     const completeness = state.document ? facts() : null;
@@ -440,22 +454,32 @@ export function createNotesController({
     try {
       const result = await loadNotes(hostCall, { expectedEpoch, currentEpoch });
       if (stale()) return;
-      if (resumed && !state.readError && result.file.content === state.file?.content) {
-        // Keep the latest write guard without rebuilding an unchanged list.
+      const unchanged = resumed && !state.readError && result.file.content === state.file?.content;
+      const retrySources = unchanged ? Object.keys(references.unavailableSources ?? {}) : null;
+      if (unchanged && !retrySources.length) {
         state.file = result.file;
         return true;
       }
-      const linked = await readNoteReferences(result.document?.entries ?? [], { hostCall, expectedEpoch, currentEpoch, signal });
+      const linked = await readNoteReferences(result.document?.entries ?? [], { hostCall, expectedEpoch, currentEpoch, signal, retrySources });
       if (stale()) return;
-      referenceBase = base;
-      references = linked.context;
       state.file = result.file;
+      if (unchanged) {
+        // Retry only previously unavailable local sources. Repeated failures
+        // must leave the unchanged cards and any selected text in place.
+        if (linked.errors.length === retrySources.length) return true;
+        referenceBase = { ...referenceBase };
+        for (const key of retrySources) referenceBase[key] = base[key];
+        references = { ...references, ...linked.context };
+      } else {
+        referenceBase = base;
+        references = linked.context;
+      }
       state.document = result.document;
       state.readError = null;
       setError();
       setLive(
         result.document
-          ? `已读取 ${result.document.entries.length} 条笔记。${linked.errors.length ? `部分关联暂不可核对：${linked.errors.join("；")}` : ""}`
+          ? `已读取 ${result.document.entries.length} 条笔记。${linked.errors.length ? `部分关联暂不可核对：${linked.errors.map(sourceLabel).join("、")}` : ""}`
           : "还没有笔记；保存第一条后会在当前项目建立本地笔记文件。",
         linked.errors.length ? "warning" : "idle",
       );
@@ -464,7 +488,8 @@ export function createNotesController({
       return true;
     } catch (error) {
       if (stale()) return;
-      state.readError = error instanceof Error ? error.message : "notes read failed";
+      state.readError = noteReadFailure(error);
+      if (!state.document) renderList();
       setLive(`笔记读取失败，已暂停保存。${state.document ? "列表仍显示上次读取的内容。" : ""}${state.readError}`, "error");
       onChange(facts());
       return false;
@@ -498,7 +523,9 @@ export function createNotesController({
     elements.filterLink.value = "all";
     elements.list.replaceChildren();
     elements.timeline.replaceChildren();
-    elements.count.textContent = "0 条";
+    elements.count.textContent = "";
+    elements.empty.hidden = true;
+    setLive("");
   }
 
   elements.newButton.addEventListener("click", () => openForm());

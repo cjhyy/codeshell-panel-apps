@@ -55,8 +55,20 @@ async function withResidentNotes(check) {
             if (args.key.startsWith("selectionAutoRefresh.")) return { format: "quant.selection-refresh/1", enabled: false };
             return null;
           }
-          if (method === "workspace.list" && args.path === "portfolio") return { entries: [{ kind: "file", path }] };
+          const f = window.fixture;
+          const denied = () => Object.assign(new Error("EACCES: /private/PRIVATE_PATH/PRIVATE_BODY"), { code: "EACCES" });
+          if (method === "workspace.list" && args.path === "portfolio") {
+            if (f.fault === "list") throw denied();
+            if (f.fault === "missing") return { entries: [] };
+            return { entries: [{ kind: f.fault === "directory" ? "directory" : "file", path }] };
+          }
+          if (method === "workspace.list" && args.path === "data/news" && f.reference) {
+            f.referenceChecks = (f.referenceChecks ?? 0) + 1;
+            if (f.reference === "fail") throw denied();
+            return { entries: [] };
+          }
           if (method === "workspace.readText" && args.path === path) {
+            if (f.fault === "read") throw denied();
             const { content, hold } = window.fixture;
             window.fixture.reads++;
             if (hold) await hold;
@@ -119,6 +131,101 @@ test("note ID filter never turns a longer or malformed terminal value into anoth
     assert.deepEqual(await matches('"beta"'), ["beta"]);
     await page.locator('[data-note-action="edit"]').press("Enter");
     assert.equal(await page.inputValue("#notes-edit-id"), "beta");
+  }));
+
+test("notes treat a directory at the journal path as unreadable and recover the same ID", () =>
+  withResidentNotes(async (page, resume) => {
+    await page.fill("#notes-filter-id", '"beta"');
+    await page.fill("#notes-filter-tag", "本地");
+    await page.evaluate(() => { window.fixture.fault = "directory"; });
+    await resume(journal());
+    assert.match(await page.textContent("#notes-live"), /读取失败.*上次读取/u);
+    assert.equal(await page.isDisabled("#notes-save"), true);
+    assert.equal(await page.locator(".note-card").getAttribute("data-note-id"), "beta");
+    await page.evaluate(() => { window.fixture.fault = "missing"; });
+    await resume(journal());
+    assert.match(await page.textContent("#notes-live"), /还没有笔记/u);
+    assert.equal(await page.locator(".note-card").count(), 0);
+    await page.evaluate(() => { window.fixture.fault = ""; });
+    await resume(journal("恢复后的记录", 2));
+    assert.equal(await page.textContent(".note-card h3"), "恢复后的记录");
+    assert.equal(await page.inputValue("#notes-filter-id"), '"beta"');
+    assert.equal(await page.inputValue("#notes-filter-tag"), "本地");
+    assert.equal(await page.isDisabled("#notes-save"), false);
+  }));
+
+test("notes errors never display project paths or keys from other entries during an ID lookup", () =>
+  withResidentNotes(async (page, resume) => {
+    await page.fill("#notes-filter-id", "beta");
+    const bad = JSON.parse(journal());
+    bad.entries[0]["PRIVATE_BODY.more"] = "bad";
+    await resume(JSON.stringify(bad));
+    const validation = await page.textContent("#notes-live");
+    await page.evaluate(() => { window.fixture.fault = "read"; });
+    await resume(journal());
+    const access = await page.textContent("#notes-live");
+    assert.doesNotMatch(validation + access, /PRIVATE_|\/private\//u);
+    assert.match(validation, /unknown-field.*\$notes\.entries\[0\]/u);
+    assert.match(access, /读取失败.*上次读取/u);
+    assert.equal(await page.isDisabled("#notes-save"), true);
+    await page.evaluate(() => { window.fixture.fault = ""; });
+    await resume(journal());
+    assert.equal(await page.isDisabled("#notes-save"), false);
+    assert.equal(await page.locator(".note-card").getAttribute("data-note-id"), "beta");
+  }));
+
+test("notes never show a failed first read as an empty or previously filtered project", () =>
+  withResidentNotes(async (page, resume, settle) => {
+    await page.fill("#notes-filter-id", "not-here");
+    await page.fill("#notes-filter-tag", "项目甲");
+    assert.match(await page.textContent("#notes-empty"), /没有匹配/u);
+    await page.evaluate(() => {
+      window.fixture.fault = "list";
+      window.fixture.changeProject("/fixture/second");
+    });
+    await settle();
+    assert.match(await page.textContent("#notes-live"), /读取失败/u);
+    assert.doesNotMatch(await page.textContent("#notes-count"), /0 条/u);
+    assert.doesNotMatch(await page.textContent("#notes-live"), /PRIVATE_|\/private\//u);
+    assert.equal(await page.inputValue("#notes-filter-id"), "");
+    assert.equal(await page.inputValue("#notes-filter-tag"), "");
+    assert.equal(await page.isDisabled("#notes-save"), true);
+    await page.fill("#notes-filter-id", "beta");
+    assert.match(await page.textContent("#notes-empty"), /重新读取/u);
+    await page.evaluate(() => { window.fixture.fault = ""; });
+    await resume(journal());
+    assert.equal(await page.locator(".note-card").getAttribute("data-note-id"), "beta");
+    assert.equal(await page.textContent(".note-card h3"), "同名");
+  }));
+
+test("notes retry an unavailable local reference without exposing the host error", () =>
+  withResidentNotes(async (page, resume) => {
+    const doc = createEmptyNotes("2026-10-01T00:00:00Z");
+    doc.entries.push(createNote({ title: "合成关联", body: "正文", tags: [],
+      links: [{ type: "news", newsItemId: "fixture", fingerprint: "fnv1a32:00000000" }] },
+    { id: "beta", now: doc.updatedAt }));
+    const content = serializeNotes(doc);
+    await page.evaluate(() => { window.fixture.reference = "fail"; });
+    await resume(content);
+    const warning = await page.textContent("#notes-live");
+    assert.match(warning, /部分关联暂不可核对/u);
+    assert.equal(await page.isDisabled("#notes-save"), false);
+    await page.evaluate(() => {
+      const range = document.createRange();
+      range.selectNodeContents(document.querySelector(".note-body"));
+      window.getSelection().removeAllRanges();
+      window.getSelection().addRange(range);
+    });
+    assert.equal(await page.evaluate(() => window.getSelection().toString()), "正文");
+    await resume(content);
+    assert.equal(await page.evaluate(() => window.getSelection().toString()), "正文");
+    await page.evaluate(() => { window.fixture.reference = "missing"; });
+    await resume(content);
+    assert.doesNotMatch(await page.textContent("#notes-live"), /部分关联暂不可核对/u);
+    assert.doesNotMatch(warning, /PRIVATE_|\/private\//u);
+    assert.match(await page.textContent(".notes-resolved-link"), /原关联已不存在/u);
+    await resume(content);
+    assert.equal(await page.evaluate(() => window.fixture.referenceChecks), 3);
   }));
 
 test("notes keyboard cancel returns to the matching ID after an external edit", () =>
