@@ -734,6 +734,43 @@ test("a hidden retry cannot supersede a newer project or start another read", as
   );
 });
 
+test("a late read leaves focus and scrolling alone while the host editor is active", async (t) => {
+  const panel = await fixture(t, "slow", 320);
+  await panel.setViewportSize({ width: 320, height: 220 });
+  await panel.clock.fastForward(12000);
+  await panel.keyboard.press("Tab");
+  assert.equal(await focusId(panel), "retry");
+  const scroll = await panel.evaluate(() => {
+    window.scrollTo(0, document.body.scrollHeight);
+    return window.scrollY;
+  });
+
+  // Chromium keeps the last active control in a visible but unfocused guest.
+  const cdp = await panel.context().newCDPSession(panel);
+  await cdp.send("Emulation.setFocusEmulationEnabled", { enabled: false });
+  const host = await panel.context().newPage();
+  await host.setContent("<textarea>保留待替换内容</textarea>");
+  await host.bringToFront();
+  const editor = host.locator("textarea");
+  await editor.focus();
+  await editor.evaluate((el) => el.setSelectionRange(2, 5, "backward"));
+  assert.equal(await panel.evaluate(() => document.hasFocus()), false);
+  assert.equal(await focusId(panel), "retry");
+  await panel.evaluate(() =>
+    window.__initialContext({
+      appId: "demo-counter",
+      cwd: "/团队".repeat(20),
+      host: "desktop",
+      trusted: true,
+    }),
+  );
+  assert.equal(await panel.locator("#retry").isVisible(), false);
+  assert.notEqual(await focusId(panel), "context-title");
+  assert.ok((await panel.evaluate(() => window.scrollY)) >= scroll);
+  await host.keyboard.insertText("原有");
+  assert.equal(await editor.inputValue(), "保留原有内容");
+});
+
 test("keyboard retry retains a useful focus point without grabbing focus on later events", async (t) => {
   const page = await fixture(t, "failure");
   await page.keyboard.press("Tab");

@@ -23,6 +23,8 @@ const acceptsInput = () => panelVisible && !document.hidden;
 const isImeKey = (event) => event.isComposing || event.keyCode === 229;
 
 function focusWorkspaceStatus() {
+  // A visible guest can remember a focused control while the host owns input.
+  if (!document.hasFocus()) return;
   contextTitle.focus({ preventScroll: true });
   contextTitle.scrollIntoView({ block: "nearest" });
 }
@@ -42,8 +44,7 @@ function updateInput() {
     clearSelectionIn(workspace, command);
   } else if (restoreContextFocus) {
     restoreContextFocus = false;
-    if (document.hasFocus() && document.activeElement === document.body)
-      focusWorkspaceStatus();
+    if (document.activeElement === document.body) focusWorkspaceStatus();
   }
 }
 document.addEventListener("visibilitychange", updateInput);
