@@ -174,9 +174,11 @@ reads **当前项目 → 目录与标识**. You can still verify the project, se
 task UUID and use the standalone commands below.
 
 Click the `jobs --summary` example or press Tab from the expanded heading to
-select it. Copy it into the same project's resident Video Download CLI to
-list shared tasks. Use `:help jobs` there for the available filters. Selecting
-the example in the panel does not execute it or access the clipboard.
+select it. Selecting the example does not execute it or access the clipboard.
+Copy it into the same project's resident Video Download CLI to list shared tasks.
+Use `:commands --read-only 摘要` to find both read commands
+and `:help jobs` for filters. In the `:help status` example, replace
+`<full-uuid>` with the complete task ID from the same project.
 If the directory contains a C0 control character such as a newline, the CLI
 cannot read task records. The panel offers `:status` to verify that directory.
 

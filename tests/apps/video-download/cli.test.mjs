@@ -270,12 +270,22 @@ test("status summary identifies archived tasks hidden from the current project's
   assert.deepEqual(archived, { ...active, archivedAt: 300 });
   assert.doesNotMatch(JSON.stringify(archived), /PRIVATE_MARKER|media\.invalid/);
   assert.deepEqual(await lookup(a), active);
-  const { inputSchemas, inputExamples } = (await main(["ops"])).result;
+  // The resident console searches the published descriptions for Chinese terms.
+  const { inputSchemas, inputExamples, readOnlyCommands } = (await main(["ops"])).result;
+  for (const name of ["jobs", "status"]) {
+    assert.ok(readOnlyCommands.includes(name));
+    assert.match(inputSchemas[name].description, /摘要/);
+  }
   assert.match(inputSchemas.jobs.description, /任务.*未归档|未归档.*任务/);
   assert.match(inputSchemas.jobs.description, /100 条.*保留 #/);
+  for (const term of ["任务列表", "项目目录", "后缀"])
+    assert.ok(inputSchemas.jobs.description.includes(term), term);
   assert.equal(inputExamples.jobs.bySuffix, "jobs --summary --id-suffix '#789abc'");
   assert.match(inputSchemas.status.description, /归档.*archivedAt/);
+  assert.match(inputSchemas.status.description, /<full-uuid>.*替换.*完整任务 ID/);
   assert.equal(inputExamples.status, "status --summary --job <full-uuid>");
+  const command = inputExamples.status.replace("<full-uuid>", id).split(" ");
+  assert.deepEqual((await main([...command, "--project", b])).result, archived);
 });
 
 test("jobs read batches preserve warning order and see external repairs without a new process", async (t) => {

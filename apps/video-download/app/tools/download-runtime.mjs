@@ -1216,9 +1216,11 @@ export async function main(
         readOnlyCommands: ["help", "ops", "jobs", "status"],
         inputSchemas: {
           jobs: {
-            description: "列出当前项目未归档的下载任务和历史记录，最多 100 条。可按状态（如失败）或 ID 末六位筛选。粘贴到面板查找时请保留 #，以免匹配标题或文件名。",
+            description: "当前项目的下载任务列表最多列出 100 条未归档任务和历史记录。jobs --summary 返回含项目目录和任务 UUID 的摘要。可按状态（如失败）或 ID 末六位（后缀）筛选。粘贴后缀到面板查找时请保留 #，以免匹配标题或文件名。",
           },
-          status: { description: "用完整任务 ID 查询状态和轮次。已归档记录带有 archivedAt，不再出现在 jobs 中。" },
+          status: {
+            description: "用下载任务摘要查询状态和轮次。请将示例中的 <full-uuid> 替换为面板显示的完整任务 ID（UUID）或同一项目 jobs --summary 中的 id。已归档记录带有 archivedAt，不再出现在 jobs 中。",
+          },
         },
         inputExamples: {
           jobs: { failed: "jobs --summary --status failed", bySuffix: "jobs --summary --id-suffix '#789abc'" },
