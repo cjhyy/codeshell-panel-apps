@@ -521,10 +521,22 @@ test("layer browser touch scroll keeps the filter visible and explicit controls 
     return state;
   }, start);
   const cdp = await page.context().newCDPSession(page);
-  await cdp.send("Input.synthesizeScrollGesture", {
-    ...start, yDistance: -220,
-    gestureSourceType: "touch", preventFling: true, speed: 500,
+  // On Linux headless Chromium synthesizeScrollGesture can emit pointer moves
+  // without any touchmove, even on a plain overflow:auto element. Drive one
+  // finger through the same 220px swipe, slowing down before release.
+  const touch = (type, offset = 0) => cdp.send("Input.dispatchTouchEvent", {
+    type, touchPoints: type === "touchEnd" ? [] : [{ id: 1, x: start.x, y: start.y - offset }],
   });
+  const frameTime = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(resolve)));
+  const distance = 220, duration = distance / 500 * 1000;
+  await touch("touchStart");
+  const first = await frameTime();
+  let progress = 0;
+  while (progress < 1) {
+    progress = Math.min(1, ((await frameTime()) - first) / duration);
+    await touch("touchMove", distance * (1 - (1 - progress) ** 2));
+  }
+  await touch("touchEnd");
   await page.waitForFunction(state => state.ended, gesture);
   assert.ok(await list.evaluate(el => el.scrollTop > 100));
   assert.equal(await page.locator("#layer-filter").isVisible(), true);
