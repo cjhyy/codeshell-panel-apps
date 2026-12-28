@@ -45,9 +45,11 @@ const designPath = {
   ...text,
   description: "Portable project-relative designs/*.codesign.json path.",
 };
+// Single quotes survive the JSON printed by ops, :help and argument errors.
+const filterExample = "run list --filter '首页'";
 const pathExamples = new Map([
-  ["inspect", 'run inspect --path "designs/首页.codesign.json"'],
-  ["brief", 'run brief --path "docs/产品需求.md"'],
+  ["inspect", "run inspect --path 'designs/首页.codesign.json'"],
+  ["brief", "run brief --path 'docs/产品需求.md'"],
 ]);
 const lookupHint = "先用 run list 查找当前项目的设计文件路径。";
 const switchProjectHint = "切换项目请用 :quit 退出，在目标项目中重开。";
@@ -79,14 +81,16 @@ export const operations = [
     name: "inspect",
     readOnly: true,
     description: `查看已保存设计文件的版本 revision、当前页 activePageId 和页面列表。${lookupHint}` +
-      '常驻控制台中，路径含引号时请将 path 的值作为 JSON 数组的最后一项，例如 ["run","inspect","--path","designs/首页.codesign.json"]。' +
-      ` Read saved revision, page catalog and document metadata. Use ${pathExamples.get("inspect")} or --input-file request.json.`,
+      `示例 ${pathExamples.get("inspect")}，请替换为实际路径。` +
+      '路径含引号时可在常驻控制台输入 JSON 数组（下例需先解除帮助文本的 JSON 转义） ["run","inspect","--path","designs/首页.codesign.json"]。' +
+      " Read saved revision, page catalog and document metadata. JSON request files use --input-file request.json.",
     inputSchema: schema({ path: designPath }, ["path"]),
   },
   {
     name: "read",
     readOnly: true,
-    description: "Read a saved document, page or node subtree; stdout is bounded to 1 MiB.",
+    description: "读取已保存的设计、页面或图层子树。先准备包含 path 的请求文件 request.json，再运行 run read --input-file request.json。 " +
+      "Read a saved document, page or node subtree. Output is bounded to 1 MiB.",
     inputSchema: schema(
       {
         path: designPath,
@@ -100,7 +104,8 @@ export const operations = [
   {
     name: "validate",
     readOnly: true,
-    description: "Audit every saved page and report bounded diagnostics for an existing prototype companion.",
+    description: "校验已保存的设计和原型。先准备包含 path 的请求文件 request.json，再运行 run validate --input-file request.json。 " +
+      "Audit every saved page and report bounded diagnostics for an existing prototype companion.",
     inputSchema: schema({ path: designPath }, ["path"]),
   },
   ...["svg", "frontend"].map((name) => ({
@@ -126,14 +131,16 @@ export const operations = [
     name: "brief",
     readOnly: true,
     description:
-      `Parse a Markdown, MDX or text PRD. Use ${pathExamples.get("brief")} or --input-file request.json. A leading [id:req-name] preserves an authored requirement ID. Other requirements keep legacy positional IDs.`,
+      `读取产品需求文档。示例 ${pathExamples.get("brief")}，请替换为实际路径。 ` +
+      "Parse a Markdown, MDX or text PRD. JSON request files use --input-file request.json. A leading [id:req-name] preserves an authored requirement ID. Other requirements keep legacy positional IDs.",
     inputSchema: schema({ path: text }, ["path"]),
   },
   {
     name: "compare",
     readOnly: true,
     description:
-      "Compare two saved Design v3 pages by geometry and styles; does not compute pixel similarity.",
+      "对比两份已保存的设计。先准备包含 path 和 actual_path 的请求文件 compare.json，再运行 run compare --input-file compare.json。 " +
+      "Compare two saved Design v3 pages by geometry and styles. Does not compute pixel similarity.",
     inputSchema: schema(
       { path: designPath, actual_path: designPath, page_id: pageId, actual_page_id: pageId },
       ["path", "actual_path"],
@@ -160,8 +167,8 @@ export const operations = [
     name: "list",
     readOnly: true,
     description:
-      `用 run list 列出当前项目已保存的设计文件路径，或用 run list --filter "首页" 查找路径片段。${openPathHint}${switchProjectHint} ` +
-      "List saved design paths and metadata under designs/ without a request file. Full designs/*.codesign.json paths must match exactly. Use run inspect --path to inspect a design.",
+      `用 run list 列出当前项目已保存的设计文件路径，或用 ${filterExample} 查找路径片段。${openPathHint}${switchProjectHint} ` +
+      "List saved design paths and metadata under designs/ without a request file. Full designs/*.codesign.json paths must match exactly. See :help run inspect for versions and pages.",
     inputSchema: schema({}, []),
   },
 ];
@@ -543,7 +550,7 @@ function parse(argv) {
     if (!value && flag === "--path" && pathExamples.has(name))
       throw fail("INVALID_ARGUMENT", `--path 后缺少文件路径。${requestHint(name)}`);
     if (!value && name === "list" && flag === "--filter")
-      throw fail("INVALID_ARGUMENT", '--filter 后缺少路径片段。试试 run list --filter "首页"，或用 run list 列出全部可见路径。');
+      throw fail("INVALID_ARGUMENT", `--filter 后缺少路径片段。试试 ${filterExample}，或用 run list 列出全部可见路径。`);
     if (
       !flags.includes(flag) ||
       !value ||

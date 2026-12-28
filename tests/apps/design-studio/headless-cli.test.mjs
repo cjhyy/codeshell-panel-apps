@@ -122,6 +122,39 @@ test("installed package discovers CLI schemas without a webview, dependencies or
   assert.deepEqual(await readdir(f.project), []);
 });
 
+test("read-only help exposes actual flags and pasteable examples in the raw JSON text", async t => {
+  const f = await fixture(t);
+  const { main } = await import(pathToFileURL(join(f.installed, "app/tools/design-studio.mjs")));
+  const run = (...args) => main(["run", ...args], { cwd: f.project });
+  const { output, value: catalog } = await f.invoke(["ops"]);
+  const reads = catalog.result.filter(op => op.readOnly);
+  const find = term => reads.filter(op => op.description.includes(term)).map(op => op.name);
+  // Both :help and ops display JSON. Pasting a backslash-escaped quote
+  // into the console's ordinary argument mode changes the literal path.
+  const design = "designs/首页.codesign.json", brief = "docs/产品需求.md";
+  await f.put(design, JSON.stringify(document("Home")));
+  await f.put(brief, "# 需求\n## 目标\n- 提交订单\n");
+  const before = await readdir(f.project, { recursive: true });
+  for (const [name, flag, value] of [
+    ["list", "--filter", "首页"], ["inspect", "--path", design], ["brief", "--path", brief],
+  ]) {
+    const example = `run ${name} ${flag} '${value}'`;
+    assert.ok(output.includes(example), example);
+    await assert.rejects(run(name, flag), error =>
+      error.code === "INVALID_ARGUMENT" && JSON.stringify(error.message).includes(example));
+    const receipt = await run(name, flag, value);
+    assert.equal(receipt.ok, true);
+    if (name === "list") assert.equal(receipt.result.suggestedPath, design);
+  }
+  assert.deepEqual(find("--path"), ["inspect", "brief"]);
+  assert.deepEqual(find("--filter"), ["list"]);
+  for (const [name, keyword] of [["read", "读取"], ["validate", "校验"], ["compare", "对比"]]) {
+    assert.ok(find(keyword).includes(name));
+    assert.ok(find("--input-file").includes(name));
+  }
+  assert.deepEqual(await readdir(f.project, { recursive: true }), before);
+});
+
 test("project lookup help recovers from bad arguments and a stale path after reopening elsewhere", async t => {
   const f = await fixture(t);
   const { main } = await import(pathToFileURL(join(f.installed, "app/tools/design-studio.mjs")));
