@@ -4943,7 +4943,7 @@ function renderDesignFileRows(container, files, { closeDialog = false, query = "
     const empty = document.createElement("div");
     empty.className = "files-empty";
     empty.textContent = safeDesignPath(query)
-      ? "列表中没有这条完整路径。请核对文件位置和大小写，或改用文件名查找。"
+      ? "列表中没有这条完整路径。请核对大小写，或按回车刷新列表并打开此文件。"
       : query ? "没有匹配的设计文件，试试文件名或目录。" : "还没有设计文件。编辑画布后会自动保存。";
     container.append(empty);
     return;
@@ -5102,11 +5102,13 @@ async function showFiles() {
   elements.filesList.replaceChildren();
   elements.filesList.removeAttribute("aria-busy");
   elements.workspaceSummary.textContent = "正在读取工作区…";
-  elements.fileSearch.value = "";
   fileDialogInventory = request;
   fileSwitchStatus("正在读取文件…");
-  elements.filesDialog.showModal();
-  elements.fileSearch.focus();
+  if (!elements.filesDialog.open) {
+    elements.fileSearch.value = "";
+    elements.filesDialog.showModal();
+    elements.fileSearch.focus();
+  }
   try {
     const inventory = await loadDesignFileInventory({ force: true });
     if (request !== fileDialogInventory || !elements.filesDialog.open) return;
@@ -7466,13 +7468,35 @@ elements.filesDialog.addEventListener("close", () => {
   if (!elements.filesDialog.open) releasePendingFileOpen(elements.filesList);
 });
 function bindFileNavigation(search, list) {
+  const picker = list === elements.filesList;
+  const inventory = () => picker ? fileDialogInventory : repoFileInventory;
+  let retryRequest = null;
+  const cancelRetry = () => { retryRequest = null; };
+  search.addEventListener("blur", cancelRetry);
+  search.addEventListener("compositionstart", cancelRetry);
   const render = () => {
+    cancelRetry();
     // Only a user changing this filter supersedes a pending choice. Autosave
     // can also refresh the list while the selected file is still loading.
     releasePendingFileOpen(list);
-    renderFileInventory(list === elements.filesList);
+    renderFileInventory(picker);
   };
   const options = () => [...list.querySelectorAll('.file-row:not(:disabled):not([aria-disabled="true"])')];
+  // A CLI may have created the exact file while this inventory was hidden.
+  // Refresh on explicit Enter only, and never open a different first match.
+  const retryPath = async () => {
+    const path = designFileSearchQuery(search.value);
+    if (!safeDesignPath(path) || !inventory()?.files || fileSwitchPending || workspaceLoading) return;
+    const refresh = picker ? showFiles() : refreshRepoFilesPanel({ force: true });
+    const request = inventory();
+    retryRequest = request;
+    await refresh;
+    if (request !== retryRequest) return;
+    cancelRetry();
+    if (request !== inventory() || !panelVisible() || document.activeElement !== search) return;
+    const match = options()[0];
+    if (match?.dataset.path === path) match.click();
+  };
   // Starting a replacement still cancels a slow open. Re-enable the same
   // matches until the replacement is confirmed.
   search.addEventListener("input", () => {
@@ -7490,8 +7514,10 @@ function bindFileNavigation(search, list) {
     if (!["ArrowDown", "ArrowUp", "Enter"].includes(event.key)) return;
     event.preventDefault();
     const rows = options();
-    if (event.key === "Enter") rows[0]?.click();
-    else rows.at(event.key === "ArrowUp" ? -1 : 0)?.focus();
+    if (event.key === "Enter") {
+      if (rows.length) rows[0].click();
+      else if (!event.repeat) void retryPath();
+    } else rows.at(event.key === "ArrowUp" ? -1 : 0)?.focus();
   });
   // One Tab stop for the list, including after pointer selection.
   list.addEventListener("focusin", (event) => {

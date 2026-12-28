@@ -666,6 +666,72 @@ test("the picker accepts a copied CLI JSON path with embedded quotes and opens o
   assert.deepEqual(f.errors, []);
 });
 
+for (const drawer of [false, true]) {
+  test(`Enter rechecks a missing CLI path after returning to the ${drawer ? "drawer" : "picker"} at 320px`, { timeout: 9000 }, async t => {
+    const target = 'designs/方案 "B"/首页.codesign.json', archive = "designs/归档/" + target;
+    const f = await fixture(t, { extraFiles: [[archive, source("归档")]] });
+    const { page } = f;
+    await page.setViewportSize({ width: 320, height: 568 });
+    if (drawer) {
+      await page.locator("#toggle-inspector").press("Enter");
+      await page.keyboard.press("End");
+      await page.keyboard.press("Tab");
+    } else await page.keyboard.press("Control+o");
+    const search = page.locator(drawer ? "#repo-file-search" : "#design-file-search");
+    const list = page.locator(drawer ? "#repo-files-list" : "#files-list");
+    const rows = list.locator(".file-row");
+    await rows.first().waitFor();
+    const listings = () => f.calls.filter(call => call.method === "workspace.list").length;
+    const before = listings();
+    await page.keyboard.insertText("不存在的片段");
+    await page.keyboard.press("Enter");
+    await page.keyboard.press("Escape");
+    assert.equal(await rows.count(), 3);
+    await page.keyboard.insertText(JSON.stringify(target));
+    assert.equal(await rows.count(), 0);
+    await page.evaluate(() => window.showPanel(false));
+    f.files.set("/project/A:" + target, source("CLI 新建"));
+    await page.evaluate(() => window.showPanel(true));
+    assert.equal(await search.inputValue(), JSON.stringify(target));
+    assert.equal(listings(), before);
+    await page.keyboard.press("Enter");
+    await page.waitForFunction(path => document.querySelector("#document-path").value === path,
+      target, { timeout: 2200 });
+    assert.equal(listings(), before + 1);
+    assert.equal(await page.locator("#prop-document-name").inputValue(), "CLI 新建");
+    assert.equal(f.calls.some(call => call.method === "workspace.readText" && call.path === archive), false);
+    noWrites(f);
+    assert.deepEqual(f.errors, []);
+  });
+}
+
+test("clearing an exact path cancels the pending open even if the same path is pasted again", { timeout: 8000 }, async t => {
+  const f = await fixture(t);
+  const { page } = f;
+  const target = "designs/新增/首页.codesign.json";
+  await page.setViewportSize({ width: 320, height: 568 });
+  await page.keyboard.press("Control+o");
+  const rows = page.locator("#files-list .file-row");
+  await rows.first().waitFor();
+  await page.keyboard.insertText(JSON.stringify(target));
+  assert.match(await page.locator("#files-list").innerText(), /回车刷新/u);
+  const listing = f.pauseCall("workspace.list", ({ path }) => path === "designs");
+  await page.keyboard.press("Enter");
+  await listing.entered;
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("Escape");
+  assert.equal(await page.locator("#design-file-search").inputValue(), "");
+  await page.keyboard.insertText(JSON.stringify(target));
+  f.files.set("/project/A:" + target, source("新增"));
+  listing.release();
+  await rows.waitFor();
+  assert.equal(await rows.getAttribute("data-path"), target);
+  assert.equal(await page.locator("#document-path").inputValue(), initialPath);
+  assert.equal(f.calls.some(call => call.method === "workspace.readText" && call.path === target), false);
+  noWrites(f);
+  assert.deepEqual(f.errors, []);
+});
+
 test("the file drawer keeps the current document if a pasted path was removed but an archive remains", async t => {
   const original = "designs/产品界面/首页.codesign.json";
   const archive = "designs/archive/" + original;
@@ -680,6 +746,7 @@ test("the file drawer keeps the current document if a pasted path was removed bu
     await search.fill(value);
     assert.equal(await page.locator("#repo-files-list .file-row").count(), 0);
     await search.press("Enter");
+    await page.locator("#repo-files-list .files-empty").waitFor();
     assert.equal(await page.locator("#document-path").inputValue(), initialPath);
     assert.match(await page.locator("#repo-files-list").innerText(), /完整路径/u);
   }
