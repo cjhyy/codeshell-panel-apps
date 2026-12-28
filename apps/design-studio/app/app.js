@@ -4998,7 +4998,12 @@ function renderDesignFileRows(container, files, { closeDialog = false, query = "
       const transition = { epoch: expectedEpoch, container, applied: false };
       fileSwitchPending = transition;
       container.setAttribute("aria-busy", "true");
-      for (const row of container.querySelectorAll("button")) row.disabled = true;
+      // Native disabling blurs the focused option and sends Delete to the
+      // canvas. Keep that option focused; fileSwitchPending blocks repeats.
+      for (const row of container.querySelectorAll("button")) {
+        if (row === document.activeElement) row.setAttribute("aria-disabled", "true");
+        else row.disabled = true;
+      }
       if (closeDialog) fileSwitchStatus("正在保存当前修改并切换文件…");
       const cancelled = () => fileSwitchPending !== transition ||
         (closeDialog && (inventory !== fileDialogInventory || !elements.filesDialog.open));
@@ -5020,7 +5025,10 @@ function renderDesignFileRows(container, files, { closeDialog = false, query = "
           fileSwitchPending = null;
           if (expectedEpoch !== workspaceEpoch || (closeDialog && inventory !== fileDialogInventory)) return;
           container.removeAttribute("aria-busy");
-          for (const row of container.querySelectorAll("button")) row.disabled = false;
+          for (const row of container.querySelectorAll("button")) {
+            row.disabled = false;
+            row.removeAttribute("aria-disabled");
+          }
           if (document.activeElement === document.body) {
             if (button.isConnected) button.focus();
             else if (!closeDialog && !elements.repoFilesTab.hidden) elements.repoFileSearch.focus();
@@ -7464,7 +7472,7 @@ function bindFileNavigation(search, list) {
     releasePendingFileOpen(list);
     renderFileInventory(list === elements.filesList);
   };
-  const options = () => [...list.querySelectorAll(".file-row:not(:disabled)")];
+  const options = () => [...list.querySelectorAll('.file-row:not(:disabled):not([aria-disabled="true"])')];
   // Starting a replacement still cancels a slow open. Re-enable the same
   // matches until the replacement is confirmed.
   search.addEventListener("input", () => {

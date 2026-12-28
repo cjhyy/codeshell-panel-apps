@@ -485,6 +485,44 @@ for (const change of ["selection", "property edit"]) {
   });
 }
 
+for (const drawer of [false, true]) {
+  test(`a slow ${drawer ? "drawer" : "picker"} open keeps keyboard focus on the requested CLI path`, { timeout: 10000 }, async t => {
+    const target = 'designs/方案 "B"/首页.codesign.json', archive = "designs/归档/" + target;
+    const f = await residentLayers(t, { clock: true, extraFiles: [[target, source("目标")], [archive, source("归档")]] });
+    const { page } = f;
+    await page.setViewportSize({ width: 320, height: 568 });
+    await page.locator("#toggle-layers").click();
+    await page.locator('.layer-row[data-id="title"]').click();
+    await page.keyboard.press("Escape");
+    if (drawer) {
+      await page.locator("#toggle-inspector").press("Enter");
+      await page.keyboard.press("End");
+      await page.keyboard.press("Tab");
+    } else await page.keyboard.press("Control+o");
+    const rows = page.locator(drawer ? "#repo-files-list .file-row" : "#files-list .file-row");
+    await rows.first().waitFor();
+    await page.keyboard.insertText(JSON.stringify(target));
+    await page.keyboard.press("ArrowDown");
+    const read = f.pauseCall("workspace.readText", ({ path }) => path === target);
+    await page.keyboard.press("Enter");
+    await read.entered;
+    await page.evaluate(() => { window.showPanel(false); window.showPanel(true); });
+    for (const key of ["ArrowRight", "Backspace", "Delete", "Enter"]) await page.keyboard.press(key);
+    await page.clock.runFor(1200);
+    await page.evaluate(() => window.codeshellPanel.call("workspace.info", {}));
+    assert.equal(f.calls.some(call => call.method === "workspace.writeText"), false);
+    assert.equal(await page.locator(".layer-row").count(), 2);
+    assert.equal(await page.evaluate(() => document.activeElement.dataset.path), target);
+    assert.equal(await rows.isDisabled(), true);
+    assert.equal(f.calls.filter(call => call.method === "workspace.readText" && call.path === target).length, 1);
+    read.release();
+    await page.waitForFunction(path => document.querySelector("#document-path").value === path, target);
+    assert.equal(await page.locator("#prop-document-name").inputValue(), "目标");
+    assert.equal(f.calls.some(call => call.method === "workspace.readText" && call.path === archive), false);
+    assert.deepEqual(f.errors, []);
+  });
+}
+
 for (const change of ["reorder", "removal", "focus change"]) {
   test(`file drawer keeps keys off the canvas during an autosave refresh and ${change}`, { timeout: 9000 }, async t => {
     const target = "designs/B/首页.codesign.json", other = "designs/A/首页.codesign.json";
