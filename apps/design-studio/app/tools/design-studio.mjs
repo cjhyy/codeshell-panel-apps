@@ -50,6 +50,7 @@ const pathExamples = new Map([
 ]);
 const lookupHint = "先用 run list 查找当前项目的设计文件路径。";
 const projectHint = "在常驻控制台用 :status 核对项目。切换项目请用 :quit 退出，在目标项目中重开。";
+const openPathHint = "在同一项目的 Design Studio 按 Ctrl+O 或 ⌘O，粘贴 path 的值（可保留双引号）并按回车。";
 const requestHint = (name) =>
   (name === "inspect" ? lookupHint : "") +
   `--input-file 需要 JSON 请求文件。直接读取项目文件时可用 --path，例如 ${pathExamples.get(name)}。`;
@@ -75,7 +76,9 @@ export const operations = [
   {
     name: "inspect",
     readOnly: true,
-    description: `查看设计文件的版本和页面。${lookupHint} Read saved revision, page catalog and document metadata. Use ${pathExamples.get("inspect")} or --input-file request.json.`,
+    description: `查看已保存设计文件的版本 revision、当前页 activePageId 和页面列表。${lookupHint}` +
+      '常驻控制台中，路径含引号时请将 path 的值作为 JSON 数组的最后一项，例如 ["run","inspect","--path","designs/首页.codesign.json"]。' +
+      ` Read saved revision, page catalog and document metadata. Use ${pathExamples.get("inspect")} or --input-file request.json.`,
     inputSchema: schema({ path: designPath }, ["path"]),
   },
   {
@@ -155,7 +158,7 @@ export const operations = [
     name: "list",
     readOnly: true,
     description:
-      `用 run list 列出当前项目的设计文件路径，或用 run list --filter "首页" 查找路径片段。${projectHint} ` +
+      `用 run list 列出当前项目已保存的设计文件路径，或用 run list --filter "首页" 查找路径片段。${projectHint}${openPathHint} ` +
       "List saved design paths and metadata under designs/ without a request file. Full designs/*.codesign.json paths must match exactly. Use run inspect --path to inspect a design.",
     inputSchema: schema({}, []),
   },
@@ -416,7 +419,7 @@ export async function runOperation(project, name, input, { filter } = {}) {
     const files = filter ? visibleDesignFiles(discovered, { query: filter }) : discovered;
     let nextStep;
     if (files.length)
-      nextStep = (truncated ? "仅列出部分文件。" : "") + "在同一项目的 Design Studio 按 Ctrl+O 或 ⌘O，粘贴文件路径并按回车。";
+      nextStep = (truncated ? "仅列出部分文件。" : "") + openPathHint;
     else if (filter)
       nextStep = truncated
         ? "已列出的部分路径中没有匹配项。若知道完整设计路径，可用 run inspect --path 指定文件。"

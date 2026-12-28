@@ -107,9 +107,13 @@ test("installed package discovers CLI schemas without a webview, dependencies or
   assert.equal(list.readOnly, true);
   assert.match(list.description, /--filter/u);
   // The resident console matches :commands keywords against these descriptions.
-  for (const keyword of ["查找", "项目", "设计文件", "路径"]) assert.ok(list.description.includes(keyword));
+  for (const keyword of ["查找", "项目", "设计文件", "路径", "已保存", "Ctrl+O"]) assert.ok(list.description.includes(keyword));
   const inspect = result.value.result.find((op) => op.name === "inspect");
   assert.match(inspect.description, /查看.*设计.*run list/u);
+  for (const keyword of ["已保存", "revision", "activePageId"]) assert.ok(inspect.description.includes(keyword));
+  const example = JSON.parse(inspect.description.match(/\[[^\]]+\]/u)[0]);
+  assert.deepEqual(example.slice(0, 3), ["run", "inspect", "--path"]);
+  assert.equal(example.length, 4);
   for (const name of ["inspect", "brief"])
     assert.match(result.value.result.find((op) => op.name === name).description, /--path/u);
   assert.deepEqual(list.inputSchema.required, []);
@@ -179,6 +183,7 @@ test("run list needs no request, leaves an empty project untouched and refreshes
   assert.deepEqual(listing.files.map((file) => file.path).sort(), [path, nested, "designs/partial.codesign.json"].sort());
   assert.ok(listing.files.every((file) => file.size > 0 && Number.isFinite(file.modifiedAt)));
   assert.match(listing.nextStep, /Ctrl\+O/u);
+  assert.match(listing.nextStep, /path.*双引号/u);
   assert.equal((await f.run("inspect", { path: nested })).value.result.name, "Mobile");
 });
 

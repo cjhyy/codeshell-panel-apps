@@ -4901,13 +4901,27 @@ function fileSwitchStatus(message, kind = "idle") {
   status.dataset.kind = kind;
 }
 
+function designFileSearchQuery(value) {
+  const query = value.trim();
+  // A copied CLI path can include the JSON delimiters or just its escaped
+  // contents. Decode complete design paths only, keeping fragments literal.
+  const quoted = query.startsWith('"') && query.endsWith('"');
+  if (!quoted && !(query.startsWith("designs/") && query.includes("\\"))) return query;
+  try {
+    const path = JSON.parse(quoted ? query : `"${query}"`);
+    return safeDesignPath(path) ? path : query;
+  } catch {
+    return query;
+  }
+}
+
 function renderFileInventory(closeDialog) {
   const inventory = closeDialog ? fileDialogInventory : repoFileInventory;
   if (!inventory?.files || inventory.epoch !== workspaceEpoch) return;
   // A delayed inventory can arrive while the user is still choosing a word.
   const search = closeDialog ? elements.fileSearch : elements.repoFileSearch;
-  const query = (composition?.target === search && compositionIsCurrent(composition)
-    ? composition.value : search.value).trim();
+  const query = designFileSearchQuery(composition?.target === search && compositionIsCurrent(composition)
+    ? composition.value : search.value);
   const files = visibleDesignFiles(inventory.files, {
     query,
     activePath: currentSourcePath,

@@ -636,6 +636,36 @@ test("a pasted CLI path cannot open or write a newer same-named archive at 320px
   assert.deepEqual(f.errors, []);
 });
 
+test("the picker accepts a copied CLI JSON path with embedded quotes and opens only its latest saved pages", async t => {
+  const original = `designs/方案 "B" 与 O'Reilly/首页.codesign.json`;
+  const archive = "designs/归档/" + original;
+  const f = await fixture(t, { extraFiles: [[archive, source("归档")], [original, source("旧版")]] });
+  const { page } = f;
+  await page.setViewportSize({ width: 320, height: 568 });
+  await page.keyboard.press("Control+o");
+  const search = page.locator("#design-file-search"), rows = page.locator("#files-list .file-row");
+  await rows.first().waitFor();
+  await search.fill('"B"');
+  assert.equal(await rows.count(), 2, "quoted fragments remain literal");
+  const token = JSON.stringify(original);
+  for (const value of [token.slice(1, -1), token]) {
+    await search.fill(value);
+    assert.deepEqual(await rows.evaluateAll(rows => rows.map(row => row.dataset.path)), [original]);
+  }
+  const latest = JSON.parse(source("已更新"));
+  latest.pages.push({ id: "page-2", name: "移动版", children: [] });
+  latest.activePageId = "page-2";
+  f.files.set("/project/A:" + original, JSON.stringify(latest));
+  await search.press("Enter");
+  await page.waitForFunction(() => !document.querySelector("#files-dialog").open);
+  assert.equal(await page.locator("#document-path").inputValue(), original);
+  assert.equal(await page.locator("#prop-document-name").inputValue(), latest.name);
+  assert.equal(await page.locator("#active-page").inputValue(), latest.activePageId);
+  assert.equal(f.calls.some(c => c.method === "workspace.readText" && c.path === archive), false);
+  noWrites(f);
+  assert.deepEqual(f.errors, []);
+});
+
 test("the file drawer keeps the current document if a pasted path was removed but an archive remains", async t => {
   const original = "designs/产品界面/首页.codesign.json";
   const archive = "designs/archive/" + original;
@@ -646,11 +676,13 @@ test("the file drawer keeps the current document if a pasted path was removed bu
   await page.locator("#repo-files-tab-button").click();
   await page.locator("#repo-files-list .file-row").first().waitFor();
   const search = page.locator("#repo-file-search");
-  await search.fill(original);
-  assert.equal(await page.locator("#repo-files-list .file-row").count(), 0);
-  await search.press("Enter");
-  assert.equal(await page.locator("#document-path").inputValue(), initialPath);
-  assert.match(await page.locator("#repo-files-list").innerText(), /完整路径/u);
+  for (const value of [original, JSON.stringify(original)]) {
+    await search.fill(value);
+    assert.equal(await page.locator("#repo-files-list .file-row").count(), 0);
+    await search.press("Enter");
+    assert.equal(await page.locator("#document-path").inputValue(), initialPath);
+    assert.match(await page.locator("#repo-files-list").innerText(), /完整路径/u);
+  }
   await search.fill("首页");
   assert.equal(await page.locator("#repo-files-list .file-copy span").textContent(), archive);
   noWrites(f);

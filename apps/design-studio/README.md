@@ -543,8 +543,8 @@ to check the project and `:commands 设计` to find the lookup commands. To swit
 projects, enter `:quit`, reopen the console in the new project and check
 `:status` again. Enter `:help run list` for the schema, then `run list`. Save a
 design in the same project and repeat the command to see the new path. To open
-a listed design, press **Ctrl+O** or **⌘O** in Design Studio, paste its path
-and press Enter.
+a listed design, press **Ctrl+O** or **⌘O** in Design Studio and paste its
+`path` value. You can include the surrounding JSON quotes. Press Enter to open it.
 
 In the resident console, you can narrow a long list and read a chosen file
 directly. Quote paths that contain spaces.
@@ -554,6 +554,16 @@ run list --filter "迭代 05/Checkout"
 run inspect --path "designs/迭代 05/Checkout 桌面端.codesign.json"
 run brief --path "需求 草稿/订单录入.md"
 ```
+
+If the path contains quotation marks, paste the complete JSON string from
+`run list` as the final item in a console argument array.
+
+```text
+["run","inspect","--path","designs/方案 \"B\" 与 O'Reilly/首页.codesign.json"]
+```
+
+Check `revision` for the saved file version and `activePageId` for the page
+that was active when saved. Unsaved desktop edits are excluded.
 
 `--filter` searches within the same discovery limits as `run list`. Path fragments
 match literally, ignoring case, with the most recently modified matches first.
