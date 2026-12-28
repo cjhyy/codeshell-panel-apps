@@ -548,6 +548,9 @@ a listed design, press **Ctrl+O** or **⌘O** in Design Studio. Use **项目路�
 with `project` in `:status`. The same relative path can exist in multiple
 projects. Once the directories match, paste the `path` value into the search
 box and press Enter. You can include the surrounding JSON quotes.
+If the project path control shows **JSON**, compare the entire quoted string
+with `project` in `:status`. The panel escapes line breaks and direction
+controls for display and opens files using the original directory.
 
 In the resident console, you can narrow a long list and read a chosen file
 directly. Quote paths that contain spaces.

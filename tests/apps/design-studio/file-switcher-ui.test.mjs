@@ -497,6 +497,56 @@ test("keyboard users can verify same-named projects against CLI :status at 320px
   assert.deepEqual(f.errors, []);
 });
 
+test("320px project paths match CLI control escapes while opening designs in the literal directory", { timeout: 10000 }, async t => {
+  const f = await setup(t);
+  const { page } = f;
+  await page.setViewportSize({ width: 320, height: 568 });
+  const controls = '/项目/目录\u202eLIVE\u2066"设计"\u2069\u009b\u2028\r\n\t\\n\u001b';
+  const quoted = '"/项目/目录\\u202eLIVE\\u2066\\"设计\\"\\u2069\\u009b\\u2028\\r\\n\\t\\\\n\\u001b"';
+  const literal = "/项目/目录  \\u202eLIVE\\n\\t  ";
+  for (const root of [controls, literal]) {
+    const json = root === controls, expected = json ? quoted : literal;
+    f.files.set(root + ":" + defaultPath, source("Default"));
+    f.files.set(root + ":" + secondPath, source("Target"));
+    await page.evaluate(cwd => window.switchAutosaveProject(cwd), root);
+    await page.waitForFunction(() => !document.querySelector(".workspace").inert &&
+      document.querySelector("#prop-document-name").value === "Default");
+    const check = async id => {
+      const field = page.locator("#" + id + "-project-path");
+      const copy = await field.evaluate(el => {
+        el.select();
+        return el.value.slice(el.selectionStart, el.selectionEnd);
+      });
+      assert.equal(copy, expected);
+      assert.equal(json ? JSON.parse(copy) : copy, root);
+      assert.equal(await field.evaluate(el => el.clientWidth > 0 && el.clientWidth === el.scrollWidth), true);
+      assert.equal(await field.evaluate(el => el.previousElementSibling.innerText.includes("JSON")), json);
+    };
+    await page.keyboard.press("Control+o");
+    await page.locator("#files-list .file-row").first().waitFor();
+    await page.keyboard.press("Shift+Tab");
+    await page.keyboard.press("Enter");
+    await check("picker");
+    const label = json ? quoted.replace("/项目/", "") : literal.slice("/项目/".length);
+    assert.ok((await page.locator("#workspace-summary").innerText()).startsWith(label));
+    assert.ok((await page.locator("#repo-link-state").getAttribute("title")).endsWith(expected));
+    await page.keyboard.press("Escape");
+    await page.locator("#files-dialog").waitFor({ state: "hidden" });
+    await page.locator("#toggle-inspector").press("Enter");
+    await page.keyboard.press("End");
+    await page.locator("#repo-files-tab .file-project button").press("Space");
+    await check("repo");
+    await page.locator("#repo-files-list .file-row").first().waitFor();
+    await page.locator("#repo-file-search").fill(secondPath);
+    await page.locator("#repo-file-search").press("Enter");
+    await page.waitForFunction(() => !document.querySelector(".workspace").classList.contains("inspector-open"));
+    assert.equal(f.calls.filter(c => c.method === "workspace.readText" && c.path === secondPath).at(-1).scope, root);
+    assert.equal(await page.locator("#prop-document-name").inputValue(), "Target");
+  }
+  noWrites(f);
+  assert.deepEqual(f.errors, []);
+});
+
 test("project paths are cleared on hide and close without repeating keys into a restored picker", { timeout: 10000 }, async t => {
   const f = await setup(t);
   const { page } = f;

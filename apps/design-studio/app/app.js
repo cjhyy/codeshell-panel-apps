@@ -1386,7 +1386,7 @@ function setRepoLinkState(message, kind = "idle") {
   elements.repoLinkState.dataset.kind = kind;
   const root = context.cwd ?? workspaceInfo?.root;
   elements.repoLinkState.title = window.codeshellPanel?.call
-    ? root ? `当前 Repo：${root}` : "尚未连接 Repo"
+    ? root ? `当前 Repo：${projectDisplayText(root)}` : "尚未连接 Repo"
     : "保存到此浏览器的 IndexedDB；未写入 CodeShell 或真实仓库文件。请保留完整备份。";
 }
 
@@ -1395,7 +1395,7 @@ function updateRepoLinkState() {
     setRepoLinkState("Repo 未连接", "error");
     return;
   }
-  const name = workspaceInfo?.name ?? context.cwd?.split("/").filter(Boolean).at(-1) ?? "Repo";
+  const name = projectDisplayText(workspaceInfo?.name ?? context.cwd?.split("/").filter(Boolean).at(-1) ?? "Repo");
   const branch = workspaceInfo?.gitBranch;
   setRepoLinkState(branch ? `${name} · ${branch}` : name, "linked");
 }
@@ -4853,9 +4853,18 @@ async function discoverDesignFiles() {
   return fileDiscoveryCache;
 }
 
+function projectDisplayText(value) {
+  // A textarea normalizes CR and CRLF to LF. Use the console's :status
+  // string spelling for controls only, keeping literal backslashes intact.
+  const controls = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/gu;
+  if (!controls.test(value)) return value;
+  return JSON.stringify(value).replace(controls,
+    character => "\\u" + character.charCodeAt(0).toString(16).padStart(4, "0"));
+}
+
 function repoFilesSummary(workspace, discovery) {
   const count = discovery.files.length;
-  const repository = workspace?.name || "当前工作区";
+  const repository = projectDisplayText(workspace?.name || "当前工作区");
   const branch = workspace?.gitBranch ? ` · ${workspace.gitBranch}` : "";
   const trust = workspace?.trusted === false ? " · 只读" : "";
   const truncated = discovery.truncated ? " · 仅显示部分文件" : "";
@@ -4878,9 +4887,12 @@ function showProjectPath(button, expanded = false) {
   }
   button.hidden = !root;
   field.hidden = !root || !expanded;
-  field.value = field.hidden ? "" : root;
+  field.value = field.hidden ? "" : projectDisplayText(root);
+  const quoted = !field.hidden && field.value !== root;
+  if (quoted) field.setAttribute("aria-description", "与控制台 :status 的 project 核对完整 JSON 字符串");
+  else field.removeAttribute("aria-description");
   button.setAttribute("aria-expanded", String(!field.hidden));
-  button.textContent = field.hidden ? "项目路径" : "收起路径";
+  button.textContent = field.hidden ? "项目路径" : quoted ? "收起路径 · JSON" : "收起路径";
 }
 
 function resetProjectPaths() {
