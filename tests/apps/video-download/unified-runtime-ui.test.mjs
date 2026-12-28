@@ -292,6 +292,7 @@ async function openPanel(
           return {
             apiVersion: 14,
             ...(initiallyHidden ? { visible: false } : {}),
+            ...(projectCase?.trusted !== undefined ? { trusted: projectCase.trusted } : {}),
             cwd: projectCase?.cwd || "/fixture/project",
             host: "fixture",
             appId: "video-download",
@@ -1662,6 +1663,72 @@ test("a long project path on an older Host stays private and never invents proje
   assert.match(await details.innerText(), /未提供/);
   assert.doesNotMatch(await details.innerText(), /fixture-session|fixture-root/);
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+});
+
+test("project details clear synchronously on trust loss, hiding and invalidation", async (t) => {
+  const page = await openPanel(t, {
+    width: 320, height: 644, projectCases: { "": { trusted: false } },
+  });
+  const details = page.locator("#project-details");
+  // Read in the same task as the event, before a queued details toggle can run.
+  const state = (change) => details.evaluate((node, change) => {
+    if (change && "hidden" in change) {
+      Object.defineProperty(document, "hidden", { value: change.hidden, configurable: true });
+      document.dispatchEvent(new Event("visibilitychange"));
+    } else if (change) window.__emit("context.changed", change);
+    return [node.hidden, node.open, node.querySelector("bdi").textContent, node.querySelector("dl").textContent];
+  }, change);
+  const cleared = [true, false, "", ""];
+  const collapsed = [false, false, "project", ""];
+  assert.deepEqual(await state(), cleared);
+  assert.deepEqual(await state({ trusted: true }), collapsed);
+  await details.evaluate((node) => {
+    node.open = true;
+    window.__emit("context.changed", { trusted: false });
+    window.__emit("context.changed", { trusted: true });
+  });
+  assert.deepEqual(await state(), collapsed);
+  for (const [block, restore] of [
+    [{ trusted: false }, { trusted: true }],
+    [{ visible: false }, { visible: true }],
+    [{ hidden: true }, { hidden: false }],
+    [{ cwd: "/fixture/other" }, { cwd: "/fixture/project" }],
+  ]) {
+    await details.locator("summary").press("Enter");
+    await details.locator("dd").first().waitFor();
+    assert.deepEqual(await state(block), cleared);
+    await details.evaluate((node) => new Promise((resolve) => {
+      node.addEventListener("toggle", () => resolve(), { once: true });
+      node.open = true;
+    }));
+    assert.deepEqual(await state(), cleared);
+    assert.deepEqual(await state(restore), block.cwd ? cleared : collapsed);
+  }
+  assert.deepEqual(await page.evaluate(() => window.__serviceCalls.filter((c) => c.action !== "list")), []);
+});
+
+test("a held gesture cannot reveal project details across a trust change", async (t) => {
+  const page = await openPanel(t, { projectCases: { "": { trusted: true } } });
+  const details = page.locator("#project-details");
+  const summary = details.locator("summary");
+  for (const gesture of ["Space", "pointer"]) {
+    if (gesture === "Space") {
+      await summary.focus();
+      await page.keyboard.down("Space");
+    } else {
+      await summary.hover();
+      await page.mouse.down();
+    }
+    await page.evaluate(() => {
+      window.__emit("context.changed", { trusted: false });
+      window.__emit("context.changed", { trusted: true });
+    });
+    if (gesture === "Space") await page.keyboard.up("Space");
+    else await page.mouse.up();
+    assert.equal(await details.evaluate((node) => node.open), false);
+  }
+  await summary.click();
+  await details.locator("dd").first().waitFor();
 });
 
 test("project changes retire the identity check and a held retry even after returning", async (t) => {

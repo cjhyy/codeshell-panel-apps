@@ -2511,17 +2511,37 @@ function currentConfiguration() {
   };
 }
 
+let syncProjectDetails;
 function bindProjectDetails({ cwd, projectScope }) {
   // A task's output directory and a user-selected destination can both differ
   // from the Host project. Only identify the project from its bound context.
   if (projectBinding.invalidated || typeof cwd !== "string" || !cwd.trim()) return;
   const details = elements.projectDetails;
-  details.querySelector("bdi").textContent = cwd.split(/[\\/]/).filter(Boolean).at(-1) || "根目录";
-  details.hidden = false;
-  details.ontoggle = () => {
-    const list = details.querySelector("dl");
+  const summary = details.querySelector("summary");
+  const name = summary.querySelector("bdi");
+  const list = details.querySelector("dl");
+  const projectName = cwd.split(/[\\/]/).filter(Boolean).at(-1) || "根目录";
+  syncProjectDetails = () => {
+    // Older Hosts omit trusted. A denial or hide must clear the DOM now,
+    // without waiting for the browser's asynchronous, coalesced toggle event.
+    const hide = projectBinding.invalidated || context.trusted === false ||
+      context.visible === false || document.hidden;
+    if (!hide && !details.hidden) return;
+    if (hide) {
+      releaseChangedAction(summary);
+      if (document.activeElement === summary) summary.blur();
+    }
+    details.open = false;
     list.replaceChildren();
-    if (!details.open || projectBinding.invalidated) return;
+    name.textContent = hide ? "" : projectName;
+    details.hidden = hide;
+  };
+  syncProjectDetails();
+  details.ontoggle = () => {
+    syncProjectDetails();
+    if (details.hidden) return;
+    list.replaceChildren();
+    if (!details.open) return;
     function field(label, value) {
       const key = document.createElement("dt");
       const text = document.createElement("dd");
@@ -2539,8 +2559,7 @@ function bindProjectDetails({ cwd, projectScope }) {
 }
 
 function closeProjectRuntime() {
-  elements.projectDetails.open = false;
-  elements.projectDetails.hidden = true;
+  syncProjectDetails?.();
   panelComposition = null;
   requestFirstUse();
   downloadService?.destroy();
@@ -2625,10 +2644,8 @@ function updateSessionContext(next) {
   const wasVisible = context.visible !== false;
   context = { ...context, ...(next || {}) };
   const visible = context.visible !== false;
-  if (wasVisible && !visible) {
-    elements.projectDetails.open = false;
-    interruptPanelInput();
-  }
+  syncProjectDetails?.();
+  if (wasVisible && !visible) interruptPanelInput();
   if (next?.visible === true) requestFirstUse();
   downloadService?.setVisible(visible);
   if (visible !== wasVisible) updateDurableTimer(visible);
@@ -7978,10 +7995,8 @@ if (panel) {
   });
   window.addEventListener("focus", () => { blurred = false; });
   document.addEventListener("visibilitychange", () => {
-    if (document.hidden) {
-      elements.projectDetails.open = false;
-      interruptPanelInput();
-    }
+    syncProjectDetails?.();
+    if (document.hidden) interruptPanelInput();
   });
   document.addEventListener("compositionstart", ({ target: field }) => {
     if (background() || projectBinding.invalidated) return;
@@ -8046,7 +8061,7 @@ if (panel) {
   }, true);
   // A fresh pointer press can precede the Host's visible event on a preloaded view.
   window.addEventListener("pointerdown", (event) => {
-    pressedButton = event.target.closest?.("button");
+    pressedButton = event.target.closest?.("button, #project-details > summary");
     interruptedPointer = false;
   }, true);
   window.addEventListener("click", (event) => {
