@@ -531,6 +531,11 @@ for (const action of ["edit", "new-document"])
         historyState: {},
         selectedId: null,
         selectedIds: new Set(),
+        pressedPanelKeys: new Set(["Space"]),
+        panelPointerId: 7,
+        spacePressed: true,
+        lastTextPointer: { nodeId: "old" },
+        pendingFieldExit: { value: "#12" },
         collapsedLayerIds: new Set(),
         layerFilter: "",
         lastAgentTransaction: null,
@@ -589,6 +594,12 @@ for (const action of ["edit", "new-document"])
         `${state.documentEpoch}:${state.designStateSequence}:${state.elements.path.value}:${JSON.stringify(state.design)}`;
       let newer;
       state.saveDocument = async () => {
+        // Only a replacement invalidates input from the previous document.
+        assert.deepEqual([...state.pressedPanelKeys], noOp ? ["Space"] : []);
+        assert.equal(state.panelPointerId, noOp ? 7 : null);
+        assert.equal(state.spacePressed, noOp);
+        assert.deepEqual(state.lastTextPointer, noOp ? { nodeId: "old" } : null);
+        assert.deepEqual(state.pendingFieldExit, noOp ? { value: "#12" } : null);
         if (action === "edit") state.design.nodes[0].text = "Newer user edit";
         else {
           state.design = { name: "New document", nodes: [{ id: "new-document-node" }], pages: [] };
@@ -611,6 +622,9 @@ for (const action of ["edit", "new-document"])
         throw Error("Failed save after newer state");
       };
       const context = createContext(state);
+      const resetPresses = app.match(/^function resetPanelPresses\(\) \{.*?^\}/msu);
+      assert.ok(resetPresses);
+      runInContext(resetPresses[0], context);
       const epochStart = app.indexOf("function advanceDocumentEpoch()");
       const epochEnd = app.indexOf("function rendererResources()", epochStart);
       assert.ok(epochStart >= 0 && epochEnd > epochStart);
