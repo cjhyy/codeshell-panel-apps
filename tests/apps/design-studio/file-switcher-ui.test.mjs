@@ -483,7 +483,10 @@ test("keyboard users can verify same-named projects against CLI :status at 320px
   await page.keyboard.press("Tab");
   assert.equal(await page.locator("#design-file-search").inputValue(), JSON.stringify(secondPath));
   await page.keyboard.press("Enter");
-  await page.waitForFunction(() => document.querySelector("#prop-document-name").value === "Other second");
+  // The title renders before lastPath and recents finish saving. Until the
+  // picker closes it still owns the keyboard, including the drawer's Enter.
+  await page.locator("#files-dialog").waitFor({ state: "hidden" });
+  assert.equal(await page.locator("#prop-document-name").inputValue(), "Other second");
   await page.locator("#toggle-inspector").press("Enter");
   await page.keyboard.press("End");
   await page.keyboard.press("Tab");
