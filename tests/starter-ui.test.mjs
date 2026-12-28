@@ -118,6 +118,19 @@ test("visible workspace paths preserve the exact spaces used by the CLI", async 
   assert.equal(await workspace.innerText(), folder + "\nnext");
 });
 
+test("a collapsed workspace fits a full line at increased text spacing", async (t) => {
+  const page = await fixture(t, "pending", 320);
+  await page.locator("#workspace").evaluate((element) => {
+    element.style.lineHeight = "38px";
+  });
+  await page.evaluate(() => window.__initialContext({ cwd: "/项目/同名 A" }));
+  const workspace = page.locator("#workspace");
+  assert.equal(await workspace.evaluate((el) => el.scrollHeight <= el.clientHeight), true);
+  assert.equal(await page.locator("#toggle-path").isVisible(), false);
+  await page.evaluate(() => window.__listeners["context.changed"]({ cwd: "/项目/同名 A\nB" }));
+  assert.equal(await page.locator("#toggle-path").isVisible(), true);
+});
+
 test("direction controls in a path are visible as the CLI's JSON string", async (t) => {
   const page = await fixture(t, "pending", 280);
   const workspace = page.locator("#workspace");
@@ -536,6 +549,10 @@ test("Tab reveals and selects the entire renamed console command on a narrow des
   assert.equal(await selection(), "code-shell panel console " + appId);
   const box = await command.boundingBox();
   assert.ok(box.y >= 4 && box.y + box.height <= 346); // Include the focus outline.
+  for (const action of ["click", "click", "tap"]) {
+    await command[action]();
+    assert.equal(await selection(), "code-shell panel console " + appId);
+  }
   await page.keyboard.press("Tab");
   assert.equal(await focusId(page), "increment");
   assert.equal(await selection(), "");

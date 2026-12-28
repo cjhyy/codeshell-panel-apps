@@ -107,6 +107,11 @@ document.querySelector(".actions").addEventListener("keydown", (event) => {
 command.addEventListener("focus", () => {
   if (acceptsInput()) window.getSelection()?.selectAllChildren(command);
 });
+// A primary click on selected text can clear the selection after click handlers run.
+command.addEventListener("mouseup", (event) => {
+  if (event.button === 0 && acceptsInput() && document.activeElement === command)
+    event.preventDefault();
+});
 command.addEventListener("blur", () => clearSelectionIn(command));
 
 function showContextControl(control, visible) {

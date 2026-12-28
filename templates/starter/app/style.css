@@ -141,7 +141,7 @@ kbd {
 }
 
 #workspace {
-  max-height: 1.6em;
+  max-height: 1lh;
   line-height: 1.6;
   white-space: pre;
 }
