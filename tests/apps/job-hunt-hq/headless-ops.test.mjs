@@ -111,6 +111,41 @@ test("CLI help and ops give a file-free, read-only start confined to the selecte
   assert.deepEqual(await fileInventory(project), before);
 });
 
+test("Chinese read-only help gives runnable examples for project counts and the job and resume summary", async t => {
+  const project = await tempProject(t);
+  const resume = { versionId: "v1", title: "PERSONAL_TITLE", kind: "base", markdown: "# PRIVATE_BODY" };
+  await writeFile(join(project, snapshotPath), JSON.stringify({
+    schemaVersion: 2, careerLibraryMigrationVersion: 1, profile: { name: "PRIVATE_NAME" },
+    jobs: Array.from({ length: 6 }, (_, i) => ({
+      id: "job-" + i, status: i ? "saved" : "applied", title: "模拟岗位", description: "PRIVATE_JD",
+    })),
+    resume, versions: [resume],
+  }));
+  const before = await fileInventory(project);
+  const invoke = args => invokeCli(args, { cwd: project });
+  const { description, readOnly } = (await invoke(["ops"])).result.find(op => op.name === countsCommand[1]);
+  assert.equal(readOnly, true);
+  for (const word of ["求职", "计数", "岗位", "简历", "摘要"]) assert.ok(description.includes(word), word);
+  assert.match(description, /标题.*姓名/);
+  assert.match(description, /快照.*待补全线索/);
+  const examples = [...description.matchAll(/「(run [^」]+)」/gu)].map(match => match[1].split(" "));
+  assert.deepEqual(examples, [
+    countsCommand, summaryCommand, [...summaryCommand, "--search", "已投递"], [...summaryCommand, "--cursor", "5"],
+  ]);
+  const results = [];
+  for (const args of examples) results.push((await invoke(args)).result);
+  const [counts, summary, search, next] = results;
+  assert.doesNotMatch(JSON.stringify(results), /PRIVATE_/);
+  assert.doesNotMatch(JSON.stringify(counts), /PERSONAL_TITLE/);
+  assert.equal(counts.counts.jobs, summary.jobs.total);
+  assert.equal(counts.counts.resumes, summary.resumes.total);
+  assert.equal(summary.resumes.items[0].title, "PERSONAL_TITLE");
+  assert.deepEqual(search.jobs.items.map(job => job.id), ["job-0"]);
+  assert.equal(next.jobs.cursor, summary.jobs.nextCursor);
+  assert.equal(next.jobs.items[0].id, "job-5");
+  assert.deepEqual(await fileInventory(project), before);
+});
+
 test("CLI summary searches across sharded job and resume history without exposing private fields", async t => {
   const project = await tempProject(t);
   const jobs = Array.from({ length: 126 }, (_, i) => ({

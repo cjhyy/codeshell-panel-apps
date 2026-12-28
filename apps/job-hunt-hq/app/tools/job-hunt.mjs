@@ -27,7 +27,15 @@ const invalid = (message) => Object.assign(new Error(message), { code: "INVALID_
 const countsCommand = "run get_job_search_context --counts";
 const summaryCommand = "run get_job_search_context --summary";
 const summaryUsage = `${summaryCommand} [--search 关键词] [--cursor N]`;
-const contextDescription = `${countsCommand} 只读初始化状态和数量。${summaryUsage} 仅搜索并显示岗位和简历索引，每类最多 5 条，下一页使用 nextCursor。含空格的关键词用引号括起，完整 ID 匹配优先。查看申请进度可用桌面的投递阶段名称，例如 ${summaryCommand} --search 已投递，也可将“已投递”换成“面试中”。两种方式都无需输入文件。改用 --input-file req.json 读取详情，可能包含私人资料。读取单条岗位或简历时，省略 job_id 或 resume_id 可能返回当前选中的记录。`;
+const contextDescription = [
+  `「${countsCommand}」只显示求职项目的初始化状态和记录数量。`,
+  `「${summaryCommand}」列出岗位和简历摘要，每类最多 5 条。索引标题可能含姓名，共享屏幕时可只看计数。`,
+  "两者都只读已保存的快照，无需输入文件。桌面会把缺少完整 JD 的岗位归入“待补全线索”。",
+  `搜索申请进度可用桌面的投递阶段，例如「${summaryCommand} --search 已投递」，也可搜“面试中”。`,
+  "含空格的关键词用引号括起，完整 ID 匹配优先。",
+  `翻页时在原命令后加 --cursor 和非空的 nextCursor 值，例如「${summaryCommand} --cursor 5」。`,
+  "改用 --input-file req.json 读取详情，可能包含私人资料。读取单条岗位或简历时，省略 job_id 或 resume_id 可能返回当前选中的记录。",
+].join("");
 const readDescriptions = {
   get_job_search_context: contextDescription,
   get_job_research_digest: "使用 --input-file req.json 读取已保存岗位和调研摘要，结果可能包含私人经历及问答原文。",
