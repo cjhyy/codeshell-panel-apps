@@ -7542,10 +7542,9 @@ function beginCandidateProfileEdit() {
   }
   candidateProfileEditMode = true;
   renderMaterials();
-  requestAnimationFrame(() => {
-    elements.profileName.focus();
-    elements.profileName.select();
-  });
+  // The input is already editable. A deferred focus can steal the next keystroke.
+  elements.profileName.focus();
+  elements.profileName.select();
 }
 
 function candidateProfileFormFields() {

@@ -231,6 +231,21 @@ test("the project CLI example stays selected after repeated clicks and taps but 
   assert.deepEqual(await fileInventory(project), {});
 });
 
+test("the project CLI example remains reachable when focus moves during the first profile edit frame", async t => {
+  const { page } = await panel(t, await tempProject(t));
+  await page.locator('.side-nav [data-view-target="materials"]').press("Enter");
+  const focused = await page.locator("#edit-candidate-profile").evaluate(async edit => {
+    edit.click();
+    const sync = document.querySelector('[data-data-workspace="sync"]');
+    sync.focus();
+    await new Promise(requestAnimationFrame);
+    return document.activeElement === sync;
+  });
+  assert.equal(focused, true, "a later selection must survive the first frame of profile editing");
+  await page.keyboard.press("Enter");
+  assert.equal(await page.locator("#project-details > summary").isVisible(), true);
+});
+
 test("the project CLI example never submits the Session or saves or discards a separate profile draft", async t => {
   const project = await tempProject(t);
   await writeFile(join(project, snapshotPath), JSON.stringify({
@@ -249,21 +264,39 @@ test("the project CLI example never submits the Session or saves or discards a s
   });
   await page.locator('.side-nav [data-view-target="materials"]').press("Enter");
   await page.locator("#edit-candidate-profile").press("Enter");
-  await page.locator("#profile-name").fill("未保存的示例");
+  const name = page.locator("#profile-name");
+  assert.equal(await name.evaluate(input => document.activeElement === input &&
+    input.value.slice(input.selectionStart, input.selectionEnd) === input.value), true);
+  await name.fill("未保存的示例");
   await page.locator('[data-data-workspace="sync"]').press("Enter");
   await page.locator("#project-details > summary").press("Enter");
   const command = page.locator("#project-cli-counts");
-  await command.press("Escape");
+  // Locator.press can send keys to the previous focus if a hidden target cannot take it.
+  const focus = async target => {
+    assert.equal(await target.isVisible(), true);
+    await target.focus();
+    assert.equal(await target.evaluate(input => input === document.activeElement), true);
+  };
+  await focus(command);
+  await page.keyboard.press("Escape");
   await page.locator("#open-session-bridge").press("Enter");
-  for (const key of ["Control+Enter", "Meta+Enter", "Control+s", "Meta+s"]) await command.press(key);
+  const instruction = page.locator("#session-instruction");
+  assert.equal(await instruction.evaluate(input => input === document.activeElement), true);
+  await focus(command);
+  for (const key of ["Control+Enter", "Meta+Enter", "Control+s", "Meta+s"]) {
+    await page.keyboard.press(key);
+    assert.equal(await command.evaluate(input => input === document.activeElement), true, key);
+  }
   assert.equal(await page.evaluate(() => window.__headless.sendClicks), 0);
   assert.equal(confirmations, 0);
   assert.equal(await page.locator("#profile-name").inputValue(), "未保存的示例");
   assert.equal(await page.locator("#candidate-profile-note").getAttribute("data-state"), "dirty");
   assert.equal(host.calls.some(({ method }) => method === "workspace.writeText"), false);
-  await page.locator("#session-instruction").press("Meta+Enter");
+  await focus(instruction);
+  await page.keyboard.press("Meta+Enter");
   assert.equal(await page.evaluate(() => window.__headless.sendClicks), 1);
-  await command.press("Escape");
+  await focus(command);
+  await page.keyboard.press("Escape");
   assert.equal(await page.locator("#session-bridge").isHidden(), true);
 });
 
