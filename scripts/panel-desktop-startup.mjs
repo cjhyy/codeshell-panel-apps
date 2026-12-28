@@ -244,7 +244,7 @@ async function verifyPanelTerminals(win, cwd, ids) {
 
 /** Run once after the six exact package restores, under the same network,
  * credential, process and temporary-home boundaries as the installation gate. */
-export async function verifyLauncherStartup({ win, cwd, cases, ipc, harness, receipts }) {
+export async function verifyLauncherStartup({ win, cwd, cases, ipc, harness, receipts, readDesktopStartup }) {
   const { seedWorkbenchSessions, waitForWorkbenchSelection, waitForAsyncFunction } = harness;
   const project = await win.evaluate(
     async (root) =>
@@ -381,6 +381,16 @@ export async function verifyLauncherStartup({ win, cwd, cases, ipc, harness, rec
       await verifyTotals(enabled ? i + 1 : wanted.length - i - 1);
     }
     await win.getByRole("button", { name: /^(关闭标签|Close tab): (新标签页|New tab)$/ }).click();
+    const status = readDesktopStartup(cwd);
+    assert.deepEqual(status, {
+      project: await realpath(cwd),
+      panels: wanted.map((id) => ({
+        id,
+        version: cases.find(({ manifest }) => manifest.id === id).manifest.version,
+        state: enabled ? "enabled" : "off",
+      })),
+    });
+    console.log("PASS host CLI confirms six desktop startup choices", enabled ? "enabled" : "off");
     assert.equal((await ipc("panelConsolePreference", cwd)).selection, null);
   };
   await configure(true);

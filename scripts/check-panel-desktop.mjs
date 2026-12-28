@@ -754,6 +754,18 @@ app.on("session-created", session => {
     stage = "six installed panels: startup and command palette";
     launcherStartup = await verifyLauncherStartup({
       win, cwd: projects[0], cases, ipc, receipts: () => nativeFixture.receipts(),
+      readDesktopStartup(cwd) {
+        // This is the built Host CLI, not a Panel NativeEntry. Use the same
+        // isolated HOME and network policy, from outside the selected project.
+        const { policy, realNode } = nativeFixture.boundary;
+        const cli = join(hostRoot, "packages/tui/dist/cli/main.js");
+        const result = spawnSync("/usr/bin/sandbox-exec",
+          ["-p", policy, realNode, cli, "panel", "startup", "--desktop", "--project", cwd, "--json"],
+          { cwd: isolated.home, env: environment, encoding: "utf8", input: "", timeout: 30000 });
+        if (result.error) throw result.error;
+        assert.equal(result.status, 0, result.stderr);
+        return JSON.parse(result.stdout);
+      },
       harness: await hostModule("packages/desktop/scripts/electron-harness.mjs"),
     });
     terminalOwners = await app.evaluate(({ app }) => app.getAppMetrics()
