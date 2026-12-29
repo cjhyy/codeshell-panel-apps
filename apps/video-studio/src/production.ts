@@ -721,6 +721,7 @@ export class ProductionController {
   private writeQueue = Promise.resolve();
   private refreshQueue = Promise.resolve();
   private initialization?: Promise<void>;
+  private preloadedDocument?: () => Promise<unknown>;
   private statusPending?: Promise<void>;
   private statusPendingFresh = false;
   private documentFailed = false;
@@ -777,11 +778,27 @@ export class ProductionController {
     const job = this.currentJobs.find((j) => j.type === "render" && j.status === "succeeded");
     return (job?.result as { video?: { asset?: ManagedAsset } } | undefined)?.video?.asset;
   }
+  /** Only the read is speculative. Keep subscriptions, polling and publication
+   * behind initialize(), and check the original project again on consumption. */
+  preloadDocument(check: () => void): void {
+    if (!this.bridge || this.disposed || this.initialization || this.preloadedDocument) return;
+    check();
+    const pending = this.bridge.call("media.document.get", { key: "video-studio-production" });
+    // A failed speculative read is handled when initializing the task list.
+    void pending.catch(() => {});
+    this.preloadedDocument = async () => {
+      const value = await pending;
+      check();
+      return value;
+    };
+  }
   initialize(): Promise<void> {
     return (this.initialization ??= this.initializeOnce());
   }
   private async initializeOnce(): Promise<void> {
     if (!this.bridge || this.disposed) return;
+    const preloaded = this.preloadedDocument;
+    this.preloadedDocument = undefined;
     try {
       const status = (await this.bridge.call("media.status", { probe: false })) as ProductionStatus;
       if (!status?.persistent) {
@@ -796,9 +813,10 @@ export class ProductionController {
       return;
     }
     try {
-      const saved = (await this.bridge.call("media.document.get", {
+      const reading = preloaded?.() ?? this.bridge.call("media.document.get", {
         key: "video-studio-production",
-      })) as { revision: number; data: ProductionDocument | null };
+      });
+      const saved = (await reading) as { revision: number; data: ProductionDocument | null };
       if (!Number.isSafeInteger(saved.revision) || saved.revision < 0)
         throw new Error("制作任务修订号无效，已保留原数据");
       this.documentRevision = saved.revision;
@@ -834,6 +852,7 @@ export class ProductionController {
   }
   dispose(): void {
     this.disposed = true;
+    this.preloadedDocument = undefined;
     for (const controller of this.renderControllers.values()) controller.abort();
     clearInterval(this.timer);
     this.unsubscribe?.();

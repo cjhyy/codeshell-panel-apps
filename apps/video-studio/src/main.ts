@@ -226,10 +226,18 @@ if (
 let checkBinding = (_method?: string) => {};
 let captureProjectAccess: () => () => void = () => checkBinding;
 let checkReplacement: (() => void) | undefined;
+let checkPreload: (() => void) | undefined;
 if (panel) {
+  const preloadReads = new Set(["media.document.get", "workspace.list", "workspace.readText", "storage.get"]);
   const traffic = createBridgeTraffic(panel, {
     beforeDispatch(method, input) {
       checkBinding(method);
+      // A single project read can queue many chunks behind the Host's rate limit.
+      // Recheck trust on each actual dispatch, including legacy fallback reads.
+      if (checkPreload && method && method !== "context.get") {
+        checkPreload();
+        if (!preloadReads.has(method)) throw new Error("工程预读期间只允许读取本地工程数据");
+      }
       if (checkReplacement && publishesCurrentDocument(method, input)) checkReplacement();
     },
   });
@@ -1474,7 +1482,7 @@ async function restoreCachedMedia(asset: Asset, expectedGeneration: number): Pro
     if (cachedMediaRestores.get(asset.id) === entry) cachedMediaRestores.delete(asset.id);
   }
 }
-async function restoreManagedMedia(): Promise<void> {
+async function restoreManagedMedia(options: { opening?: boolean } = {}): Promise<void> {
   const currentGeneration = generation;
   for (const asset of project.assets) {
     if (!asset.mediaId && !isDemoNarration(asset)) {
@@ -1509,7 +1517,9 @@ async function restoreManagedMedia(): Promise<void> {
       aiMessage = userFacingError(error);
     });
   }
-  if (currentGeneration === generation) {
+  // On first open the player can already be resolving these same sources.
+  // A reconnect still invalidates them, but late startup must not cancel Space.
+  if (currentGeneration === generation && !(options.opening && editorWorkspace?.playbackRequested)) {
     invalidateNativePreviewSources();
     editorWorkspace?.refreshMedia();
   }
@@ -1847,7 +1857,24 @@ function backgroundTrackDraft(): HTMLInputElement | undefined {
     .find((input) => !input.disabled && deferredChanges.get(input)?.current());
 }
 
+// The Host may create a trusted guest before the user opens its project.
+// Reading is safe here. EditorSession.open can create or migrate a document,
+// and production recovery can publish task results, so both wait for a view.
+let wakeStartup: (() => void) | undefined;
+let startupDisposed = false;
+function wakeIfVisible(): void {
+  if ((!panelVisible || document.hidden) && !startupDisposed) return;
+  const resume = wakeStartup;
+  wakeStartup = undefined;
+  resume?.();
+}
+async function waitForStudioView(): Promise<void> {
+  while (!startupDisposed && (!panelVisible || document.hidden))
+    await new Promise<void>((resolve) => { wakeStartup = resolve; });
+}
+
 function resumePreview(): void {
+  wakeIfVisible();
   // The editor can already accept shortcuts while background jobs are restoring.
   if (!panelVisible || document.hidden || (!editorWorkspace && !productionBooted)) return;
   const restore = resumeEditorField;
@@ -5863,6 +5890,7 @@ const productionToolPanel: PanelBridge | undefined = panel
       on: (name, handler) => panel!.on(name, handler),
       registerTool: (name, handler) =>
         panel!.registerTool(name, (args = {}) => {
+          if (!editorSession) throw new Error("工程尚未恢复，请先打开视频工作台");
           if (
             !["read_video_project", "apply_video_edit", "render_video_project"].includes(name) ||
             !Object.hasOwn(args, "editor")
@@ -5946,7 +5974,7 @@ registerProjectReadTool(productionToolPanel, production, () => ({
     captionStyles: ["classic", "bold", "minimal"],
   },
 }));
-panel?.registerTool("propose_video_edit", async (args) => {
+productionToolPanel?.registerTool("propose_video_edit", async (args) => {
   if (roughCutAI.isCurrentRequest(args)) return roughCutAI.accept(args);
   if (automatic.isCurrentRequest(args)) automatic.assertToolAllowed("propose_video_edit");
   if (
@@ -7184,8 +7212,25 @@ async function replaceEditorDeliveryDocument(doc: EditorDocument, identity: Sess
   }
 }
 
+async function discoverVideoRecording(bridge: PanelBridge, canCapture: boolean): Promise<void> {
+  try {
+    const check = captureProjectAccess();
+    check();
+    const capabilities = hostVideoCapabilities(await bridge.call("resources.recordVideo.capabilities", {}));
+    check();
+    if (startupDisposed) return;
+    hostVideoRecordingCapabilities = canCapture
+      ? capabilities
+      : { ...capabilities, camera: false, screen: false };
+    if (tab === "recording" && panelVisible && !document.hidden && !recording.busy) render();
+  } catch {
+    // File discovery remains available when the device cannot report capture support.
+  }
+}
+
 async function boot(): Promise<void> {
   let storageDiscovered = !panel;
+  let layoutRead: Promise<void> | undefined;
   try {
     const initialContext = await panel?.getContext();
     // This is a property of the loaded package. Older Hosts omit the flag.
@@ -7204,22 +7249,6 @@ async function boot(): Promise<void> {
       "resources.get",
       "resources.open",
     ].every((method) => initialContext?.availableMethods?.includes(method));
-    if (hostVideoRecordingAvailable) {
-      try {
-        hostVideoRecordingCapabilities = hostVideoCapabilities(
-          await panel!.call("resources.recordVideo.capabilities", {}),
-        );
-        if (!initialContext?.availableMethods?.includes("resources.recordVideo"))
-          hostVideoRecordingCapabilities = {
-            ...hostVideoRecordingCapabilities,
-            camera: false,
-            screen: false,
-          };
-      } catch {
-        // File discovery remains available even when this device cannot report capture support.
-        hostVideoRecordingCapabilities = undefined;
-      }
-    }
     sharedVoiceLibraryAvailable =
       Boolean(sharedVoiceLibrary) &&
       [
@@ -7241,13 +7270,42 @@ async function boot(): Promise<void> {
     workspaceDocumentStorage = ["workspace.list", "workspace.readText", "workspace.writeText"].every(
       (method) => initialContext?.availableMethods?.includes(method),
     );
-    editorStorage = await createEditorHostStorage(panel, {
+    // The fallback store can open a new IndexedDB database. Only a trusted
+    // project with a Host-backed document can be prepared out of view.
+    if (panel && (!hasPersistentStorage() || initialContext?.trusted !== true)) {
+      await waitForStudioView();
+      if (startupDisposed) return;
+    }
+    const access = captureProjectAccess();
+    access();
+    const storage = createEditorHostStorage(panel, {
       persistent: hasPersistentStorage(),
       workspace: workspaceDocumentStorage,
       scopeKey: initialContext?.cwd ?? "browser",
       assertActive: checkBinding,
     });
-    const restored = await editorStorage.read();
+    if (panel && initialContext?.trusted && hasPersistentStorage() && (!panelVisible || document.hidden))
+      checkPreload = access;
+    const reading = storage.read();
+    if (checkPreload) {
+      layoutRead = workspaceLayout.load();
+      if (initialContext?.availableMethods?.includes("tasks.list")) production.preloadDocument(access);
+    }
+    const restored = await reading;
+    if (!panelVisible || document.hidden) {
+      performance.mark("video-studio:project-preloaded");
+      await waitForStudioView();
+    }
+    if (startupDisposed) return;
+    access();
+    checkPreload = undefined;
+    editorStorage = storage;
+    if (panel && initialContext) {
+      workspaceScope = initialContext.cwd ?? "";
+      workspace = workspaceScope.split(/[\\/]/).filter(Boolean).at(-1) || "项目工作区";
+      if (hostVideoRecordingAvailable)
+        void discoverVideoRecording(panel, initialContext.availableMethods?.includes("resources.recordVideo") === true);
+    }
     editorSession = await EditorSession.open(
       {
         read: async () => restored,
@@ -7353,29 +7411,30 @@ async function boot(): Promise<void> {
         render();
     });
   } catch (error) {
+    if (!panelVisible || document.hidden) await waitForStudioView();
+    if (startupDisposed) return;
+    checkPreload = undefined;
     if (!storageDiscovered || !editorSession) storageDiscoveryError = userFacingError(error);
     projectError = userFacingError(error);
     saveText = "恢复失败";
     toast("原有工程无法恢复，尚未覆盖。请检查存储或打开工程备份。");
-  }
-  if (panel)
-    try {
-      const context = await panel.getContext();
-      workspaceScope = context.cwd ?? "";
-      workspace = context.cwd?.split(/[\\/]/).filter(Boolean).at(-1) || "项目工作区";
-    } catch {
-      workspace = "项目工作区";
+    // A revoked or rebound preloaded document must never start production
+    // recovery against the new project, including when access later returns.
+    if (!editorSession) {
+      render();
+      return;
     }
+  }
   selected = project.clips[0]?.id || "";
   voiceover.setText(project.script ?? "");
   render();
   if (editorSession) {
     mountEditorWorkspace();
     mountEditorAgentTools();
-    await workspaceLayout.load();
+    await (layoutRead ?? workspaceLayout.load());
   }
   await folderImport.load();
-  await restoreManagedMedia();
+  await restoreManagedMedia({ opening: true });
   await production.initialize();
   productionBooted = true;
   await restoreRoughCutAI().catch((error) =>
@@ -7397,6 +7456,8 @@ async function boot(): Promise<void> {
 window.addEventListener(
   "pagehide",
   () => {
+    startupDisposed = true;
+    wakeIfVisible();
     disposeEditorAgentTools?.();
     editorSourcePreviews?.dispose();
     editorPortableUI?.dispose();

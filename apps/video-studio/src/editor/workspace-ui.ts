@@ -921,6 +921,9 @@ export class EditorWorkspace {
   get playing(): boolean {
     return this.preview.playing;
   }
+  get playbackRequested(): boolean {
+    return Boolean(this.preparing) || this.preview.playing;
+  }
   /** Current playhead of the shown sequence, in exact ticks. */
   currentTime(): Tick {
     return this.playhead;
