@@ -191,14 +191,16 @@ export function createDurableDownloads({
     await save();
     return job;
   }
-  async function refresh() {
+  async function refresh({ discoverPeers = true } = {}) {
     assertOpen();
     if (refreshing) return refreshing;
     refreshing = (async () => {
       queue = await call("tasks.queue.get", {});
       if (closed) return;
       queueChanged(queue);
-      await discover?.();
+      // A warm start already read the current project record. Observation
+      // after the initial read still discovers work accepted by other pages.
+      if (discoverPeers) await discover?.();
       if (closed) return;
       const own = items().filter((item) => item.nativeRequestKey || item.nativeTaskId);
       if (!own.length) return;
