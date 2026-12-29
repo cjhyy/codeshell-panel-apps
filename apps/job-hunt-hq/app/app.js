@@ -1501,6 +1501,10 @@ const initialProjectContext = structuredClone(projectContext);
 let projectEpoch = 0;
 let initialContextInFlight = false;
 let projectReady = false;
+// While the first Host view is hidden, hydrate this project's DOM but leave
+// editing, task recovery, account lookups and writes disabled.
+let startupPreload = null;
+const STARTUP_READS = new Set(["workspace.info", "workspace.list", "workspace.readText", "storage.get", "storage.getSnapshot"]);
 let draftImportPending = null;
 let draftImportBusy = false;
 let draftStorage = null;
@@ -2172,6 +2176,8 @@ function mockHostCall(method, params = {}) {
 let nativeProjectCommitCache = { epoch: -1, handles: {} };
 async function hostCall(method, params) {
   const epoch = projectEpoch;
+  if (startupPreload && panelHidden() && !STARTUP_READS.has(method))
+    throw new Error("后台预读只允许读取当前项目和草稿。");
   if (method === "workspace.writeText" && params?.path === PROJECT_STATE_PATH && supportsNativeProjectCommit(context)) {
     if (nativeProjectCommitCache.epoch !== epoch) nativeProjectCommitCache = { epoch, handles: {} };
     return commitNativeProjectSnapshot({ ...params, scope: currentProject(), handleCache: nativeProjectCommitCache.handles });
@@ -2332,7 +2338,7 @@ function updateContext(next) {
       }
     });
   }
-  syncActiveTraceLifecycle(wasBusy, Boolean(context.busy));
+  if (!startupPreload) syncActiveTraceLifecycle(wasBusy, Boolean(context.busy));
   if (wasBusy && !context.busy) activeSessionTraceId = "";
   renderWorkspaceLabel();
   renderProjectDirectory();
@@ -2380,7 +2386,7 @@ function updateContext(next) {
   renderJobPoolDetail(selectedJob());
   renderMaterials();
   renderPanelInterviewStage();
-  if (wasBusy && !context.busy && bootstrapTrace?.target?.kind === "project-bootstrap") {
+  if (!startupPreload && wasBusy && !context.busy && bootstrapTrace?.target?.kind === "project-bootstrap") {
     void syncProjectContext({ quiet: true });
   }
 }
@@ -4252,6 +4258,7 @@ async function syncProjectContext({
   browserRecoveries = [],
   beforeAdopt = null,
   readActive = () => true,
+  preload = null,
 } = {}) {
   const project = currentProject();
   // A hidden or superseded refresh must not issue more shard reads or retries.
@@ -4309,12 +4316,6 @@ async function syncProjectContext({
       const projectStorageNeedsMigration = projectSnapshotStorageNeedsMigration(root, parsed);
       const selectedDrafts = selectSnapshotLocalState(parsed, localState, browserRecoveries);
       localState = selectedDrafts.local;
-      for (const retired of selectedDrafts.retired) {
-        const drafts = criticalDraftRecoverySnapshot(retired);
-        const owner = draftStorage?.owner;
-        if (!detachedDrafts.some(record => record.owner === owner && JSON.stringify(record.drafts) === JSON.stringify(drafts)))
-          detachedDrafts.push({ cwd: context.cwd, owner, drafts });
-      }
       projectContext.snapshotRestoreNotice = selectedDrafts.retired.length > 0;
       const migrated = mergeState({ ...parsed, ...localState });
       const stage = panelInterviewStage;
@@ -4373,28 +4374,38 @@ async function syncProjectContext({
       renderWorkspaceLabel();
       projectContext.snapshotStorageMigrationPending = projectSnapshotNeedsMigration || projectStorageNeedsMigration;
       clearProjectSnapshotConflict();
-      const resumeDraftRecovery = recoverResumeEditorDraft();
-      if (resumeDraftRecovery.cleared) persist();
-      if (resumeDraftRecovery.recovered) {
-        projectContext.snapshotDirty = true;
-        persist();
-        const recoverySaved = await writeProjectSnapshot();
-        scope.check();
-        if (!recoverySaved) projectContext.snapshotDirty = true;
-        notify(
-          recoverySaved
-            ? "已恢复并保存上次未同步的简历正文"
-            : "已恢复上次未同步的简历正文；项目仍未同步，请保留当前面板并重试保存",
-          recoverySaved ? "success" : "error",
-        );
-      }
-      if (allowLegacyMigration || projectSnapshotNeedsMigration || projectContext.detachedAnswer) persist();
-      if (projectContext.detachedAnswer) draftStatus(detachedAnswerNotice);
-      if (projectSnapshotNeedsMigration || projectStorageNeedsMigration) {
-        const migratedProject = await writeProjectSnapshot();
-        scope.check();
-        if (!migratedProject) projectContext.snapshotDirty = true;
-      }
+      const finish = async () => {
+        for (const retired of selectedDrafts.retired) {
+          const drafts = criticalDraftRecoverySnapshot(retired);
+          const owner = draftStorage?.owner;
+          if (!detachedDrafts.some(record => record.owner === owner && JSON.stringify(record.drafts) === JSON.stringify(drafts)))
+            detachedDrafts.push({ cwd: context.cwd, owner, drafts });
+        }
+        const resumeDraftRecovery = recoverResumeEditorDraft();
+        if (resumeDraftRecovery.cleared) persist();
+        if (resumeDraftRecovery.recovered) {
+          projectContext.snapshotDirty = true;
+          persist();
+          const recoverySaved = await writeProjectSnapshot();
+          scope.check();
+          if (!recoverySaved) projectContext.snapshotDirty = true;
+          notify(
+            recoverySaved
+              ? "已恢复并保存上次未同步的简历正文"
+              : "已恢复上次未同步的简历正文；项目仍未同步，请保留当前面板并重试保存",
+            recoverySaved ? "success" : "error",
+          );
+        }
+        if (allowLegacyMigration || projectSnapshotNeedsMigration || projectContext.detachedAnswer) persist();
+        if (projectContext.detachedAnswer) draftStatus(detachedAnswerNotice);
+        if (projectSnapshotNeedsMigration || projectStorageNeedsMigration) {
+          const migratedProject = await writeProjectSnapshot();
+          scope.check();
+          if (!migratedProject) projectContext.snapshotDirty = true;
+        }
+      };
+      if (preload) preload.finish = finish;
+      else await finish();
     } catch (error) {
       if (!scope.active() || !readActive()) return false;
       const message = error instanceof Error ? error.message : String(error || "");
@@ -4426,14 +4437,20 @@ async function syncProjectContext({
         hasLegacyProjectData(localStateSource)
       ) {
         state = mergeState(localStateSource);
-        const migrated = await writeProjectSnapshot();
-        scope.check();
-        if (migrated) persist();
-        else projectContext.snapshotDirty = true;
+        const finish = async () => {
+          const migrated = await writeProjectSnapshot();
+          scope.check();
+          if (migrated) persist();
+          else projectContext.snapshotDirty = true;
+        };
+        if (preload) preload.finish = finish;
+        else await finish();
       } else if (window.codeshellPanel?.call && snapshotMissing) {
         state = mergeState({ ...emptyProjectState(), ...localState });
       }
     }
+    // The hidden activation chooses its initial view and renders once below.
+    if (preload) return true;
     const restoreFocus = beforeAdopt ? rememberRecordFocus(previousState) : null;
     // During a confirmed reload the user may have returned to a different
     // field or moved into the host. Check before rendering removes controls.
@@ -4622,6 +4639,9 @@ function startProjectSnapshotWatch() {
 function resumeProjectSnapshotWatch() {
   if (panelHidden()) return;
   if (projectEpoch === 0) return void connectInitialProject();
+  if (context.trusted !== true) return;
+  if (startupPreload?.failed) return void activateProject(context);
+  startupPreload?.resume?.();
   projectWatchResumeVersion++;
   const wasPaused = projectSnapshotWatchTimer === null;
   startProjectSnapshotWatch();
@@ -11325,7 +11345,7 @@ function renderInterviews() {
 
   renderInterviewReadiness();
   renderInterviewTrainingInsights();
-  if (state.activeView === "interviews" && !panelAudioStatus.checked && !panelAudioProbeInFlight) {
+  if (!startupPreload && state.activeView === "interviews" && !panelAudioStatus.checked && !panelAudioProbeInFlight) {
     void probePanelAudioAvailability();
   }
 
@@ -12050,9 +12070,11 @@ function renderAll() {
   renderResumeWorkspace();
   renderInterviews();
   renderSessionBridge();
-  refreshChannelCookieAccounts();
   renderDiscoveryAutomation();
-  void loadDiscoveryAutomation();
+  if (!startupPreload) {
+    refreshChannelCookieAccounts();
+    void loadDiscoveryAutomation();
+  }
 }
 
 function composeDraft(job, category = "") {
@@ -17678,6 +17700,9 @@ async function activateProject(next, { restoreBrowserDrafts = true, keepSnapshot
   }
   closeResumeDirectories();
   projectEpoch++;
+  startupPreload?.resume?.(); // Release the obsolete activation, whose scope is now invalid.
+  const preload = next?.visible === false && next.trusted === true && next.cwd ? {} : null;
+  startupPreload = preload;
   pendingApplicationSave = null;
   pendingDeleteJobId = "";
   pendingResumeRemoval = null;
@@ -17733,6 +17758,10 @@ async function activateProject(next, { restoreBrowserDrafts = true, keepSnapshot
   draftStatus("正在读取当前项目的草稿…");
   updateContext(next);
   renderAll();
+  if (context.trusted !== true || (context.visible === false && !context.cwd)) {
+    draftStatus("等待连接受信任的项目。");
+    return;
+  }
   try {
     const store = createDraftStorage({
       call: scope.call, methods: context.availableMethods, storage: browserDrafts.storage,
@@ -17746,23 +17775,51 @@ async function activateProject(next, { restoreBrowserDrafts = true, keepSnapshot
       },
     });
     draftStorage = store;
-    const { saved, recovery, recoveries } = await store.load({ archiveDamagedBrowser: !restoreBrowserDrafts });
+    const { saved, recovery, recoveries } = await store.load({
+      archiveDamagedBrowser: !restoreBrowserDrafts, readOnly: Boolean(preload),
+    });
     scope.check();
     const recoveredLocalState = restoreBrowserDrafts ? loadCriticalDraftRecovery(saved, recovery) : saved;
     state = mergeState(recoveredLocalState);
-    projectReady = true;
+    projectReady = !preload;
     const resumeVersion = projectWatchResumeVersion;
     await syncProjectContext({
       quiet: true,
       localStateSource: saved || compactPanelLocalState(state),
       browserRecoveries: restoreBrowserDrafts ? recoveries || [recovery] : [],
       allowLegacyMigration: Boolean(saved && saved.localStateVersion !== 2),
+      preload,
     });
     scope.check();
     const hasView = snapshotRestoreId(saved) === snapshotRestoreId(state) && PANEL_VIEWS.has(saved?.activeView);
     if (!hasView && projectContext.hasSnapshot && !state.careerDraft && state.activeView === "career") {
       if (state.jobs.some(isOngoingApplication)) state.activeView = "today";
       else if (state.resume.source === "cli" && state.resume.markdown) state.activeView = "resumes";
+    }
+    if (preload) {
+      // Resume the same activation on first display. Repeated visibility events
+      // cannot start another load. A project switch or trust loss cancels it.
+      if (panelHidden()) {
+        renderAll();
+        draftStatus("已预读项目和草稿，打开后核对更新。");
+      }
+      const waitForDisplay = async () => {
+        while (panelHidden()) {
+          await new Promise(resolve => { preload.resume = resolve; });
+          scope.check();
+        }
+      };
+      if (panelHidden()) await waitForDisplay();
+      scope.check();
+      await store.activate(context.availableMethods);
+      scope.check();
+      if (panelHidden()) await waitForDisplay();
+      scope.check();
+      startupPreload = null;
+      projectReady = true;
+      await preload.finish?.();
+      scope.check();
+      void importScheduledDiscoveryRuns();
     }
     const loadedDrafts = criticalDraftRecoverySnapshot();
     if (!restoreBrowserDrafts) store.retain(loadedDrafts);
@@ -17785,7 +17842,7 @@ async function activateProject(next, { restoreBrowserDrafts = true, keepSnapshot
     }
     startProjectSnapshotWatch();
     // Resume events during the initial read could not check an inert panel.
-    if (resumeVersion !== projectWatchResumeVersion) void checkProjectSnapshotRevision({ reviewSessionJobs: true });
+    if (preload || resumeVersion !== projectWatchResumeVersion) void checkProjectSnapshotRevision({ reviewSessionJobs: true });
     projectTaskPolling = createProjectTaskPolling(scope, panelHidden());
     if (supportsInterviewAudioTasks(context)) {
       const audioSource = () => panelInterviewStage && !panelInterviewStage.saving ? {
@@ -17841,6 +17898,7 @@ async function activateProject(next, { restoreBrowserDrafts = true, keepSnapshot
   } catch (error) {
     if (!scope.active()) return;
     projectReady = false;
+    if (preload && panelHidden()) preload.failed = true;
     draftStatus(`读取失败，已停止编辑和覆盖：${error.message}`);
   }
 }
@@ -17863,7 +17921,9 @@ function initialize() {
   document.querySelector(".app-shell").inert = true;
   if (window.codeshellPanel?.on) {
     window.codeshellPanel.on("context.changed", next => {
-      if (projectEpoch === 0 || projectContextChanged(context, next))
+      if (projectEpoch === 0 || projectContextChanged(context, next) ||
+          (startupPreload && next?.trusted !== true) ||
+          (!projectReady && context.trusted !== true && next?.trusted === true))
         void activateProject(next);
       else {
         const wasHidden = panelHidden();

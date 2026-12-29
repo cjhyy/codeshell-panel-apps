@@ -49,6 +49,7 @@ async function fixture(t, options = {}) {
       project.storage['job-hunt-state-v1'] = { localStateVersion: 2,
         interviewDraft: { answer: 'draft-' + id, updatedAt: '2026-01-01T00:00:00Z' },
       };
+      if (options.savedView) project.storage['job-hunt-state-v1'].activeView = options.savedView;
       if (options.sessionHistory?.[id]) project.storage['job-hunt-state-v1'].sessionActivity = options.sessionHistory[id];
       if (options.projectSnapshots?.[id]) project.files['job-hunt-panel.json'] = options.projectSnapshots[id];
       if (options.projectFiles?.[id]) Object.assign(project.files, options.projectFiles[id]);
@@ -3592,10 +3593,115 @@ test("IME Enter and Escape keep interview and session drafts open without submit
     ["workspace.writeText", "tasks.start", "agent.submitPrompt"].includes(c.method))), false);
 });
 
+const preloaded = page => page.waitForFunction(() => document.querySelector(".app-shell").inert &&
+  document.querySelector("#draft-storage-status").textContent.includes("已预读"), undefined, { timeout: 3000 });
+
+test("startup preloads the sharded job list and draft with no writes and opens before the revision check finishes", async t => {
+  const { root, shards } = prepareProjectSnapshotDocuments({
+    schemaVersion: 2, careerLibraryMigrationVersion: 1, profile: { name: "预载甲" },
+    jobs: Array.from({ length: 4 }, (_, index) => ({
+      id: "job-" + index, company: "待处理甲机构", title: "测试工程师", status: "saved", description: "x".repeat(10000),
+    })),
+  }, {}, { safeBytes: 32768, shardTargetBytes: 16384 });
+  assert.ok(shards.length > 1);
+  const page = await fixture(t, {
+    lifecycle: true, scoped: true, hostContext: { visible: false }, savedView: "dashboard",
+    projectSnapshots: { a: root }, projectFiles: { a: Object.fromEntries(shards.map(shard => [shard.path, shard.content])) },
+  });
+  await preloaded(page);
+  assert.equal(await page.locator("#profile-name").inputValue(), "预载甲");
+  assert.match(await page.locator("#view-dashboard").textContent(), /待处理甲机构/);
+  assert.deepEqual(await page.evaluate(() => {
+    const host = window.__fixture;
+    const reads = host.calls.map(c => c.method === "storage.getSnapshot" ? c.params.key : c.method);
+    host.hold = "workspace.readText";
+    host.setVisible(true);
+    return [reads.sort(), localStorage.length];
+  }), [["job-hunt-draft-owner-v1", "job-hunt-state-v1", "workspace.info", "workspace.list", "workspace.readText",
+    ...shards.map(() => "workspace.readText")], 0]);
+  await page.waitForFunction(() => Boolean(window.__fixture.release), undefined, { timeout: 2500 });
+  assert.equal(await page.locator(".app-shell").evaluate(el => el.inert), false);
+  assert.match(await page.locator("#view-dashboard").textContent(), /待处理甲机构/);
+  assert.equal((await backup(page)).current.drafts.interviewDraft.answer, "draft-a");
+  assert.deepEqual(await page.evaluate(() => {
+    const host = window.__fixture;
+    host.hold = null; host.release();
+    return [host.calls.filter(c => c.method === "storage.getSnapshot").length,
+      host.calls.filter(c => c.method === "storage.compareAndSet").map(c => c.params.key),
+      host.calls.filter(c => c.method === "workspace.info").length, host.listenerCount(), host.watchCount(),
+      host.calls.filter(c => c.method === "workspace.readText").map(c => c.params.path)];
+  }), [2, ["job-hunt-draft-owner-v1"], 1, 1, 1, ["job-hunt-panel.json", ...shards.map(shard => shard.path), "job-hunt-panel.json"]]);
+});
+
+test("a transient preload failure retries once on first display, with no hidden writes", async t => {
+  const page = await fixture(t, { lifecycle: true, hostContext: { visible: false }, failRead: true });
+  await page.waitForFunction(() => document.querySelector("#draft-storage-status").textContent.includes("disk unavailable"));
+  assert.deepEqual(await page.evaluate(() => {
+    const host = window.__fixture;
+    const before = host.calls.map(c => c.method);
+    host.failRead = false;
+    host.setVisible(true); host.setVisible(true);
+    return before;
+  }), ["storage.getSnapshot", "storage.getSnapshot"]);
+  await ready(page);
+  assert.equal((await backup(page)).current.drafts.interviewDraft.answer, "draft-a");
+  assert.equal(await page.evaluate(() => window.__fixture.calls.filter(c => c.method === "workspace.info").length), 1);
+});
+
+test("preloading an old project postpones migrations, account queries and discovery until it is opened", async t => {
+  const page = await fixture(t, { lifecycle: true, hostContext: { visible: false }, schemaVersion: 1,
+    savedView: "channels", extraMethods: ["credentials.cookies.list", "automations.list"] });
+  await preloaded(page);
+  assert.deepEqual(await page.evaluate(() => window.__fixture.calls.filter(c =>
+    !["workspace.info", "workspace.list", "workspace.readText", "storage.getSnapshot"].includes(c.method))), []);
+  await page.evaluate(() => window.__fixture.setVisible(true));
+  await ready(page);
+  await page.waitForFunction(() => ["workspace.writeText", "credentials.cookies.list", "automations.list"].every(method =>
+    window.__fixture.calls.some(c => c.method === method)), undefined, { timeout: 3000 });
+});
+
+test("revoking trust discards a hidden preload and invalidates late reads across equal paths and sessions", async t => {
+  const page = await fixture(t, { lifecycle: true, scoped: true, hostContext: { visible: false, sessionId: "same" } });
+  await preloaded(page);
+  assert.equal(await page.locator("#profile-name").inputValue(), "a");
+  assert.deepEqual(await page.evaluate(() => {
+    const host = window.__fixture;
+    const calls = host.calls.length;
+    host.switch("a", { trusted: false });
+    host.setVisible(true);
+    window.dispatchEvent(new Event("focus"));
+    return [host.calls.length - calls, document.querySelector("#profile-name").value === "a", host.watchCount()];
+  }), [0, false, 0]);
+  await page.evaluate(() => {
+    const host = window.__fixture;
+    host.hold = "workspace.readText";
+    host.switch("a", { trusted: true, visible: false });
+  });
+  await page.waitForFunction(() => Boolean(window.__fixture.release), undefined, { timeout: 2500 });
+  await page.evaluate(() => {
+    const host = window.__fixture;
+    host.switch("a", { trusted: false });
+    host.hold = null;
+    host.switch("b", { trusted: true });
+    host.release();
+  });
+  await preloaded(page);
+  assert.equal(await page.locator("#profile-name").inputValue(), "b");
+  await page.evaluate(() => window.__fixture.setVisible(true));
+  await ready(page);
+  const result = await backup(page);
+  assert.equal(result.current.drafts.interviewDraft.answer, "draft-b");
+  assert.deepEqual(result.detached, []);
+  assert.equal(await page.evaluate(() => window.__fixture.calls.some(c =>
+    c.id === "a" && !["workspace.info", "workspace.list", "workspace.readText", "storage.getSnapshot"].includes(c.method))), false);
+});
+
 test("Host visibility pauses snapshot and task polling independently from the document", async t => {
   const page = await fixture(t, { lifecycle: true, scoped: true, hostContext: { visible: false },
     audioTasks: true, pdfTasks: true, runningTasks: true });
-  await ready(page);
+  await preloaded(page);
+  assert.deepEqual(await page.evaluate(() => window.__fixture.calls.filter(c =>
+    !["workspace.info", "workspace.list", "workspace.readText", "storage.getSnapshot"].includes(c.method))), []);
   const counts = () => page.evaluate(() => {
     const host = window.__fixture;
     return [host.watchCount(), host.pollCount(),
