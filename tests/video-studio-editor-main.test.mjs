@@ -282,8 +282,9 @@ async function openPage(t, options = {}) {
             availableMethods: [
               "storage.get",
               "storage.set",
-              ...(options.browserStorage
-                ? []
+              ...(options.workspaceFiles
+                ? ["workspace.list", "workspace.readText", "workspace.writeText"]
+                : options.browserStorage ? []
                 : ["media.document.get", "media.document.set", "media.document.versions"]),
               ...(options.nativeTasks
                 ? ["tasks.start", "tasks.get", "tasks.list", "tasks.cancel", "resources.get"]
@@ -343,6 +344,11 @@ async function openPage(t, options = {}) {
         },
         call: async (method, args = {}) => {
           calls.push({ method, args: structuredClone(args) });
+          if (options.workspaceFiles && method === "workspace.list")
+            return { truncated: false, entries: Object.keys(options.workspaceFiles)
+              .filter((path) => path.startsWith(args.path + "/")).map((path) => ({ path })) };
+          if (options.workspaceFiles && method === "workspace.readText")
+            return structuredClone(options.workspaceFiles[args.path]);
           if (method === "tasks.find" && (options.fullNativeAccess || options.hostRecording))
             return findNativeTask(args.requestKey);
           if (options.hostRecording) {
@@ -539,6 +545,8 @@ async function openPage(t, options = {}) {
               return { asset: structuredClone(options.voiceover.assets[args.id]) };
           }
           if (method === "storage.get") {
+            if (options.holdLayout && args.key === "video-studio-workspace-layout-v1")
+              await new Promise((resolve) => { window.__releaseLayout = resolve; });
             const saved = structuredClone(preferences[args.key] ?? null);
             if (args.key === "video-studio-preview-quality-v1") {
               if (options.failQualityStorage) throw new Error("Host偏好存储不可用");
@@ -556,6 +564,8 @@ async function openPage(t, options = {}) {
             return true;
           }
           if (method === "media.document.get") {
+            if (options.holdCurrent && args.key === "video-studio-current" && !window.__releaseCurrent)
+              await new Promise((resolve) => { window.__releaseCurrent = resolve; });
             if (
               options.holdProductionInitialize &&
               !window.__productionReleased &&
@@ -630,11 +640,16 @@ async function openPage(t, options = {}) {
     return frame;
   }
   await page.goto(url);
-  if (options.holdVideoCapabilities) return page;
+  if (options.holdVideoCapabilities || options.holdCurrent) return page;
+  if (options.projectContext?.visible === false) {
+    if (options.projectContext.trusted === true)
+      await page.waitForFunction(() => performance.getEntriesByName("video-studio:project-preloaded").length);
+    return page;
+  }
   if (!options.failRead) {
     await page
       .locator("#editor-workspace")
-      .waitFor({ state: options.projectContext?.visible === false ? "attached" : "visible" })
+      .waitFor({ state: "visible" })
       .catch(async (error) => {
         throw new Error(
           `${error.message}\n${(await page.locator("body").innerText()).slice(0, 8000)}`,
@@ -4562,19 +4577,21 @@ async function setResidentVisibility(page, visible) {
   }, visible);
 }
 
-async function verifyFirstSpace(page) {
+async function verifyFirstSpace(page, onPlaying) {
   assert.equal(await page.locator("#editor-workspace").isVisible(), true);
   await page.keyboard.press("Space");
   await page.waitForFunction(() =>
     document.querySelector('[data-ew-action="play"]')?.getAttribute("aria-label") === "暂停");
+  await onPlaying?.();
   await page.keyboard.press("Space");
   await page.waitForFunction(() =>
     document.querySelector('[data-ew-action="play"]')?.getAttribute("aria-label") === "播放");
 }
 
-test("hidden resident studio honors a show event while video capabilities are pending", async (t) => {
+test("hidden resident studio reads the actual timeline once and shows it before recording discovery", async (t) => {
   const page = await openPage(t, {
-    projectContext: { visible: false },
+    seed: realMediaSeed,
+    projectContext: { host: "desktop", trusted: true, visible: false },
     holdVideoCapabilities: true,
     hostRecording: {
       asset: { id: "unused" },
@@ -4584,30 +4601,163 @@ test("hidden resident studio honors a show event while video capabilities are pe
       },
     },
   });
-  await page.waitForFunction(() => !!window.__releaseVideoCapabilities);
+  await page.waitForFunction(() => performance.getEntriesByName("video-studio:project-preloaded").length);
+  assert.equal(await page.locator("#editor-workspace").count(), 0);
+  assert.equal(await page.evaluate(() => document.activeElement === document.body), true);
+  const reads = () => page.evaluate(() => __mainHost.calls.filter(({ method, args }) =>
+    method === "media.document.get" && args.key === "video-studio-current").length);
+  assert.equal(await reads(), 1);
+  assert.deepEqual(await page.evaluate(() => __mainHost.calls.filter(({ method }) =>
+    !["media.document.get", "storage.get"].includes(method))), []);
   await setResidentVisibility(page, true);
-  await page.evaluate(() => window.__releaseVideoCapabilities());
-  await waitSaved(page);
-  await page.waitForFunction(() => window.__mainHost.calls.some(({ method, args }) =>
-    method === "media.document.get" && args.key === "video-studio-production"));
+  await page.waitForFunction(() => !!window.__releaseVideoCapabilities);
+  assert.equal(await page.locator("#project-name").inputValue(), realMediaSeed.name);
+  assert.equal(await page.locator('[data-et-clip="camera-main"]').count(), 1);
   await verifyFirstSpace(page);
-  assert.equal((await saved(page)).revision, seed.revision);
+  await page.evaluate(() => window.__releaseVideoCapabilities());
+  await cyclePanelVisibility(page, 2);
+  assert.equal(await reads(), 1);
+  assert.deepEqual(await saved(page), realMediaSeed);
+});
+
+test("hidden resident studio reads a workspace index and its timeline part once before opening", async (t) => {
+  const bytes = Buffer.from(JSON.stringify(realMediaSeed));
+  const hash = (value) => createHash("sha256").update(value).digest("hex");
+  const sha256 = hash(bytes), key = "video-studio-current";
+  const files = {
+    [`video-studio-data/documents/indexes/${key}/index.json`]: JSON.stringify({
+      format: "video-studio-workspace-document", version: 1, key,
+      entries: [{ revision: 1, updatedAt: 1, label: "fixture", sha256, bytes: bytes.length, parts: [sha256] }],
+    }),
+    [`video-studio-data/documents/parts/${sha256}.txt`]: bytes.toString("base64"),
+  };
+  const page = await openPage(t, {
+    projectContext: { host: "desktop", trusted: true, visible: false },
+    workspaceFiles: Object.fromEntries(Object.entries(files).map(([path, content]) =>
+      [path, { path, content, revision: "sha256:" + hash(content) }])),
+  });
+  const reads = () => page.evaluate(() => __mainHost.calls.filter(({ method }) =>
+    method === "workspace.readText").map(({ args }) => args.path));
+  assert.deepEqual(await reads(), Object.keys(files));
+  assert.deepEqual(await page.evaluate(() => __mainHost.calls.filter(({ method }) =>
+    !["workspace.list", "workspace.readText", "storage.get"].includes(method))), []);
+  await notifyResidentDesktop(page, true);
+  await page.locator("#editor-workspace").waitFor({ state: "visible" });
+  assert.equal(await page.locator("#project-name").inputValue(), realMediaSeed.name);
+  assert.deepEqual(await reads(), Object.keys(files));
 });
 
 test("hidden resident studio accepts the first Space while production tasks are restoring", async (t) => {
   const page = await openPage(t, {
-    projectContext: { visible: false }, fullNativeAccess: true, holdProductionInitialize: true,
+    seed: realMediaSeed, projectContext: { trusted: true, visible: false },
+    fullNativeAccess: true, holdProductionInitialize: true, holdLayout: true,
   });
-  await page.waitForFunction(() => !!window.__releaseProductionInitialize);
+  await page.waitForFunction(() => !!window.__releaseProductionInitialize && !!window.__releaseLayout);
   const before = await saved(page);
   assert.equal(await page.locator("#editor-workspace").isVisible(), false);
   assert.deepEqual(await page.evaluate(() => window.__mainHost.calls.filter(({ method }) =>
-    ["tasks.start", "process.spawn", "resources.recordVideo", "resources.recordAudio"].includes(method))), []);
+    !["media.document.get", "storage.get"].includes(method))), []);
   await setResidentVisibility(page, true);
-  await verifyFirstSpace(page);
-  await page.evaluate(() => window.__releaseProductionInitialize());
-  await page.waitForFunction(() => window.__productionTaskLists >= 1);
+  await verifyFirstSpace(page, async () => {
+    await page.evaluate(() => { window.__releaseLayout(); window.__releaseProductionInitialize(); });
+    await page.waitForFunction(() => window.__productionTaskLists >= 1);
+    assert.equal(await page.locator('[data-ew-action="play"]').getAttribute("aria-label"), "暂停");
+  });
+  assert.equal(await page.evaluate(() => __mainHost.calls.filter(({ method, args }) =>
+    method === "media.document.get" && args.key === "video-studio-production").length), 1);
   assert.deepEqual(await saved(page), before);
+});
+
+test("hidden resident studio ignores task events and agent requests until a same-project session opens", async (t) => {
+  const page = await openPage(t, {
+    seed: realMediaSeed, fullNativeAccess: true,
+    projectContext: { host: "desktop", trusted: true, visible: false, sessionId: null,
+      projectScope: { version: 1, environmentId: "test", projectId: "one", rootId: "local" } },
+  });
+  const before = await page.evaluate(() => __mainHost.calls);
+  await page.evaluate(() => {
+    for (const listener of __mainHost.events["tasks.changed"])
+      listener({ id: "finished-before-open", status: "succeeded", sequence: 1 });
+  });
+  await assert.rejects(page.evaluate(() => __mainHost.tools.read_video_project()), /请先打开视频工作台/);
+  await settle(page);
+  assert.deepEqual(await page.evaluate(() => __mainHost.calls), before);
+  await page.evaluate(() => { __projectContext.sessionId = "new-session"; });
+  await notifyResidentDesktop(page, true);
+  await page.locator("#editor-workspace").waitFor({ state: "visible" });
+  assert.equal(await page.locator("#project-name").inputValue(), realMediaSeed.name);
+  assert.equal(await page.evaluate(() => __mainHost.calls.filter(({ method, args }) =>
+    method === "media.document.get" && args.key === "video-studio-current").length), 1);
+});
+
+test("hidden resident studio defers migration until first use and never publishes an unobserved edit", async (t) => {
+  const page = await openPage(t, {
+    projectContext: { trusted: true, visible: false }, fullNativeAccess: true,
+  });
+  // No writable session can enqueue the legacy autosave while the guest is hidden.
+  assert.equal(await page.evaluate(() => !!__mainReadAudit.session()), false);
+  assert.deepEqual(await saved(page), seed);
+  assert.deepEqual(await page.evaluate(() => __mainHost.calls.filter(({ method }) =>
+    !["media.document.get", "storage.get"].includes(method))), []);
+  await notifyResidentDesktop(page, true);
+  assert.equal((await waitSaved(page)).revision, seed.revision);
+  assert.equal(await page.evaluate(() => __mainHost.attempted.filter(({ key }) =>
+    key === "video-studio-current").length), 1);
+});
+
+for (const action of ["same-path rebind", "revoked then restored trust"])
+  test("hidden resident studio rejects a prepared timeline after " + action, async (t) => {
+    const page = await openPage(t, {
+      seed: realMediaSeed,
+      projectContext: { host: "desktop", trusted: true, visible: false,
+        projectScope: { version: 1, environmentId: "test", projectId: "one", rootId: "local" } },
+    });
+    if (action === "same-path rebind") {
+      await page.evaluate(() => { __projectContext.projectScope.projectId = "two"; });
+      await notifyResidentDesktop(page, false);
+    } else await desktopTrust(page, false, true);
+    await notifyResidentDesktop(page, true);
+    await page.waitForFunction(() => document.querySelector("#save-state")?.textContent === "恢复失败");
+    assert.equal(await page.locator("#editor-workspace").count(), 0);
+    assert.doesNotMatch(await page.locator("#studio").innerText(), /实拍字幕/);
+    assert.deepEqual(await page.evaluate(() => __mainHost.attempted), []);
+  });
+
+test("hidden resident studio stops fallback reads when trust changes mid-request", async (t) => {
+  const page = await openPage(t, {
+    records: { "video-studio-current": [] }, holdCurrent: true,
+    projectContext: { host: "desktop", trusted: true, visible: false },
+  });
+  await page.waitForFunction(() => !!window.__releaseCurrent);
+  await desktopTrust(page, false, true);
+  await page.evaluate(() => window.__releaseCurrent());
+  await notifyResidentDesktop(page, true);
+  await page.waitForFunction(() => document.querySelector("#save-state")?.textContent === "恢复失败");
+  assert.equal(await page.evaluate(() => __mainHost.calls.some(({ args }) =>
+    args.key === "video-studio-project-v1")), false);
+  assert.deepEqual(await page.evaluate(() => __mainHost.attempted), []);
+});
+
+test("hidden resident studio shares a pending project read with the first visible tab", async (t) => {
+  const page = await openPage(t, {
+    seed: realMediaSeed, projectContext: { trusted: true, visible: false }, holdCurrent: true,
+  });
+  await page.waitForFunction(() => !!window.__releaseCurrent);
+  await setResidentVisibility(page, true);
+  await page.evaluate(() => window.__releaseCurrent());
+  await waitSaved(page);
+  assert.equal(await page.evaluate(() => __mainHost.calls.filter(({ method, args }) =>
+    method === "media.document.get" && args.key === "video-studio-current").length), 1);
+  assert.equal(await page.locator("#project-name").inputValue(), realMediaSeed.name);
+});
+
+test("hidden resident studio never reads an untrusted project", async (t) => {
+  const page = await openPage(t, {
+    projectContext: { host: "desktop", trusted: false, visible: false }, fullNativeAccess: true,
+  });
+  await notifyResidentDesktop(page, true);
+  await page.waitForFunction(() => document.querySelector("#save-state")?.textContent === "恢复失败");
+  assert.deepEqual(await page.evaluate(() => __mainHost.calls), []);
 });
 
 test("hidden resident studio ignores source shortcuts without playing or undoing a saved edit", async (t) => {
@@ -4857,11 +5007,11 @@ test("resident studio can still confirm text typed before a suspended IME candid
 
 test("resident desktop suspends an inspector edit without committing it and resumes exactly once", async (t) => {
   const page = await openPage(t, { projectContext: { host: "desktop", trusted: true, visible: false } });
-  const original = await saved(page);
-  const writes = () => page.evaluate(() => __mainHost.attempted.length);
-  const initial = await writes();
   await notifyResidentDesktop(page, false);
   await notifyResidentDesktop(page, true);
+  const original = await waitSaved(page);
+  const writes = () => page.evaluate(() => __mainHost.attempted.length);
+  const initial = await writes();
   await page.locator('[data-et-clip="picture"]').click();
   const name = page.getByLabel("片段名称", { exact: true });
   await name.fill("等待手动确认");
@@ -4903,7 +5053,7 @@ test("resident desktop suspends an inspector edit without committing it and resu
 test("resident desktop resumes a sequence dialog selection but never restores focus across access changes", async (t) => {
   const page = await openPage(t, { projectContext: { host: "desktop", trusted: true, visible: false } });
   await notifyResidentDesktop(page, true);
-  const original = await saved(page);
+  const original = await waitSaved(page);
   await clickEditorAction(page, "sequence-settings");
   const field = page.locator(".ew-dialog[open] [name=name]");
   await field.fill("序列初稿名称");
@@ -4927,8 +5077,8 @@ test("resident desktop resumes a sequence dialog selection but never restores fo
 
 test("resident desktop keeps a track name through redraws and commits continued typing once", async (t) => {
   const page = await openPage(t, { projectContext: { host: "desktop", trusted: true, visible: false } });
-  const original = await saved(page);
   await notifyResidentDesktop(page, true);
+  const original = await waitSaved(page);
   const input = page.locator("[data-et-track-name]").first();
   const trackId = await input.getAttribute("data-et-track-name");
   await input.fill("绘制中的名称");

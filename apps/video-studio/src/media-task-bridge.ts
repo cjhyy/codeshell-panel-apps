@@ -670,7 +670,9 @@ export function createMediaTaskBridge(raw: PanelBridge, options: {
   const eventSequences = new Map<string, number>();
   function receiveTask(value: any) {
     const incoming = value?.job ?? value;
-    if (disposed || typeof incoming?.id !== "string") return;
+    // Recovery polls durable tasks on first use. Before that, do not read
+    // task logs or publish prepared assets into an unopened project.
+    if (disposed || !listeners.size || typeof incoming?.id !== "string") return;
     events = events
       .catch(() => {})
       .then(async () => {
