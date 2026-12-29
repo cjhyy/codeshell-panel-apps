@@ -1,7 +1,7 @@
 {
   "schemaVersion": 2,
   "id": "starter-panel",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "title": {
     "default": "My Panel App",
     "en": "My Panel App",
