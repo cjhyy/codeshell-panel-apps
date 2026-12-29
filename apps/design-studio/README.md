@@ -1,8 +1,18 @@
 # Design Studio Panel App
 
-Design Studio **0.23.0** 提供 HTML → DesignNode → v3 导入、Figma JSON 导入、可编辑设计、带来源校验的增量导回、
+Design Studio **0.24.0** 提供 HTML → DesignNode → v3 导入、Figma JSON 导入、可编辑设计、带来源校验的增量导回、
 多页 HTML 原型和项目评审。原生设计仍使用 v3 `.codesign.json`；16 个声明式 Agent
 工具与可视编辑器共用同一份设计、来源和评审数据。本版沿用现有 Host 权限。
+
+## 0.24 随项目预载设计
+
+在 CodeShell 的「启动设置」中为设计工作台勾选「打开」，就可以保持「运行 CLI」关闭。
+恢复可信项目时，工作台会在后台并行读取界面偏好、恢复记录和上次打开的路径。
+未保存草稿优先。没有草稿时，工作台会提前读取上次的设计稿，找不到时再从项目中选择。
+预载不改写最近文件，不清除恢复记录。打开标签时先展示已准备的设计，再核对文件是否有外部修改。
+
+隐藏期间不会启动 GPU、轮询文件或开启终端。更换项目或预载期间失去信任时，工作台会作废旧项目的读取结果。
+关闭「打开」后，只在手动打开工作台时读取数据。
 
 ## 文字区间与原生范围
 
@@ -359,7 +369,7 @@ Agent 编辑、HTML 导入、资源写入及回滚绑定发起时的项目。等
 并发、重启、项目隔离、撤销和条件删除；只创建并清理自己的临时项目，不启动服务。
 该检查需要支持版本存储接口的 Host，不以旧公开包或内存模拟代替实际验收。
 
-Design Studio 0.23.0 is an Agent-native CodeShell Desktop Panel App. One reviewed
+Design Studio 0.24.0 is an Agent-native CodeShell Desktop Panel App. One reviewed
 installation contributes both its sandboxed visual editor and a narrow Agent
 surface: sixteen declared design/delivery tools plus a repository-design Skill.
 

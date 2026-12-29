@@ -445,6 +445,10 @@ let workspaceEpoch = 0;
 let contextInitialized = false;
 let initialContextPending = true;
 let workspaceLoading = true;
+// Trust may arrive after mount or be revoked while a hidden preload is in flight.
+// A previously displayed editor keeps its local edits on a transient trust change.
+let workspaceDisplayed = false;
+let preloadedDraftSequence = null;
 let portableBackupUI = null;
 let figmaWorkflowUI = null;
 let pendingFigmaImport = null;
@@ -1617,9 +1621,15 @@ function queueRecovery() {
   }, 500);
 }
 
+// A draft recovered into a never-shown tab is already journaled. A hidden
+// pagehide or disposal must neither rewrite it nor ask the user to save it.
+function untouchedPreloadedDraft() {
+  return !workspaceDisplayed && preloadedDraftSequence === designStateSequence;
+}
+
 function flushRecoveryDraft() {
   clearTimeout(recoveryTimer);
-  if (!dirty || workspaceLoading) return;
+  if (!dirty || workspaceLoading || untouchedPreloadedDraft()) return;
   void persistRecovery(context.cwd ?? null);
 }
 
@@ -4576,7 +4586,7 @@ async function settlePendingSaves() {
   }
 }
 
-async function openDocument(path, { discardChanges = false, onOpened = () => {}, cancelled = () => false } = {}) {
+async function openDocument(path, { discardChanges = false, onOpened = () => {}, cancelled = () => false, startup } = {}) {
   finishInlineTextEdit();
   cancelInteraction();
   resetPolishTargets();
@@ -4625,7 +4635,9 @@ async function openDocument(path, { discardChanges = false, onOpened = () => {},
   let appliedDocumentEpoch = null, appliedStateRevision = null;
   let assertOpenedDocument = null;
   try {
-    const result = await hostCall("workspace.readText", { path });
+    const prepared = startup?.primary?.path === path ? startup.primary : null;
+    if (prepared?.error) throw prepared.error;
+    const result = prepared?.result ?? await hostCall("workspace.readText", { path });
     if (!canApplyOpen()) return false;
     const resolved = await resolveWorkspaceDesignSource(result, operationWorkspaceEpoch);
     if (!canApplyOpen()) return false;
@@ -4666,6 +4678,9 @@ async function openDocument(path, { discardChanges = false, onOpened = () => {},
     setRepoLinkState("Repo · 已打开", "linked");
     renderAll();
     scheduleInitialFit();
+    // A restored background tab isn't an explicit file selection. It must not
+    // change the next launch target, recents or another window's recovery data.
+    if (startup && (startup.hidden || !panelVisible())) return true;
     await hostCall("storage.set", {
       key: scopedStorageKey("lastPath", operationWorkspaceRoot),
       value: { workspaceRoot: operationWorkspaceIdentity, path },
@@ -8220,6 +8235,7 @@ function refreshPanelVisibility() {
     syncGpuRenderer();
     return;
   }
+  if (!workspaceLoading && context.trusted) workspaceDisplayed = true;
   // Refresh only the drawing surface. Rebuilding inspector controls would
   // discard uncommitted field values and their caret or selection.
   resumeViewport();
@@ -8275,7 +8291,7 @@ window.addEventListener("focus", () => {
 });
 window.addEventListener("beforeunload", (event) => {
   finishInlineTextEdit();
-  if (!dirty) return;
+  if (!dirty || untouchedPreloadedDraft()) return;
   flushRecoveryDraft();
   event.preventDefault();
   event.returnValue = "";
@@ -8290,7 +8306,8 @@ function updateContext(next) {
   const nextContext = next && typeof next === "object" && !Array.isArray(next) ? structuredClone(next) : {};
   nextContext.busy = nextContext.busy === true;
   nextContext.trusted = nextContext.trusted === true;
-  const workspaceChanged = contextInitialized && projectContextChanged(context, nextContext);
+  const startupTrustChanged = contextInitialized && !workspaceDisplayed && wasTrusted !== nextContext.trusted;
+  const workspaceChanged = contextInitialized && (projectContextChanged(context, nextContext) || startupTrustChanged);
   // A host can replay the current context on focus. Keep the latest snapshot
   // for tools, but only rebuild controls for inputs they actually consume.
   // A visibility-only change still pauses or resumes the viewport below.
@@ -8306,7 +8323,9 @@ function updateContext(next) {
     resetPolishTargets();
     setWorkspaceLoading(true);
     clearTimeout(recoveryTimer);
-    const previousRecovery = dirty ? recoverySnapshot(previousWorkspaceRoot) : null;
+    const previousRecovery = dirty && !untouchedPreloadedDraft() ? recoverySnapshot(previousWorkspaceRoot) : null;
+    preloadedDraftSequence = null;
+    workspaceDisplayed = false;
     if (previousRecovery) {
       detachedRecoveryDrafts.set(workspaceEpoch, structuredClone(previousRecovery));
     }
@@ -8402,7 +8421,7 @@ function updateContext(next) {
         ? "工作区尚未信任"
         : "会话可用";
   if (workspaceChanged && !initialContextPending) {
-    notify(
+    if (!startupTrustChanged) notify(
       dirty
         ? "工作区已切换；当前画布已保留为未保存副本，正在连接新 Repo"
         : "工作区已切换，正在连接新 Repo 的设计文件",
@@ -8422,6 +8441,7 @@ async function restoreRecovery(
   recoveryInput,
   expectedWorkspaceEpoch = workspaceEpoch,
   workspaceRoot = context.cwd ?? null,
+  hiddenStartup = false,
 ) {
   const session = recoverySession;
   const recovery = await resolveRecoverySnapshot(recoveryInput, expectedWorkspaceEpoch);
@@ -8651,7 +8671,7 @@ async function restoreRecovery(
     savedSnapshot = serializeEditorState();
     savedOperationState = captureDesignOperationState(design);
     updateDirtyState();
-    await clearRecovery(expectedWorkspaceEpoch, session);
+    if (!hiddenStartup && panelVisible()) await clearRecovery(expectedWorkspaceEpoch, session);
     assertWorkspaceEpoch(expectedWorkspaceEpoch);
   }
   await compactIndexedPageRuntime();
@@ -8710,15 +8730,38 @@ function setWorkspaceLoading(loading) {
   }
 }
 
+// Launch the authoritative recovery read and the last-path lookup together.
+// A draft takes precedence. Without one, read only the chosen primary while
+// renderer preferences and project metadata are still in transit.
+async function readStartupDesign(session, epoch, root) {
+  const [recovery, saved] = await Promise.all([
+    session.load().catch(error => {
+      if (epoch === workspaceEpoch && session === recoverySession) reportRecoveryFailure(error);
+      return null;
+    }),
+    hostCall("storage.get", { key: scopedStorageKey("lastPath", root ?? "preview") }).catch(() => null),
+  ]);
+  assertWorkspaceEpoch(epoch);
+  const lastPath = saved?.workspaceRoot === root && typeof saved.path === "string" && safeDesignPath(saved.path)
+    ? saved.path : null;
+  if (recovery != null) return { recovery, lastPath };
+  const path = lastPath ?? chooseRepoDesignFile((await discoverDesignFiles()).files)?.path;
+  assertWorkspaceEpoch(epoch);
+  if (!path) return { recovery, lastPath };
+  try {
+    const result = await hostCall("workspace.readText", { path });
+    return { recovery, lastPath, primary: { path, result } };
+  } catch (error) {
+    return { recovery, lastPath, primary: { path, error } };
+  }
+}
+
 async function initializeWorkspaceDocument(expectedWorkspaceEpoch = workspaceEpoch) {
   assertWorkspaceEpoch(expectedWorkspaceEpoch);
   setWorkspaceLoading(true);
   document.querySelector("#recovery-reload").disabled = true;
+  const hidden = !panelVisible();
   try {
-    // A renderer change finishes inline text. Keep the canvas inert until
-    // the current project's renderer and editing preferences have settled.
-    await loadWorkspacePreferences(expectedWorkspaceEpoch);
-    assertWorkspaceEpoch(expectedWorkspaceEpoch);
     const initializationWorkspaceIdentity = context.cwd ?? null;
     const workspaceRoot = initializationWorkspaceIdentity ?? "preview";
     if (context.trusted !== true) {
@@ -8735,16 +8778,14 @@ async function initializeWorkspaceDocument(expectedWorkspaceEpoch = workspaceEpo
     });
     recoverySession = session;
     renderRecoveryStatus();
-    const [nextWorkspaceInfo, recovery, lastPath] = await Promise.all([
+    // A renderer change finishes inline text. Keep the canvas inert until
+    // preferences have settled, without delaying the design read itself.
+    const [nextWorkspaceInfo, { recovery, lastPath, primary }] = await Promise.all([
       hostCall("workspace.info", {}).catch(() => null),
-      session.load().catch((error) => {
-        if (expectedWorkspaceEpoch === workspaceEpoch) reportRecoveryFailure(error);
-        return null;
-      }),
-      hostCall("storage.get", {
-        key: scopedStorageKey("lastPath", workspaceRoot),
-      }).catch(() => null),
+      readStartupDesign(session, expectedWorkspaceEpoch, initializationWorkspaceIdentity),
+      loadWorkspacePreferences(expectedWorkspaceEpoch),
     ]);
+    const startup = { hidden, primary };
     assertWorkspaceEpoch(expectedWorkspaceEpoch);
     if (session !== recoverySession) return;
     recoveryStoredValue = structuredClone(recovery);
@@ -8753,7 +8794,7 @@ async function initializeWorkspaceDocument(expectedWorkspaceEpoch = workspaceEpo
     updateRepoLinkState();
     try {
       if (
-        await restoreRecovery(recovery, expectedWorkspaceEpoch, initializationWorkspaceIdentity)
+        await restoreRecovery(recovery, expectedWorkspaceEpoch, initializationWorkspaceIdentity, hidden)
       ) {
         // Old builds journaled the untouched startup canvas on hide. Only this
         // exact, successfully replayed placeholder may yield to file discovery.
@@ -8763,6 +8804,7 @@ async function initializeWorkspaceDocument(expectedWorkspaceEpoch = workspaceEpo
           isEmptyDesignOperationRecord(recovery.record) &&
           JSON.stringify(recovery.baseDocument) === JSON.stringify(startupBlankDocument());
         if (!placeholder) {
+          if (hidden && dirty) preloadedDraftSequence = designStateSequence;
           setRepoLinkState("Repo · 已恢复", "linked");
           return;
         }
@@ -8774,28 +8816,22 @@ async function initializeWorkspaceDocument(expectedWorkspaceEpoch = workspaceEpo
       reportRecoveryFailure(error);
     }
     let failedPath = null;
-    if (
-      lastPath &&
-      typeof lastPath === "object" &&
-      lastPath.workspaceRoot === initializationWorkspaceIdentity &&
-      typeof lastPath.path === "string" &&
-      safeDesignPath(lastPath.path)
-    ) {
+    if (lastPath) {
       try {
-        await openDocument(lastPath.path, { discardChanges: true });
+        await openDocument(lastPath, { discardChanges: true, startup });
         setRepoLinkState("Repo · 已打开", "linked");
         return;
       } catch {
         if (expectedWorkspaceEpoch !== workspaceEpoch) return;
-        failedPath = lastPath.path;
+        failedPath = lastPath;
       }
     }
-    const discovery = await discoverDesignFiles();
+    const initialFile = !lastPath && primary ? primary :
+      chooseRepoDesignFile((await discoverDesignFiles()).files.filter(file =>
+        file.path !== failedPath && safeDesignPath(file.path)));
     assertWorkspaceEpoch(expectedWorkspaceEpoch);
-    const initialFile = chooseRepoDesignFile(discovery.files.filter(file =>
-      file.path !== failedPath && safeDesignPath(file.path)));
     if (initialFile) {
-      await openDocument(initialFile.path, { discardChanges: true });
+      await openDocument(initialFile.path, { discardChanges: true, startup });
       assertWorkspaceEpoch(expectedWorkspaceEpoch);
       setRepoLinkState("Repo · 自动打开", "linked");
       if (failedPath) notify(`无法打开上次的 ${failedPath}，已改为打开 ${initialFile.path}。`, "error");
@@ -8808,6 +8844,10 @@ async function initializeWorkspaceDocument(expectedWorkspaceEpoch = workspaceEpo
   } finally {
     if (expectedWorkspaceEpoch === workspaceEpoch) {
       setWorkspaceLoading(false);
+      if (context.trusted && panelVisible()) {
+        workspaceDisplayed = true;
+        if (hidden) scheduleExternalSync({ reset: true, immediate: true });
+      }
       document.querySelector("#recovery-reload").disabled = false;
       if (!repoFileInventory && context.trusted === true) void refreshRepoFilesPanel();
     }

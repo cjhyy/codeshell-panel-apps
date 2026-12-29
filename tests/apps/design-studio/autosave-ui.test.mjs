@@ -984,6 +984,98 @@ test("resident panel cancels captured moves, panning and layer drops before late
   assert.deepEqual(f.errors, []);
 });
 
+const startupWrites = calls => calls.filter(call =>
+  !["storage.get", "storage.getSnapshot", "workspace.readText", "workspace.info", "workspace.list"].includes(call.method));
+
+test("hidden startup reads the chosen design during a preference delay and reveals it before the external check", { timeout: 12000 }, async t => {
+  const f = await fixture(t, { visible: false });
+  const { page } = f;
+  await page.waitForFunction(() => document.querySelector("#repo-files-list .file-row"));
+  assert.equal(panelReads(f), 1);
+  assert.equal(await page.locator("#prop-document-name").inputValue(), "First");
+  assert.deepEqual(startupWrites(f.calls), []);
+  f.files.set("/project/B:" + initialPath, source("Prepared B"));
+  const preference = f.pauseCall("storage.get", params => params.key.startsWith("rendererMode."));
+  await page.evaluate(() => {
+    const call = window.codeshellPanel.call;
+    window.codeshellPanel.call = async (method, params) => {
+      const result = await call(method, params);
+      if (method === "workspace.readText") window.firstDesignRead = true;
+      return result;
+    };
+    window.switchAutosaveProject("/project/B");
+  });
+  await preference.entered;
+  await page.waitForFunction(() => window.firstDesignRead);
+  assert.equal(await page.locator(".workspace").evaluate(el => el.inert), true);
+  preference.release();
+  await page.waitForFunction(() => !document.querySelector(".workspace").inert &&
+    document.querySelector("#repo-files-list .file-row"));
+  assert.equal(await page.locator("#prop-document-name").inputValue(), "Prepared B");
+  assert.equal(f.calls.filter(c => c.scope === "/project/B" && c.method === "workspace.readText").length, 1);
+  assert.deepEqual(startupWrites(f.calls), []);
+  const check = f.pauseCall("workspace.readText", params => params.path === initialPath);
+  await page.evaluate(() => window.showPanel(true));
+  await check.entered;
+  assert.equal(await page.locator(".workspace").evaluate(el => el.inert), false);
+  assert.equal(await page.locator("#prop-document-name").inputValue(), "Prepared B");
+  check.release();
+  assert.deepEqual(f.errors, []);
+});
+
+test("hidden startup drops a late read on trust loss and reloads after the project is trusted again", { timeout: 12000 }, async t => {
+  const f = await fixture(t, { visible: false });
+  const { page } = f;
+  f.files.set("/project/B:" + initialPath, source("Old B"));
+  const read = f.pauseCall("workspace.readText", params => params.path === initialPath);
+  await page.evaluate(() => window.switchAutosaveProject("/project/B"));
+  await read.entered;
+  const beforeRevoke = f.calls.length;
+  await page.evaluate(() => window.updateAutosaveContext({ trusted: false }));
+  read.release();
+  await repaint(page);
+  assert.equal(f.calls.length, beforeRevoke);
+  assert.equal(await page.locator("#repo-link-state").textContent(), "Repo 未连接");
+  assert.notEqual(await page.locator("#prop-document-name").inputValue(), "Old B");
+  assert.equal(await page.locator("#repo-files-list .file-row").count(), 0);
+  f.files.set("/project/B:" + initialPath, source("Fresh B"));
+  await page.evaluate(() => window.updateAutosaveContext({ trusted: true }));
+  await page.waitForFunction(() => !document.querySelector(".workspace").inert &&
+    document.querySelector("#prop-document-name").value === "Fresh B");
+  assert.equal(f.calls.filter(c => c.scope === "/project/B" && c.method === "workspace.readText").length, 2);
+  await page.evaluate(() => window.updateAutosaveContext({ trusted: false }));
+  assert.notEqual(await page.locator("#prop-document-name").inputValue(), "Fresh B");
+  assert.deepEqual(startupWrites(f.calls), []);
+  assert.deepEqual(f.errors, []);
+});
+
+test("closing an unopened preloaded draft preserves the journal without a write or an unload prompt", { timeout: 12000 }, async t => {
+  const f = await fixture(t, { visible: false, clock: true });
+  const { page } = f;
+  await page.evaluate(() => window.showPanel(true));
+  await f.rename("Unpublished");
+  const write = f.pauseCall("storage.compareAndSet", params => Boolean(params.value?.record));
+  await page.evaluate(() => window.showPanel(false));
+  await write.entered;
+  write.release();
+  await page.evaluate(() => window.codeshellPanel.call("workspace.info", {}));
+  const draft = [...f.records].find(([, value]) => value?.record);
+  assert.ok(draft);
+  const [key, saved] = structuredClone(draft);
+  await page.evaluate(() => window.switchAutosaveProject("/project/B"));
+  await page.waitForFunction(() => !document.querySelector(".workspace").inert);
+  const checkpoint = f.calls.length;
+  await page.reload();
+  await page.waitForFunction(() => !document.querySelector(".workspace").inert &&
+    document.querySelector("#prop-document-name").value === "Unpublished");
+  assert.equal(await page.evaluate(() => window.dispatchEvent(new Event("beforeunload", { cancelable: true }))), true);
+  await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pagehide")));
+  await page.evaluate(() => window.codeshellPanel.call("workspace.info", {}));
+  assert.deepEqual(startupWrites(f.calls.slice(checkpoint)), []);
+  assert.deepEqual(f.records.get(key), saved);
+  assert.deepEqual(f.errors, []);
+});
+
 test("resident panel keeps an empty hidden project off both canvases and ignores resize work", { timeout: 12000 }, async t => {
   const f = await fixture(t, { blank: true, gpu: true, visible: false });
   const { page } = f;
