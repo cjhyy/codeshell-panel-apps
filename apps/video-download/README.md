@@ -1,6 +1,6 @@
 # Mimi Download
 
-Mimi Download 0.25.0 provides one project download runtime for Chat, the Node CLI
+Mimi Download 0.26.0 provides one project download runtime for Chat, the Node CLI
 and the panel. Public downloads saved inside the project share task IDs,
 configuration, queue settings, progress and files. Opening a panel observes those
 records; it does not own or keep the worker alive.
@@ -51,10 +51,20 @@ take up to twenty seconds to appear in an idle panel under normal conditions.
 A click, keystroke, Chat context request or manual refresh wakes the observer.
 Partial lists, warnings and failed reads keep the regular cadence.
 
-If CodeShell preloads a hidden panel, project records load without starting a
-Node helper. Task discovery and environment checks wait for the first display,
-user interaction or Chat request that needs them. Chat can read or cancel a task
-as soon as its first queue snapshot is available, even during a slow tool check.
+On supported CodeShell versions, the panel opts into local startup preload
+through `app/panel-startup.json`. In a trusted project it prepares the saved
+queue, download history, search history and Host task status in the background.
+The panel can also locate yt-dlp and ffmpeg without running them. No terminal
+or persistent CLI is required. Preload never starts or resumes a download,
+runs a helper, requests a directory grant, accesses accounts or contacts a site.
+
+A trusted, project-scoped panel remembers the time and counts from a complete
+shared task list in browser storage. On the next preload, counts under 24 hours
+old appear as a dated preview. Only the authorized live list supplies task
+details and controls. Showing the panel or using a download tool starts that
+read and verifies tool versions. Chat can read or cancel a task as soon as its
+first queue snapshot is available, even during a slow tool check. A project
+switch or loss of trust invalidates the preloaded view.
 
 When the Host hides the panel, periodic shared worker queries stop. Chat can
 still request a current snapshot on demand. Showing the panel refreshes the
@@ -104,7 +114,8 @@ concurrently before returning. Snapshots are bound to the actual PATH, relevant
 execution settings, Node and tool file identities. File replacement, missing
 tools or changed settings invalidate the cache. Shell/session bookkeeping does
 not invalidate an otherwise identical environment. Each panel still obtains its
-own current Host executable grants; no opaque handles or credentials are cached.
+own current Host executable grants. Preloaded tool paths are reused for up to
+30 seconds. Opaque handles and credentials are never serialized into this cache.
 
 The initial task list includes queue state, avoiding redundant native startup
 queries. Short process lifecycle calls back off within a fixed budget only when

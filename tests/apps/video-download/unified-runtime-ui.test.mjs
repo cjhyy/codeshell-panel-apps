@@ -563,6 +563,164 @@ async function openHiddenPanel(t, options = {}) {
   return page;
 }
 
+const trustedPreload = {
+  initiallyHidden: true,
+  waitForReady: false,
+  projectCases: { "": { trusted: true } },
+};
+
+test("trusted preload renders local tasks and search history before setup discovery", async (t) => {
+  const page = await openPanel(t, { ...trustedPreload, startupFault: { method: "agent.task.list" } });
+  await page.evaluate(([url, id]) => {
+    const scope = "/fixture/project";
+    const record = { url, directory: { path: scope, kind: "project" }, configuration: { format: "best" } };
+    localStorage.setItem("fixture.host.storage", JSON.stringify({
+      "video-download.library.v2": {
+        version: 2, scope,
+        directoryPreference: {
+          kind: "chosen", path: "/fixture/other", name: "Other",
+          bookmark: "11111111-1111-4111-8111-111111111111",
+        },
+        queue: [{
+          ...record, queueId: "fixture-a", title: "Saved local video",
+          nativeTaskId: id, status: "running",
+        }],
+        history: [{ ...record, queueId: "fixture-b", title: "Earlier video", status: "completed" }],
+      },
+      "video-download.search-archive.v1": {
+        version: 1, scope, records: [{ id: "one", query: "Earlier query", platforms: ["youtube"] }],
+      },
+    }));
+    localStorage.setItem("fixture.host.jobs", JSON.stringify({
+      [id]: { id, entry: { name: "download-runtime" }, status: "failed", sequence: 2,
+        error: { message: "Fixture failed" } },
+    }));
+  }, [videoUrl, hostId]);
+  await page.reload();
+  await page.waitForFunction(() =>
+    window.__startupWaiting === 1 &&
+    document.querySelector("#history-list").textContent.includes("Saved local video") &&
+    document.querySelector("#video-search-root").textContent.includes("Earlier query"),
+  );
+  assert.match(await page.locator("#history-list").textContent(), /Earlier video/);
+  const records = await page.evaluate(() => window.__tools.list_video_search_history());
+  assert.equal(records[0].query, "Earlier query");
+  assert.equal((await page.evaluate(() => window.__tools.get_video_search_results())).status, "idle");
+  const calls = await page.evaluate(() => window.__calls);
+  assert.deepEqual(calls.map(({ method }) => method).sort(), [
+    "agent.task.list", "process.find", "process.find", "storage.get", "storage.get",
+    "tasks.get", "tasks.list", "tasks.queue.get",
+  ]);
+  assert.deepEqual(calls.filter(({ method }) => method === "storage.get")
+    .map(({ args }) => args.key).sort(), ["video-download.library.v2", "video-download.search-archive.v1"]);
+  await page.evaluate(() => window.__releaseStartup());
+  assert.deepEqual(await hostCalls(page, "filesystem.getKnownDirectory"), []);
+  assert.deepEqual(await hostCalls(page, "filesystem.restoreDirectory"), []);
+  await page.evaluate(() => {
+    window.__emit("context.changed", { visible: true });
+    window.__emit("context.changed", { visible: true });
+  });
+  await ready(page);
+  assert.equal((await hostCalls(page, "filesystem.restoreDirectory")).length, 1);
+  const libraryReads = (await hostCalls(page, "storage.get"))
+    .filter(({ args }) => args.key === "video-download.library.v2");
+  assert.equal(libraryReads.length, 1);
+  const tools = (await hostCalls(page, "process.find")).map(({ args }) => args.name);
+  for (const name of ["yt-dlp", "ffmpeg"]) assert.equal(tools.filter((n) => n === name).length, 1);
+  assert.equal((await sharedCalls(page, "list")).length, 1);
+  assert.deepEqual(await hostCalls(page, "tasks.start"), []);
+  assert.deepEqual(await sharedCalls(page, "start"), []);
+});
+
+test("trusted preload shows only a timestamped shared count before the live list", async (t) => {
+  const page = await openHiddenPanel(t, trustedPreload);
+  await page.evaluate(() => {
+    window.__addChatJob({ status: "pending" });
+    window.__emit("context.changed", { visible: true });
+  });
+  await ready(page);
+  const preview = await page.evaluate(() => {
+    const key = Object.keys(localStorage).find((name) => name.startsWith("video-download.queue-preview."));
+    return JSON.parse(localStorage.getItem(key));
+  });
+  assert.deepEqual(preview, { at: preview.at, running: 0, waiting: 1, finished: 0 });
+  assert(Number.isSafeInteger(preview.at));
+  await page.evaluate(() => localStorage.removeItem("fixture.shared.jobs"));
+  await page.reload();
+  await page.waitForSelector("#startup-preview:not([hidden])");
+  assert.match(await page.locator("#startup-preview").textContent(), /上次共享队列.*待处理 1/);
+  assert.doesNotMatch(await page.locator("#queue-list").textContent(), /Chat fixture video/);
+  assert.deepEqual(await hostCalls(page, "process.spawn"), []);
+  await page.evaluate(() => window.__emit("context.changed", { visible: true }));
+  await ready(page);
+  assert(await page.locator("#startup-preview").isHidden());
+  assert.equal(await page.evaluate(() =>
+    Object.keys(localStorage).some((name) => name.startsWith("video-download.queue-preview."))), false);
+});
+
+test("trusted preload refreshes stale Host tasks and paths on first reveal", async (t) => {
+  const page = await openHiddenPanel(t, trustedPreload);
+  await page.evaluate(() => {
+    const now = Date.now;
+    Date.now = () => now() + 60_000;
+    window.__emit("context.changed", { visible: true });
+  });
+  await ready(page);
+  assert((await hostCalls(page, "tasks.queue.get")).length >= 2);
+  for (const name of ["yt-dlp", "ffmpeg"]) {
+    const paths = (await hostCalls(page, "process.find")).filter(({ args }) => args.name === name);
+    assert.equal(paths.length, 2);
+  }
+});
+
+test("trusted preload waits for first use when a legacy Host omits the project path", async (t) => {
+  const page = await openPanel(t, {
+    ...trustedPreload,
+    projectCases: { "": { trusted: true, cwd: "", legacy: true } },
+  });
+  await page.waitForFunction(() => window.__tools.get_video_download_context);
+  assert.deepEqual(await page.evaluate(() => window.__calls), []);
+  await page.evaluate(() => window.__tools.get_video_download_context());
+  const methods = await page.evaluate(() => window.__calls.map(({ method }) => method));
+  const grant = methods.indexOf("filesystem.getKnownDirectory");
+  assert(grant >= 0 && grant < methods.indexOf("storage.get"));
+});
+
+test("trusted preload waits for trust before reading any project records", async (t) => {
+  const page = await openPanel(t, { ...trustedPreload, projectCases: { "": { trusted: false } } });
+  await page.waitForFunction(() => document.body.textContent.includes("等待项目信任"));
+  assert.deepEqual(await page.evaluate(() => window.__calls), []);
+  await page.evaluate(() => window.__emit("context.changed", { trusted: true }));
+  await page.waitForFunction(() => window.__calls.some(({ method }) => method === "tasks.queue.get"));
+  assert.deepEqual(await hostCalls(page, "process.spawn"), []);
+  await page.evaluate(() => window.__emit("context.changed", { visible: true }));
+  await ready(page);
+});
+
+for (const [scenario, change] of [
+  ["project switch", { cwd: "/fixture/next" }],
+  ["trust revocation", { trusted: false }],
+]) {
+  test("trusted preload discards late results after " + scenario, async (t) => {
+    const page = await openPanel(t, { ...trustedPreload, startupFault: { method: "storage.get" } });
+    await page.waitForFunction(() => window.__startupWaiting === 1);
+    await page.evaluate(([change, url]) => {
+      window.__storage["video-download.library.v2"] = {
+        scope: "/fixture/project", version: 2,
+        history: [{ queueId: "previous", title: "Previous video", url, status: "completed" }],
+      };
+      window.__emit("context.changed", change);
+      window.__emit("context.changed", { trusted: true, visible: true, cwd: "/fixture/project" });
+      window.__releaseStartup();
+    }, [change, videoUrl]);
+    await page.waitForSelector("#project-binding-notice:not([hidden])");
+    assert.doesNotMatch(await page.locator("#history-list").textContent(), /Previous video/);
+    assert(await page.locator("#startup-preview").isHidden());
+    for (const method of ["tasks.queue.get", "tasks.start", "process.spawn", "credentials.cookies.list"])
+      assert.deepEqual(await hostCalls(page, method), []);
+  });
+}
+
 test("a panel opened hidden defers native work until its first visible event", async (t) => {
   const page = await openHiddenPanel(t);
   await page.evaluate(() => {

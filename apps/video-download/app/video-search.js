@@ -210,6 +210,7 @@ export function mountVideoSearch({
   onError,
   archiveStorage,
   pendingStorage,
+  waitForUse,
 }) {
   if (!container) throw new Error("AI 查询缺少挂载容器");
   container.innerHTML = `
@@ -1175,11 +1176,14 @@ export function mountVideoSearch({
     renderArchive();
     void saveArchive().catch(() => undefined);
   });
-  const ready = (async () => {
-    await Promise.all([refreshModels(), refreshAccounts()]);
+  // Display local history immediately. Account enumeration, provider lookup
+  // and pending task recovery need a visible panel or an explicit search.
+  const archiveReady = (async () => {
+    let preferredModel;
     if (archiveStorage) {
       try {
         const loaded = await archiveStorage.load();
+        if (destroyed) return;
         archiveScope = loaded?.scope || "";
         const archive = readSearchArchive(
           loaded?.value,
@@ -1187,13 +1191,22 @@ export function mountVideoSearch({
           normalizeVideoSearchCandidates,
         );
         records = archive.records;
-        if (models.some((model) => model.id === archive.modelId)) renderProviders(archive.modelId);
+        preferredModel = archive.modelId;
       } catch (error) {
         elements["library-status"].textContent =
           `无法读取查询记录：${cleanText(error.message || String(error))}`;
       }
     }
+    if (destroyed) return;
     renderArchive();
+    return preferredModel;
+  })();
+  const ready = (async () => {
+    if (waitForUse) await waitForUse;
+    if (destroyed) return;
+    const [preferred] = await Promise.all([archiveReady, refreshModels(), refreshAccounts()]);
+    if (destroyed) return;
+    if (preferred && models.some((model) => model.id === preferred)) renderProviders(preferred);
     let saved = null;
     try {
       saved = pendingStorage ? await pendingStorage.load() : loadPending();
@@ -1290,6 +1303,7 @@ export function mountVideoSearch({
   })();
   return {
     ready,
+    archiveReady,
     start,
     cancel,
     refreshModels,
@@ -1322,7 +1336,7 @@ export function mountVideoSearch({
       };
     },
     async deleteRecord(id) {
-      await ready;
+      await archiveReady;
       const original = records.length;
       records = records.filter((item) => item.id !== id);
       if (records.length === original) return { deleted: false };
@@ -1337,7 +1351,7 @@ export function mountVideoSearch({
       return { deleted: true };
     },
     async history() {
-      await ready;
+      await archiveReady;
       return records
         .slice(0, 12)
         .map(({ id, query, platforms, createdAt, status, summary, candidates }) => ({

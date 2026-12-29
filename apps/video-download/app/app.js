@@ -15,6 +15,7 @@ import {
   configurationKey,
 } from "./download-library.js";
 import { createProjectStorage, projectStorageMode } from "./project-storage.js";
+import { readQueuePreview, rememberQueuePreview } from "./startup-preview.js";
 import { createProjectBinding, projectIdentity } from "./project-binding.js";
 import { createLibraryProcess, ENVIRONMENT_NOT_CONFIRMED_MESSAGE } from "./library-process.js";
 import { createDownloadService } from "./download-service.js";
@@ -194,8 +195,18 @@ let inspectedBatch = new Map();
 let inspectionFailures = new Map();
 let context = { apiVersion: 0 };
 let trustRevision = 0;
+let warmingProject = false;
+let resumeTrustedStartup;
+let toolLookup;
+const startupPreview = document.querySelector("#startup-preview");
+function setStartupPreview(text = "") {
+  startupPreview.textContent = text;
+  startupPreview.hidden = !text;
+}
 let durableDownloads = null;
 let durableTimer = null;
+let preloadedTasksAt = 0;
+const DURABLE_POLL_MS = 10_000;
 let dependenciesChecked = false;
 let dependencyRefreshPending = false;
 let dependencyErrorActive = false;
@@ -207,6 +218,10 @@ let initializationFailed = false;
 let requestFirstUse, finishFirstList, forceInitialProbe = false;
 const firstUse = new Promise((resolve) => {
   requestFirstUse = resolve;
+});
+let requestSearch;
+const searchUse = new Promise((resolve) => {
+  requestSearch = resolve;
 });
 const firstList = new Promise((resolve) => {
   finishFirstList = resolve;
@@ -457,6 +472,8 @@ const downloadService = panel
           !sharedListIncomplete() &&
           new Date(sharedObservationUpdatedAt).toDateString() === new Date().toDateString();
         if (Array.isArray(result?.jobs)) {
+          if (!startupPreview.hidden) setStartupPreview();
+          if (panelVisible() && !sameIdleList) rememberQueuePreview(context, records, result);
           sharedObservationUpdatedAt = Date.now();
           sharedObservationError = null;
           sharedObservationTruncated = result.truncated === true;
@@ -821,6 +838,8 @@ function renderTaskModelPickers() {
 }
 
 async function loadTaskModels() {
+  if (context.visible === false) await searchUse;
+  if (projectBinding?.invalidated) return;
   if (taskModelsLoading) return;
   taskModelsLoading = true;
   taskModelsError = "";
@@ -1139,7 +1158,31 @@ async function saveLibrary() {
   return libraryWrite;
 }
 
-async function loadLibrary() {
+async function restoreLibraryDirectory() {
+  if (
+    directoryPreference?.path &&
+    directoryIdentity(directoryPreference) !== directoryIdentity(runtime.directory)
+  ) {
+    let restored = null;
+    if (directoryPreference.bookmark && !previewMode) {
+      try {
+        restored = await panel.call("filesystem.restoreDirectory", {
+          bookmark: directoryPreference.bookmark,
+        });
+      } catch {
+        // Older Hosts and changed directories still offer explicit re-selection.
+      }
+    }
+    projectBinding?.assertCurrent();
+    setDestination(
+      restored?.handle && directoryIdentity(restored) === directoryIdentity(directoryPreference)
+        ? { ...restored, kind: "chosen" }
+        : { ...directoryPreference, handle: null },
+    );
+  }
+}
+
+async function loadLibrary({ deferDirectory = false } = {}) {
   libraryScope = context.cwd || runtime.directory?.path || "preview";
   document.querySelector("#legacy-storage-notice").hidden = !hasUnattributedRecords();
   try {
@@ -1153,27 +1196,10 @@ async function loadLibrary() {
       directoryPreference = saved.directoryPreference;
       maxConcurrent = saved.maxConcurrent;
     }
-    if (
-      directoryPreference?.path &&
-      directoryIdentity(directoryPreference) !== directoryIdentity(runtime.directory)
-    ) {
-      let restored = null;
-      if (directoryPreference.bookmark && !previewMode) {
-        try {
-          restored = await panel.call("filesystem.restoreDirectory", {
-            bookmark: directoryPreference.bookmark,
-          });
-        } catch {
-          // Older Hosts and changed directories still offer explicit re-selection.
-        }
-      }
-      projectBinding?.assertCurrent();
-      setDestination(
-        restored?.handle && directoryIdentity(restored) === directoryIdentity(directoryPreference)
-          ? { ...restored, kind: "chosen" }
-          : { ...directoryPreference, handle: null },
-      );
-    }
+    if (deferDirectory) {
+      elements.destinationName.textContent = directoryPreference?.name || "当前项目";
+      elements.destinationPath.textContent = directoryPreference?.path || context.cwd;
+    } else await restoreLibraryDirectory();
     document.querySelector("#queue-concurrency").value = String(maxConcurrent);
     projectBinding?.assertCurrent();
     libraryReady = true;
@@ -2665,7 +2691,11 @@ function closeProjectRuntime() {
   releaseTaskIdentity();
   syncProjectDetails?.();
   panelComposition = null;
+  resumeTrustedStartup?.();
   requestFirstUse();
+  requestSearch();
+  toolLookup = null;
+  setStartupPreview();
   downloadService?.destroy();
   environmentClient?.destroy();
   libraryReady = false;
@@ -2681,6 +2711,11 @@ function closeProjectRuntime() {
 
 function invalidateProjectBinding(message) {
   closeProjectRuntime();
+  // Never expose an old project's pre-rendered records on first reveal.
+  if (warmingProject) {
+    for (const section of document.querySelectorAll(".app-shell > :not(#project-binding-notice)"))
+      section.hidden = true;
+  }
   const notice = document.querySelector("#project-binding-notice");
   notice.hidden = false;
   notice.textContent = message;
@@ -2696,8 +2731,10 @@ function updateDurableTimer(refreshNow = false) {
     if (!libraryReady || context.visible === false) return;
     void durableDownloads.refresh().catch((error) => showError(error.message));
   };
-  durableTimer = setInterval(poll, 10000);
-  if (refreshNow) poll();
+  durableTimer = setInterval(poll, DURABLE_POLL_MS);
+  // A fresh preload already has the first snapshot. Long-hidden panels
+  // need to catch up immediately without delaying their first paint.
+  if (refreshNow && (!warmingProject || Date.now() - preloadedTasksAt >= DURABLE_POLL_MS)) poll();
 }
 
 // Chromium can deliver a button click on release after a Host hide/show or a window blur.
@@ -2751,6 +2788,13 @@ function updateSessionContext(next) {
   const hadConsole = hasResidentConsole();
   context = { ...context, ...(next || {}) };
   const visible = context.visible !== false;
+  if (context.trusted === false && warmingProject) {
+    projectBinding.close();
+    invalidateProjectBinding("项目信任已撤销，请重新信任项目后再打开面板。");
+    return;
+  }
+  if (context.trusted === true) resumeTrustedStartup?.();
+  if (context.apiVersion && visible && context.trusted !== false) requestSearch();
   // A new grant cannot complete a press or an unsent command from the old one.
   if ((previous.trusted === false) !== (context.trusted === false)) {
     trustRevision++;
@@ -7187,6 +7231,13 @@ async function refreshVersionInfo({ force = false, automatic = false } = {}) {
   };
 }
 
+function findDownloadTools() {
+  return Promise.all([
+    panel.call("process.find", { name: "yt-dlp" }),
+    panel.call("process.find", { name: "ffmpeg" }),
+  ]);
+}
+
 async function refreshRuntimeDependencies({ force = false, initialization = false } = {}) {
   if (previewMode) {
     dependenciesChecked = true;
@@ -7233,10 +7284,13 @@ async function refreshRuntimeDependencies({ force = false, initialization = fals
   );
   updateActionAvailability();
   try {
-    const [ytDlp, ffmpeg] = await Promise.all([
-      panel.call("process.find", { name: "yt-dlp" }),
-      panel.call("process.find", { name: "ffmpeg" }),
-    ]);
+    // A stale or unsuccessful path lookup cannot replace a fresh probe.
+    const pending = initialization && !force && toolLookup && Date.now() - toolLookup.at < 30_000
+      ? toolLookup.promise
+      : null;
+    toolLookup = null;
+    const [ytDlp, ffmpeg] = (await pending) || (await findDownloadTools());
+    projectBinding?.assertCurrent();
     runtime.ytDlp = ytDlp.available ? ytDlp : null;
     runtime.ffmpeg = ffmpeg.available ? ffmpeg : null;
     invalidateCookieAuthorization();
@@ -7389,11 +7443,13 @@ function registerAgentTools() {
   panel.registerTool("start_video_download", onUse(startDownloadForAgent));
   panel.registerTool("cancel_video_download", onUse(cancelDownloadForAgent, true));
   panel.registerTool("find_videos", onUse(async (args = {}) => {
+    requestSearch();
     activateTab("search");
     return videoSearch.startFromChat(args);
   }));
   panel.registerTool("get_video_search_results", async () => {
-    await videoSearch.ready;
+    await videoSearch.archiveReady;
+    if (context.visible !== false && context.trusted !== false) await videoSearch.ready;
     const state = videoSearch.getState();
     return {
       status: state.status,
@@ -7429,6 +7485,112 @@ function initializeRuntime() {
   return initializationPromise;
 }
 
+async function readSetupTask() {
+  setEnvironmentProgress("tasks", "正在读取任务状态…");
+  const tasks = await panel.call("agent.task.list");
+  if (Array.isArray(tasks)) {
+    const activeSetup = tasks.find((task) => task?.key === "setup" && taskIsActive(task));
+    if (activeSetup) await handleAgentTaskChanged(activeSetup);
+  }
+}
+
+async function connectProjectDirectory() {
+  try {
+    setEnvironmentProgress("directory", "正在连接项目目录…");
+    const directory = await panel.call("filesystem.getKnownDirectory", { name: "project" });
+    setDestination({ ...directory, kind: "project" });
+  } catch (error) {
+    if (projectBinding?.invalidated) return;
+    // Never silently write to Downloads when the requested project grant is unavailable.
+    setDestination(null);
+    const detail = error instanceof Error ? error.message : String(error);
+    elements.destinationPath.textContent = /unsupported known directory/i.test(detail)
+      ? "当前 CodeShell 暂不支持项目目录，请点击“更改”选择项目目录。"
+      : "无法使用当前项目目录，请确认项目已信任，或点击“更改”选择保存位置。";
+    showError(elements.destinationPath.textContent);
+  }
+}
+
+async function prepareProjectRecords(preload = false) {
+  if (supportsDurableDownloads(context) && !durableDownloads) {
+    durableDownloads = createDurableDownloads({
+      panel,
+      items: () => downloadQueue,
+      save: saveLibrary,
+      async discover() {
+        if (!libraryReady || queueSubmissionPending) return;
+        const methods = context.availableMethods || [];
+        let raw;
+        if (methods.includes("storage.getSnapshot"))
+          raw = (await panel.call("storage.getSnapshot", { key: libraryKey }))?.value;
+        else if (methods.includes("storage.get"))
+          raw = await panel.call("storage.get", { key: libraryKey });
+        else return;
+        if (context.cwd && context.cwd !== libraryScope) return;
+        const remote = restoreLibrary(raw, libraryScope);
+        if (!remote) return;
+        for (const record of remote.queue) {
+          if (!record.nativeTaskId && !record.nativeRequestKey) continue;
+          if (
+            downloadQueue.some(
+              (item) =>
+                item.queueId === record.queueId ||
+                (record.nativeTaskId && item.nativeTaskId === record.nativeTaskId) ||
+                (record.nativeRequestKey && item.nativeRequestKey === record.nativeRequestKey),
+            )
+          )
+            continue;
+          // Read-only adoption: do not advance the editor's CAS revision or save
+          // an old draft over peer changes. The coordinator supplies live state.
+          downloadQueue.push(record);
+        }
+      },
+      queueChanged(value) {
+        queuePaused = value.paused;
+        maxConcurrent = value.maxConcurrent;
+        const select = document.querySelector("#queue-concurrency");
+        for (const option of select.options)
+          option.disabled = Number(option.value) > context.capabilities.tasks.maxConcurrent;
+        select.value = String(maxConcurrent);
+        renderQueue();
+      },
+      changed(item, finished) {
+        if (finished) {
+          history = [
+            storedRecord(item),
+            ...history.filter((record) => record.queueId !== item.queueId),
+          ]
+            .filter(Boolean)
+            .slice(0, MAX_HISTORY);
+        }
+        if (!currentJob || currentJob === item) currentJob = item;
+        updateDownloadTask(item, {
+          state: item.status,
+          title: item.title,
+          percent: item.percent,
+          status: item.error || queueStatusText(item),
+        });
+        renderQueue();
+        renderHistory();
+        setControlsBusy(false);
+      },
+      failed(error) {
+        showError(error.message);
+      },
+    });
+  }
+  if (!preload) setEnvironmentProgress("library", "正在读取下载记录…");
+  await loadLibrary({ deferDirectory: preload });
+  if (projectBinding?.invalidated) return;
+  if (durableDownloads) {
+    clearInterval(durableTimer);
+    await durableDownloads.refresh({ discoverPeers: !preload });
+    if (projectBinding?.invalidated) return;
+    if (preload) preloadedTasksAt = Date.now();
+    updateDurableTimer();
+  }
+}
+
 async function initializeRuntimeOnce() {
   initializationPending = !previewMode;
   if (initializationFailed) showError("");
@@ -7461,6 +7623,20 @@ async function initializeRuntimeOnce() {
     if (Number(initialContext.apiVersion) < 8) {
       throw new Error("Mimi Download requires CodeShell Panel API v8 or newer.");
     }
+    while (context.visible === false && context.trusted === false) {
+      setEnvironmentProgress("trust", "等待项目信任…");
+      await new Promise((resolve) => { resumeTrustedStartup = resolve; });
+      resumeTrustedStartup = null;
+      if (projectBinding?.invalidated) return;
+    }
+    // Older Hosts may omit cwd. In that case only a fresh directory grant
+    // can identify the library. Never request one during a hidden preload.
+    if (context.visible === false && !context.cwd) {
+      await firstUse;
+      if (projectBinding?.invalidated) return;
+    }
+    const preload = context.visible === false && Boolean(context.cwd);
+    warmingProject = preload;
     // Model discovery is optional for downloading. Restoring an existing setup
     // task remains ordered before environment checks so its ownership is kept.
     void loadTaskModels().catch((error) => {
@@ -7468,106 +7644,37 @@ async function initializeRuntimeOnce() {
       taskModelsError = sanitizeDiagnosticText(error?.message || String(error), 300);
       renderTaskModelPickers();
     });
-    setEnvironmentProgress("tasks", "正在读取任务状态…");
-    const tasks = await panel.call("agent.task.list");
-    if (Array.isArray(tasks)) {
-      const activeSetup = tasks.find((task) => task?.key === "setup" && taskIsActive(task));
-      if (activeSetup) await handleAgentTaskChanged(activeSetup);
-    }
-    try {
-      setEnvironmentProgress("directory", "正在连接项目目录…");
-      const directory = await panel.call("filesystem.getKnownDirectory", { name: "project" });
-      setDestination({ ...directory, kind: "project" });
-    } catch (error) {
+    if (preload) {
+      // No execution or version/network check before first use. Start independent
+      // reads together so a slow setup task cannot hold up the queue or history.
+      if (context.trusted === true && projectIdentity(context.projectScope)) {
+        setStartupPreview(readQueuePreview(context));
+        toolLookup = { at: Date.now(), promise: findDownloadTools().catch(() => null) };
+      }
+      // Do not let a failed read finish initialization while a sibling can
+      // still deliver late results into a subsequent retry.
+      const reads = await Promise.allSettled([prepareProjectRecords(true), readSetupTask()]);
+      const failure = reads.find((result) => result.status === "rejected");
+      if (failure) throw failure.reason;
+    } else {
+      await readSetupTask();
+      await connectProjectDirectory();
       if (projectBinding?.invalidated) return;
-      // Never silently write to Downloads when the requested project grant is unavailable.
-      setDestination(null);
-      const detail = error instanceof Error ? error.message : String(error);
-      elements.destinationPath.textContent = /unsupported known directory/i.test(detail)
-        ? "当前 CodeShell 暂不支持项目目录，请点击“更改”选择项目目录。"
-        : "无法使用当前项目目录，请确认项目已信任，或点击“更改”选择保存位置。";
-      showError(elements.destinationPath.textContent);
+      await prepareProjectRecords();
     }
-    if (supportsDurableDownloads(context) && !durableDownloads) {
-      durableDownloads = createDurableDownloads({
-        panel,
-        items: () => downloadQueue,
-        save: saveLibrary,
-        async discover() {
-          if (!libraryReady || queueSubmissionPending) return;
-          const methods = context.availableMethods || [];
-          let raw;
-          if (methods.includes("storage.getSnapshot"))
-            raw = (await panel.call("storage.getSnapshot", { key: libraryKey }))?.value;
-          else if (methods.includes("storage.get"))
-            raw = await panel.call("storage.get", { key: libraryKey });
-          else return;
-          if (context.cwd && context.cwd !== libraryScope) return;
-          const remote = restoreLibrary(raw, libraryScope);
-          if (!remote) return;
-          for (const record of remote.queue) {
-            if (!record.nativeTaskId && !record.nativeRequestKey) continue;
-            if (
-              downloadQueue.some(
-                (item) =>
-                  item.queueId === record.queueId ||
-                  (record.nativeTaskId && item.nativeTaskId === record.nativeTaskId) ||
-                  (record.nativeRequestKey && item.nativeRequestKey === record.nativeRequestKey),
-              )
-            )
-              continue;
-            // Read-only adoption: do not advance the editor's CAS revision or save
-            // an old draft over peer changes. The coordinator supplies live state.
-            downloadQueue.push(record);
-          }
-        },
-        queueChanged(value) {
-          queuePaused = value.paused;
-          maxConcurrent = value.maxConcurrent;
-          const select = document.querySelector("#queue-concurrency");
-          for (const option of select.options)
-            option.disabled = Number(option.value) > context.capabilities.tasks.maxConcurrent;
-          select.value = String(maxConcurrent);
-          renderQueue();
-        },
-        changed(item, finished) {
-          if (finished) {
-            history = [
-              storedRecord(item),
-              ...history.filter((record) => record.queueId !== item.queueId),
-            ]
-              .filter(Boolean)
-              .slice(0, MAX_HISTORY);
-          }
-          if (!currentJob || currentJob === item) currentJob = item;
-          updateDownloadTask(item, {
-            state: item.status,
-            title: item.title,
-            percent: item.percent,
-            status: item.error || queueStatusText(item),
-          });
-          renderQueue();
-          renderHistory();
-          setControlsBusy(false);
-        },
-        failed(error) {
-          showError(error.message);
-        },
-      });
-    }
-    setEnvironmentProgress("library", "正在读取下载记录…");
-    await loadLibrary();
     if (projectBinding?.invalidated) return;
-    if (durableDownloads) {
-      clearInterval(durableTimer);
-      await durableDownloads.refresh();
-      if (projectBinding?.invalidated) return;
-      updateDurableTimer();
-    }
     if (context.visible === false) {
       await firstUse;
       if (projectBinding?.invalidated) return;
     }
+    if (preload) {
+      // getKnownDirectory also stores a Host bookmark. Wait until first use.
+      await connectProjectDirectory();
+      if (projectBinding?.invalidated) return;
+      await restoreLibraryDirectory();
+    }
+    if (projectBinding?.invalidated) return;
+    warmingProject = false;
     if (context.availableMethods?.includes("process.resolveEntry")) {
       try {
         setEnvironmentProgress("service", "正在准备下载任务查询…");
@@ -8091,6 +8198,7 @@ for (const [id, selected] of [
 const videoSearch = mountVideoSearch({
   panel,
   container: document.querySelector("#video-search-root"),
+  waitForUse: searchUse,
   searchCandidates,
   prepareSearch,
   async listSearchAccounts(platform) {
