@@ -45,6 +45,10 @@ render a movie. Media processing, live connections and other operations still
 require the prerequisites documented by each package. See each app's README for
 its supported commands and data-sharing boundary.
 
+### 启动时后台预载
+
+想点开就看到本地数据，可在「＋ → 启动设置」展开设计、求职、视频下载、视频工作台或 Starter，启用「启动时后台预载」。无需开启终端或自动打开标签。投资行情仍由独立服务持续刷新。详见[按面板选择预载内容和启动方式](docs/panel-startup.md)。
+
 ### 常驻 CLI 和启动偏好
 
 在支持面板控制台的 CodeShell 中，先在「扩展 → Panel Apps」将面板绑定到项目。

@@ -176,6 +176,17 @@ async function validatePackage(packagePath) {
     `${packagePath}: schemaVersion must be 1 or 2`,
   );
   assert.match(manifest.id, /^[a-z][a-z0-9-]{0,63}$/, `${packagePath}: invalid id`);
+  const startupPath = join(root, "app", "panel-startup.json");
+  const preloadApps = ["design-studio", "job-hunt-hq", "video-download", "video-studio", "starter-panel"];
+  if (preloadApps.includes(manifest.id)) {
+    const marker = await lstat(startupPath);
+    assert(marker.isFile() && marker.size <= 256, `${packagePath}: invalid preload marker`);
+    assert.equal(manifest.singleton, true, `${packagePath}: a preloaded view must be a singleton`);
+    assert.deepEqual(JSON.parse(await readFile(startupPath, "utf8")), {
+      schemaVersion: 1,
+      preload: "local",
+    }, `${packagePath}: invalid preload declaration`);
+  }
   assert.equal(typeof manifest.version, "string", `${packagePath}: version is required`);
   assert.equal(typeof manifest.title?.default, "string", `${packagePath}: title is required`);
   assert.match(manifest.entry, /^app\/[^/].*\.html$/, `${packagePath}: entry must be below app/`);
@@ -251,7 +262,7 @@ async function validatePackage(packagePath) {
     );
     assert.equal(
       manifest.version,
-      "0.23.0",
+      "0.24.0",
       `${packagePath}: Design Studio import workflow version mismatch`,
     );
     assert.deepEqual(
@@ -387,7 +398,7 @@ async function validatePackage(packagePath) {
     const queriedIds = [...appScript.matchAll(/document\.querySelector\("#([a-z0-9-]+)"\)/g)].map(
       (match) => match[1],
     );
-    assert.equal(manifest.version, "5.1.0", `${packagePath}: guided workflow version mismatch`);
+    assert.equal(manifest.version, "5.2.0", `${packagePath}: guided workflow version mismatch`);
     for (const id of [
       "view-career",
       "view-today",
