@@ -168,3 +168,37 @@ test('another cache writer during archival is preserved by the subsequent CAS', 
   assert.deepEqual(archived, [{ answer: 'original' }]);
   assert.equal(h.data.get(STATE).answer, 'concurrent winner');
 });
+
+test('a read-only startup reuses the draft revision, even if write methods are exposed only on display', async () => {
+  const h = host(), storage = browserStore();
+  h.data.set(STATE, { answer: 'first' });
+  const store = make(h, storage, { methods: ['storage.getSnapshot'] });
+  await assert.rejects(store.activate(methods), /预读/);
+  assert.deepEqual((await store.load({ readOnly: true })).saved, { answer: 'first' });
+  store.retain({ answer: 'untouched' });
+  await assert.rejects(store.save({ answer: 'untouched' }), /尚未成功读取/);
+  assert.equal(storage.length, 0);
+  assert.deepEqual(h.calls.map(c => c.method), ['storage.getSnapshot', 'storage.getSnapshot']);
+  h.data.set(STATE, { answer: 'newer' });
+  await store.activate(methods);
+  assert.equal(store.versioned, true);
+  assert.equal(h.calls.length, 3);
+  assert.equal(h.calls[2].params.key, OWNER);
+  await assert.rejects(store.save({ answer: 'stale' }), /其他窗口/);
+  assert.deepEqual(h.data.get(STATE), { answer: 'newer' });
+});
+
+test('preloading an existing owner leaves browser drafts alone and fails closed if writes are revoked', async () => {
+  const h = host(), storage = browserStore();
+  const original = make(h, storage);
+  await original.load();
+  original.retain({ answer: 'retained' });
+  const before = h.calls.length;
+  const store = make(h, storage);
+  assert.equal((await store.load({ readOnly: true })).recovery.answer, 'retained');
+  store.retain({ answer: 'never written' });
+  await assert.rejects(store.activate(['storage.getSnapshot']), /权限已变化/);
+  await assert.rejects(store.save({ answer: 'never written' }), /尚未成功读取/);
+  assert.equal(storage.length, 1);
+  assert.deepEqual(h.calls.slice(before).map(c => c.method), ['storage.getSnapshot', 'storage.getSnapshot']);
+});

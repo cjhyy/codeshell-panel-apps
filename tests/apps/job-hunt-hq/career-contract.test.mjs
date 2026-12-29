@@ -78,8 +78,13 @@ function fixture() {
   };
 }
 
+test("Job Hunt HQ advertises local startup preparation", async () => {
+  assert.equal(manifest.version, "5.2.0");
+  const startup = new URL("../../../apps/job-hunt-hq/app/panel-startup.json", import.meta.url);
+  assert.deepEqual(JSON.parse(await readFile(startup, "utf8")), { schemaVersion: 1, preload: "local" });
+});
+
 test("career Agent schemas cannot impersonate user confirmation", () => {
-  assert.equal(manifest.version, "5.1.0");
   assert.equal(manifest.agent.tools.length, 16);
   PanelAppManifest.parse(manifest);
   const tool = tools.get("save_candidate_context");

@@ -15,7 +15,8 @@ function snapshot(record) {
 // The opaque owner lives in project-scoped Host storage. Paths alone cannot
 // distinguish cloud projects that all mount their files at /workspace.
 export function createDraftStorage({ call, methods = [], storage, check, randomId, beforeReplace = async () => {} }) {
-  const versioned = ["storage.getSnapshot", "storage.compareAndSet"].every(m => methods.includes(m));
+  const supportsVersions = methods => ["storage.getSnapshot", "storage.compareAndSet"].every(m => methods.includes(m));
+  let versioned = supportsVersions(methods), prepared = false;
   let revision = null, owner = null, loaded = false, blocked = null, observedState = null, browserBlocked = false;
   let tail = Promise.resolve();
   const writer = randomId();
@@ -31,6 +32,25 @@ export function createDraftStorage({ call, methods = [], storage, check, randomI
       throw failure("草稿项目标识损坏，已保留原记录，请先下载备份。");
     return value.id;
   };
+  // A background read must not create an identity in a new project.
+  const ensureOwner = async () => {
+    check();
+    if (!versioned || owner) return;
+    const value = { version: 1, id: randomId() };
+    ownerValue(value);
+    let identity;
+    try {
+      const result = await invoke("storage.compareAndSet", { key: OWNER_KEY, expectedRevision: null, value });
+      if (typeof result?.updated !== "boolean") throw failure("草稿项目标识保存结果不明确");
+      identity = snapshot(result.snapshot);
+    } catch {
+      // Another window or a lost acknowledgement may have created it.
+      // Read once; never overwrite an existing identity or repeat the write.
+      identity = await read(OWNER_KEY);
+    }
+    if (!identity.exists) throw failure("草稿项目标识尚未保存，请重试读取。");
+    owner = ownerValue(identity.value);
+  };
   const browserPrefix = () => owner ? PREFIX + owner + "." : null;
   const browserKey = () => owner ? browserPrefix() + writer : null;
   const browserRecords = () => {
@@ -44,37 +64,37 @@ export function createDraftStorage({ call, methods = [], storage, check, randomI
   };
   const raw = (key) => { try { return storage.getItem(key); } catch { return null; } };
   return {
-    versioned,
+    get versioned() { return versioned; },
     get owner() { return owner; },
     backup() { return { owner, hostState: observedState, records: browserRecords(), legacyRaw: raw(LEGACY_DRAFT_KEY) }; },
-    async load({ archiveDamagedBrowser = false } = {}) {
-      loaded = false;
+    async activate(visibleMethods = methods) {
       check();
-      if (versioned) {
-        let identity = await read(OWNER_KEY);
-        if (!identity.exists) {
-          const value = { version: 1, id: randomId() };
-          ownerValue(value);
-          try {
-            const result = await invoke("storage.compareAndSet", { key: OWNER_KEY, expectedRevision: null, value });
-            if (typeof result?.updated !== "boolean") throw failure("草稿项目标识保存结果不明确");
-            identity = snapshot(result.snapshot);
-          } catch {
-            // Another window or a lost acknowledgement may have created it.
-            // Read once; never overwrite an existing identity or repeat the write.
-            identity = await read(OWNER_KEY);
-          }
-        }
-        if (!identity.exists) throw failure("草稿项目标识尚未保存，请重试读取。");
-        owner = ownerValue(identity.value);
+      if (!prepared) throw failure("草稿尚未成功预读，请先重新读取。");
+      // A Host may omit writes from its hidden view's method list. Never
+      // downgrade a revision-checked read to an unconditional write.
+      if (methods.includes("storage.getSnapshot") !== supportsVersions(visibleMethods))
+        throw failure("草稿访问权限已变化，请重新读取。");
+      versioned = supportsVersions(visibleMethods);
+      await ensureOwner();
+      check();
+      prepared = false;
+      loaded = true;
+    },
+    async load({ archiveDamagedBrowser = false, readOnly = false } = {}) {
+      loaded = prepared = false;
+      check();
+      const readSnapshots = versioned || (readOnly && methods.includes("storage.getSnapshot"));
+      if (readSnapshots) {
+        const identity = await read(OWNER_KEY);
+        owner = identity.exists ? ownerValue(identity.value) : null;
+        if (!owner && !readOnly) await ensureOwner();
       }
-      const record = versioned ? await read(STATE_KEY) : { value: await invoke("storage.get", { key: STATE_KEY }) };
+      const record = readSnapshots ? await read(STATE_KEY) : { value: await invoke("storage.get", { key: STATE_KEY }) };
       const saved = record.value;
       observedState = structuredClone(saved);
       if (saved !== null && (typeof saved !== "object" || Array.isArray(saved)))
         throw failure("草稿状态格式损坏，已停止覆盖，请先下载备份。");
       revision = record.revision ?? null;
-      loaded = true;
       blocked = null;
       let recovery = null;
       let recoveries = [];
@@ -97,7 +117,7 @@ export function createDraftStorage({ call, methods = [], storage, check, randomI
                 typeof entry.drafts !== "object" || !Number.isFinite(entry.savedAt)) throw new Error();
             if (!entry.archived) records.push(entry);
           } catch (error) {
-            if (!archiveDamagedBrowser) throw error;
+            if (readOnly || !archiveDamagedBrowser) throw error;
             // Preserve raw bytes first, without deleting/changing the original.
             // Future loads ignore only this exact archived key+value pair, so a
             // concurrent writer's changed value is still inspected normally.
@@ -115,6 +135,8 @@ export function createDraftStorage({ call, methods = [], storage, check, randomI
         blocked = failure("当前项目的浏览器草稿无法读取，已保留原始记录，请下载备份后处理。");
         throw blocked;
       }
+      prepared = readOnly;
+      loaded = !readOnly;
       return { saved, recovery, recoveries };
     },
     retain(drafts) {
