@@ -85,6 +85,55 @@ async function fixture(t, mode = "pending", width = 390) {
   return page;
 }
 
+test("local preload prepares the workspace once and reuses it without a console on first open", async (t) => {
+  const marker = new URL("../templates/starter/app/panel-startup.json", import.meta.url);
+  assert.deepEqual(JSON.parse(await readFile(marker, "utf8")), { schemaVersion: 1, preload: "local" });
+  const page = await fixture(t);
+  const initial = {
+    cwd: "/项目/预载",
+    appId: "starter-panel",
+    host: "desktop",
+    trusted: true,
+    visible: false,
+    capabilities: { packageAssets: { hasConsole: false } },
+  };
+  await page.evaluate((ctx) => window.__initialContext(ctx), initial);
+  assert.equal(await page.locator("#workspace").innerText(), initial.cwd);
+  assert.equal(await page.locator("#status").getAttribute("data-ready"), "true");
+  assert.equal(await page.locator("#terminal").isVisible(), false);
+  await page.evaluate(() => document.querySelector("#increment").click());
+  assert.equal(await page.locator("#count").textContent(), "0 次点击");
+
+  const reveal = await page.evaluate((ctx) => {
+    const path = document.querySelector("#workspace bdi").firstChild;
+    window.__listeners["context.changed"]({ ...ctx, visible: true });
+    document.querySelector("#increment").click();
+    return {
+      pathReused: document.querySelector("#workspace bdi").firstChild === path,
+      reads: window.__requests.length,
+      subscriptions: window.__subscriptions,
+    };
+  }, initial);
+  assert.deepEqual(reveal, { pathReused: true, reads: 1, subscriptions: 1 });
+  assert.equal(await page.locator("#count").textContent(), "1 次点击");
+  assert.equal(await page.locator("#terminal").isVisible(), false);
+});
+
+test("a project change during hidden preload retires the old path and launch command", async (t) => {
+  const page = await fixture(t);
+  const initial = { host: "desktop", appId: "starter-panel", visible: false, trusted: true, cwd: "/a" };
+  await page.evaluate((ctx) => window.__initialContext(ctx), initial);
+  assert.match(await page.locator("#terminal code").innerText(), /starter-panel/);
+  const current = { ...initial, cwd: "/b", trusted: false };
+  for (const visible of [false, true]) {
+    await page.evaluate((ctx) => window.__listeners["context.changed"](ctx), { ...current, visible });
+    assert.equal(await page.locator("#workspace").innerText(), current.cwd);
+    assert.equal(await page.locator("#status").getAttribute("data-ready"), "false");
+    assert.equal(await page.locator("#terminal code").textContent(), "");
+  }
+  assert.equal(await page.evaluate(() => window.__requests.length), 1);
+});
+
 test("context changes arriving during discovery survive a late initial response", async (t) => {
   const page = await fixture(t);
   await page.waitForFunction(() => window.__initialContext);
