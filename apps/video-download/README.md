@@ -53,7 +53,9 @@ Partial lists, warnings and failed reads keep the regular cadence.
 
 On supported CodeShell versions, the panel opts into local startup preload
 through `app/panel-startup.json`. In a trusted project it prepares the saved
-queue, download history, search history and Host task status in the background.
+queue, download history, search history and status of saved Host tasks.
+Agent setup and live queue control are checked on first use. Restored tasks
+stay disabled until the Host supplies the current queue settings.
 The panel can also locate yt-dlp and ffmpeg without running them. No terminal
 or persistent CLI is required. Preload never starts or resumes a download,
 runs a helper, requests a directory grant, accesses accounts or contacts a site.

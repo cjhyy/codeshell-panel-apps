@@ -164,6 +164,7 @@ async function openPanel(
         persist();
       };
       window.__emit = (name, payload) => {
+        if (name === "context.changed" && payload.visible === true) preloading = false;
         for (const handler of handlers[name] || []) handler(structuredClone(payload));
       };
       const emitProcess = (id, event, payload) => {
@@ -277,10 +278,16 @@ async function openPanel(
         return envelope(record);
       };
       const projectCase = projectCases[location.search];
+      let preloading = initiallyHidden && projectCase?.preloading;
+      window.__deniedPreload = [];
+      const preloadReads = new Set([
+        "storage.get", "storage.getSnapshot", "tasks.get", "tasks.list", "tasks.find", "process.find",
+      ]);
       const methods = [
         "process.resolveEntry",
         "process.find",
         ...(projectCase?.browser ? [] : ["storage.get", "storage.set"]),
+        ...(projectCase?.snapshots ? ["storage.getSnapshot", "storage.compareAndSet"] : []),
         "tasks.find",
         "credentials.cookies.listForTask",
         "credentials.cookies.list",
@@ -330,7 +337,15 @@ async function openPanel(
         },
         async call(method, args = {}) {
           window.__calls.push({ method, args: structuredClone(args) });
+          if (preloading && !preloadReads.has(method)) {
+            window.__deniedPreload.push(method);
+            throw Object.assign(new Error("Open the panel before performing this action"), {
+              code: "PERMISSION_DENIED",
+            });
+          }
           await startupGate(method, args);
+          if (projectCase?.snapshots && method === "storage.getSnapshot")
+            return { exists: false, value: null, revision: null };
           if (method === "agent.task.models") return { models: [], defaultModel: "" };
           if (method === "agent.task.list") return [];
           if (method === "storage.get") return structuredClone(window.__storage[args.key] || null);
@@ -555,9 +570,15 @@ const sharedCalls = (page, action) =>
 const hostCalls = (page, method) =>
   page.evaluate((method) => window.__calls.filter((call) => call.method === method), method);
 
+async function waitForLocalHistory(page) {
+  await page.waitForFunction(() => window.__calls.some(({ method, args }) =>
+    ["storage.get", "storage.getSnapshot"].includes(method) &&
+      args.key === "video-download.search-archive.v1"));
+}
+
 async function openHiddenPanel(t, options = {}) {
   const page = await openPanel(t, { initiallyHidden: true, waitForReady: false, ...options });
-  await page.waitForFunction(() => window.__calls.some(({ method }) => method === "tasks.queue.get"));
+  await waitForLocalHistory(page);
   await page.waitForTimeout(350); // Longer than one accelerated automatic observation.
   assert.deepEqual(await hostCalls(page, "process.spawn"), []);
   return page;
@@ -566,8 +587,63 @@ async function openHiddenPanel(t, options = {}) {
 const trustedPreload = {
   initiallyHidden: true,
   waitForReady: false,
-  projectCases: { "": { trusted: true } },
+  projectCases: { "": { trusted: true, preloading: true } },
 };
+
+test("trusted preload in an empty Desktop project stays inside the read-only bridge", async (t) => {
+  const page = await openHiddenPanel(t, {
+    projectCases: { "": { trusted: true, preloading: true, snapshots: true } },
+  });
+  await page.evaluate(() => {
+    window.__emit("tasks.changed", { id: "new", entry: { name: "download-runtime" } });
+    window.__emit("context.changed", { visible: false, trusted: true });
+  });
+  await page.waitForTimeout(550); // include the 450 ms coordinator call delay
+  assert.deepEqual(await page.evaluate(() => window.__deniedPreload), []);
+  assert.deepEqual(await page.evaluate(() => window.__calls.map(({ method }) => method).sort()),
+    ["process.find", "process.find", "storage.getSnapshot", "storage.getSnapshot"]);
+  assert.equal(await page.locator('[role="alert"]:visible').count(), 0);
+  await page.evaluate(() => window.__emit("context.changed", { visible: true }));
+  await ready(page);
+  assert.equal((await hostCalls(page, "tasks.queue.get")).length, 1);
+  assert.equal(await page.locator('[role="alert"]:visible').count(), 0);
+  assert.doesNotMatch(await page.locator("body").textContent(), /Open the panel before/);
+});
+
+test("trusted preload waits for live queue control before enabling restored tasks", async (t) => {
+  const page = await openPanel(t, { ...trustedPreload, startupFault: { method: "tasks.queue.get" } });
+  await page.evaluate((url) => {
+    const scope = "/fixture/project";
+    localStorage.setItem("fixture.host.storage", JSON.stringify({
+      "video-download.library.v2": {
+        version: 2, scope,
+        queue: [{ queueId: "fixture", title: "Waiting video", status: "paused", url,
+          directory: { path: scope, kind: "project" }, configuration: { format: "best" } }],
+      },
+    }));
+  }, videoUrl);
+  await page.reload();
+  await waitForLocalHistory(page);
+  const resume = page.locator('[data-queue-action="resume"]');
+  assert(await resume.isDisabled());
+  assert.deepEqual(await page.evaluate(() => window.__deniedPreload), []);
+  await page.evaluate(() => window.__emit("context.changed", { visible: true }));
+  await page.waitForFunction(() => window.__startupWaiting === 1);
+  assert(await resume.isDisabled());
+  assert(await page.locator("#queue-restore").isDisabled());
+  assert(await page.locator("#queue-concurrency").isDisabled());
+  assert.deepEqual(await hostCalls(page, "process.spawn"), []);
+  assert.deepEqual(await hostCalls(page, "tasks.start"), []);
+  await page.evaluate(() => {
+    window.__hostQueue.paused = true;
+    window.__releaseStartup();
+  });
+  await ready(page);
+  assert(await resume.isEnabled());
+  assert(await page.locator("#queue-concurrency").isEnabled());
+  assert.match(await page.locator("#queue-summary").textContent(), /队列已暂停/);
+  assert.deepEqual(await hostCalls(page, "tasks.start"), []);
+});
 
 test("trusted preload renders local tasks and search history before setup discovery", async (t) => {
   const page = await openPanel(t, { ...trustedPreload, startupFault: { method: "agent.task.list" } });
@@ -598,7 +674,6 @@ test("trusted preload renders local tasks and search history before setup discov
   }, [videoUrl, hostId]);
   await page.reload();
   await page.waitForFunction(() =>
-    window.__startupWaiting === 1 &&
     document.querySelector("#history-list").textContent.includes("Saved local video") &&
     document.querySelector("#video-search-root").textContent.includes("Earlier query"),
   );
@@ -608,18 +683,19 @@ test("trusted preload renders local tasks and search history before setup discov
   assert.equal((await page.evaluate(() => window.__tools.get_video_search_results())).status, "idle");
   const calls = await page.evaluate(() => window.__calls);
   assert.deepEqual(calls.map(({ method }) => method).sort(), [
-    "agent.task.list", "process.find", "process.find", "storage.get", "storage.get",
-    "tasks.get", "tasks.list", "tasks.queue.get",
+    "process.find", "process.find", "storage.get", "storage.get", "tasks.get", "tasks.list",
   ]);
   assert.deepEqual(calls.filter(({ method }) => method === "storage.get")
     .map(({ args }) => args.key).sort(), ["video-download.library.v2", "video-download.search-archive.v1"]);
-  await page.evaluate(() => window.__releaseStartup());
+  assert.deepEqual(await page.evaluate(() => window.__deniedPreload), []);
   assert.deepEqual(await hostCalls(page, "filesystem.getKnownDirectory"), []);
   assert.deepEqual(await hostCalls(page, "filesystem.restoreDirectory"), []);
   await page.evaluate(() => {
     window.__emit("context.changed", { visible: true });
     window.__emit("context.changed", { visible: true });
   });
+  await page.waitForFunction(() => window.__startupWaiting > 0);
+  await page.evaluate(() => window.__releaseStartup());
   await ready(page);
   assert.equal((await hostCalls(page, "filesystem.restoreDirectory")).length, 1);
   const libraryReads = (await hostCalls(page, "storage.get"))
@@ -666,7 +742,10 @@ test("trusted preload refreshes stale Host tasks and paths on first reveal", asy
     window.__emit("context.changed", { visible: true });
   });
   await ready(page);
-  assert((await hostCalls(page, "tasks.queue.get")).length >= 2);
+  assert.equal((await hostCalls(page, "tasks.queue.get")).length, 1);
+  const libraryReads = (await hostCalls(page, "storage.get"))
+    .filter(({ args }) => args.key === "video-download.library.v2");
+  assert.equal(libraryReads.length, 2);
   for (const name of ["yt-dlp", "ffmpeg"]) {
     const paths = (await hostCalls(page, "process.find")).filter(({ args }) => args.name === name);
     assert.equal(paths.length, 2);
@@ -691,7 +770,7 @@ test("trusted preload waits for trust before reading any project records", async
   await page.waitForFunction(() => document.body.textContent.includes("等待项目信任"));
   assert.deepEqual(await page.evaluate(() => window.__calls), []);
   await page.evaluate(() => window.__emit("context.changed", { trusted: true }));
-  await page.waitForFunction(() => window.__calls.some(({ method }) => method === "tasks.queue.get"));
+  await waitForLocalHistory(page);
   assert.deepEqual(await hostCalls(page, "process.spawn"), []);
   await page.evaluate(() => window.__emit("context.changed", { visible: true }));
   await ready(page);
@@ -3396,7 +3475,7 @@ test("reopening follows the selected CLI ID into history and retry reveals that 
 test("hidden startup never substitutes a same-title task for an externally archived selection", async (t) => {
   const page = await openHiddenPanel(t, { width: 390 });
   const show = async () => {
-    await page.waitForFunction(() => window.__calls.some(({ method }) => method === "tasks.queue.get"));
+    await waitForLocalHistory(page);
     assert.deepEqual(await hostCalls(page, "process.spawn"), []);
     await page.evaluate(() => window.__emit("context.changed", { visible: true }));
     await ready(page);

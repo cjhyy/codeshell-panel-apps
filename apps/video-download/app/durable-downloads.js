@@ -191,16 +191,20 @@ export function createDurableDownloads({
     await save();
     return job;
   }
-  async function refresh({ discoverPeers = true } = {}) {
+  async function refresh({ preload = false, queueOnly = false } = {}) {
     assertOpen();
     if (refreshing) return refreshing;
     refreshing = (async () => {
-      queue = await call("tasks.queue.get", {});
-      if (closed) return;
-      queueChanged(queue);
-      // A warm start already read the current project record. Observation
-      // after the initial read still discovers work accepted by other pages.
-      if (discoverPeers) await discover?.();
+      // Queue control is not available in Desktop's read-only preload.
+      // The saved library is already current at that point, so only reconcile
+      // its own job IDs through the allowed tasks.list/get/find methods.
+      if (!preload) {
+        queue = await call("tasks.queue.get", {});
+        if (closed) return;
+        queueChanged(queue);
+        if (queueOnly) return;
+        await discover?.();
+      }
       if (closed) return;
       const own = items().filter((item) => item.nativeRequestKey || item.nativeTaskId);
       if (!own.length) return;

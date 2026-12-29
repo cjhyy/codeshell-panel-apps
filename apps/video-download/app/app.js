@@ -1594,6 +1594,7 @@ async function enqueueCandidates(candidates, { copy = false, start = true } = {}
 }
 
 async function restoreQueue(items = null) {
+  if (warmingProject) return;
   if (items?.some((item) => item.backend === "cli")) {
     const revision = trustRevision;
     for (const item of items.filter((item) => item.backend === "cli")) {
@@ -2726,15 +2727,13 @@ function invalidateProjectBinding(message) {
 function updateDurableTimer(refreshNow = false) {
   clearInterval(durableTimer);
   durableTimer = null;
-  if (!durableDownloads || !libraryReady || context.visible === false) return;
+  if (warmingProject || !durableDownloads || !libraryReady || context.visible === false) return;
   const poll = () => {
     if (!libraryReady || context.visible === false) return;
     void durableDownloads.refresh().catch((error) => showError(error.message));
   };
   durableTimer = setInterval(poll, DURABLE_POLL_MS);
-  // A fresh preload already has the first snapshot. Long-hidden panels
-  // need to catch up immediately without delaying their first paint.
-  if (refreshNow && (!warmingProject || Date.now() - preloadedTasksAt >= DURABLE_POLL_MS)) poll();
+  if (refreshNow) poll();
 }
 
 // Chromium can deliver a button click on release after a Host hide/show or a window blur.
@@ -3262,6 +3261,7 @@ function setControlsBusy(busy, operation = "download") {
         ? "继续下载"
         : "暂停下载";
   elements.pauseButton.disabled = Boolean(
+    warmingProject ||
     queueSubmissionPending ||
     currentJob?.finishing ||
     currentJob?.cancelRequested ||
@@ -4142,6 +4142,7 @@ function updateTaskOverviewItem(job, row) {
     action === "history"
       ? false
       : Boolean(
+          warmingProject ||
           queueSubmissionPending ||
           job.finishing ||
           job.pauseRequested ||
@@ -4358,6 +4359,7 @@ function updateQueueControls() {
       : "全部下载";
   queueRestore.title = "开始所有等待或暂停的任务，按设置的数量同时下载";
   queueRestore.disabled =
+    warmingProject ||
     !(waiting + paused) ||
     queueSubmissionPending ||
     auxiliaryBusy ||
@@ -4365,7 +4367,7 @@ function updateQueueControls() {
     stopping;
   for (const button of elements.queueList.querySelectorAll('[data-queue-action="resume"]'))
     button.disabled =
-      queueSubmissionPending || auxiliaryBusy || Boolean(completionPending) || stopping;
+      warmingProject || queueSubmissionPending || auxiliaryBusy || Boolean(completionPending) || stopping;
   for (const button of elements.queueList.querySelectorAll('[data-queue-action="pause"]')) {
     const job = downloadQueue.find((item) => item.queueId === button.dataset.queueId);
     button.disabled = Boolean(
@@ -4473,6 +4475,7 @@ function renderQueue() {
       if (item.status === "queued") action("pause", "暂停").disabled = queueSubmissionPending;
       else
         action("resume", item.status === "pending" ? "开始下载" : "继续").disabled =
+          warmingProject ||
           item.nativeRetryBlocked ||
           queueSubmissionPending ||
           auxiliaryBusy ||
@@ -4482,7 +4485,7 @@ function renderQueue() {
     } else if (item.status === "failed" || item.status === "cancelled") {
       if (item.status === "failed") action("details", "查看错误");
       action("retry", item.retryPending ? "正在授权…" : "重试").disabled = Boolean(
-        item.nativeRetryBlocked || item.retryPending || item.finishing,
+        warmingProject || item.nativeRetryBlocked || item.retryPending || item.finishing,
       );
     }
     if (
@@ -4491,7 +4494,7 @@ function renderQueue() {
       ["failed", "cancelled", "paused", "interrupted"].includes(item.status)
     )
       action("retry-account", "用所选账号重试").disabled = Boolean(
-        item.nativeReadOnly || item.retryPending || queueSubmissionPending,
+        warmingProject || item.nativeReadOnly || item.retryPending || queueSubmissionPending,
       );
     if (item.backend === "cli") {
       actions.replaceChildren();
@@ -4584,6 +4587,7 @@ async function startDownload({ start = true } = {}) {
 }
 
 async function runNextDownload() {
+  if (warmingProject) return;
   if (durableDownloads) {
     if (libraryReady && !queueSubmissionPending) await durableDownloads.pump();
     return;
@@ -4732,7 +4736,7 @@ async function retryWithSelectedAccount(item) {
 }
 
 async function retryQueuedDownload(item) {
-  if (item.retryPending) return;
+  if (warmingProject || item.retryPending) return;
   if (durableDownloads) {
     try {
       await durableDownloads.resume(item);
@@ -7584,10 +7588,10 @@ async function prepareProjectRecords(preload = false) {
   if (projectBinding?.invalidated) return;
   if (durableDownloads) {
     clearInterval(durableTimer);
-    await durableDownloads.refresh({ discoverPeers: !preload });
-    if (projectBinding?.invalidated) return;
     if (preload) preloadedTasksAt = Date.now();
-    updateDurableTimer();
+    await durableDownloads.refresh({ preload });
+    if (projectBinding?.invalidated) return;
+    if (!preload) updateDurableTimer();
   }
 }
 
@@ -7636,7 +7640,10 @@ async function initializeRuntimeOnce() {
       if (projectBinding?.invalidated) return;
     }
     const preload = context.visible === false && Boolean(context.cwd);
-    warmingProject = preload;
+    if (preload) {
+      warmingProject = true;
+      document.querySelector("#queue-concurrency").disabled = true;
+    }
     // Model discovery is optional for downloading. Restoring an existing setup
     // task remains ordered before environment checks so its ownership is kept.
     void loadTaskModels().catch((error) => {
@@ -7651,11 +7658,7 @@ async function initializeRuntimeOnce() {
         setStartupPreview(readQueuePreview(context));
         toolLookup = { at: Date.now(), promise: findDownloadTools().catch(() => null) };
       }
-      // Do not let a failed read finish initialization while a sibling can
-      // still deliver late results into a subsequent retry.
-      const reads = await Promise.allSettled([prepareProjectRecords(true), readSetupTask()]);
-      const failure = reads.find((result) => result.status === "rejected");
-      if (failure) throw failure.reason;
+      await prepareProjectRecords(true);
     } else {
       await readSetupTask();
       await connectProjectDirectory();
@@ -7668,13 +7671,28 @@ async function initializeRuntimeOnce() {
       if (projectBinding?.invalidated) return;
     }
     if (preload) {
+      // Neither agent.task.list nor tasks.queue.get is authorized during
+      // Desktop preload. Always read the current queue before enabling work.
+      await readSetupTask();
+      if (durableDownloads) {
+        const age = Date.now() - preloadedTasksAt;
+        await durableDownloads.refresh({ queueOnly: age >= 0 && age < DURABLE_POLL_MS });
+      }
+      if (projectBinding?.invalidated) return;
       // getKnownDirectory also stores a Host bookmark. Wait until first use.
       await connectProjectDirectory();
       if (projectBinding?.invalidated) return;
       await restoreLibraryDirectory();
     }
     if (projectBinding?.invalidated) return;
-    warmingProject = false;
+    if (warmingProject) {
+      // A manual retry after a failed activation must pass the same checks.
+      warmingProject = false;
+      document.querySelector("#queue-concurrency").disabled = false;
+      updateDurableTimer();
+      renderQueue();
+      setControlsBusy(false);
+    }
     if (context.availableMethods?.includes("process.resolveEntry")) {
       try {
         setEnvironmentProgress("service", "正在准备下载任务查询…");
@@ -7873,6 +7891,7 @@ function handleDownloadAction(event) {
   const action = button.dataset.queueAction || button.dataset.taskAction;
   const item = allTasks().find((entry) => entry.queueId === id);
   if (!item) return;
+  if (warmingProject && ["resume", "start", "retry", "retry-account"].includes(action)) return;
   if (item.backend === "cli" && ["cancel", "start", "retry", "remove"].includes(action)) {
     void sharedTaskAction(item, action === "remove" ? "archive" : action);
     return;
@@ -8354,7 +8373,12 @@ if (panel) {
   document.addEventListener("click", wakeTaskPolling);
   document.addEventListener("keyup", wakeTaskPolling);
   panel.on("context.changed", (payload) => updateSessionContext(payload));
-  panel.on("tasks.changed", (payload) => durableDownloads?.observe(payload));
+  panel.on("tasks.changed", (payload) => {
+    // Unrecognized jobs normally trigger full queue discovery. During preload
+    // invalidate the snapshot and do that work only on first use.
+    if (warmingProject) preloadedTasksAt = 0;
+    else durableDownloads?.observe(payload);
+  });
   panel.on("agent.task.changed", (payload) => {
     void handleAgentTaskChanged(payload);
     videoSearch.handleTaskChanged(payload);
